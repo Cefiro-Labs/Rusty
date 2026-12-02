@@ -1469,7 +1469,7 @@ impl Render for TerminalView {
                             let scale = window.scale_factor();
                             entity.update(cx, |view, _| {
                                 if let Some(r) = &view.session.remote {
-                                    *r.viewport.lock().unwrap() =
+                                    *r.viewport.lock().unwrap_or_else(|e| e.into_inner()) =
                                         (f32::from(bounds.size.width), f32::from(bounds.size.height), scale);
                                 }
                                 view.metrics = Some(m);

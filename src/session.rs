@@ -314,6 +314,30 @@ impl Session {
         process_cwd(self.pid?)
     }
 
+    /// A tab with nothing behind it: shows `message` and closes on a key press.
+    pub fn failed(size: GridSize, message: String) -> Self {
+        struct NoResize;
+        impl Resizer for NoResize {
+            fn resize(&self, _: GridSize, _: u16, _: u16) {}
+        }
+        let (screen_tx, screen_rx) = flume::unbounded::<Vec<u8>>();
+        let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
+        let _ = screen_tx.send(message.into_bytes());
+        thread::spawn(move || {
+            let _ = keys_rx.recv();
+            drop(screen_tx);
+        });
+        Self::from_streams(
+            size,
+            Box::new(crate::ssh::ChanReader {
+                rx: screen_rx,
+                pending: Vec::new(),
+            }),
+            Box::new(crate::ssh::ChanWriter(keys_tx)),
+            Box::new(NoResize),
+        )
+    }
+
     /// Spawn the user's login shell in a local PTY.
     pub fn local_shell(size: GridSize, opts: &crate::profiles::LocalOpts) -> Result<Self> {
         let pty = native_pty_system().openpty(PtySize {

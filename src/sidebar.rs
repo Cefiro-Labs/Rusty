@@ -222,6 +222,12 @@ impl Sidebar {
         s
     }
 
+    /// Show an error from an operation started elsewhere (e.g. the workspace).
+    pub fn show_error(&mut self, error: String, cx: &mut Context<Self>) {
+        self.error = Some(error);
+        cx.notify();
+    }
+
     pub fn reload(&mut self) {
         let ssh = SshConfig::load_default();
         let mut watch_paths = vec![crate::profiles::path()];

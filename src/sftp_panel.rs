@@ -58,6 +58,8 @@ struct Transfer {
     done: u64,
     total: u64,
     status: Option<Result<(), String>>,
+    /// Something worth telling about a transfer that otherwise went well.
+    note: Option<String>,
     local: Option<PathBuf>,
     started: Instant,
 }
@@ -65,6 +67,7 @@ struct Transfer {
 enum Progress {
     Total(usize, u64),
     Bytes(usize, u64),
+    Note(usize, String),
     Finished(usize, Result<(), String>),
 }
 
@@ -327,13 +330,13 @@ pub async fn upload_dir(
 }
 
 /// Validate a single remote filename before joining it onto any local path.
-/// Rejects path traversal (`..`, `.`), separators (`/`, `\`), NUL bytes, and absolute paths.
+/// Rejects path traversal (`..`, `.`), the separator `/`, NUL bytes, and absolute paths.
+/// A backslash is an ordinary character in a name, both on the server and on macOS.
 fn validate_remote_name(name: &str) -> Result<&str, String> {
     if name.is_empty()
         || name == "."
         || name == ".."
         || name.contains('/')
-        || name.contains('\\')
         || name.contains('\0')
     {
         return Err(format!("nombre de archivo remoto no válido: «{name}»"));
@@ -389,15 +392,16 @@ async fn walk_remote(sftp: &SftpSession, root: &str) -> Result<RemoteTree, Strin
     Ok((dirs, files, symlinks))
 }
 
-/// Download a remote folder into `local` (symlinks are skipped for safety).
+/// Download a remote folder into `local`. Symlinks are skipped for safety;
+/// returns how many were left out.
 pub async fn download_dir(
     sftp: &SftpSession,
     remote: &str,
     local: &Path,
     mut on_total: impl FnMut(u64),
     mut on_bytes: impl FnMut(u64),
-) -> Result<(), String> {
-    let (dirs, files, _symlinks) = walk_remote(sftp, remote).await?;
+) -> Result<usize, String> {
+    let (dirs, files, symlinks) = walk_remote(sftp, remote).await?;
     on_total(files.iter().map(|f| f.2).sum());
     for d in dirs {
         tokio::fs::create_dir_all(local.join(&d))
@@ -407,7 +411,7 @@ pub async fn download_dir(
     for (path, rel, _) in files {
         download_file(sftp, path, &local.join(rel), &mut on_bytes).await?;
     }
-    Ok(())
+    Ok(symlinks.len())
 }
 
 /// Delete a remote folder and everything in it (symlinks are unlinked, never followed).
@@ -502,6 +506,11 @@ impl SftpPanel {
                                     t.done += n;
                                 }
                             }
+                            Progress::Note(i, note) => {
+                                if let Some(t) = p.transfers.get_mut(i) {
+                                    t.note = Some(note);
+                                }
+                            }
                             Progress::Finished(i, r) => {
                                 if let Some(t) = p.transfers.get_mut(i) {
                                     refresh |= t.dir == Dir::Up && r.is_ok();
@@ -589,7 +598,7 @@ impl SftpPanel {
     }
 
     fn current_handle(&self) -> Option<SshHandle> {
-        self.source.as_ref()?.slot.lock().unwrap().clone()
+        self.source.as_ref()?.slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// Open SFTP on the tab's connection, waiting for it to authenticate.
@@ -661,7 +670,7 @@ impl SftpPanel {
     fn terminal_dir(&self, cx: &App) -> Option<String> {
         let term = self.source.as_ref()?.terminal.upgrade()?;
         let v = term.read(cx);
-        if let Some(d) = v.session().reported_cwd.lock().unwrap().clone() {
+        if let Some(d) = v.session().reported_cwd.lock().unwrap_or_else(|e| e.into_inner()).clone() {
             return Some(d);
         }
         dir_from_title(&v.title, &self.home)
@@ -748,6 +757,7 @@ impl SftpPanel {
             done: 0,
             total,
             status: None,
+            note: None,
             local,
             started: Instant::now(),
         });
@@ -785,7 +795,14 @@ impl SftpPanel {
                 let _ = t2.send(Progress::Bytes(idx, n));
             };
             let r = if is_dir {
-                download_dir(&sftp, &remote, &local, total, bytes).await
+                download_dir(&sftp, &remote, &local, total, bytes).await.map(|skipped| {
+                    if skipped > 0 {
+                        let _ = tx.send(Progress::Note(
+                            idx,
+                            format!("{skipped} enlace(s) simbólico(s) sin descargar"),
+                        ));
+                    }
+                })
             } else {
                 download_file(&sftp, remote, &local, bytes).await
             };
@@ -1504,14 +1521,17 @@ impl Render for SftpPanel {
                         ),
                         t.accent,
                     ),
-                    Some(Ok(())) => (
-                        if tr.dir == Dir::Down && tr.local.is_some() {
-                            "Mostrar".into()
+                    Some(Ok(())) => {
+                        let done = if tr.dir == Dir::Down && tr.local.is_some() {
+                            "Mostrar"
                         } else {
-                            "Hecho".into()
-                        },
-                        t.ansi[2],
-                    ),
+                            "Hecho"
+                        };
+                        match &tr.note {
+                            Some(note) => (format!("{done} · {note}"), t.ansi[3]),
+                            None => (done.to_string(), t.ansi[2]),
+                        }
+                    }
                     Some(Err(e)) => (format!("Error: {e}"), t.ansi[1]),
                 };
                 let reveal = tr.local.clone().filter(|_| matches!(tr.status, Some(Ok(()))));

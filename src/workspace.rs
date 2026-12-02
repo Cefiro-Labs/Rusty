@@ -583,11 +583,22 @@ impl Workspace {
         let session = match &launch {
             Launch::Local(opts) => Session::local_shell(size, opts).unwrap_or_else(|e| {
                 // Bad shell path etc.: fall back to the login shell, telling why.
-                let s = Session::local_shell(size, &Default::default()).expect("start local shell");
-                s.write_to_screen(format!(
-                    "\x1b[31mNo se pudo iniciar el shell del perfil: {e}\x1b[0m\r\n"
-                ));
-                s
+                match Session::local_shell(size, &Default::default()) {
+                    Ok(s) => {
+                        s.write_to_screen(format!(
+                            "\x1b[31mNo se pudo iniciar el shell del perfil: {e}\x1b[0m\r\n"
+                        ));
+                        s
+                    }
+                    // Not even the default shell starts (no PTYs left, say):
+                    // show why in the tab instead of bringing the app down.
+                    Err(e2) => Session::failed(
+                        size,
+                        format!(
+                            "\x1b[31mNo se pudo iniciar el shell del perfil: {e}\r\nTampoco el shell por defecto: {e2}\x1b[0m\r\n\x1b[2mPulsa una tecla para cerrar.\x1b[0m\r\n"
+                        ),
+                    ),
+                }
             }),
             Launch::Ssh(target) => crate::ssh::connect_session(target.clone()),
             Launch::Telnet { host, port } => crate::telnet::connect_session(host.clone(), *port),
@@ -810,8 +821,16 @@ impl Workspace {
             s.upsert(p);
             s.save()
         });
-        if res.is_ok() {
-            self.profiles_changed(cx);
+        match res {
+            Ok(()) => self.profiles_changed(cx),
+            Err(e) => {
+                // Deferred for the same reason as in `profiles_changed`.
+                if let Some(sb) = self.sidebar.clone() {
+                    cx.defer(move |cx| {
+                        sb.update(cx, |sb, cx| sb.show_error(format!("No se pudo duplicar el perfil: {e}"), cx));
+                    });
+                }
+            }
         }
     }
 

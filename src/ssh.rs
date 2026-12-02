@@ -1029,6 +1029,12 @@ pub fn connect_session(target: SshTarget) -> Session {
                 target.user, target.host, target.port
             ));
             let result = run_shell(&target, &tty, &resize_rx, &handle_slot, &forwards).await;
+            if result.is_err() {
+                // Failed after connecting: don't leave listeners or the
+                // shared handle behind.
+                forwards.stop_all();
+                *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
             *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let why = match result {
                 Ok(End::Exited) | Ok(End::TabClosed) => break,
@@ -1179,13 +1185,28 @@ async fn run_shell(
     };
     let _ = channel.close().await;
     forwards.stop_all();
-    // Only disconnect if no SFTP panel still holds the connection.
     *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // The forward tasks just aborted still hold the connection until they are
+    // dropped: give them a moment before counting who else uses it.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // Only disconnect if no SFTP panel still holds the connection.
     if Arc::strong_count(&handle) <= 1 {
         let _ = handle.disconnect(Disconnect::ByApplication, "", "es").await;
-    }
-    for jh in jumps {
-        let _ = jh.disconnect(Disconnect::ByApplication, "", "es").await;
+        for jh in jumps {
+            let _ = jh.disconnect(Disconnect::ByApplication, "", "es").await;
+        }
+    } else if !jumps.is_empty() {
+        // Still in use (SFTP): the jump hosts carry it, so they stay up
+        // until the last user lets go.
+        let in_use = Arc::downgrade(&handle);
+        tokio::spawn(async move {
+            while in_use.strong_count() > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            for jh in jumps {
+                let _ = jh.disconnect(Disconnect::ByApplication, "", "es").await;
+            }
+        });
     }
     Ok(end)
 }
