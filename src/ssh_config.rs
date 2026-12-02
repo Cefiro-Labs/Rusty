@@ -319,6 +319,38 @@ Host *
     }
 
     #[test]
+    fn none_is_a_value_that_wins() {
+        let cfg = SshConfig::parse(
+            "Host bastion\n    ProxyJump none\n    ProxyCommand NONE\n\nHost *\n    ProxyJump bastion\n    ProxyCommand nc %h %p\n",
+        );
+        let b = cfg.resolve("bastion");
+        assert_eq!(b.proxy_jump, None);
+        assert_eq!(b.proxy_command, None);
+        let other = cfg.resolve("web");
+        assert_eq!(other.proxy_jump.as_deref(), Some("bastion"));
+        assert_eq!(other.proxy_command.as_deref(), Some("nc %h %p"));
+    }
+
+    #[test]
+    fn options_after_include_stay_in_their_block() {
+        let base = std::env::temp_dir().join(format!("rusty-ssh-include-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("extra"), "Host other\n    HostName 10.0.0.9\n").unwrap();
+        let main = base.join("config");
+        std::fs::write(&main, "Host mine\n    Include extra\n    User me\n    IdentitiesOnly yes\n").unwrap();
+
+        let mut cfg = SshConfig::default();
+        cfg.load_file(&main, 0);
+        let mine = cfg.resolve("mine");
+        assert_eq!(mine.user.as_deref(), Some("me"));
+        assert_eq!(mine.identities_only, Some(true));
+        assert_eq!(cfg.resolve("other").user, None);
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn globs() {
         assert!(glob_match("prod-*", "prod-db"));
         assert!(!glob_match("prod-*", "web"));

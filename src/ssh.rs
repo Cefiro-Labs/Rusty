@@ -130,11 +130,11 @@ impl SshTarget {
 /// Split "host", "host:port", "[v6]", "[v6]:port" or a bare IPv6 address.
 /// A bare IPv6 address has several colons and never carries a port.
 fn split_host_port(rest: &str) -> (&str, Option<u16>) {
-    if let Some(inner) = rest.strip_prefix('[') {
-        if let Some((host, tail)) = inner.split_once(']') {
-            let port = tail.strip_prefix(':').and_then(|p| p.parse().ok());
-            return (host, port);
-        }
+    if let Some(inner) = rest.strip_prefix('[')
+        && let Some((host, tail)) = inner.split_once(']')
+    {
+        let port = tail.strip_prefix(':').and_then(|p| p.parse().ok());
+        return (host, port);
     }
     if rest.matches(':').count() > 1 {
         return (rest, None);

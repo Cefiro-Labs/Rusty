@@ -132,6 +132,7 @@ pub fn expand_command(cmd: &str, host: &str, port: u16, user: &str) -> String {
 }
 
 /// Open a stream to host:port through the proxy.
+#[cfg(test)]
 pub async fn connect(proxy: &Proxy, host: &str, port: u16, user: &str) -> Result<Box<dyn Stream>, String> {
     connect_logged(proxy, host, port, user, |_| {}).await
 }
