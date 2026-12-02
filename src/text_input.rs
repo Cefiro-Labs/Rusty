@@ -326,7 +326,9 @@ impl TextInput {
                 if let Some(sel) = self.selection().filter(|_| !self.masked) {
                     let picked: String = self.text.chars().skip(sel.start).take(sel.len()).collect();
                     cx.write_to_clipboard(ClipboardItem::new_string(picked));
-                    if k.key == "x" && self.edit(false, |this| drop(this.delete_selection())) {
+                    if k.key == "x" && self.edit(false, |this| {
+                        this.delete_selection();
+                    }) {
                         self.changed(cx);
                     }
                 }
@@ -484,7 +486,9 @@ impl EntityInputHandler for TextInput {
         _w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.edit(false, |this| drop(this.delete_selection()));
+        self.edit(false, |this| {
+                        this.delete_selection();
+                    });
         self.marked = (!new_text.is_empty()).then(|| new_text.to_string());
         cx.notify();
     }
