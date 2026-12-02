@@ -110,21 +110,7 @@ pub fn open_window(initial: Initial, cx: &mut App) {
         // Closing the last window keeps its tabs for next time; closing one of
         // several drops them.
         window.on_window_should_close(cx, move |_, cx| {
-            let last = workspaces(cx).len() <= 1;
-            if last {
-                save_session(cx);
-            }
-            if let Some(w) = cx.try_global::<Windows>() {
-                let rest: Vec<_> =
-                    w.0.iter()
-                        .filter(|x| x.entity_id() != weak.entity_id())
-                        .cloned()
-                        .collect();
-                cx.set_global(Windows(rest));
-            }
-            if !last {
-                save_session(cx);
-            }
+            forget_window(weak.entity_id(), cx);
             true
         });
         ws
@@ -152,6 +138,22 @@ pub fn open_initial_windows(cx: &mut App) {
 }
 
 /// Persist all windows (deferred, so it never runs inside an entity update).
+/// Bookkeeping for a window that is going away: the session is saved with it
+/// when it is the last one, and without it otherwise.
+fn forget_window(id: EntityId, cx: &mut App) {
+    let last = workspaces(cx).len() <= 1;
+    if last {
+        save_session(cx);
+    }
+    if let Some(w) = cx.try_global::<Windows>() {
+        let rest: Vec<_> = w.0.iter().filter(|x| x.entity_id() != id).cloned().collect();
+        cx.set_global(Windows(rest));
+    }
+    if !last {
+        save_session(cx);
+    }
+}
+
 pub fn save_session_later(cx: &mut App) {
     cx.defer(save_session);
 }
@@ -2159,6 +2161,14 @@ impl Render for Workspace {
                     ws.close_modal(window, cx);
                 } else if let Some(t) = ws.focused_terminal(window, cx) {
                     ws.close_pane(t.entity_id(), window, cx);
+                } else if ws.tabs.is_empty() {
+                    // Nothing left to close but the window itself. Deferred:
+                    // saving the session reads this workspace.
+                    let id = cx.entity_id();
+                    window.defer(cx, move |window, cx| {
+                        forget_window(id, cx);
+                        window.remove_window();
+                    });
                 }
             }))
             .on_action(cx.listener(|ws, _: &SplitRight, window, cx| {

@@ -699,7 +699,10 @@ fn connect_and_auth<'a>(
             tty.info(&format!("Usando proxy {}…", target.proxy.kind.label()));
             let stream = tokio::time::timeout(
                 timeout,
-                crate::proxy::connect(&target.proxy, &target.host, target.port, &target.user),
+                crate::proxy::connect_logged(&target.proxy, &target.host, target.port, &target.user, {
+                    let tty = tty.clone();
+                    move |line| tty.error(&format!("ProxyCommand: {}", sanitize_server_text(&line)))
+                }),
             )
             .await
             .map_err(|_| late())?

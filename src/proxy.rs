@@ -133,22 +133,49 @@ pub fn expand_command(cmd: &str, host: &str, port: u16, user: &str) -> String {
 
 /// Open a stream to host:port through the proxy.
 pub async fn connect(proxy: &Proxy, host: &str, port: u16, user: &str) -> Result<Box<dyn Stream>, String> {
+    connect_logged(proxy, host, port, user, |_| {}).await
+}
+
+/// Like `connect`; `on_stderr` gets what a ProxyCommand writes to stderr, a
+/// line at a time, which is usually the only clue when it fails.
+pub async fn connect_logged(
+    proxy: &Proxy,
+    host: &str,
+    port: u16,
+    user: &str,
+    on_stderr: impl Fn(String) + Send + 'static,
+) -> Result<Box<dyn Stream>, String> {
     let io = |e: std::io::Error| e.to_string();
     match proxy.kind {
         ProxyKind::None => Ok(Box::new(TcpStream::connect((host, port)).await.map_err(io)?)),
         ProxyKind::Command => {
             validate_host(host)?;
             validate_user(user)?;
-            let cmd = expand_command(&proxy.value, host, port, user);
+            // `exec`, like OpenSSH, so no idle shell is left wrapping the command.
+            let cmd = format!("exec {}", expand_command(&proxy.value, host, port, user));
             let mut child = tokio::process::Command::new("/bin/sh")
                 .arg("-c")
                 .arg(&cmd)
                 .stdin(std::process::Stdio::piped())
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
+                .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true)
                 .spawn()
                 .map_err(|e| format!("ProxyCommand: {e}"))?;
+            if let Some(stderr) = child.stderr.take() {
+                tokio::spawn(async move {
+                    use tokio::io::AsyncBufReadExt;
+                    let mut lines = tokio::io::BufReader::new(stderr).lines();
+                    let mut shown = 0;
+                    // Keep draining after the cap so the command never blocks on a full pipe.
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if shown < 20 {
+                            shown += 1;
+                            on_stderr(line);
+                        }
+                    }
+                });
+            }
             let stdin = child.stdin.take().ok_or("ProxyCommand sin stdin")?;
             let stdout = child.stdout.take().ok_or("ProxyCommand sin stdout")?;
             // The child lives as long as the stream.

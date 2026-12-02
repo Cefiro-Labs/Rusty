@@ -393,6 +393,14 @@ pub fn new_id(prefix: &str) -> String {
 
 /// Atomically write a config file with private (`0o600`) permissions and `sync_all()`.
 pub(crate) fn atomic_write_private(path: &std::path::Path, content: &str) -> Result<(), String> {
+    // A config kept as a symlink (dotfiles repo) must stay one: write to
+    // what it points at instead of replacing the link with a regular file.
+    let resolved = if path.is_symlink() {
+        std::fs::canonicalize(path).ok()
+    } else {
+        None
+    };
+    let path = resolved.as_deref().unwrap_or(path);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         #[cfg(unix)]

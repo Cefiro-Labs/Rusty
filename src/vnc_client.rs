@@ -196,19 +196,25 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     let mut refresh = tokio::time::interval(Duration::from_millis(33));
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut buttons = 0u8;
+    // The server may push clipboard text at any time. It only replaces the
+    // local clipboard while the user is working on this desktop.
+    let mut last_input: Option<std::time::Instant> = None;
+    let clipboard_ok =
+        |last: Option<std::time::Instant>| last.is_some_and(|t| t.elapsed() < Duration::from_secs(60));
     loop {
         tokio::select! {
             ev = vnc.recv_event() => {
                 let ev = ev.map_err(|e| anyhow!("VNC: {e}"))?;
-                handle_event(ev, remote)?;
+                handle_event(ev, remote, clipboard_ok(last_input))?;
                 // Drain what is already there before repainting.
                 while let Ok(Some(ev)) = vnc.poll_event().await {
-                    handle_event(ev, remote)?;
+                    handle_event(ev, remote, clipboard_ok(last_input))?;
                 }
                 remote.changed();
             }
             i = input.recv_async() => {
                 let Ok(i) = i else { break };
+                last_input = Some(std::time::Instant::now());
                 let events: Vec<X11Event> = match i {
                     Input::Mouse { x, y, buttons: b } => {
                         buttons = b;
@@ -258,7 +264,7 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     Ok(())
 }
 
-fn handle_event(ev: VncEvent, remote: &Remote) -> Result<()> {
+fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool) -> Result<()> {
     match ev {
         VncEvent::SetResolution(s) => {
             remote
@@ -304,7 +310,11 @@ fn handle_event(ev: VncEvent, remote: &Remote) -> Result<()> {
                     .blit(r.x as u32, r.y as u32, iw, ih, &rgba);
             }
         }
-        VncEvent::Text(t) => set_clipboard(&t),
+        VncEvent::Text(t) => {
+            if allow_clipboard {
+                set_clipboard(&t);
+            }
+        }
         VncEvent::Error(e) => return Err(anyhow!("VNC: {e}")),
         _ => {}
     }
