@@ -29,6 +29,50 @@ const BAUDS: [u32; 8] = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 9216
 
 // ---- small building blocks ---------------------------------------------------
 
+/// A page of the profile editor. Each protocol shows the pages it needs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum EditorTab {
+    General,
+    /// SSH: ProxyJump and proxy.
+    Network,
+    /// SSH: port forwards, agent and X11.
+    Forwards,
+    /// Terminals: the login script.
+    Login,
+    /// RDP pages.
+    Display,
+    Devices,
+    Experience,
+    Input,
+}
+
+impl EditorTab {
+    fn label(self) -> &'static str {
+        match self {
+            EditorTab::General => "General",
+            EditorTab::Network => "Red",
+            EditorTab::Forwards => "Redirecciones",
+            EditorTab::Login => "Inicio de sesión",
+            EditorTab::Display => "Pantalla",
+            EditorTab::Devices => "Dispositivos",
+            EditorTab::Experience => "Experiencia",
+            EditorTab::Input => "Teclado y sesión",
+        }
+    }
+
+    /// The pages a protocol shows, General first.
+    fn for_kind(kind: KindTag) -> &'static [EditorTab] {
+        use EditorTab::*;
+        match kind {
+            KindTag::Ssh => &[General, Network, Forwards, Login],
+            KindTag::Rdp => &[General, Display, Devices, Experience, Input],
+            // The login script answers terminal output; VNC has none.
+            KindTag::Vnc => &[General],
+            KindTag::Local | KindTag::Telnet | KindTag::Serial => &[General, Login],
+        }
+    }
+}
+
 fn field(label: &'static str, child: impl IntoElement) -> Div {
     div()
         .flex()
@@ -504,7 +548,7 @@ pub struct ProfileEditor {
     proxy: Entity<TextInput>,
     /// Login script rows: (expect, send).
     script: Vec<(Entity<TextInput>, Entity<TextInput>)>,
-    show_advanced: bool,
+    tab: EditorTab,
     /// RDP display, devices and experience options.
     rdp: crate::rdp_client::RdpOptions,
     /// Typing a custom desktop size (instead of a preset).
@@ -724,7 +768,7 @@ impl ProfileEditor {
                     )
                 })
                 .collect(),
-            show_advanced: false,
+            tab: EditorTab::General,
             rdp_custom: !rdp.fits_pane() && !crate::rdp_client::RESOLUTIONS.contains(&(rdp.width, rdp.height)),
             rdp_w: mk("1920", if rdp.fits_pane() { String::new() } else { rdp.width.to_string() }, cx),
             rdp_h: mk("1080", if rdp.fits_pane() { String::new() } else { rdp.height.to_string() }, cx),
@@ -1365,7 +1409,7 @@ impl ProfileEditor {
 
     /// RDP options, grouped like the macOS RDP app: display, devices and
     /// sound, experience, keyboard and mouse, session.
-    fn render_rdp_options(&self, col: Div, cx: &mut Context<Self>) -> Div {
+    fn render_rdp_page(&self, tab: EditorTab, col: Div, cx: &mut Context<Self>) -> Div {
         use crate::rdp_client::{COLOR_DEPTHS, ClipboardMode, KEYBOARD_LAYOUTS, LinkSpeed, RESOLUTIONS, SCALES};
         let t = theme();
         let o = &self.rdp;
@@ -1488,89 +1532,217 @@ impl ProfileEditor {
             }));
         }
 
-        col.child(crate::ui::section_heading("PANTALLA"))
-            .child(field("Resolución", div().flex().flex_col().gap(px(8.)).child(res).children(custom)))
-            .when(fit, |d| {
-                d.child(check(
-                    "rdp-follow",
-                    o.follow_resize,
-                    "Ajustar la resolución al redimensionar la ventana",
-                    cx,
-                    |o| o.follow_resize = !o.follow_resize,
+        let reset = crate::ui::btn(
+            ("rdp-defaults", tab as usize),
+            "Restablecer esta pestaña",
+            crate::ui::ButtonKind::Ghost,
+        )
+        .on_click(cx.listener(move |ed, _, _, cx| {
+            ed.reset_rdp_page(tab, cx);
+            cx.notify();
+        }));
+
+        let page = match tab {
+            EditorTab::Display => col
+                .child(field("Resolución", div().flex().flex_col().gap(px(8.)).child(res).children(custom)))
+                .when(fit, |d| {
+                    d.child(check(
+                        "rdp-follow",
+                        o.follow_resize,
+                        "Ajustar la resolución al redimensionar la ventana",
+                        cx,
+                        |o| o.follow_resize = !o.follow_resize,
+                    ))
+                })
+                .child(check("rdp-retina", o.retina, "Optimizar para pantallas Retina", cx, |o| {
+                    o.retina = !o.retina
+                }))
+                .child(hint(
+                    "Con Retina se piden píxeles reales (más nítido); sin ella, el escritorio es más pequeño y se amplía.",
                 ))
-            })
-            .child(check("rdp-retina", o.retina, "Optimizar para pantallas Retina", cx, |o| {
-                o.retina = !o.retina
-            }))
-            .child(hint(
-                "Con Retina se piden píxeles reales (más nítido); sin ella, el escritorio es más pequeño y se amplía.",
-            ))
-            .child(field("Escala de Windows", scales))
-            .child(field("Calidad del color", colors))
-            .child(crate::ui::divider())
-            .child(crate::ui::section_heading("DISPOSITIVOS Y SONIDO"))
-            .child(field("Portapapeles", clip))
-            .child(hint("Texto. Para pegar en el remoto, ⌘V o Ctrl+V dentro del escritorio."))
-            .child(field("Sonido", sound))
-            .child(check("rdp-mic", o.microphone, "Usar el micrófono de este Mac", cx, |o| {
-                o.microphone = !o.microphone
-            }))
-            .child(field(
-                "Carpeta compartida",
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .child(div().flex_1().child(self.rdp_folder.clone()))
-                    .child(
-                        crate::ui::btn("rdp-folder-pick", "Elegir…", crate::ui::ButtonKind::Secondary).on_click(
-                            cx.listener(|ed, _, _, cx| {
-                                let input = ed.rdp_folder.clone();
-                                ed.pick_folder_into(input, "Carpeta que verá el equipo remoto", cx);
-                            }),
+                .child(field("Escala de Windows", scales))
+                .child(field("Calidad del color", colors)),
+            EditorTab::Devices => col
+                .child(field("Portapapeles", clip))
+                .child(hint("Texto. Para pegar en el remoto, ⌘V o Ctrl+V dentro del escritorio."))
+                .child(field("Sonido", sound))
+                .child(check("rdp-mic", o.microphone, "Usar el micrófono de este Mac", cx, |o| {
+                    o.microphone = !o.microphone
+                }))
+                .child(field(
+                    "Carpeta compartida",
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(div().flex_1().child(self.rdp_folder.clone()))
+                        .child(
+                            crate::ui::btn("rdp-folder-pick", "Elegir…", crate::ui::ButtonKind::Secondary).on_click(
+                                cx.listener(|ed, _, _, cx| {
+                                    let input = ed.rdp_folder.clone();
+                                    ed.pick_folder_into(input, "Carpeta que verá el equipo remoto", cx);
+                                }),
+                            ),
                         ),
-                    ),
-            ))
-            .child(hint("Aparece en el Explorador de Windows como una unidad más."))
-            .child(check(
-                "rdp-printer",
-                o.printer,
-                "Imprimir en la impresora predeterminada del Mac",
-                cx,
-                |o| o.printer = !o.printer,
-            ))
-            .child(crate::ui::divider())
-            .child(crate::ui::section_heading("EXPERIENCIA"))
-            .child(field("Velocidad de la conexión", speeds))
-            .child(hint("Elegir una velocidad ajusta las casillas de abajo; luego puedes cambiarlas."))
-            .child(experience)
-            .child(crate::ui::divider())
-            .child(crate::ui::section_heading("TECLADO Y RATÓN"))
-            .child(field("Distribución del teclado", layouts))
-            .child(check(
-                "rdp-swap",
-                o.swap_mouse_buttons,
-                "Intercambiar los botones del ratón",
-                cx,
-                |o| o.swap_mouse_buttons = !o.swap_mouse_buttons,
-            ))
-            .child(crate::ui::divider())
-            .child(crate::ui::section_heading("SESIÓN"))
-            .child(check(
-                "rdp-reconnect",
-                o.auto_reconnect,
-                "Reconectar solo si se corta la conexión",
-                cx,
-                |o| o.auto_reconnect = !o.auto_reconnect,
-            ))
-            .child(
-                crate::ui::btn("rdp-defaults", "Restablecer opciones", crate::ui::ButtonKind::Ghost).on_click(
-                    cx.listener(|ed, _, _, cx| {
-                        ed.rdp = crate::rdp_client::RdpOptions::default();
-                        ed.rdp_custom = false;
-                        cx.notify();
-                    }),
+                ))
+                .child(hint("Aparece en el Explorador de Windows como una unidad más."))
+                .child(check(
+                    "rdp-printer",
+                    o.printer,
+                    "Imprimir en la impresora predeterminada del Mac",
+                    cx,
+                    |o| o.printer = !o.printer,
+                )),
+            EditorTab::Experience => col
+                .child(field("Velocidad de la conexión", speeds))
+                .child(hint("Elegir una velocidad ajusta las casillas de abajo; luego puedes cambiarlas."))
+                .child(experience),
+            EditorTab::Input => col
+                .child(crate::ui::section_heading("TECLADO Y RATÓN"))
+                .child(field("Distribución del teclado", layouts))
+                .child(check(
+                    "rdp-swap",
+                    o.swap_mouse_buttons,
+                    "Intercambiar los botones del ratón",
+                    cx,
+                    |o| o.swap_mouse_buttons = !o.swap_mouse_buttons,
+                ))
+                .child(crate::ui::divider())
+                .child(crate::ui::section_heading("SESIÓN"))
+                .child(check(
+                    "rdp-reconnect",
+                    o.auto_reconnect,
+                    "Reconectar solo si se corta la conexión",
+                    cx,
+                    |o| o.auto_reconnect = !o.auto_reconnect,
+                )),
+            _ => return col,
+        };
+        page.child(crate::ui::divider()).child(div().flex().child(reset))
+    }
+
+    /// Put one RDP page back to the defaults, leaving the other pages alone.
+    fn reset_rdp_page(&mut self, tab: EditorTab, cx: &mut Context<Self>) {
+        let d = crate::rdp_client::RdpOptions::default();
+        let o = &mut self.rdp;
+        match tab {
+            EditorTab::Display => {
+                o.width = d.width;
+                o.height = d.height;
+                o.follow_resize = d.follow_resize;
+                o.retina = d.retina;
+                o.scale = d.scale;
+                o.color_depth = d.color_depth;
+                self.rdp_custom = false;
+            }
+            EditorTab::Devices => {
+                o.clipboard = d.clipboard;
+                o.audio = d.audio;
+                o.microphone = d.microphone;
+                o.printer = d.printer;
+                self.rdp_folder.update(cx, |i, cx| {
+                    i.set_text("");
+                    cx.notify();
+                });
+            }
+            EditorTab::Experience => {
+                o.speed = d.speed;
+                o.wallpaper = d.wallpaper;
+                o.font_smoothing = d.font_smoothing;
+                o.composition = d.composition;
+                o.menu_animations = d.menu_animations;
+                o.window_drag = d.window_drag;
+                o.themes = d.themes;
+                o.cursor_shadow = d.cursor_shadow;
+                o.compression = d.compression;
+            }
+            EditorTab::Input => {
+                o.keyboard_layout = d.keyboard_layout;
+                o.swap_mouse_buttons = d.swap_mouse_buttons;
+                o.auto_reconnect = d.auto_reconnect;
+            }
+            _ => {}
+        }
+    }
+
+    /// Everything except the General page.
+    fn render_tab_page(&self, tab: EditorTab, cx: &mut Context<Self>) -> Div {
+        let col = div().flex().flex_col().gap(px(12.));
+        match tab {
+            EditorTab::General => self.render_kind_fields(cx),
+            EditorTab::Network => col
+                .child(field("Saltar por (ProxyJump)", self.jump.clone()))
+                .child(field("Conectar a través de", self.render_proxy(cx))),
+            EditorTab::Forwards => col
+                .child(field("Redirecciones de puertos", self.render_forwards(cx)))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(18.))
+                        .child(
+                            checkbox("agent", self.agent_forward, "Reenviar el agente SSH").on_click(cx.listener(
+                                |ed, _, _, cx| {
+                                    ed.agent_forward = !ed.agent_forward;
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(checkbox("x11", self.x11, "Reenviar X11 (XQuartz)").on_click(cx.listener(
+                            |ed, _, _, cx| {
+                                ed.x11 = !ed.x11;
+                                cx.notify();
+                            },
+                        ))),
                 ),
-            )
+            EditorTab::Login => col.child(field("Script de inicio de sesión", self.render_script(cx))),
+            EditorTab::Display | EditorTab::Devices | EditorTab::Experience | EditorTab::Input => {
+                self.render_rdp_page(tab, col, cx)
+            }
+        }
+    }
+
+    /// How many settings on a page differ from the defaults, for its tab label.
+    fn tab_count(&self, tab: EditorTab, cx: &App) -> usize {
+        let d = crate::rdp_client::RdpOptions::default();
+        let o = &self.rdp;
+        let n = |b: bool| usize::from(b);
+        match tab {
+            EditorTab::General => 0,
+            EditorTab::Network => {
+                n(!self.jump.read(cx).text().trim().is_empty()) + n(self.proxy_kind != ProxyKind::None)
+            }
+            EditorTab::Forwards => self.forwards.len() + n(self.agent_forward) + n(self.x11),
+            EditorTab::Login => self.script.len(),
+            EditorTab::Display => {
+                n(o.width != d.width || o.height != d.height || self.rdp_custom)
+                    + n(o.follow_resize != d.follow_resize)
+                    + n(o.retina != d.retina)
+                    + n(o.scale != d.scale)
+                    + n(o.color_depth != d.color_depth)
+            }
+            EditorTab::Devices => {
+                n(o.clipboard != d.clipboard)
+                    + n(o.audio != d.audio)
+                    + n(o.microphone != d.microphone)
+                    + n(!self.rdp_folder.read(cx).text().trim().is_empty())
+                    + n(o.printer != d.printer)
+            }
+            EditorTab::Experience => {
+                n(o.speed != d.speed)
+                    + n(o.wallpaper != d.wallpaper)
+                    + n(o.font_smoothing != d.font_smoothing)
+                    + n(o.composition != d.composition)
+                    + n(o.menu_animations != d.menu_animations)
+                    + n(o.window_drag != d.window_drag)
+                    + n(o.themes != d.themes)
+                    + n(o.cursor_shadow != d.cursor_shadow)
+                    + n(o.compression != d.compression)
+            }
+            EditorTab::Input => {
+                n(o.keyboard_layout != d.keyboard_layout)
+                    + n(o.swap_mouse_buttons != d.swap_mouse_buttons)
+                    + n(o.auto_reconnect != d.auto_reconnect)
+            }
+        }
     }
 
     fn render_kind_fields(&self, cx: &mut Context<Self>) -> Div {
@@ -1657,110 +1829,79 @@ impl ProfileEditor {
                     });
                 let show_key = matches!(self.auth, AuthMethod::Auto | AuthMethod::Key);
                 let show_pw = matches!(self.auth, AuthMethod::Auto | AuthMethod::Password);
-                if self.show_advanced {
-                    col.child(field("Saltar por (ProxyJump)", self.jump.clone()))
-                        .child(field("Conectar a través de", self.render_proxy(cx)))
-                        .child(crate::ui::divider())
-                        .child(field("Redirecciones de puertos", self.render_forwards(cx)))
-                        .child(
+                let cur_ssh_shell = self.ssh_shell.read(cx).text().trim().to_string();
+                let mut ssh_shell_chips = div().flex().flex_wrap().gap(px(6.)).child(
+                    crate::ui::chip("ssh-sh-default", "Por defecto", cur_ssh_shell.is_empty()).on_click(cx.listener(
+                        |ed, _, _, cx| {
+                            ed.ssh_shell.update(cx, |i, cx| {
+                                i.set_text("");
+                                cx.notify();
+                            });
+                            cx.notify();
+                        },
+                    )),
+                );
+                for sh in ["zsh", "bash", "sh", "fish"] {
+                    ssh_shell_chips = ssh_shell_chips.child(
+                        crate::ui::chip(
+                            SharedString::from(format!("ssh-sh-{sh}")),
+                            sh,
+                            cur_ssh_shell == sh,
+                        )
+                        .on_click(cx.listener(move |ed, _, _, cx| {
+                            ed.ssh_shell.update(cx, |i, cx| {
+                                i.set_text(sh);
+                                cx.notify();
+                            });
+                            cx.notify();
+                        })),
+                    );
+                }
+                col.child(field("Host", self.host.clone()))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(10.))
+                            .child(div().w(px(96.)).child(field("Puerto", self.port.clone())))
+                            .child(div().flex_1().child(field("Usuario", self.user.clone()))),
+                    )
+                    .child(field(
+                        "Shell",
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(ssh_shell_chips)
+                            .child(self.ssh_shell.clone()),
+                    ))
+                    .child(field("Autenticación", auth_row))
+                    .when(show_key, |d| {
+                        d.child(field(
+                            "Clave privada",
                             div()
                                 .flex()
-                                .gap(px(18.))
+                                .gap(px(6.))
+                                .child(div().flex_1().child(self.identity.clone()))
                                 .child(
-                                    checkbox("agent", self.agent_forward, "Reenviar el agente SSH").on_click(
-                                        cx.listener(|ed, _, _, cx| {
-                                            ed.agent_forward = !ed.agent_forward;
-                                            cx.notify();
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    checkbox("x11", self.x11, "Reenviar X11 (XQuartz)").on_click(cx.listener(
-                                        |ed, _, _, cx| {
-                                            ed.x11 = !ed.x11;
-                                            cx.notify();
-                                        },
-                                    )),
+                                    crate::ui::btn("pick-key", "Elegir…", crate::ui::ButtonKind::Secondary)
+                                        .on_click(cx.listener(|ed, _, _, cx| ed.pick_key(cx))),
                                 ),
-                        )
-                        .child(crate::ui::divider())
-                        .child(field("Script de inicio de sesión", self.render_script(cx)))
-                } else {
-                    let cur_ssh_shell = self.ssh_shell.read(cx).text().trim().to_string();
-                    let mut ssh_shell_chips = div().flex().flex_wrap().gap(px(6.)).child(
-                        crate::ui::chip("ssh-sh-default", "Por defecto", cur_ssh_shell.is_empty()).on_click(cx.listener(
-                            |ed, _, _, cx| {
-                                ed.ssh_shell.update(cx, |i, cx| {
-                                    i.set_text("");
-                                    cx.notify();
-                                });
-                                cx.notify();
-                            },
-                        )),
-                    );
-                    for sh in ["zsh", "bash", "sh", "fish"] {
-                        ssh_shell_chips = ssh_shell_chips.child(
-                            crate::ui::chip(
-                                SharedString::from(format!("ssh-sh-{sh}")),
-                                sh,
-                                cur_ssh_shell == sh,
+                        ))
+                    })
+                    .when(show_pw, |d| {
+                        d.child(
+                            checkbox(
+                                "save-pw",
+                                self.save_password,
+                                "Guardar la contraseña en el Llavero de macOS",
                             )
-                            .on_click(cx.listener(move |ed, _, _, cx| {
-                                ed.ssh_shell.update(cx, |i, cx| {
-                                    i.set_text(sh);
-                                    cx.notify();
-                                });
+                            .on_click(cx.listener(|ed, _, _, cx| {
+                                ed.save_password = !ed.save_password;
                                 cx.notify();
                             })),
-                        );
-                    }
-                    col.child(field("Host", self.host.clone()))
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(10.))
-                                .child(div().w(px(96.)).child(field("Puerto", self.port.clone())))
-                                .child(div().flex_1().child(field("Usuario", self.user.clone()))),
                         )
-                        .child(field(
-                            "Shell",
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(6.))
-                                .child(ssh_shell_chips)
-                                .child(self.ssh_shell.clone()),
-                        ))
-                        .child(field("Autenticación", auth_row))
-                        .when(show_key, |d| {
-                            d.child(field(
-                                "Clave privada",
-                                div()
-                                    .flex()
-                                    .gap(px(6.))
-                                    .child(div().flex_1().child(self.identity.clone()))
-                                    .child(
-                                        crate::ui::btn("pick-key", "Elegir…", crate::ui::ButtonKind::Secondary)
-                                            .on_click(cx.listener(|ed, _, _, cx| ed.pick_key(cx))),
-                                    ),
-                            ))
-                        })
-                        .when(show_pw, |d| {
-                            d.child(
-                                checkbox(
-                                    "save-pw",
-                                    self.save_password,
-                                    "Guardar la contraseña en el Llavero de macOS",
-                                )
-                                .on_click(cx.listener(|ed, _, _, cx| {
-                                    ed.save_password = !ed.save_password;
-                                    cx.notify();
-                                })),
-                            )
-                        })
-                }
+                    })
             }
-            KindTag::Rdp if self.show_advanced => self.render_rdp_options(col, cx),
             KindTag::Vnc | KindTag::Rdp => {
                 let rdp = self.kind == KindTag::Rdp;
                 let user_label = if rdp {
@@ -1789,7 +1930,7 @@ impl ProfileEditor {
                         })),
                     )
                     .child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(if rdp {
-                        "Resolución, color, portapapeles, sonido y más en «Opciones»."
+                        "Resolución, portapapeles, sonido y más en las pestañas de arriba."
                     } else {
                         "Para otro Mac: activa «Compartir pantalla» y pon tu usuario de macOS."
                     }))
@@ -1867,7 +2008,7 @@ impl Render for ProfileEditor {
                     .on_click(cx.listener(move |ed, _, _, cx| {
                         ed.kind = k;
                         ed.error = None;
-                        ed.show_advanced = false;
+                        ed.tab = EditorTab::General;
                         ed.update_port_placeholder(cx);
                         cx.notify();
                     })),
@@ -1935,19 +2076,38 @@ impl Render for ProfileEditor {
             );
         }
 
-        let adv_count = usize::from(!self.jump.read(cx).text().trim().is_empty())
-            + usize::from(self.proxy_kind != ProxyKind::None)
-            + usize::from(!self.forwards.is_empty())
-            + usize::from(self.agent_forward)
-            + usize::from(self.x11)
-            + usize::from(!self.script.is_empty());
-        let adv_label = if self.kind == KindTag::Rdp {
-            "Opciones".to_string()
-        } else if adv_count > 0 {
-            format!("Avanzado ({adv_count})")
-        } else {
-            "Avanzado".to_string()
-        };
+        // Tabs for the pages this protocol needs; a count shows on pages with changes.
+        let tabs = EditorTab::for_kind(self.kind);
+        let tab = if tabs.contains(&self.tab) { self.tab } else { EditorTab::General };
+        let tab_bar = (tabs.len() > 1).then(|| {
+            tabs.iter().copied().fold(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(4.))
+                    .p(px(3.))
+                    .rounded(px(8.))
+                    .bg(to_hsla(t.background))
+                    .border_1()
+                    .border_color(crate::theme::hairline(t)),
+                |d, tb| {
+                    let count = self.tab_count(tb, cx);
+                    let label = if count > 0 {
+                        format!("{} ({count})", tb.label())
+                    } else {
+                        tb.label().to_string()
+                    };
+                    d.child(
+                        crate::ui::chip(("editor-tab", tb as usize), label, tb == tab)
+                            .h(px(24.))
+                            .on_click(cx.listener(move |ed, _, _, cx| {
+                                ed.tab = tb;
+                                cx.notify();
+                            })),
+                    )
+                },
+            )
+        });
 
         let footer = div()
             .flex()
@@ -2025,8 +2185,9 @@ impl Render for ProfileEditor {
                     .pt(px(16.))
                     .pb(px(12.))
                     .flex()
-                    .items_center()
-                    .justify_between()
+                    .flex_col()
+                    .items_start()
+                    .gap(px(10.))
                     .border_b_1()
                     .border_color(crate::theme::hairline(t))
                     .child(
@@ -2035,34 +2196,7 @@ impl Render for ProfileEditor {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(if self.existing { "Editar perfil" } else { "Nuevo perfil" }),
                     )
-                    .when(matches!(self.kind, KindTag::Ssh | KindTag::Rdp), |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .gap(px(4.))
-                                .p(px(3.))
-                                .rounded(px(8.))
-                                .bg(to_hsla(t.background))
-                                .border_1()
-                                .border_color(crate::theme::hairline(t))
-                                .child(
-                                    crate::ui::chip("ssh-tab-conn", "Conexión", !self.show_advanced).h(px(24.)).on_click(
-                                        cx.listener(|ed, _, _, cx| {
-                                            ed.show_advanced = false;
-                                            cx.notify();
-                                        }),
-                                    ),
-                                )
-                                .child(
-                                    crate::ui::chip("ssh-tab-adv", adv_label, self.show_advanced).h(px(24.)).on_click(
-                                        cx.listener(|ed, _, _, cx| {
-                                            ed.show_advanced = true;
-                                            cx.notify();
-                                        }),
-                                    ),
-                                ),
-                        )
-                    }),
+                    .when_some(tab_bar, |d, bar| d.child(bar)),
             )
             .child(
                 div()
@@ -2074,18 +2208,14 @@ impl Render for ProfileEditor {
                     .gap(px(14.))
                     .p(px(18.))
                     .overflow_y_scroll()
-                    .when(!(matches!(self.kind, KindTag::Ssh | KindTag::Rdp) && self.show_advanced), |d| {
+                    .when(tab == EditorTab::General, |d| {
                         d.child(field("Protocolo", kinds))
                             .child(field("Nombre", self.name.clone()))
                             .child(field("Carpeta", folder_field))
                             .child(field("Color", colors))
                             .child(crate::ui::divider())
                     })
-                    .child(self.render_kind_fields(cx))
-                    .when(self.kind != KindTag::Ssh && !self.show_advanced, |d| {
-                        d.child(crate::ui::divider())
-                            .child(field("Script de inicio de sesión", self.render_script(cx)))
-                    })
+                    .child(self.render_tab_page(tab, cx))
                     .when_some(self.error.clone(), |d, e| {
                         d.child(div().text_size(px(12.5)).text_color(to_hsla(t.ansi[1])).child(e))
                     }),
