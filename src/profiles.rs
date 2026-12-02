@@ -91,6 +91,9 @@ pub enum ProfileKind {
         x11: bool,
         #[serde(default)]
         proxy: crate::proxy::Proxy,
+        /// Optional remote shell (e.g. `zsh`, `bash`, `sh`, `fish`; empty = remote default).
+        #[serde(default, skip_serializing_if = "is_empty")]
+        shell: String,
     },
     Telnet {
         host: String,
@@ -143,6 +146,15 @@ pub enum KindTag {
 }
 
 impl KindTag {
+    pub const ALL: [KindTag; 6] = [
+        KindTag::Local,
+        KindTag::Ssh,
+        KindTag::Telnet,
+        KindTag::Serial,
+        KindTag::Vnc,
+        KindTag::Rdp,
+    ];
+
     pub fn label(self) -> &'static str {
         match self {
             KindTag::Local => "Local",
@@ -301,6 +313,7 @@ impl Profile {
                 agent_forward,
                 x11,
                 proxy,
+                shell,
             } => {
                 let mut t = SshTarget::resolve(host, ssh);
                 t.alias = Some(self.name.clone());
@@ -324,6 +337,10 @@ impl Profile {
                 t.x11 |= *x11;
                 if proxy.kind != crate::proxy::ProxyKind::None {
                     t.proxy = proxy.clone();
+                }
+                let sh = shell.trim();
+                if !sh.is_empty() {
+                    t.shell = Some(sh.to_string());
                 }
                 Launch::Ssh(t)
             }
@@ -457,6 +474,7 @@ impl Store {
                     agent_forward: false,
                     x11: false,
                     proxy: Default::default(),
+                    shell: String::new(),
                 },
             });
         }
@@ -773,6 +791,7 @@ mod tests {
                         kind: crate::proxy::ProxyKind::Http,
                         value: "p:3128".into(),
                     },
+                    shell: "zsh".into(),
                 },
             },
             Profile {
@@ -861,6 +880,7 @@ host = "h"
                 agent_forward: false,
                 x11: false,
                 proxy: Default::default(),
+                shell: "zsh".into(),
             },
         };
         let Launch::Ssh(t) = p.launch(&SshConfig::default()) else {
@@ -869,6 +889,7 @@ host = "h"
         assert_eq!((t.host.as_str(), t.port, t.user.as_str()), ("10.0.0.5", 2200, "ana"));
         assert_eq!(t.identity_files[0], PathBuf::from("/k"));
         assert_eq!(t.keychain_id.as_deref(), Some("pid"));
+        assert_eq!(t.shell.as_deref(), Some("zsh"));
         assert_eq!(t.label(), "Web");
     }
 

@@ -79,6 +79,9 @@ pub struct SshTarget {
     pub x11: bool,
     #[serde(default)]
     pub proxy: crate::proxy::Proxy,
+    /// Optional remote shell or command to run instead of the server's default login shell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shell: Option<String>,
 }
 
 impl SshTarget {
@@ -116,6 +119,7 @@ impl SshTarget {
                 },
                 None => Default::default(),
             },
+            shell: None,
         }
     }
 
@@ -940,7 +944,19 @@ async fn run_shell(
         .filter(|l| !l.is_empty())
         .unwrap_or_else(crate::session::default_lang);
     let _ = channel.set_env(false, "LANG", lang).await;
-    channel.request_shell(false).await?;
+    match target.shell.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sh) => {
+            let cmd = if !sh.contains(char::is_whitespace) && crate::profiles::is_login_shell_bin(sh) {
+                format!("exec {sh} -l")
+            } else {
+                sh.to_string()
+            };
+            channel.exec(false, cmd).await?;
+        }
+        None => {
+            channel.request_shell(false).await?;
+        }
+    }
 
     let mut exited = false;
     let end = loop {

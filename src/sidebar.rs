@@ -413,6 +413,7 @@ impl Sidebar {
                 agent_forward: false,
                 x11: false,
                 proxy: Default::default(),
+                shell: String::new(),
             },
         };
         self.with_ws(cx, |ws, cx| ws.edit_profile(p, false, window, cx));
@@ -455,6 +456,7 @@ impl Sidebar {
                 agent_forward: false,
                 x11: false,
                 proxy: Default::default(),
+                shell: String::new(),
             },
         };
         self.with_ws(cx, |ws, cx| ws.edit_profile(p, false, window, cx));

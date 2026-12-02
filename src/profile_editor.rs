@@ -70,17 +70,6 @@ fn close_modal(ws: &WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
     }
 }
 
-/// Primary shells surfaced right next to SSH in the connection type selector.
-fn quick_shells(installed: &[String]) -> Vec<(&'static str, String)> {
-    let mut out = Vec::new();
-    for short in ["zsh", "bash", "sh", "fish", "nu"] {
-        if let Some(path) = installed.iter().find(|p| shell_short_name(p) == short) {
-            out.push((short, path.clone()));
-        }
-    }
-    out
-}
-
 // ---- interactive folder tree picker --------------------------------------------
 
 struct FolderPicker {
@@ -516,6 +505,7 @@ pub struct ProfileEditor {
     focus: FocusHandle,
     name: Entity<TextInput>,
     shell: Entity<TextInput>,
+    ssh_shell: Entity<TextInput>,
     args: Entity<TextInput>,
     cwd: Entity<TextInput>,
     env: Entity<TextInput>,
@@ -597,7 +587,13 @@ impl ProfileEditor {
         };
         let default_shell = crate::settings::effective_default_shell();
 
-        let (mut shell, mut args, mut cwd, mut env) = (String::new(), String::new(), String::new(), String::new());
+        let (mut shell, mut ssh_shell, mut args, mut cwd, mut env) = (
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        );
         let (mut host, mut port, mut user, mut identity, mut jump) = (
             String::new(),
             String::new(),
@@ -632,11 +628,13 @@ impl ProfileEditor {
                 agent_forward: ag,
                 x11: xx,
                 proxy: pr,
+                shell: sh,
             } => {
                 fwds = f.clone();
                 agent_forward = *ag;
                 x11 = *xx;
                 proxy = pr.clone();
+                ssh_shell = sh.clone();
                 host = h.clone();
                 port = if *p == 22 { String::new() } else { p.to_string() };
                 user = u.clone();
@@ -695,6 +693,7 @@ impl ProfileEditor {
             focus: cx.focus_handle(),
             name: mk("Mi servidor", profile.name.clone(), cx),
             shell: mk(&default_shell, shell, cx),
+            ssh_shell: mk("Por defecto del servidor (ej. zsh, bash, sh)", ssh_shell, cx),
             args: mk("-l (automático en shells)", args, cx),
             cwd: mk("~ (carpeta personal)", cwd, cx),
             env: mk("CLAVE=valor OTRA=valor", env, cx),
@@ -764,29 +763,6 @@ impl ProfileEditor {
         self._subs.push(sub);
     }
 
-    fn apply_shell_choice(&mut self, path: String, cx: &mut Context<Self>) {
-        self.kind = KindTag::Local;
-        self.error = None;
-        self.show_advanced = false;
-        self.shell.update(cx, |inp, cx| {
-            inp.set_text(path.clone());
-            cx.notify();
-        });
-        let cur_name = self.name.read(cx).text().trim().to_string();
-        let auto_name = cur_name.is_empty()
-            || cur_name == "Terminal local"
-            || self.shells.iter().any(|s| shell_short_name(s) == cur_name);
-        if auto_name && !path.is_empty() {
-            let short = shell_short_name(&path);
-            self.name.update(cx, |inp, cx| {
-                inp.set_text(short);
-                cx.notify();
-            });
-        }
-        self.update_port_placeholder(cx);
-        cx.notify();
-    }
-
     fn add_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let kind = ForwardKind::Local;
         let input = cx.new(|cx| TextInput::new(fwd_placeholder(kind), cx));
@@ -811,6 +787,7 @@ impl ProfileEditor {
             self.proxy.clone(),
             self.name.clone(),
             self.shell.clone(),
+            self.ssh_shell.clone(),
             self.args.clone(),
             self.cwd.clone(),
             self.env.clone(),
@@ -914,6 +891,7 @@ impl ProfileEditor {
                     agent_forward: self.agent_forward,
                     x11: self.x11,
                     proxy,
+                    shell: self.text(&self.ssh_shell, cx),
                 }
             }
             KindTag::Telnet => {
@@ -1299,9 +1277,11 @@ impl ProfileEditor {
                 .child(button("step-add", "+ Paso", false).on_click(cx.listener(|ed, _, w, cx| ed.add_step(w, cx))))
                 .child(
                     div()
+                        .flex_1()
+                        .min_w_0()
                         .text_size(px(11.))
                         .text_color(to_hsla(t.muted))
-                        .child("Se pulsa Intro tras cada respuesta · \\n \\t \\e valen · se guarda en texto plano"),
+                        .child("Pulsa Intro automáticamente tras cada paso (se guarda en texto plano)."),
                 ),
         )
     }
@@ -1419,6 +1399,34 @@ impl ProfileEditor {
                         .child(crate::ui::divider())
                         .child(field("Script de inicio de sesión", self.render_script(cx)))
                 } else {
+                    let cur_ssh_shell = self.ssh_shell.read(cx).text().trim().to_string();
+                    let mut ssh_shell_chips = div().flex().flex_wrap().gap(px(6.)).child(
+                        chip("ssh-sh-default", "Por defecto", cur_ssh_shell.is_empty()).on_click(cx.listener(
+                            |ed, _, _, cx| {
+                                ed.ssh_shell.update(cx, |i, cx| {
+                                    i.set_text("");
+                                    cx.notify();
+                                });
+                                cx.notify();
+                            },
+                        )),
+                    );
+                    for sh in ["zsh", "bash", "sh", "fish"] {
+                        ssh_shell_chips = ssh_shell_chips.child(
+                            chip(
+                                SharedString::from(format!("ssh-sh-{sh}")),
+                                sh,
+                                cur_ssh_shell == sh,
+                            )
+                            .on_click(cx.listener(move |ed, _, _, cx| {
+                                ed.ssh_shell.update(cx, |i, cx| {
+                                    i.set_text(sh);
+                                    cx.notify();
+                                });
+                                cx.notify();
+                            })),
+                        );
+                    }
                     col.child(field("Host", self.host.clone()))
                         .child(
                             div()
@@ -1427,6 +1435,15 @@ impl ProfileEditor {
                                 .child(div().w(px(96.)).child(field("Puerto", self.port.clone())))
                                 .child(div().flex_1().child(field("Usuario", self.user.clone()))),
                         )
+                        .child(field(
+                            "Shell",
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(ssh_shell_chips)
+                                .child(self.ssh_shell.clone()),
+                        ))
                         .child(field("Autenticación", auth_row))
                         .when(show_key, |d| {
                             d.child(field(
@@ -1550,59 +1567,24 @@ impl Focusable for ProfileEditor {
 impl Render for ProfileEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
-        let cur_shell = self.shell.read(cx).text().trim().to_string();
-        let quick = quick_shells(&self.shells);
-        let quick_paths: Vec<String> = quick.iter().map(|(_, p)| p.clone()).collect();
-        let mut kinds = div().flex().flex_wrap().gap(px(6.)).child(
-            chip("kind-ssh", "SSH", self.kind == KindTag::Ssh).on_click(cx.listener(|ed, _, _, cx| {
-                ed.kind = KindTag::Ssh;
-                ed.error = None;
-                ed.update_port_placeholder(cx);
-                cx.notify();
-            })),
-        );
-        for (short, path) in &quick {
-            let p = path.clone();
-            let on = self.kind == KindTag::Local && cur_shell == *path;
-            kinds = kinds.child(
-                chip(SharedString::from(format!("kind-sh-{short}")), *short, on).on_click(cx.listener(
-                    move |ed, _, _, cx| ed.apply_shell_choice(p.clone(), cx),
-                )),
-            );
-        }
-        let other_local_on = self.kind == KindTag::Local && !quick_paths.contains(&cur_shell);
-        kinds = kinds.child(
-            chip("kind-local", "Local", other_local_on).on_click(cx.listener(move |ed, _, _, cx| {
-                ed.kind = KindTag::Local;
-                ed.error = None;
-                ed.show_advanced = false;
-                let cur = ed.shell.read(cx).text().trim().to_string();
-                if quick_paths.contains(&cur) {
-                    ed.shell.update(cx, |i, cx| {
-                        i.set_text("");
+        let kinds = KindTag::ALL
+            .iter()
+            .fold(div().flex().flex_wrap().gap(px(6.)), |d, &k| {
+                d.child(
+                    chip(
+                        SharedString::from(format!("kind-{}", k.label())),
+                        k.label(),
+                        self.kind == k,
+                    )
+                    .on_click(cx.listener(move |ed, _, _, cx| {
+                        ed.kind = k;
+                        ed.error = None;
+                        ed.show_advanced = false;
+                        ed.update_port_placeholder(cx);
                         cx.notify();
-                    });
-                }
-                ed.update_port_placeholder(cx);
-                cx.notify();
-            })),
-        );
-        for k in [KindTag::Vnc, KindTag::Rdp, KindTag::Telnet, KindTag::Serial] {
-            kinds = kinds.child(
-                chip(
-                    SharedString::from(format!("kind-{}", k.label())),
-                    k.label(),
-                    self.kind == k,
+                    })),
                 )
-                .on_click(cx.listener(move |ed, _, _, cx| {
-                    ed.kind = k;
-                    ed.error = None;
-                    ed.show_advanced = false;
-                    ed.update_port_placeholder(cx);
-                    cx.notify();
-                })),
-            );
-        }
+            });
 
         let folder_field = folder_selector_control(
             "prof-folder-picker",
@@ -1803,7 +1785,7 @@ impl Render for ProfileEditor {
                     .p(px(18.))
                     .overflow_y_scroll()
                     .when(!(self.kind == KindTag::Ssh && self.show_advanced), |d| {
-                        d.child(field("Tipo", kinds))
+                        d.child(field("Protocolo", kinds))
                             .child(field("Nombre", self.name.clone()))
                             .child(field("Carpeta", folder_field))
                             .child(field("Color", colors))

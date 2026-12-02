@@ -19,9 +19,9 @@ use crate::state::{SavedPane, SavedState, SavedTab, SavedWindow};
 use crate::terminal_view::{TerminalEvent, TerminalView};
 use crate::theme::{color_by_name, kind_color, mono_font, theme, to_hsla};
 
-pub const TITLEBAR_H: f32 = 38.0;
-/// Room for the macOS traffic lights.
-const TRAFFIC_LIGHTS_W: f32 = 78.0;
+pub const TITLEBAR_H: f32 = 36.0;
+/// Room for the native macOS traffic lights when the sidebar is collapsed.
+const TRAFFIC_LIGHTS_W: f32 = 90.0;
 const GUTTER: f32 = 5.0;
 
 actions!(
@@ -92,7 +92,7 @@ pub fn open_window(initial: Initial, cx: &mut App) {
         titlebar: Some(TitlebarOptions {
             title: Some("Rusty".into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(14.), px(13.))),
+            traffic_light_position: None,
         }),
         window_min_size: Some(size(px(480.), px(300.))),
         window_background: if crate::settings::get().opacity < 1.0 {
@@ -771,6 +771,7 @@ impl Workspace {
                 agent_forward: false,
                 x11: false,
                 proxy: Default::default(),
+                shell: String::new(),
             },
         };
         self.edit_profile(p, false, window, cx);
@@ -1406,7 +1407,7 @@ impl Workspace {
                 .flex()
                 .items_center()
                 .gap(px(7.))
-                .h(px(33.))
+                .h(px(31.))
                 .pl(px(11.))
                 .pr(px(7.))
                 .min_w(px(84.))
@@ -1436,7 +1437,7 @@ impl Workspace {
                 })
                 .when(!active, |d| {
                     d.mb(px(1.))
-                        .h(px(32.))
+                        .h(px(30.))
                         .hover(|d| {
                             d.bg(to_hsla(t.surface_hover).opacity(0.65))
                                 .text_color(to_hsla(t.foreground))
@@ -1557,18 +1558,39 @@ impl Workspace {
 
         let vsep = || div().flex_none().w(px(1.)).h(px(14.)).mx(px(3.)).bg(crate::theme::hairline(t));
         let is_ssh = self.active_is_ssh(window, cx);
+        let make_sidebar_btn = |cx: &mut Context<Self>| {
+            crate::ui::icon_btn("sidebar-toggle", "sidebar", 26., false).on_click(cx.listener(|ws, _, _, cx| {
+                ws.show_sidebar = !ws.show_sidebar;
+                cx.notify();
+            }))
+        };
 
-        div()
-            .id("tabbar")
+        let sidebar_header = self.show_sidebar.then(|| {
+            div()
+                .flex_none()
+                .w(px(crate::sidebar::SIDEBAR_W))
+                .h_full()
+                .pr(px(8.))
+                .border_r_1()
+                .border_color(crate::theme::hairline(t))
+                .flex()
+                .items_center()
+                .justify_end()
+                .child(make_sidebar_btn(cx))
+        });
+
+        let collapsed_btn = (!self.show_sidebar).then(|| make_sidebar_btn(cx));
+
+        let right_bar = div()
             .relative()
-            .h(px(TITLEBAR_H))
-            .flex_none()
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .flex()
             .items_center()
             .gap(px(4.))
-            .pl(px(TRAFFIC_LIGHTS_W))
+            .pl(px(if self.show_sidebar { 8. } else { TRAFFIC_LIGHTS_W }))
             .pr(px(10.))
-            .bg(crate::theme::chrome_bg(t))
             // Bottom hairline drawn beneath tabs so the active tab physically merges into the terminal.
             .child(
                 div()
@@ -1579,15 +1601,7 @@ impl Workspace {
                     .h(px(1.))
                     .bg(crate::theme::hairline(t)),
             )
-            .child(
-                crate::ui::icon_btn("sidebar-toggle", "sidebar", 26., self.show_sidebar).on_click(cx.listener(
-                    |ws, _, _, cx| {
-                        ws.show_sidebar = !ws.show_sidebar;
-                        cx.notify();
-                    },
-                )),
-            )
-            .child(vsep())
+            .when_some(collapsed_btn, |d, btn| d.child(btn).child(vsep()))
             .child(strip)
             .child(vsep())
             .when(is_ssh, |d| {
@@ -1628,7 +1642,17 @@ impl Workspace {
             .child(
                 crate::ui::icon_btn("settings", "settings", 26., false)
                     .on_click(cx.listener(|ws, _, window, cx| ws.open_settings(window, cx))),
-            )
+            );
+
+        div()
+            .id("tabbar")
+            .h(px(TITLEBAR_H))
+            .flex_none()
+            .flex()
+            .items_center()
+            .bg(crate::theme::chrome_bg(t))
+            .children(sidebar_header)
+            .child(right_bar)
     }
 
     fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -1882,7 +1906,7 @@ impl Workspace {
                                     "welcome-new-conn",
                                     "plus",
                                     "Nueva conexión…",
-                                    "SSH · zsh · sh · VNC · RDP".into(),
+                                    "SSH · Local · VNC · RDP · Telnet · Serie".into(),
                                     None,
                                 )
                                 .on_click(cx.listener(|ws, _, window, cx| {
