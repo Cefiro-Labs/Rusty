@@ -1,0 +1,204 @@
+//! Serial port sessions (raw 8N1 via termios).
+
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd};
+
+use crate::profiles::Launch;
+use crate::session::{GridSize, Resizer, Session};
+use crate::ssh::{ChanReader, ChanWriter};
+
+struct NoResize;
+impl Resizer for NoResize {
+    fn resize(&self, _: GridSize, _: u16, _: u16) {}
+}
+
+fn open_port(device: &str, baud: u32) -> std::io::Result<File> {
+    let path = std::ffi::CString::new(device).map_err(|_| std::io::Error::other("ruta no válida"))?;
+    // SAFETY: plain libc calls on a file descriptor we own.
+    unsafe {
+        let fd = libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK);
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        let file = File::from_raw_fd(fd);
+        let mut tio: libc::termios = std::mem::zeroed();
+        if libc::tcgetattr(fd, &mut tio) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        libc::cfmakeraw(&mut tio);
+        tio.c_cflag |= libc::CLOCAL | libc::CREAD;
+        tio.c_cc[libc::VMIN] = 1;
+        tio.c_cc[libc::VTIME] = 0;
+        if libc::cfsetspeed(&mut tio, baud as libc::speed_t) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if libc::tcsetattr(fd, libc::TCSANOW, &tio) != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(file)
+    }
+}
+
+pub fn connect_session(device: String, baud: u32) -> Session {
+    let (screen_tx, screen_rx) = flume::unbounded::<Vec<u8>>();
+    let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
+    let mut session = Session::from_streams(
+        GridSize { cols: 80, rows: 24 },
+        Box::new(ChanReader {
+            rx: screen_rx,
+            pending: Vec::new(),
+        }),
+        Box::new(ChanWriter(keys_tx)),
+        Box::new(NoResize),
+    );
+    session.launch = Some(Launch::Serial {
+        device: device.clone(),
+        baud,
+    });
+
+    std::thread::spawn(move || {
+        let say = |s: String| {
+            let _ = screen_tx.send(s.replace('\n', "\r\n").into_bytes());
+        };
+        let port = match open_port(&device, baud) {
+            Ok(p) => p,
+            Err(e) => {
+                say(format!(
+                    "\x1b[31mNo se pudo abrir {device}: {e}\x1b[0m\n\x1b[2mPulsa una tecla para cerrar.\x1b[0m\n"
+                ));
+                let _ = keys_rx.recv();
+                return;
+            }
+        };
+        say(format!("\x1b[2mConectado a {device} a {baud} baudios.\x1b[0m\n"));
+        let mut writer = port.try_clone().expect("clone serial fd");
+        // Set when the tab is closed (the key channel disconnects).
+        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let closed_w = closed.clone();
+        std::thread::spawn(move || {
+            while let Ok(bytes) = keys_rx.recv() {
+                if writer.write_all(&bytes).is_err() {
+                    break;
+                }
+            }
+            closed_w.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        // Poll so a closed tab ends the loop.
+        let mut reader = port;
+        let fd = reader.as_raw_fd();
+        let mut buf = vec![0u8; 8192];
+        loop {
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd.
+            let r = unsafe { libc::poll(&mut pfd, 1, 200) };
+            if closed.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
+            if r <= 0 {
+                continue;
+            }
+            if pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
+                say("\n\x1b[31mEl dispositivo se ha desconectado.\x1b[0m\n".into());
+                break;
+            }
+            match reader.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if screen_tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(_) => break,
+            }
+        }
+    });
+    session
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::os::fd::FromRawFd;
+    use std::time::{Duration, Instant};
+
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::index::{Column, Line, Point};
+
+    /// A pseudo-terminal pair stands in for a USB serial adapter.
+    #[test]
+    fn talks_to_a_pty() {
+        let (mut master, mut slave) = (0, 0);
+        // SAFETY: openpty fills two fds; ttyname returns a static buffer.
+        let slave_path = unsafe {
+            assert_eq!(
+                libc::openpty(
+                    &mut master,
+                    &mut slave,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut()
+                ),
+                0
+            );
+            std::ffi::CStr::from_ptr(libc::ttyname(slave))
+                .to_string_lossy()
+                .to_string()
+        };
+        let mut master = unsafe { std::fs::File::from_raw_fd(master) };
+        let s = super::connect_session(slave_path.clone(), 9600);
+        let screen = || {
+            let t = s.term.lock();
+            let g = t.grid();
+            (0..g.screen_lines() as i32)
+                .map(|l| {
+                    (0..g.columns())
+                        .map(|c| g[Point::new(Line(l), Column(c))].c)
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let start = Instant::now();
+        while !screen().contains("Conectado") {
+            assert!(start.elapsed() < Duration::from_secs(5), "{}", screen());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        master.write_all(b"U-Boot 2026\r\n").unwrap();
+        while !screen().contains("U-Boot 2026") {
+            assert!(start.elapsed() < Duration::from_secs(5), "{}", screen());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        s.write(b"reset\r".to_vec());
+        let mut got = Vec::new();
+        let mut b = [0u8; 64];
+        while !got.ends_with(b"reset\r") {
+            let n = master.read(&mut b).unwrap();
+            got.extend_from_slice(&b[..n]);
+        }
+        unsafe { libc::close(slave) };
+    }
+
+    #[test]
+    fn missing_device_shows_error() {
+        let s = super::connect_session("/dev/cu.no-existe".into(), 9600);
+        let start = Instant::now();
+        loop {
+            let text: String = {
+                let t = s.term.lock();
+                let g = t.grid();
+                (0..g.columns()).map(|c| g[Point::new(Line(0), Column(c))].c).collect()
+            };
+            if text.contains("No se pudo abrir") {
+                break;
+            }
+            assert!(start.elapsed() < Duration::from_secs(5), "{text}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}

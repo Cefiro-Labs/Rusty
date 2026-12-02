@@ -1,0 +1,1556 @@
+//! Draws a `Session` and forwards keyboard, text input, mouse and scroll to it.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use alacritty_terminal::grid::{Dimensions, Scroll};
+use alacritty_terminal::index::{Boundary, Column, Direction, Line, Point as GridPoint, Side};
+use alacritty_terminal::selection::{Selection, SelectionType};
+use alacritty_terminal::term::TermMode;
+use alacritty_terminal::term::cell::Flags;
+use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
+use alacritty_terminal::vte::ansi::{CursorShape, Rgb};
+use gpui::*;
+
+use crate::keys;
+use crate::menu::{Entry, context_menu};
+use crate::profiles::Launch;
+use crate::remote::{Input as RemoteInput, Mod, Remote};
+use crate::session::{GridSize, Session, SessionEvent};
+use crate::settings::RightClick;
+use crate::text_input::{InputEvent, TextInput};
+use crate::theme::{Theme, resolve, theme, to_hsla};
+
+const PADDING: f32 = 10.0;
+/// Highlight at most this many matches on screen.
+const MAX_VISIBLE_MATCHES: usize = 1000;
+
+pub enum TerminalEvent {
+    TitleChanged,
+    Exited,
+}
+
+impl EventEmitter<TerminalEvent> for TerminalView {}
+
+pub struct TerminalView {
+    session: Session,
+    focus: FocusHandle,
+    scroll_accum: f32,
+    pub title: SharedString,
+    pub exited: bool,
+    /// In-progress IME / dead-key composition (e.g. "´" before "a").
+    marked: Option<String>,
+    /// Where the grid was last painted, for mouse hit-testing.
+    grid_origin: Point<Pixels>,
+    metrics: Option<Metrics>,
+    /// Mouse button held down while reporting to the app (vim, htop...).
+    reporting_button: Option<MouseButton>,
+    last_report_cell: Option<(usize, usize)>,
+    selecting: bool,
+    search: Option<Search>,
+    /// URL under the mouse while ⌘ is held.
+    hover_link: Option<Link>,
+    /// Context menu position, while open.
+    menu: Option<Point<Pixels>>,
+    /// Remote desktop: last uploaded frame and where it was drawn.
+    video: Option<(u64, Arc<RenderImage>)>,
+    video_rect: Option<Bounds<Pixels>>,
+    remote_buttons: u8,
+    remote_mods: Modifiers,
+    /// Keys sent as key-down, to send their key-up.
+    remote_keys: std::collections::HashSet<String>,
+    _events: Task<()>,
+}
+
+struct Search {
+    input: Entity<TextInput>,
+    regex: Option<RegexSearch>,
+    current: Option<Match>,
+    /// Matches in the visible area (filled while painting).
+    visible: Vec<Match>,
+    not_found: bool,
+    _sub: Subscription,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Link {
+    row: usize,
+    start: usize,
+    end: usize,
+    uri: String,
+}
+
+#[derive(Clone, Copy)]
+pub struct Metrics {
+    pub cell_w: Pixels,
+    pub line_h: Pixels,
+}
+
+pub fn metrics(window: &Window) -> Metrics {
+    let st = crate::settings::get();
+    let ts = window.text_system();
+    let font_id = ts.resolve_font(&font(st.font_family.clone()));
+    let size = px(st.font_size);
+    let cell_w = ts
+        .advance(font_id, size, 'm')
+        .map(|s| s.width)
+        .unwrap_or(px(st.font_size * 0.6));
+    Metrics {
+        cell_w,
+        line_h: px((st.font_size * st.line_height).round()),
+    }
+}
+
+/// Literal text -> regex.
+fn regex_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if "\\.+*?()|[]{}^$".contains(c) {
+            out.push('\\');
+        }
+        out.push(c);
+    }
+    out
+}
+
+/// URL around column `col` of a row of text.
+pub fn find_url(row: &[char], col: usize) -> Option<(usize, usize, String)> {
+    let text: String = row.iter().collect();
+    let idx: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
+    for scheme in ["https://", "http://", "ftp://", "file://"] {
+        let mut from = 0;
+        while let Some(pos) = text[from..].find(scheme) {
+            let bstart = from + pos;
+            let start = idx.iter().position(|&b| b == bstart)?;
+            let mut end = start;
+            while end < row.len() && !row[end].is_whitespace() && !"<>\"'`|".contains(row[end]) {
+                end += 1;
+            }
+            // Trailing punctuation usually isn't part of the URL.
+            while end > start && ".,;:!?".contains(row[end - 1]) {
+                end -= 1;
+            }
+            let url: String = row[start..end].iter().collect();
+            // Drop an unbalanced closing bracket: "(see http://x.com)".
+            let (url, end) = if url.ends_with(')') && !url.contains('(') {
+                (url[..url.len() - 1].to_string(), end - 1)
+            } else {
+                (url, end)
+            };
+            if col >= start && col < end && url.len() > scheme.len() {
+                return Some((start, end, url));
+            }
+            from = bstart + scheme.len();
+        }
+    }
+    None
+}
+
+impl TerminalView {
+    pub fn new(session: Session, title: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let _ = window;
+        let events = session.events.clone();
+        // Not tied to a window: a terminal can move to another window.
+        let task = cx.spawn(async move |this, cx| {
+            while let Ok(first) = events.recv_async().await {
+                // Coalesce bursts of output into a single repaint.
+                let mut batch = vec![first];
+                batch.extend(events.try_iter());
+                let keep_going = this.update(cx, |view, cx| {
+                    for ev in batch {
+                        match ev {
+                            SessionEvent::Wakeup | SessionEvent::Bell => {}
+                            SessionEvent::Title(t) => {
+                                view.title = t.into();
+                                cx.emit(TerminalEvent::TitleChanged);
+                            }
+                            SessionEvent::ZmodemPick => view.pick_zmodem_files(cx),
+                            SessionEvent::Exited => {
+                                if !view.exited {
+                                    view.exited = true;
+                                    cx.emit(TerminalEvent::Exited);
+                                }
+                            }
+                        }
+                    }
+                    cx.notify();
+                    !view.exited
+                });
+                if !matches!(keep_going, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        Self {
+            session,
+            focus: cx.focus_handle(),
+            scroll_accum: 0.0,
+            title: title.into(),
+            exited: false,
+            marked: None,
+            grid_origin: Point::default(),
+            metrics: None,
+            reporting_button: None,
+            last_report_cell: None,
+            selecting: false,
+            search: None,
+            hover_link: None,
+            menu: None,
+            video: None,
+            video_rect: None,
+            remote_buttons: 0,
+            remote_mods: Modifiers::default(),
+            remote_keys: Default::default(),
+            _events: task,
+        }
+    }
+
+    /// `rz` on the other side: ask which files to send.
+    fn pick_zmodem_files(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Enviar por Zmodem".into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let files = rx.await.ok().and_then(|r| r.ok()).flatten();
+            let _ = this.update(cx, |v, _| v.session.zmodem_answer(files));
+        })
+        .detach();
+    }
+
+    /// Directory of the local shell, if this is one.
+    pub fn local_cwd(&self) -> Option<std::path::PathBuf> {
+        self.session.local_cwd()
+    }
+
+    pub fn is_ssh(&self) -> bool {
+        matches!(self.session.launch, Some(Launch::Ssh(_)))
+    }
+
+    // ---- remote desktop -----------------------------------------------------------
+
+    /// The remote desktop, when it is being shown.
+    fn active_remote(&self) -> Option<Arc<Remote>> {
+        self.session.remote.clone().filter(|r| r.is_active())
+    }
+
+    /// Window position -> remote pixel, if over the picture.
+    fn remote_point(&self, r: &Remote, pos: Point<Pixels>) -> Option<(u16, u16)> {
+        let rect = self.video_rect?;
+        let (w, h) = {
+            let s = r.screen.lock().unwrap();
+            (s.width, s.height)
+        };
+        if w == 0 || !rect.contains(&pos) {
+            return None;
+        }
+        let x = f32::from(pos.x - rect.origin.x) / f32::from(rect.size.width) * w as f32;
+        let y = f32::from(pos.y - rect.origin.y) / f32::from(rect.size.height) * h as f32;
+        Some((x.clamp(0.0, w as f32 - 1.0) as u16, y.clamp(0.0, h as f32 - 1.0) as u16))
+    }
+
+    fn remote_mouse(&mut self, r: &Remote, pos: Point<Pixels>) {
+        if let Some((x, y)) = self.remote_point(r, pos) {
+            let _ = r.input.send(RemoteInput::Mouse {
+                x,
+                y,
+                buttons: self.remote_buttons,
+            });
+        }
+    }
+
+    fn button_bit(b: MouseButton) -> u8 {
+        match b {
+            MouseButton::Left => 1,
+            MouseButton::Middle => 2,
+            MouseButton::Right => 4,
+            _ => 0,
+        }
+    }
+
+    /// Keys for the remote desktop. Text goes through the input handler
+    /// (accents, dead keys); here go special keys and Ctrl combinations.
+    fn remote_key(&mut self, ev: &KeyDownEvent, r: &Remote, cx: &mut Context<Self>) {
+        let k = &ev.keystroke;
+        let m = k.modifiers;
+        if m.platform {
+            // ⌘ shortcuts stay with Rusty; ⌘V pastes into the remote desktop.
+            if k.key == "v" {
+                if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
+                    let t: String = t.chars().take(10_000).collect();
+                    let _ = r.input.send(RemoteInput::Text(t));
+                }
+                cx.stop_propagation();
+            }
+            return;
+        }
+        let special = k.key.chars().count() > 1;
+        if !special && !m.control {
+            // Printable: wait for the composed text.
+            return;
+        }
+        if m.alt {
+            let _ = r.input.send(RemoteInput::Modifier {
+                which: Mod::Alt,
+                down: true,
+            });
+        }
+        let _ = r.input.send(RemoteInput::Key {
+            key: k.key.clone(),
+            down: true,
+        });
+        if !ev.is_held {
+            self.remote_keys.insert(k.key.clone());
+        }
+        if m.alt {
+            let _ = r.input.send(RemoteInput::Key {
+                key: k.key.clone(),
+                down: false,
+            });
+            let _ = r.input.send(RemoteInput::Modifier {
+                which: Mod::Alt,
+                down: false,
+            });
+            self.remote_keys.remove(&k.key);
+        }
+        cx.stop_propagation();
+    }
+
+    fn on_key_up(&mut self, ev: &KeyUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        let Some(r) = self.active_remote() else { return };
+        if self.remote_keys.remove(&ev.keystroke.key) {
+            let _ = r.input.send(RemoteInput::Key {
+                key: ev.keystroke.key.clone(),
+                down: false,
+            });
+            cx.stop_propagation();
+        }
+    }
+
+    /// Shift and Ctrl follow the local keys (Alt only around special keys,
+    /// so ⌥-typed symbols like @ arrive as text).
+    fn remote_modifiers(&mut self, m: Modifiers, r: &Remote) {
+        for (old, new, which) in [
+            (self.remote_mods.shift, m.shift, Mod::Shift),
+            (self.remote_mods.control, m.control, Mod::Control),
+        ] {
+            if old != new {
+                let _ = r.input.send(RemoteInput::Modifier { which, down: new });
+            }
+        }
+        self.remote_mods = m;
+    }
+
+    // ---- search --------------------------------------------------------------
+
+    pub fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(s) = &self.search {
+            s.input.update(cx, |i, cx| {
+                i.select_all();
+                cx.notify();
+            });
+            s.input.read(cx).focus(window);
+            return;
+        }
+        // Start with the selected text, if any.
+        let initial = self
+            .session
+            .term
+            .lock()
+            .selection_to_string()
+            .filter(|t| !t.contains('\n'))
+            .unwrap_or_default();
+        let input = cx.new(|cx| TextInput::new("Buscar", cx).with_text(initial.clone()));
+        let sub = cx.subscribe_in(&input, window, |v, input, ev: &InputEvent, window, cx| {
+            match ev {
+                InputEvent::Changed => {
+                    let text = input.read(cx).text().to_string();
+                    v.set_query(&text);
+                }
+                InputEvent::Submit | InputEvent::Up => v.search_step(Direction::Left),
+                InputEvent::Down => v.search_step(Direction::Right),
+                InputEvent::Cancel => v.close_search(window, cx),
+            }
+            cx.notify();
+        });
+        input.update(cx, |i, _| i.select_all());
+        input.read(cx).focus(window);
+        self.search = Some(Search {
+            input,
+            regex: None,
+            current: None,
+            visible: Vec::new(),
+            not_found: false,
+            _sub: sub,
+        });
+        self.set_query(&initial);
+        cx.notify();
+    }
+
+    fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search = None;
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    fn set_query(&mut self, text: &str) {
+        let Some(s) = self.search.as_mut() else { return };
+        s.current = None;
+        s.not_found = false;
+        s.regex = if text.is_empty() {
+            None
+        } else {
+            RegexSearch::new(&regex_escape(text)).ok()
+        };
+        if s.regex.is_some() {
+            self.search_step(Direction::Left);
+        }
+    }
+
+    /// Jump to the next match: Left = older (up), Right = newer (down).
+    fn search_step(&mut self, dir: Direction) {
+        let Some(s) = self.search.as_mut() else { return };
+        let Some(regex) = s.regex.as_mut() else { return };
+        let mut term = self.session.term.lock();
+        let origin = match (&s.current, dir) {
+            (Some(m), Direction::Left) => m.start().sub(&*term, Boundary::None, 1),
+            (Some(m), Direction::Right) => m.end().add(&*term, Boundary::None, 1),
+            (None, _) => {
+                // From the bottom of what is on screen, upwards.
+                let off = term.grid().display_offset() as i32;
+                GridPoint::new(Line(term.screen_lines() as i32 - 1 - off), term.last_column())
+            }
+        };
+        let side = if dir == Direction::Left {
+            Side::Right
+        } else {
+            Side::Left
+        };
+        match term.search_next(regex, origin, dir, side, None) {
+            Some(m) => {
+                term.scroll_to_point(*m.start());
+                s.current = Some(m);
+                s.not_found = false;
+            }
+            None => s.not_found = true,
+        }
+    }
+
+    // ---- links ---------------------------------------------------------------
+
+    fn link_at(&self, row: usize, col: usize) -> Option<Link> {
+        let term = self.session.term.lock();
+        let line = Line(row as i32 - term.grid().display_offset() as i32);
+        let grid_row = &term.grid()[line];
+        if let Some(h) = grid_row[Column(col)].hyperlink() {
+            // OSC 8 link: extend over neighbouring cells with the same link.
+            let cols = term.columns();
+            let same = |c: usize| grid_row[Column(c)].hyperlink().as_ref() == Some(&h);
+            let mut start = col;
+            while start > 0 && same(start - 1) {
+                start -= 1;
+            }
+            let mut end = col + 1;
+            while end < cols && same(end) {
+                end += 1;
+            }
+            return Some(Link {
+                row,
+                start,
+                end,
+                uri: h.uri().to_string(),
+            });
+        }
+        let chars: Vec<char> = (0..term.columns()).map(|c| grid_row[Column(c)].c).collect();
+        find_url(&chars, col).map(|(start, end, uri)| Link { row, start, end, uri })
+    }
+
+    // ---- context menu --------------------------------------------------------
+
+    fn render_menu(&self, pos: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        use crate::workspace::{CloseActive, SplitDown, SplitRight, ToggleSftp};
+        let weak = cx.entity().downgrade();
+        let has_selection = self
+            .session
+            .term
+            .lock()
+            .selection
+            .as_ref()
+            .is_some_and(|s| !s.is_empty());
+        let w = weak.clone();
+        let on_close = std::rc::Rc::new(move |_: &mut Window, cx: &mut App| {
+            let _ = w.update(cx, |v, cx| {
+                v.menu = None;
+                cx.notify();
+            });
+        });
+        let act = |f: fn(&mut TerminalView, &mut Window, &mut Context<TerminalView>)| {
+            let w = weak.clone();
+            move |window: &mut Window, cx: &mut App| {
+                let _ = w.update(cx, |v, cx| f(v, window, cx));
+            }
+        };
+        let mut entries = Vec::new();
+        if let Some(link) = self.hover_link.clone().or_else(|| {
+            let (row, col, _) = self.cell_at(pos)?;
+            self.link_at(row, col)
+        }) {
+            let (u1, u2) = (link.uri.clone(), link.uri.clone());
+            entries.push(Entry::item("Abrir enlace", move |_, cx| cx.open_url(&u1)));
+            entries.push(Entry::item("Copiar enlace", move |_, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(u2.clone()))
+            }));
+            entries.push(Entry::Separator);
+        }
+        entries.extend([
+            Entry::item("Copiar", act(|v, _, cx| v.copy(cx)))
+                .shortcut("⌘C")
+                .enabled(has_selection),
+            Entry::item("Pegar", act(|v, _, cx| v.paste(cx))).shortcut("⌘V"),
+            Entry::item("Seleccionar todo", act(|v, _, cx| v.select_all(cx))).shortcut("⌘A"),
+            Entry::item("Buscar…", act(|v, w, cx| v.open_search(w, cx))).shortcut("⌘F"),
+            Entry::Separator,
+            Entry::item("Dividir a la derecha", |w, cx| {
+                w.dispatch_action(Box::new(SplitRight), cx)
+            })
+            .shortcut("⌘D"),
+            Entry::item("Dividir abajo", |w, cx| w.dispatch_action(Box::new(SplitDown), cx)).shortcut("⇧⌘D"),
+        ]);
+        if let (Some(fw), Some(Launch::Ssh(target))) = (self.session.forwards.clone(), self.session.launch.clone()) {
+            let slot = self.session.ssh_handle.clone();
+            entries.push(Entry::item("Redirecciones de puertos…", move |w, cx| {
+                let (fw, slot, label) = (fw.clone(), slot.clone(), target.label());
+                w.defer(cx, move |w, cx| crate::forwards_dialog::open(label, fw, slot, w, cx));
+            }));
+        }
+        if self.is_ssh() {
+            entries.push(
+                Entry::item("Archivos (SFTP)", |w, cx| w.dispatch_action(Box::new(ToggleSftp), cx)).shortcut("⇧⌘F"),
+            );
+        }
+        entries.extend([
+            Entry::Separator,
+            Entry::item("Limpiar", act(|v, _, _| v.clear())).shortcut("⌘K"),
+            Entry::item("Cerrar panel", |w, cx| w.dispatch_action(Box::new(CloseActive), cx))
+                .shortcut("⌘W")
+                .danger(),
+        ]);
+        context_menu(pos, entries, on_close).into_any_element()
+    }
+
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        let mut t = self.session.term.lock();
+        let top = t.grid().topmost_line();
+        let bottom = t.grid().bottommost_line();
+        let last = t.grid().last_column();
+        let mut sel = Selection::new(SelectionType::Simple, GridPoint::new(top, Column(0)), Side::Left);
+        sel.update(GridPoint::new(bottom, last), Side::Right);
+        t.selection = Some(sel);
+        cx.notify();
+    }
+
+    fn clear(&mut self) {
+        let mut t = self.session.term.lock();
+        t.grid_mut().clear_history();
+        drop(t);
+        self.input(b"\x0c".to_vec());
+    }
+
+    pub fn session(&self) -> &Session {
+        &self.session
+    }
+
+    fn mode(&self) -> TermMode {
+        *self.session.term.lock().mode()
+    }
+
+    /// Send user input: jump to the bottom and drop any selection first.
+    fn input(&mut self, bytes: impl Into<Vec<u8>>) {
+        {
+            let mut t = self.session.term.lock();
+            t.scroll_display(Scroll::Bottom);
+            t.selection = None;
+        }
+        self.session.write(bytes);
+    }
+
+    fn on_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        // Keys typed in the search box bubble up here: not for the shell.
+        if !self.focus.is_focused(window) {
+            if ev.keystroke.modifiers.platform && ev.keystroke.key == "f" {
+                self.open_search(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+        if let Some(r) = self.active_remote() {
+            self.remote_key(ev, &r, cx);
+            return;
+        }
+        let k = &ev.keystroke;
+        if k.modifiers.platform {
+            match k.key.as_str() {
+                "v" if !k.modifiers.shift => self.paste(cx),
+                "c" if !k.modifiers.shift => self.copy(cx),
+                "a" => self.select_all(cx),
+                "k" => self.clear(),
+                "f" if !k.modifiers.shift => self.open_search(window, cx),
+                // Everything else (cmd-t, cmd-w, cmd-d...) belongs to the workspace.
+                _ => return,
+            }
+            cx.stop_propagation();
+            return;
+        }
+        if let Some(bytes) = keys::to_bytes(k, self.mode()) {
+            self.input(bytes);
+            cx.stop_propagation();
+        }
+    }
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            return;
+        };
+        let text = text.replace("\r\n", "\r").replace('\n', "\r");
+        if self.mode().contains(TermMode::BRACKETED_PASTE) {
+            // Strip any embedded end-marker so pasted text can't escape the bracket.
+            let text = text.replace("\x1b[201~", "");
+            self.input(format!("\x1b[200~{text}\x1b[201~"));
+        } else {
+            self.input(text);
+        }
+    }
+
+    fn copy(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.session.term.lock().selection_to_string() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+        }
+    }
+
+    // ---- mouse -------------------------------------------------------------
+
+    /// Pixel position -> (viewport row, col, side).
+    fn cell_at(&self, pos: Point<Pixels>) -> Option<(usize, usize, Side)> {
+        let m = self.metrics?;
+        let size = self.session.size();
+        let x = f32::from(pos.x - self.grid_origin.x).max(0.0);
+        let y = f32::from(pos.y - self.grid_origin.y).max(0.0);
+        let cw = f32::from(m.cell_w);
+        let col = ((x / cw) as usize).min(size.cols as usize - 1);
+        let row = ((y / f32::from(m.line_h)) as usize).min(size.rows as usize - 1);
+        let side = if x - col as f32 * cw > cw / 2.0 {
+            Side::Right
+        } else {
+            Side::Left
+        };
+        Some((row, col, side))
+    }
+
+    fn grid_point(&self, row: usize, col: usize) -> GridPoint {
+        let offset = self.session.term.lock().grid().display_offset() as i32;
+        GridPoint::new(Line(row as i32 - offset), Column(col))
+    }
+
+    fn wants_mouse(&self, mods: &Modifiers) -> bool {
+        // Shift forces local selection even when the app grabs the mouse.
+        self.mode().intersects(TermMode::MOUSE_MODE) && !mods.shift
+    }
+
+    fn report_mouse(&mut self, code: u8, pressed: bool, row: usize, col: usize, mods: &Modifiers) {
+        let mut b = code;
+        if mods.shift {
+            b += 4;
+        }
+        if mods.alt {
+            b += 8;
+        }
+        if mods.control {
+            b += 16;
+        }
+        let mode = self.mode();
+        let seq = if mode.contains(TermMode::SGR_MOUSE) {
+            format!("\x1b[<{};{};{}{}", b, col + 1, row + 1, if pressed { 'M' } else { 'm' }).into_bytes()
+        } else {
+            if col >= 223 || row >= 223 {
+                return;
+            }
+            let b = if pressed { b } else { 3 + (b & !3) };
+            vec![0x1b, b'[', b'M', 32 + b, 33 + col as u8, 33 + row as u8]
+        };
+        self.session.write(seq);
+    }
+
+    fn button_code(b: MouseButton) -> Option<u8> {
+        match b {
+            MouseButton::Left => Some(0),
+            MouseButton::Middle => Some(1),
+            MouseButton::Right => Some(2),
+            _ => None,
+        }
+    }
+
+    fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        window.focus(&self.focus);
+        if let Some(r) = self.active_remote() {
+            self.remote_buttons |= Self::button_bit(ev.button);
+            self.remote_mouse(&r, ev.position);
+            return;
+        }
+        let Some((row, col, side)) = self.cell_at(ev.position) else {
+            return;
+        };
+        if ev.button == MouseButton::Left && ev.modifiers.platform {
+            if let Some(link) = self.link_at(row, col) {
+                cx.open_url(&link.uri);
+                return;
+            }
+        }
+        if ev.button == MouseButton::Right && !self.wants_mouse(&ev.modifiers) {
+            match crate::settings::get().right_click {
+                RightClick::Paste => self.paste(cx),
+                RightClick::Menu => {
+                    self.menu = Some(ev.position);
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        if self.wants_mouse(&ev.modifiers) {
+            if let Some(code) = Self::button_code(ev.button) {
+                self.reporting_button = Some(ev.button);
+                self.last_report_cell = Some((row, col));
+                self.report_mouse(code, true, row, col, &ev.modifiers);
+            }
+            return;
+        }
+        if ev.button != MouseButton::Left {
+            return;
+        }
+        let ty = match ev.click_count {
+            2 => SelectionType::Semantic,
+            n if n >= 3 => SelectionType::Lines,
+            _ if ev.modifiers.alt => SelectionType::Block,
+            _ => SelectionType::Simple,
+        };
+        let point = self.grid_point(row, col);
+        let mut t = self.session.term.lock();
+        let mut sel = Selection::new(ty, point, side);
+        if ty != SelectionType::Simple && ty != SelectionType::Block {
+            // Word / line selections are visible immediately.
+            sel.update(point, side);
+        }
+        t.selection = Some(sel);
+        drop(t);
+        self.selecting = true;
+        cx.notify();
+    }
+
+    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(r) = self.active_remote() {
+            self.remote_mouse(&r, ev.position);
+            return;
+        }
+        let Some((row, col, side)) = self.cell_at(ev.position) else {
+            return;
+        };
+        let link = if ev.modifiers.platform && ev.pressed_button.is_none() {
+            self.link_at(row, col)
+        } else {
+            None
+        };
+        if link != self.hover_link {
+            self.hover_link = link;
+            cx.notify();
+        }
+        if let Some(button) = self.reporting_button {
+            let mode = self.mode();
+            if mode.intersects(TermMode::MOUSE_DRAG | TermMode::MOUSE_MOTION)
+                && self.last_report_cell != Some((row, col))
+            {
+                self.last_report_cell = Some((row, col));
+                if let Some(code) = Self::button_code(button) {
+                    self.report_mouse(code + 32, true, row, col, &ev.modifiers);
+                }
+            }
+            return;
+        }
+        if ev.pressed_button.is_none() && self.mode().contains(TermMode::MOUSE_MOTION) && !ev.modifiers.shift {
+            if self.last_report_cell != Some((row, col)) {
+                self.last_report_cell = Some((row, col));
+                self.report_mouse(3 + 32, true, row, col, &ev.modifiers);
+            }
+            return;
+        }
+        if self.selecting && ev.pressed_button == Some(MouseButton::Left) {
+            let point = self.grid_point(row, col);
+            if let Some(sel) = self.session.term.lock().selection.as_mut() {
+                sel.update(point, side);
+            }
+            cx.notify();
+        }
+    }
+
+    fn on_mouse_up(&mut self, ev: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(r) = self.active_remote() {
+            self.remote_buttons &= !Self::button_bit(ev.button);
+            self.remote_mouse(&r, ev.position);
+            return;
+        }
+        if let Some(button) = self.reporting_button.take() {
+            if let (Some((row, col, _)), Some(code)) = (self.cell_at(ev.position), Self::button_code(button)) {
+                self.report_mouse(code, false, row, col, &ev.modifiers);
+            }
+            return;
+        }
+        if self.selecting {
+            self.selecting = false;
+            // A click without drag leaves an empty selection: drop it.
+            let mut t = self.session.term.lock();
+            if t.selection.as_ref().is_some_and(|s| s.is_empty()) {
+                t.selection = None;
+            }
+            let copy = t.selection.is_some() && crate::settings::get().copy_on_select;
+            drop(t);
+            if copy {
+                self.copy(cx);
+            }
+            cx.notify();
+        }
+    }
+
+    fn on_scroll(&mut self, ev: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let m = metrics(window);
+        let dy: f32 = ev.delta.pixel_delta(m.line_h).y.into();
+        self.scroll_accum += dy / f32::from(m.line_h);
+        let lines = self.scroll_accum.trunc() as i32;
+        if lines == 0 {
+            return;
+        }
+        self.scroll_accum -= lines as f32;
+        if let Some(r) = self.active_remote() {
+            if let Some((x, y)) = self.remote_point(&r, ev.position) {
+                let _ = r.input.send(RemoteInput::Wheel { x, y, dy: lines, dx: 0 });
+            }
+            return;
+        }
+        let mode = self.mode();
+        if self.wants_mouse(&ev.modifiers) {
+            if let Some((row, col, _)) = self.cell_at(ev.position) {
+                let code = if lines > 0 { 64 } else { 65 };
+                for _ in 0..lines.unsigned_abs() {
+                    self.report_mouse(code, true, row, col, &ev.modifiers);
+                }
+            }
+        } else if mode.contains(TermMode::ALT_SCREEN) && mode.contains(TermMode::ALTERNATE_SCROLL) {
+            // Full-screen apps without mouse support (less, man...) get arrows.
+            let seq: &[u8] = match (lines > 0, mode.contains(TermMode::APP_CURSOR)) {
+                (true, true) => b"\x1bOA",
+                (true, false) => b"\x1b[A",
+                (false, true) => b"\x1bOB",
+                (false, false) => b"\x1b[B",
+            };
+            self.session.write(seq.repeat(lines.unsigned_abs() as usize));
+        } else {
+            self.session.term.lock().scroll_display(Scroll::Delta(lines));
+        }
+        cx.notify();
+    }
+}
+
+impl Focusable for TerminalView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+// ---- text input (IME, dead keys, Option-symbols) ----------------------------
+
+impl EntityInputHandler for TerminalView {
+    fn text_for_range(
+        &mut self,
+        range: Range<usize>,
+        adjusted: &mut Option<Range<usize>>,
+        _w: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let marked = self.marked.as_ref()?;
+        let utf16: Vec<u16> = marked.encode_utf16().collect();
+        let r = range.start.min(utf16.len())..range.end.min(utf16.len());
+        *adjusted = Some(r.clone());
+        Some(String::from_utf16_lossy(&utf16[r]))
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore: bool,
+        _w: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        let len = self.marked.as_ref().map_or(0, |m| m.encode_utf16().count());
+        Some(UTF16Selection {
+            range: len..len,
+            reversed: false,
+        })
+    }
+
+    fn marked_text_range(&self, _w: &mut Window, _cx: &mut Context<Self>) -> Option<Range<usize>> {
+        self.marked.as_ref().map(|m| 0..m.encode_utf16().count())
+    }
+
+    fn unmark_text(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
+        self.marked = None;
+        cx.notify();
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        text: &str,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = None;
+        if !text.is_empty() {
+            match self.active_remote() {
+                Some(r) => {
+                    let _ = r.input.send(RemoteInput::Text(text.to_string()));
+                }
+                None => self.input(text.as_bytes().to_vec()),
+            }
+        }
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        _range: Option<Range<usize>>,
+        new_text: &str,
+        _sel: Option<Range<usize>>,
+        _w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.marked = (!new_text.is_empty()).then(|| new_text.to_string());
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        _range: Range<usize>,
+        _element_bounds: Bounds<Pixels>,
+        _w: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        // Place the IME candidate window at the cursor.
+        let m = self.metrics?;
+        let cursor = self.session.term.lock().grid().cursor.point;
+        Some(Bounds::new(
+            point(
+                self.grid_origin.x + m.cell_w * cursor.column.0 as f32,
+                self.grid_origin.y + m.line_h * cursor.line.0.max(0) as f32,
+            ),
+            size(m.cell_w, m.line_h),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        _p: Point<Pixels>,
+        _w: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        None
+    }
+}
+
+// ---- rendering --------------------------------------------------------------
+
+/// One cell, resolved to concrete colors.
+#[derive(Clone, Copy, PartialEq)]
+struct VCell {
+    ch: char,
+    fg: Rgb,
+    bg: Rgb,
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    strike: bool,
+}
+
+struct Frame {
+    rows: Vec<Vec<VCell>>,
+    cursor: Option<(usize, usize, CursorShape)>,
+    marked: Option<String>,
+}
+
+#[derive(Default)]
+struct Highlights<'a> {
+    matches: &'a [Match],
+    current: Option<&'a Match>,
+    link: Option<&'a Link>,
+}
+
+fn snapshot(session: &Session, theme: &Theme, hl: Highlights) -> Frame {
+    let term = session.term.lock();
+    let content = term.renderable_content();
+    let size = session.size();
+    let (cols, nrows) = (size.cols as usize, size.rows as usize);
+    let blank = VCell {
+        ch: ' ',
+        fg: theme.foreground,
+        bg: theme.background,
+        bold: false,
+        italic: false,
+        underline: false,
+        strike: false,
+    };
+    let mut rows = vec![vec![blank; cols]; nrows];
+    let offset = content.display_offset as i32;
+    let selection = content.selection;
+
+    for ind in content.display_iter {
+        let row = ind.point.line.0 + offset;
+        let col = ind.point.column.0;
+        if row < 0 || row as usize >= nrows || col >= cols {
+            continue;
+        }
+        let cell = ind.cell;
+        let flags = cell.flags;
+        let mut fg = resolve(theme, content.colors, cell.fg);
+        let mut bg = resolve(theme, content.colors, cell.bg);
+        if flags.contains(Flags::DIM) {
+            fg = Rgb {
+                r: (fg.r as u16 * 2 / 3) as u8,
+                g: (fg.g as u16 * 2 / 3) as u8,
+                b: (fg.b as u16 * 2 / 3) as u8,
+            };
+        }
+        if flags.contains(Flags::INVERSE) {
+            std::mem::swap(&mut fg, &mut bg);
+        }
+        if selection.is_some_and(|s| s.contains(ind.point)) {
+            bg = theme.selection;
+        }
+        if !hl.matches.is_empty() {
+            if hl.current.is_some_and(|m| m.contains(&ind.point)) {
+                bg = theme.ansi[3];
+                fg = theme.background;
+            } else if hl.matches.iter().any(|m| m.contains(&ind.point)) {
+                bg = blend(theme.background, theme.ansi[3], 0.35);
+            }
+        }
+        let in_link = hl
+            .link
+            .is_some_and(|l| l.row == row as usize && col >= l.start && col < l.end);
+        let ch = if flags.intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+            || flags.contains(Flags::HIDDEN)
+        {
+            ' '
+        } else {
+            cell.c
+        };
+        rows[row as usize][col] = VCell {
+            ch,
+            fg,
+            bg,
+            bold: flags.contains(Flags::BOLD),
+            italic: flags.contains(Flags::ITALIC),
+            underline: flags.intersects(Flags::ALL_UNDERLINES) || in_link,
+            strike: flags.contains(Flags::STRIKEOUT),
+        };
+    }
+
+    let cursor =
+        if content.mode.contains(TermMode::SHOW_CURSOR) {
+            let row = content.cursor.point.line.0 + offset;
+            let col = content.cursor.point.column.0;
+            (row >= 0 && (row as usize) < nrows && col < cols && content.cursor.shape != CursorShape::Hidden)
+                .then_some((row as usize, col, content.cursor.shape))
+        } else {
+            None
+        };
+    Frame {
+        rows,
+        cursor,
+        marked: None,
+    }
+}
+
+fn blend(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t).round() as u8;
+    Rgb {
+        r: m(a.r, b.r),
+        g: m(a.g, b.g),
+        b: m(a.b, b.b),
+    }
+}
+
+fn paint_frame(
+    frame: Frame,
+    origin: Point<Pixels>,
+    m: Metrics,
+    focused: bool,
+    theme: &Theme,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let st = crate::settings::get();
+    let base = font(st.font_family.clone());
+    let fsize = px(st.font_size);
+
+    for (r, row) in frame.rows.iter().enumerate() {
+        let y = origin.y + m.line_h * r as f32;
+
+        // Backgrounds: merge runs of identical non-default colors.
+        let mut c = 0;
+        while c < row.len() {
+            let bg = row[c].bg;
+            let start = c;
+            while c < row.len() && row[c].bg == bg {
+                c += 1;
+            }
+            if bg != theme.background {
+                window.paint_quad(fill(
+                    Bounds::new(
+                        point(origin.x + m.cell_w * start as f32, y),
+                        size(m.cell_w * (c - start) as f32, m.line_h),
+                    ),
+                    to_hsla(bg),
+                ));
+            }
+        }
+
+        // Cursor goes under the glyph.
+        let mut cursor_fg = None;
+        if let Some((cr, cc, shape)) = frame.cursor {
+            if cr == r && frame.marked.is_none() {
+                let cb = Bounds::new(point(origin.x + m.cell_w * cc as f32, y), size(m.cell_w, m.line_h));
+                let color = to_hsla(theme.cursor);
+                match (shape, focused) {
+                    (CursorShape::Block, true) => {
+                        window.paint_quad(fill(cb, color));
+                        cursor_fg = Some(cc);
+                    }
+                    (CursorShape::Beam, true) => {
+                        window.paint_quad(fill(Bounds::new(cb.origin, size(px(2.), m.line_h)), color))
+                    }
+                    (CursorShape::Underline, true) => window.paint_quad(fill(
+                        Bounds::new(
+                            point(cb.origin.x, cb.origin.y + m.line_h - px(2.)),
+                            size(m.cell_w, px(2.)),
+                        ),
+                        color,
+                    )),
+                    _ => window.paint_quad(quad(cb, px(0.), transparent_black(), px(1.), color, BorderStyle::Solid)),
+                }
+            }
+        }
+
+        // Text: one shaped line per row, runs grouped by style.
+        if row.iter().all(|c| c.ch == ' ' && !c.underline && !c.strike) {
+            continue;
+        }
+        let mut text = String::with_capacity(row.len());
+        let mut runs: Vec<TextRun> = Vec::new();
+        for (ci, cell) in row.iter().enumerate() {
+            let fg = if cursor_fg == Some(ci) {
+                theme.background
+            } else {
+                cell.fg
+            };
+            let mut f = base.clone();
+            if cell.bold {
+                f.weight = FontWeight::BOLD;
+            }
+            if cell.italic {
+                f.style = FontStyle::Italic;
+            }
+            let color = to_hsla(fg);
+            let underline = cell.underline.then(|| UnderlineStyle {
+                thickness: px(1.),
+                color: Some(color),
+                wavy: false,
+            });
+            let strikethrough = cell.strike.then(|| StrikethroughStyle {
+                thickness: px(1.),
+                color: Some(color),
+            });
+            let len = cell.ch.len_utf8();
+            text.push(cell.ch);
+            if let Some(last) = runs.last_mut() {
+                if last.font == f
+                    && last.color == color
+                    && last.underline == underline
+                    && last.strikethrough == strikethrough
+                {
+                    last.len += len;
+                    continue;
+                }
+            }
+            runs.push(TextRun {
+                len,
+                font: f,
+                color,
+                background_color: None,
+                underline,
+                strikethrough,
+            });
+        }
+        let line = window
+            .text_system()
+            .shape_line(text.into(), fsize, &runs, Some(m.cell_w));
+        let _ = line.paint(point(origin.x, y), m.line_h, window, cx);
+    }
+
+    // In-progress composition (dead key / IME) drawn at the cursor, underlined.
+    if let (Some(marked), Some((cr, cc, _))) = (frame.marked, frame.cursor) {
+        let color = to_hsla(theme.foreground);
+        let o = point(origin.x + m.cell_w * cc as f32, origin.y + m.line_h * cr as f32);
+        let run = TextRun {
+            len: marked.len(),
+            font: base.clone(),
+            color,
+            background_color: None,
+            underline: Some(UnderlineStyle {
+                thickness: px(1.),
+                color: Some(color),
+                wavy: false,
+            }),
+            strikethrough: None,
+        };
+        let line = window
+            .text_system()
+            .shape_line(marked.into(), fsize, &[run], Some(m.cell_w));
+        window.paint_quad(fill(
+            Bounds::new(o, size(line.width, m.line_h)),
+            to_hsla(theme.background),
+        ));
+        let _ = line.paint(o, m.line_h, window, cx);
+    }
+}
+
+impl Render for TerminalView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(r) = self.active_remote() {
+            return self.render_remote(r, cx).into_any_element();
+        }
+        let th = theme();
+        let entity = cx.entity();
+        let focused = self.focus.is_focused(window);
+        let focus = self.focus.clone();
+        let opacity = crate::settings::get().opacity;
+        let link_cursor = self.hover_link.is_some();
+        let search_bar = self.search.as_ref().map(|s| {
+            let status = if s.regex.is_none() {
+                String::new()
+            } else if s.not_found {
+                "Sin resultados".into()
+            } else {
+                format!(
+                    "{}{}",
+                    s.visible.len().min(MAX_VISIBLE_MATCHES),
+                    if s.visible.len() >= MAX_VISIBLE_MATCHES {
+                        "+"
+                    } else {
+                        ""
+                    }
+                )
+            };
+            div()
+                .id("search-bar")
+                .absolute()
+                .top(px(8.))
+                .right(px(14.))
+                .w(px(330.))
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .p(px(5.))
+                .rounded(px(8.))
+                .bg(to_hsla(th.surface))
+                .border_1()
+                .border_color(to_hsla(th.surface_hover))
+                .shadow_md()
+                .font_family(".SystemUIFont")
+                .occlude()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(div().flex_1().child(s.input.clone()))
+                .child(
+                    div()
+                        .min_w(px(28.))
+                        .text_size(px(11.))
+                        .text_color(to_hsla(if s.not_found { th.ansi[1] } else { th.muted }))
+                        .child(status),
+                )
+                .child(search_button("s-up", "↑").on_click(cx.listener(|v, _, _, cx| {
+                    v.search_step(Direction::Left);
+                    cx.notify();
+                })))
+                .child(search_button("s-down", "↓").on_click(cx.listener(|v, _, _, cx| {
+                    v.search_step(Direction::Right);
+                    cx.notify();
+                })))
+                .child(
+                    search_button("s-close", "✕").on_click(cx.listener(|v, _, window, cx| v.close_search(window, cx))),
+                )
+        });
+        let menu = self.menu.map(|pos| self.render_menu(pos, cx));
+
+        div()
+            .id("terminal")
+            .relative()
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .on_modifiers_changed(cx.listener(|v, ev: &ModifiersChangedEvent, _, cx| {
+                if let Some(r) = v.active_remote() {
+                    v.remote_modifiers(ev.modifiers, &r);
+                    return;
+                }
+                if !ev.modifiers.platform && v.hover_link.take().is_some() {
+                    cx.notify();
+                }
+            }))
+            .on_key_up(cx.listener(Self::on_key_up))
+            .cursor(if link_cursor {
+                CursorStyle::PointingHand
+            } else {
+                CursorStyle::IBeam
+            })
+            .size_full()
+            .bg(to_hsla(th.background).opacity(opacity))
+            .p(px(PADDING))
+            .child(
+                canvas(
+                    {
+                        let entity = entity.clone();
+                        move |bounds, window, cx| {
+                            let m = metrics(window);
+                            let cols = (f32::from(bounds.size.width) / f32::from(m.cell_w)).floor().max(2.0) as u16;
+                            let rows = (f32::from(bounds.size.height) / f32::from(m.line_h)).floor().max(1.0) as u16;
+                            let scale = window.scale_factor();
+                            entity.update(cx, |view, _| {
+                                if let Some(r) = &view.session.remote {
+                                    *r.viewport.lock().unwrap() =
+                                        (f32::from(bounds.size.width), f32::from(bounds.size.height), scale);
+                                }
+                                view.metrics = Some(m);
+                                view.grid_origin = bounds.origin;
+                                view.session.refresh_settings();
+                                view.session.resize(
+                                    GridSize { cols, rows },
+                                    f32::from(m.cell_w) as u16,
+                                    f32::from(m.line_h) as u16,
+                                );
+                                // Matches currently on screen.
+                                let TerminalView { session, search, .. } = view;
+                                if let Some(s) = search.as_mut() {
+                                    s.visible.clear();
+                                    if let Some(regex) = s.regex.as_mut() {
+                                        let term = session.term.lock();
+                                        let off = term.grid().display_offset() as i32;
+                                        let top = GridPoint::new(Line(-off), Column(0));
+                                        let bottom = GridPoint::new(
+                                            Line(term.screen_lines() as i32 - 1 - off),
+                                            term.last_column(),
+                                        );
+                                        s.visible = RegexIter::new(top, bottom, Direction::Right, &term, regex)
+                                            .take(MAX_VISIBLE_MATCHES)
+                                            .collect();
+                                    }
+                                }
+                            });
+                            let view = entity.read(cx);
+                            let hl = Highlights {
+                                matches: view.search.as_ref().map(|s| s.visible.as_slice()).unwrap_or(&[]),
+                                current: view.search.as_ref().and_then(|s| s.current.as_ref()),
+                                link: view.hover_link.as_ref(),
+                            };
+                            let mut frame = snapshot(&view.session, theme(), hl);
+                            frame.marked = view.marked.clone();
+                            (m, frame)
+                        }
+                    },
+                    move |bounds, (m, frame), window, cx| {
+                        window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                        paint_frame(frame, bounds.origin, m, focused, theme(), window, cx);
+                    },
+                )
+                .size_full(),
+            )
+            .children(search_bar)
+            .children(menu)
+            .into_any_element()
+    }
+}
+
+impl TerminalView {
+    /// The remote desktop, fitted to the pane.
+    fn render_remote(&mut self, r: Arc<Remote>, cx: &mut Context<Self>) -> AnyElement {
+        let entity = cx.entity();
+        let focus = self.focus.clone();
+        div()
+            .id("remote")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::on_key))
+            .on_key_up(cx.listener(Self::on_key_up))
+            .on_modifiers_changed(cx.listener(|v, ev: &ModifiersChangedEvent, _, _| {
+                if let Some(r) = v.active_remote() {
+                    v.remote_modifiers(ev.modifiers, &r);
+                }
+            }))
+            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Right, cx.listener(Self::on_mouse_down))
+            .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_mouse_down))
+            .on_mouse_move(cx.listener(Self::on_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
+            .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
+            .size_full()
+            .bg(black())
+            .child(
+                canvas(
+                    {
+                        let (entity, r) = (entity.clone(), r.clone());
+                        move |bounds, window, cx| {
+                            let scale = window.scale_factor();
+                            *r.viewport.lock().unwrap() =
+                                (f32::from(bounds.size.width), f32::from(bounds.size.height), scale);
+                            let generation = r.generation.load(std::sync::atomic::Ordering::Relaxed);
+                            let cached = entity.read(cx).video.clone();
+                            if let Some((g, img)) = &cached {
+                                if *g == generation {
+                                    return Some(img.clone());
+                                }
+                            }
+                            // New frame: upload it, free the previous one.
+                            let img = {
+                                let s = r.screen.lock().unwrap();
+                                if s.width == 0 {
+                                    return None;
+                                }
+                                let buf = image::RgbaImage::from_raw(s.width, s.height, s.bgra.clone())?;
+                                Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
+                            };
+                            if let Some((_, old)) = cached {
+                                let _ = window.drop_image(old);
+                            }
+                            entity.update(cx, |v, _| v.video = Some((generation, img.clone())));
+                            Some(img)
+                        }
+                    },
+                    move |bounds, img, window, cx| {
+                        window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                        let Some(img) = img else { return };
+                        let isize = img.size(0);
+                        let (iw, ih) = (isize.width.0 as f32, isize.height.0 as f32);
+                        let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                        let k = (bw / iw).min(bh / ih);
+                        let (dw, dh) = (iw * k, ih * k);
+                        let dest = Bounds::new(
+                            point(
+                                bounds.origin.x + px((bw - dw) / 2.0),
+                                bounds.origin.y + px((bh - dh) / 2.0),
+                            ),
+                            size(px(dw), px(dh)),
+                        );
+                        let _ = window.paint_image(dest, Corners::default(), img, 0, false);
+                        entity.update(cx, |v, _| v.video_rect = Some(dest));
+                    },
+                )
+                .size_full(),
+            )
+            .into_any_element()
+    }
+}
+
+fn search_button(id: &'static str, label: &'static str) -> Stateful<Div> {
+    let t = theme();
+    div()
+        .id(id)
+        .size(px(24.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(5.))
+        .text_size(px(12.))
+        .text_color(to_hsla(t.muted))
+        .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
+        .child(label)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{find_url, regex_escape};
+    use crate::session::{GridSize, Session};
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::index::{Boundary, Direction, Line, Point as GridPoint, Side};
+    use alacritty_terminal::term::search::RegexSearch;
+
+    #[test]
+    fn urls() {
+        let row: Vec<char> = "ver https://ejemplo.com/a?b=1. y (http://x.io/p) fin".chars().collect();
+        let (s, e, u) = find_url(&row, 8).unwrap();
+        assert_eq!(u, "https://ejemplo.com/a?b=1");
+        assert_eq!((s, e), (4, 4 + u.chars().count()));
+        assert_eq!(find_url(&row, 40).unwrap().2, "http://x.io/p");
+        assert!(find_url(&row, 1).is_none());
+    }
+
+    #[test]
+    fn escaping() {
+        assert_eq!(regex_escape("a.b*(c)"), "a\\.b\\*\\(c\\)");
+    }
+
+    /// Stepping through matches walks upwards, then down again.
+    #[test]
+    fn search_navigation() {
+        struct NoResize;
+        impl crate::session::Resizer for NoResize {
+            fn resize(&self, _: GridSize, _: u16, _: u16) {}
+        }
+        let s = Session::from_streams(
+            GridSize { cols: 40, rows: 10 },
+            Box::new(std::io::empty()),
+            Box::new(std::io::sink()),
+            Box::new(NoResize),
+        );
+        s.write_to_screen("uno error\r\ndos\r\ntres Error\r\ncuatro\r\n");
+        let mut regex = RegexSearch::new(&regex_escape("error")).unwrap();
+        let term = s.term.lock();
+        let origin = GridPoint::new(Line(9), term.last_column());
+        let m1 = term
+            .search_next(&mut regex, origin, Direction::Left, Side::Right, None)
+            .unwrap();
+        assert_eq!(m1.start().line, Line(2), "la coincidencia más baja primero");
+        let m2 = term
+            .search_next(
+                &mut regex,
+                m1.start().sub(&*term, Boundary::None, 1),
+                Direction::Left,
+                Side::Right,
+                None,
+            )
+            .unwrap();
+        assert_eq!(m2.start().line, Line(0));
+        let m3 = term
+            .search_next(
+                &mut regex,
+                m2.end().add(&*term, Boundary::None, 1),
+                Direction::Right,
+                Side::Left,
+                None,
+            )
+            .unwrap();
+        assert_eq!(m3, m1);
+    }
+}

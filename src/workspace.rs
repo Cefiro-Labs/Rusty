@@ -1,0 +1,1401 @@
+//! A window's contents: tab bar, split panes, side panels, modals. Also the
+//! list of open windows and session save/restore.
+
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use alacritty_terminal::vte::ansi::Rgb;
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+
+use crate::menu::{Entry, context_menu, prompt_text};
+use crate::profile_editor::{GroupDialog, ProfileEditor};
+pub use crate::profiles::Launch;
+use crate::profiles::{Group, LocalOpts, Profile, Store};
+use crate::session::{GridSize, Session};
+use crate::sftp_panel::SftpPanel;
+use crate::state::{SavedPane, SavedState, SavedTab, SavedWindow};
+use crate::terminal_view::{TerminalEvent, TerminalView};
+use crate::theme::{color_by_name, kind_color, theme, to_hsla};
+
+pub const TITLEBAR_H: f32 = 36.0;
+/// Room for the macOS traffic lights.
+const TRAFFIC_LIGHTS_W: f32 = 78.0;
+const GUTTER: f32 = 5.0;
+
+actions!(
+    rusty,
+    [
+        NewTab,
+        NewWindow,
+        CloseActive,
+        SplitRight,
+        SplitDown,
+        NextTab,
+        PrevTab,
+        NextPane,
+        PrevPane,
+        Quit,
+        ToggleSidebar,
+        ToggleSftp,
+        QuickConnect,
+        OpenSettings
+    ]
+);
+
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-t", NewTab, None),
+        KeyBinding::new("cmd-n", NewWindow, None),
+        KeyBinding::new("cmd-w", CloseActive, None),
+        KeyBinding::new("cmd-d", SplitRight, None),
+        KeyBinding::new("cmd-shift-d", SplitDown, None),
+        KeyBinding::new("cmd-shift-]", NextTab, None),
+        KeyBinding::new("cmd-shift-[", PrevTab, None),
+        KeyBinding::new("ctrl-tab", NextTab, None),
+        KeyBinding::new("ctrl-shift-tab", PrevTab, None),
+        KeyBinding::new("cmd-]", NextPane, None),
+        KeyBinding::new("cmd-[", PrevPane, None),
+        KeyBinding::new("cmd-q", Quit, None),
+        KeyBinding::new("cmd-b", ToggleSidebar, None),
+        KeyBinding::new("cmd-shift-f", ToggleSftp, None),
+        KeyBinding::new("cmd-p", QuickConnect, None),
+        KeyBinding::new("cmd-,", OpenSettings, None),
+    ]);
+}
+
+// ---- windows -------------------------------------------------------------------
+
+/// Every open workspace, in opening order.
+#[derive(Default)]
+struct Windows(Vec<WeakEntity<Workspace>>);
+impl Global for Windows {}
+
+fn workspaces(cx: &App) -> Vec<Entity<Workspace>> {
+    cx.try_global::<Windows>()
+        .map(|w| w.0.iter().filter_map(|w| w.upgrade()).collect())
+        .unwrap_or_default()
+}
+
+/// What a new window starts with.
+pub enum Initial {
+    Default,
+    Saved(SavedWindow),
+    Tabs(Vec<Tab>, HashMap<EntityId, Rgb>),
+}
+
+pub fn open_window(initial: Initial, cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(1180.), px(720.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Rusty".into()),
+            appears_transparent: true,
+            traffic_light_position: Some(point(px(12.), px(12.))),
+        }),
+        window_min_size: Some(size(px(480.), px(300.))),
+        window_background: if crate::settings::get().opacity < 1.0 {
+            WindowBackgroundAppearance::Blurred
+        } else {
+            WindowBackgroundAppearance::Opaque
+        },
+        ..Default::default()
+    };
+    let initial = RefCell::new(Some(initial));
+    let opened = cx.open_window(options, |window, cx| {
+        let ws = cx.new(|cx| Workspace::new(initial.take().unwrap_or(Initial::Default), window, cx));
+        let weak = ws.downgrade();
+        cx.default_global::<Windows>().0.push(weak.clone());
+        // Closing the last window keeps its tabs for next time; closing one of
+        // several drops them.
+        window.on_window_should_close(cx, move |_, cx| {
+            let last = workspaces(cx).len() <= 1;
+            if last {
+                save_session(cx);
+            }
+            if let Some(w) = cx.try_global::<Windows>() {
+                let rest: Vec<_> =
+                    w.0.iter()
+                        .filter(|x| x.entity_id() != weak.entity_id())
+                        .cloned()
+                        .collect();
+                cx.set_global(Windows(rest));
+            }
+            if !last {
+                save_session(cx);
+            }
+            true
+        });
+        ws
+    });
+    if let Ok(w) = opened {
+        let _ = w.update(cx, |_, window, _| window.activate_window());
+    }
+}
+
+/// Restore the last session (or open one empty window).
+pub fn open_initial_windows(cx: &mut App) {
+    let saved = crate::settings::get()
+        .restore_session
+        .then(crate::state::load)
+        .flatten()
+        .filter(|s| s.windows.iter().any(|w| !w.tabs.is_empty()));
+    match saved {
+        Some(state) => {
+            for w in state.windows.into_iter().filter(|w| !w.tabs.is_empty()) {
+                open_window(Initial::Saved(w), cx);
+            }
+        }
+        None => open_window(Initial::Default, cx),
+    }
+}
+
+/// Persist all windows (deferred, so it never runs inside an entity update).
+pub fn save_session_later(cx: &mut App) {
+    cx.defer(save_session);
+}
+
+pub fn save_session(cx: &mut App) {
+    let windows: Vec<SavedWindow> = workspaces(cx).iter().map(|ws| ws.read(cx).saved(cx)).collect();
+    crate::state::save(&SavedState { windows });
+}
+
+// ---- panes ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Axis {
+    Row,
+    Column,
+}
+
+pub enum Pane {
+    Leaf(Entity<TerminalView>),
+    Split {
+        id: u64,
+        axis: Axis,
+        /// Share of the first child, 0.1..0.9.
+        ratio: f32,
+        a: Box<Pane>,
+        b: Box<Pane>,
+    },
+}
+
+fn next_split_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static N: AtomicU64 = AtomicU64::new(1);
+    N.fetch_add(1, Ordering::Relaxed)
+}
+
+type SplitBounds = Rc<RefCell<HashMap<u64, Bounds<Pixels>>>>;
+
+impl Pane {
+    fn leaves(&self, out: &mut Vec<Entity<TerminalView>>) {
+        match self {
+            Pane::Leaf(t) => out.push(t.clone()),
+            Pane::Split { a, b, .. } => {
+                a.leaves(out);
+                b.leaves(out);
+            }
+        }
+    }
+
+    /// Replace leaf `target` with a split of itself and `new`.
+    fn split(&mut self, target: EntityId, axis: Axis, new: Entity<TerminalView>) -> bool {
+        match self {
+            Pane::Leaf(t) if t.entity_id() == target => {
+                let old = std::mem::replace(self, Pane::Leaf(new.clone()));
+                *self = Pane::Split {
+                    id: next_split_id(),
+                    axis,
+                    ratio: 0.5,
+                    a: Box::new(old),
+                    b: Box::new(Pane::Leaf(new)),
+                };
+                true
+            }
+            Pane::Leaf(_) => false,
+            Pane::Split { a, b, .. } => a.split(target, axis, new.clone()) || b.split(target, axis, new),
+        }
+    }
+
+    /// Remove leaf `target`; returns None if this whole subtree is gone.
+    fn remove(self, target: EntityId) -> Option<Pane> {
+        match self {
+            Pane::Leaf(t) if t.entity_id() == target => None,
+            Pane::Leaf(t) => Some(Pane::Leaf(t)),
+            Pane::Split { id, axis, ratio, a, b } => match (a.remove(target), b.remove(target)) {
+                (Some(a), Some(b)) => Some(Pane::Split {
+                    id,
+                    axis,
+                    ratio,
+                    a: Box::new(a),
+                    b: Box::new(b),
+                }),
+                (Some(x), None) | (None, Some(x)) => Some(x),
+                (None, None) => None,
+            },
+        }
+    }
+
+    fn set_ratio(&mut self, target: u64, value: f32) -> bool {
+        match self {
+            Pane::Leaf(_) => false,
+            Pane::Split { id, ratio, a, b, .. } => {
+                if *id == target {
+                    *ratio = value.clamp(0.1, 0.9);
+                    true
+                } else {
+                    a.set_ratio(target, value) || b.set_ratio(target, value)
+                }
+            }
+        }
+    }
+
+    fn axis_of(&self, target: u64) -> Option<Axis> {
+        match self {
+            Pane::Leaf(_) => None,
+            Pane::Split { id, axis, a, b, .. } => {
+                if *id == target {
+                    Some(*axis)
+                } else {
+                    a.axis_of(target).or_else(|| b.axis_of(target))
+                }
+            }
+        }
+    }
+
+    fn render(
+        &self,
+        active: Option<EntityId>,
+        multi: bool,
+        bounds: &SplitBounds,
+        cx: &mut Context<Workspace>,
+    ) -> AnyElement {
+        let t = theme();
+        match self {
+            Pane::Leaf(term) => {
+                let is_active = multi && active == Some(term.entity_id());
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .size_full()
+                    .border_t_2()
+                    .border_color(if is_active {
+                        to_hsla(t.accent).opacity(0.6)
+                    } else {
+                        transparent_black()
+                    })
+                    .child(term.clone())
+                    .into_any_element()
+            }
+            Pane::Split { id, axis, ratio, a, b } => {
+                let (id, row) = (*id, *axis == Axis::Row);
+                let line = div().bg(to_hsla(t.border));
+                let line = if row {
+                    line.w(px(1.)).h_full()
+                } else {
+                    line.h(px(1.)).w_full()
+                };
+                let gutter = div()
+                    .id(SharedString::from(format!("gutter-{id}")))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(to_hsla(t.background))
+                    .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                    .cursor(if row {
+                        CursorStyle::ResizeLeftRight
+                    } else {
+                        CursorStyle::ResizeUpDown
+                    })
+                    .child(line)
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |ws, _, _, cx| {
+                            ws.dragging_split = Some(id);
+                            cx.stop_propagation();
+                        }),
+                    );
+                let gutter = if row {
+                    gutter.w(px(GUTTER)).h_full()
+                } else {
+                    gutter.h(px(GUTTER)).w_full()
+                };
+                let first = div()
+                    .flex()
+                    .flex_none()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(a.render(active, multi, bounds, cx));
+                let first = if row {
+                    first.w(relative(*ratio)).h_full()
+                } else {
+                    first.h(relative(*ratio)).w_full()
+                };
+                let second = div()
+                    .flex()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(b.render(active, multi, bounds, cx));
+                let store = bounds.clone();
+                let container = div().relative().flex().flex_1().min_w_0().min_h_0().size_full();
+                let container = if row {
+                    container.flex_row()
+                } else {
+                    container.flex_col()
+                };
+                container
+                    .child(
+                        canvas(
+                            move |b, _, _| {
+                                store.borrow_mut().insert(id, b);
+                            },
+                            |_, _, _, _| {},
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                    .child(first)
+                    .child(gutter)
+                    .child(second)
+                    .into_any_element()
+            }
+        }
+    }
+}
+
+pub struct Tab {
+    pub root: Pane,
+    /// Pane to refocus when coming back to this tab.
+    pub last_focused: Option<Entity<TerminalView>>,
+    /// Name and color chosen by the user.
+    pub title: Option<String>,
+    pub color: Option<Rgb>,
+}
+
+impl Tab {
+    pub fn leaves(&self) -> Vec<Entity<TerminalView>> {
+        let mut v = Vec::new();
+        self.root.leaves(&mut v);
+        v
+    }
+}
+
+/// Payload while dragging a tab.
+#[derive(Clone)]
+struct DraggedTab {
+    index: usize,
+    title: SharedString,
+}
+
+impl Render for DraggedTab {
+    fn render(&mut self, _w: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme();
+        div()
+            .px(px(12.))
+            .h(px(26.))
+            .flex()
+            .items_center()
+            .rounded(px(6.))
+            .bg(to_hsla(t.surface_hover))
+            .text_color(to_hsla(t.foreground))
+            .text_size(px(12.))
+            .font_family(".SystemUIFont")
+            .shadow_md()
+            .child(self.title.clone())
+    }
+}
+
+// ---- workspace ---------------------------------------------------------------------------
+
+pub struct Workspace {
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    pub sidebar: Option<Entity<crate::sidebar::Sidebar>>,
+    pub show_sidebar: bool,
+    /// SFTP panel visible; one panel per SSH terminal, following focus.
+    sftp_open: bool,
+    sftp_panels: HashMap<EntityId, Entity<SftpPanel>>,
+    /// Dot color per terminal (from its profile).
+    colors: HashMap<EntityId, Rgb>,
+    subs: HashMap<EntityId, Subscription>,
+    modal: Option<AnyView>,
+    tab_menu: Option<(usize, Point<Pixels>)>,
+    dragging_split: Option<u64>,
+    split_bounds: SplitBounds,
+    applied_opacity: f32,
+    window_handle: Option<AnyWindowHandle>,
+    focus: FocusHandle,
+}
+
+impl Workspace {
+    pub fn new(initial: Initial, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let mut ws = Self {
+            tabs: Vec::new(),
+            active: 0,
+            sidebar: None,
+            show_sidebar: true,
+            sftp_open: false,
+            sftp_panels: HashMap::new(),
+            colors: HashMap::new(),
+            subs: HashMap::new(),
+            modal: None,
+            tab_menu: None,
+            dragging_split: None,
+            split_bounds: Rc::default(),
+            applied_opacity: crate::settings::get().opacity,
+            window_handle: Some(window.window_handle()),
+            focus: cx.focus_handle(),
+        };
+        let this = cx.entity();
+        ws.sidebar = Some(cx.new(|cx| crate::sidebar::Sidebar::new(this.downgrade(), window, cx)));
+        match initial {
+            Initial::Default => ws.open_tab(Launch::local(), window, cx),
+            Initial::Saved(saved) => {
+                for tab in saved.tabs {
+                    let root = ws.restore_pane(tab.root, window, cx);
+                    let first = {
+                        let mut v = Vec::new();
+                        root.leaves(&mut v);
+                        v.first().cloned()
+                    };
+                    ws.tabs.push(Tab {
+                        root,
+                        last_focused: first,
+                        title: tab.title,
+                        color: tab.color.map(|[r, g, b]| Rgb { r, g, b }),
+                    });
+                }
+                if ws.tabs.is_empty() {
+                    ws.open_tab(Launch::local(), window, cx);
+                }
+                ws.active = saved.active.min(ws.tabs.len() - 1);
+                ws.focus_active(window, cx);
+            }
+            Initial::Tabs(tabs, colors) => {
+                for tab in &tabs {
+                    for term in tab.leaves() {
+                        ws.watch_terminal(&term, window, cx);
+                    }
+                }
+                ws.colors = colors;
+                ws.tabs = tabs;
+                ws.active = 0;
+                ws.focus_active(window, cx);
+            }
+        }
+        ws
+    }
+
+    fn restore_pane(&mut self, p: SavedPane, window: &mut Window, cx: &mut Context<Self>) -> Pane {
+        match p {
+            SavedPane::Leaf {
+                title,
+                color: [r, g, b],
+                launch,
+                script,
+            } => Pane::Leaf(self.make_terminal(launch, Some(title), Some(Rgb { r, g, b }), script, window, cx)),
+            SavedPane::Split { row, ratio, a, b } => Pane::Split {
+                id: next_split_id(),
+                axis: if row { Axis::Row } else { Axis::Column },
+                ratio: ratio.clamp(0.1, 0.9),
+                a: Box::new(self.restore_pane(*a, window, cx)),
+                b: Box::new(self.restore_pane(*b, window, cx)),
+            },
+        }
+    }
+
+    /// This window as saved state.
+    fn saved(&self, cx: &App) -> SavedWindow {
+        fn pane(p: &Pane, colors: &HashMap<EntityId, Rgb>, cx: &App) -> SavedPane {
+            match p {
+                Pane::Leaf(term) => {
+                    let v = term.read(cx);
+                    let mut launch = v.session().launch.clone().unwrap_or_else(Launch::local);
+                    // Local shells come back in the directory they were in.
+                    if let Launch::Local(opts) = &mut launch {
+                        if let Some(cwd) = v.local_cwd() {
+                            opts.cwd = Some(cwd);
+                        }
+                    }
+                    let c = colors.get(&term.entity_id()).copied().unwrap_or(theme().muted);
+                    SavedPane::Leaf {
+                        title: v.title.to_string(),
+                        color: [c.r, c.g, c.b],
+                        launch,
+                        script: v.session().script.clone(),
+                    }
+                }
+                Pane::Split { axis, ratio, a, b, .. } => SavedPane::Split {
+                    row: *axis == Axis::Row,
+                    ratio: *ratio,
+                    a: Box::new(pane(a, colors, cx)),
+                    b: Box::new(pane(b, colors, cx)),
+                },
+            }
+        }
+        SavedWindow {
+            active: self.active,
+            tabs: self
+                .tabs
+                .iter()
+                .map(|t| SavedTab {
+                    title: t.title.clone(),
+                    color: t.color.map(|c| [c.r, c.g, c.b]),
+                    root: pane(&t.root, &self.colors, cx),
+                })
+                .collect(),
+        }
+    }
+
+    fn make_terminal(
+        &mut self,
+        launch: Launch,
+        title: Option<String>,
+        color: Option<Rgb>,
+        script: Vec<crate::script::Step>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalView> {
+        let size = GridSize { cols: 80, rows: 24 };
+        let title = title.unwrap_or_else(|| launch.default_title());
+        let color = color.unwrap_or_else(|| kind_color(launch.tag()));
+        let session = match &launch {
+            Launch::Local(opts) => Session::local_shell(size, opts).unwrap_or_else(|e| {
+                // Bad shell path etc.: fall back to the login shell, telling why.
+                let s = Session::local_shell(size, &Default::default()).expect("start local shell");
+                s.write_to_screen(format!(
+                    "\x1b[31mNo se pudo iniciar el shell del perfil: {e}\x1b[0m\r\n"
+                ));
+                s
+            }),
+            Launch::Ssh(target) => crate::ssh::connect_session(target.clone()),
+            Launch::Telnet { host, port } => crate::telnet::connect_session(host.clone(), *port),
+            Launch::Serial { device, baud } => crate::serial::connect_session(device.clone(), *baud),
+            Launch::Vnc(t) => crate::vnc_client::connect_session(t.clone()),
+            Launch::Rdp(t) => crate::rdp_client::connect_session(t.clone()),
+        };
+        let mut session = session;
+        session.set_login_script(script);
+        let term = cx.new(|cx| TerminalView::new(session, title, window, cx));
+        self.colors.insert(term.entity_id(), color);
+        self.watch_terminal(&term, window, cx);
+        term
+    }
+
+    fn watch_terminal(&mut self, term: &Entity<TerminalView>, window: &mut Window, cx: &mut Context<Self>) {
+        let sub = cx.subscribe_in(term, window, |ws, term, ev, window, cx| match ev {
+            TerminalEvent::TitleChanged => cx.notify(),
+            TerminalEvent::Exited => ws.close_pane(term.entity_id(), window, cx),
+        });
+        self.subs.insert(term.entity_id(), sub);
+    }
+
+    /// A new local shell in the focused shell's directory.
+    fn local_here(&self, window: &Window, cx: &App) -> Launch {
+        let mut opts = LocalOpts::default();
+        if let Some(term) = self.focused_terminal(window, cx) {
+            let v = term.read(cx);
+            if let Some(Launch::Local(o)) = &v.session().launch {
+                opts = o.clone();
+            }
+            opts.cwd = v.local_cwd().or(opts.cwd);
+        }
+        Launch::Local(opts)
+    }
+
+    pub fn open_tab(&mut self, launch: Launch, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_tab_with(launch, None, None, Vec::new(), window, cx);
+    }
+
+    pub fn open_profile(&mut self, p: &Profile, window: &mut Window, cx: &mut Context<Self>) {
+        let launch = p.launch(&crate::ssh_config::SshConfig::load_default());
+        let color = p.color.as_deref().map(color_by_name);
+        self.open_tab_with(launch, Some(p.name.clone()), color, p.login_script.clone(), window, cx);
+    }
+
+    fn open_tab_with(
+        &mut self,
+        launch: Launch,
+        title: Option<String>,
+        color: Option<Rgb>,
+        script: Vec<crate::script::Step>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let term = self.make_terminal(launch, title, color, script, window, cx);
+        window.focus(&term.read(cx).focus_handle(cx).clone());
+        self.tabs.push(Tab {
+            root: Pane::Leaf(term.clone()),
+            last_focused: Some(term),
+            title: None,
+            color: None,
+        });
+        self.active = self.tabs.len() - 1;
+        self.changed(cx);
+    }
+
+    /// Layout changed: repaint and remember it.
+    fn changed(&mut self, cx: &mut Context<Self>) {
+        cx.notify();
+        save_session_later(cx);
+    }
+
+    // ---- profiles, groups and modals ----
+
+    /// Reload the sidebar in every window.
+    pub fn profiles_changed(&mut self, cx: &mut Context<Self>) {
+        let me = cx.entity_id();
+        if let Some(sb) = &self.sidebar {
+            sb.update(cx, |sb, cx| {
+                sb.reload();
+                cx.notify();
+            });
+        }
+        for ws in workspaces(cx).into_iter().filter(|w| w.entity_id() != me) {
+            cx.defer(move |cx| {
+                ws.update(cx, |ws, cx| {
+                    if let Some(sb) = &ws.sidebar {
+                        sb.update(cx, |sb, cx| {
+                            sb.reload();
+                            cx.notify();
+                        });
+                    }
+                })
+            });
+        }
+    }
+
+    pub fn open_modal(&mut self, view: AnyView, cx: &mut Context<Self>) {
+        self.modal = Some(view);
+        cx.notify();
+    }
+
+    pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal.take().is_some() {
+            self.focus_active(window, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn edit_profile(&mut self, p: Profile, existing: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let ed = cx.new(|cx| ProfileEditor::new(this, p, existing, window, cx));
+        self.open_modal(ed.into(), cx);
+    }
+
+    pub fn group_dialog(&mut self, group: Option<Group>, window: &mut Window, cx: &mut Context<Self>) {
+        let this = cx.entity().downgrade();
+        let d = cx.new(|cx| GroupDialog::new(this, group, window, cx));
+        self.open_modal(d.into(), cx);
+    }
+
+    pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let d = cx.new(|cx| crate::settings_dialog::SettingsDialog::new(window, cx));
+        self.open_modal(d.into(), cx);
+    }
+
+    pub fn delete_group(&mut self, g: Group, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("¿Borrar el grupo «{}»?", g.name),
+            Some("Sus perfiles no se borran: pasan a «Sin grupo»."),
+            &["Borrar grupo", "Cancelar"],
+            cx,
+        );
+        cx.spawn(async move |ws, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = Store::load().and_then(|mut s| {
+                s.remove_group(&g.id);
+                s.save()
+            });
+            let _ = ws.update(cx, |ws, cx| ws.profiles_changed(cx));
+        })
+        .detach();
+    }
+
+    // ---- tabs and panes ----
+
+    /// The terminal that currently has keyboard focus (in the active tab).
+    pub fn focused_terminal(&self, window: &Window, cx: &App) -> Option<Entity<TerminalView>> {
+        let tab = self.tabs.get(self.active)?;
+        let leaves = tab.leaves();
+        leaves
+            .iter()
+            .find(|t| t.read(cx).focus_handle(cx).is_focused(window))
+            .cloned()
+            .or_else(|| tab.last_focused.clone())
+            .or_else(|| leaves.first().cloned())
+    }
+
+    fn split(&mut self, axis: Axis, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current) = self.focused_terminal(window, cx) else {
+            return;
+        };
+        // A split of an SSH pane opens another connection to the same host;
+        // a local one starts in the same directory.
+        let mut launch = current.read(cx).session().launch.clone().unwrap_or_else(Launch::local);
+        if let Launch::Local(opts) = &mut launch {
+            opts.cwd = current.read(cx).local_cwd().or(opts.cwd.take());
+        }
+        let title = current.read(cx).title.to_string();
+        let color = self.colors.get(&current.entity_id()).copied();
+        let script = current.read(cx).session().script.clone();
+        let new = self.make_terminal(launch, Some(title), color, script, window, cx);
+        let tab = &mut self.tabs[self.active];
+        tab.root.split(current.entity_id(), axis, new.clone());
+        tab.last_focused = Some(new.clone());
+        window.focus(&new.read(cx).focus_handle(cx).clone());
+        self.changed(cx);
+    }
+
+    fn forget_terminal(&mut self, id: EntityId) {
+        self.sftp_panels.remove(&id);
+        self.colors.remove(&id);
+        self.subs.remove(&id);
+    }
+
+    pub fn close_pane(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(ti) = self
+            .tabs
+            .iter()
+            .position(|t| t.leaves().iter().any(|l| l.entity_id() == id))
+        else {
+            return;
+        };
+        self.forget_terminal(id);
+        let tab = self.tabs.remove(ti);
+        let last = tab.last_focused.clone();
+        match tab.root.remove(id) {
+            Some(root) => {
+                let mut new = Tab {
+                    root,
+                    last_focused: last.filter(|l| l.entity_id() != id),
+                    title: tab.title,
+                    color: tab.color,
+                };
+                if new.last_focused.is_none() {
+                    new.last_focused = new.leaves().first().cloned();
+                }
+                self.tabs.insert(ti, new);
+            }
+            None => {
+                if self.active > ti || (self.active == ti && self.active > 0 && self.active >= self.tabs.len()) {
+                    self.active -= 1;
+                }
+            }
+        }
+        self.after_tab_removed(window, cx);
+    }
+
+    fn after_tab_removed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.is_empty() {
+            // Last tab: close the window (and the app if it was the last one).
+            let me = cx.entity_id();
+            if let Some(w) = cx.try_global::<Windows>() {
+                let rest: Vec<_> = w.0.iter().filter(|x| x.entity_id() != me).cloned().collect();
+                cx.set_global(Windows(rest));
+            }
+            save_session_later(cx);
+            window.remove_window();
+            return;
+        }
+        self.active = self.active.min(self.tabs.len() - 1);
+        self.focus_active(window, cx);
+        self.changed(cx);
+    }
+
+    /// Remove a whole tab without closing its terminals.
+    fn take_tab(&mut self, i: usize) -> Option<(Tab, HashMap<EntityId, Rgb>)> {
+        if i >= self.tabs.len() {
+            return None;
+        }
+        let tab = self.tabs.remove(i);
+        let mut colors = HashMap::new();
+        for term in tab.leaves() {
+            let id = term.entity_id();
+            if let Some(c) = self.colors.get(&id) {
+                colors.insert(id, *c);
+            }
+            self.forget_terminal(id);
+        }
+        if self.active > i || self.active >= self.tabs.len() {
+            self.active = self.active.saturating_sub(1);
+        }
+        Some((tab, colors))
+    }
+
+    fn close_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.take_tab(i).is_some() {
+            self.after_tab_removed(window, cx);
+        }
+    }
+
+    fn close_other_tabs(&mut self, keep: usize, right_only: bool, window: &mut Window, cx: &mut Context<Self>) {
+        for i in (0..self.tabs.len()).rev() {
+            if i != keep && (!right_only || i > keep) {
+                self.take_tab(i);
+            }
+        }
+        self.active = if right_only { keep } else { 0 }.min(self.tabs.len().saturating_sub(1));
+        self.after_tab_removed(window, cx);
+    }
+
+    fn move_tab(&mut self, from: usize, to: usize, cx: &mut Context<Self>) {
+        if from == to || from >= self.tabs.len() {
+            return;
+        }
+        let active_tab = self.active;
+        let tab = self.tabs.remove(from);
+        let to = to.min(self.tabs.len());
+        self.tabs.insert(to, tab);
+        // Keep the same tab active.
+        self.active = if active_tab == from {
+            to
+        } else if from < active_tab && to >= active_tab {
+            active_tab - 1
+        } else if from > active_tab && to <= active_tab {
+            active_tab + 1
+        } else {
+            active_tab
+        };
+        self.changed(cx);
+    }
+
+    fn move_tab_to_new_window(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((tab, colors)) = self.take_tab(i) else { return };
+        let initial = Initial::Tabs(vec![tab], colors);
+        cx.defer(move |cx| open_window(initial, cx));
+        self.after_tab_removed(window, cx);
+    }
+
+    fn move_tab_to(&mut self, i: usize, target: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((tab, colors)) = self.take_tab(i) else { return };
+        cx.defer(move |cx| {
+            let Some(handle) = target.read(cx).window_handle else {
+                return;
+            };
+            let _ = handle.update(cx, |_, window, cx| {
+                target.update(cx, |ws, cx| {
+                    for term in tab.leaves() {
+                        ws.watch_terminal(&term, window, cx);
+                    }
+                    ws.colors.extend(colors);
+                    ws.tabs.push(tab);
+                    ws.active = ws.tabs.len() - 1;
+                    ws.focus_active(window, cx);
+                    ws.changed(cx);
+                });
+                window.activate_window();
+            });
+        });
+        self.after_tab_removed(window, cx);
+    }
+
+    fn duplicate_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(i) else { return };
+        let Some(term) = tab.last_focused.clone().or_else(|| tab.leaves().first().cloned()) else {
+            return;
+        };
+        let v = term.read(cx);
+        let mut launch = v.session().launch.clone().unwrap_or_else(Launch::local);
+        if let Launch::Local(opts) = &mut launch {
+            opts.cwd = v.local_cwd().or(opts.cwd.take());
+        }
+        let title = v.title.to_string();
+        let script = v.session().script.clone();
+        let color = self.colors.get(&term.entity_id()).copied();
+        self.open_tab_with(launch, Some(title), color, script, window, cx);
+    }
+
+    fn rename_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let current = self.tab_title(i, window, cx).to_string();
+        let ws = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            prompt_text(
+                window,
+                cx,
+                "Renombrar pestaña",
+                current,
+                "Renombrar",
+                move |name, _, cx| {
+                    let name = name.trim().to_string();
+                    let _ = ws.update(cx, |ws, cx| {
+                        if let Some(t) = ws.tabs.get_mut(i) {
+                            // Empty name = back to the automatic title.
+                            t.title = (!name.is_empty()).then_some(name);
+                        }
+                        ws.changed(cx);
+                    });
+                    Ok(())
+                },
+            );
+        });
+    }
+
+    fn tab_title(&self, i: usize, window: &Window, cx: &App) -> SharedString {
+        let Some(tab) = self.tabs.get(i) else {
+            return SharedString::default();
+        };
+        if let Some(t) = &tab.title {
+            return t.clone().into();
+        }
+        let shown = if i == self.active {
+            self.focused_terminal(window, cx)
+        } else {
+            tab.last_focused.clone()
+        }
+        .or_else(|| tab.leaves().first().cloned());
+        shown.map(|t| t.read(cx).title.clone()).unwrap_or_default()
+    }
+
+    fn switch_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if i >= self.tabs.len() {
+            return;
+        }
+        if let Some(cur) = self.focused_terminal(window, cx) {
+            if let Some(tab) = self.tabs.get_mut(self.active) {
+                tab.last_focused = Some(cur);
+            }
+        }
+        self.active = i;
+        self.focus_active(window, cx);
+        self.changed(cx);
+    }
+
+    pub fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(self.active) {
+            if let Some(t) = tab.last_focused.clone().or_else(|| tab.leaves().first().cloned()) {
+                window.focus(&t.read(cx).focus_handle(cx).clone());
+            }
+        }
+    }
+
+    fn cycle_pane(&mut self, delta: isize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(self.active) else { return };
+        let leaves = tab.leaves();
+        let cur = self.focused_terminal(window, cx);
+        let idx = cur.and_then(|c| leaves.iter().position(|l| l == &c)).unwrap_or(0) as isize;
+        let next = (idx + delta).rem_euclid(leaves.len() as isize) as usize;
+        let t = leaves[next].clone();
+        self.tabs[self.active].last_focused = Some(t.clone());
+        window.focus(&t.read(cx).focus_handle(cx).clone());
+        cx.notify();
+    }
+
+    fn drag_split(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(id) = self.dragging_split else { return };
+        let Some(b) = self.split_bounds.borrow().get(&id).copied() else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        let Some(axis) = tab.root.axis_of(id) else { return };
+        let ratio = if axis == Axis::Row {
+            f32::from(pos.x - b.origin.x) / f32::from(b.size.width)
+        } else {
+            f32::from(pos.y - b.origin.y) / f32::from(b.size.height)
+        };
+        if tab.root.set_ratio(id, ratio) {
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_sftp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sftp_open = !self.sftp_open;
+        if !self.sftp_open {
+            self.focus_active(window, cx);
+        }
+        cx.notify();
+    }
+
+    /// The SFTP panel for the focused terminal (created on first use).
+    fn sftp_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Entity<SftpPanel>> {
+        let term = self.focused_terminal(window, cx)?;
+        if let Some(p) = self.sftp_panels.get(&term.entity_id()) {
+            return Some(p.clone());
+        }
+        let source = {
+            let v = term.read(cx);
+            let s = v.session();
+            match &s.launch {
+                Some(Launch::Ssh(target)) => Some(crate::sftp_panel::Source {
+                    label: target.label(),
+                    slot: s.ssh_handle.clone(),
+                    terminal: term.downgrade(),
+                }),
+                _ => None,
+            }
+        };
+        let panel = cx.new(|cx| SftpPanel::new(source, window, cx));
+        self.sftp_panels.insert(term.entity_id(), panel.clone());
+        Some(panel)
+    }
+
+    // ---- rendering ----
+
+    fn render_tab_menu(&self, i: usize, pos: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let weak = cx.entity().downgrade();
+        let w = weak.clone();
+        let on_close = Rc::new(move |_: &mut Window, cx: &mut App| {
+            let _ = w.update(cx, |ws, cx| {
+                ws.tab_menu = None;
+                cx.notify();
+            });
+        });
+        let act = |f: Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>| {
+            let w = weak.clone();
+            move |window: &mut Window, cx: &mut App| {
+                let f = f.clone();
+                let _ = w.update(cx, |ws, cx| f(ws, window, cx));
+            }
+        };
+        let w2 = weak.clone();
+        let mut entries = vec![
+            Entry::item("Renombrar…", act(Rc::new(move |ws, w, cx| ws.rename_tab(i, w, cx)))),
+            Entry::Colors(Rc::new(move |c, _, cx| {
+                let _ = w2.update(cx, |ws, cx| {
+                    if let Some(t) = ws.tabs.get_mut(i) {
+                        t.color = c.map(color_by_name);
+                    }
+                    ws.changed(cx);
+                });
+            })),
+            Entry::Separator,
+            Entry::item("Duplicar", act(Rc::new(move |ws, w, cx| ws.duplicate_tab(i, w, cx)))),
+            Entry::item(
+                "Mover a una ventana nueva",
+                act(Rc::new(move |ws, w, cx| ws.move_tab_to_new_window(i, w, cx))),
+            )
+            .enabled(self.tabs.len() > 1),
+        ];
+        let me = cx.entity_id();
+        for (n, other) in workspaces(cx).into_iter().enumerate() {
+            if other.entity_id() == me {
+                continue;
+            }
+            let label = format!("Mover a la ventana {}", n + 1);
+            entries.push(Entry::item(
+                label,
+                act(Rc::new(move |ws, w, cx| ws.move_tab_to(i, other.clone(), w, cx))),
+            ));
+        }
+        entries.extend([
+            Entry::Separator,
+            Entry::item("Cerrar pestaña", act(Rc::new(move |ws, w, cx| ws.close_tab(i, w, cx)))).danger(),
+            Entry::item(
+                "Cerrar las demás",
+                act(Rc::new(move |ws, w, cx| ws.close_other_tabs(i, false, w, cx))),
+            )
+            .enabled(self.tabs.len() > 1),
+            Entry::item(
+                "Cerrar las de la derecha",
+                act(Rc::new(move |ws, w, cx| ws.close_other_tabs(i, true, w, cx))),
+            )
+            .enabled(i + 1 < self.tabs.len()),
+        ]);
+        context_menu(pos, entries, on_close).into_any_element()
+    }
+
+    fn render_tab_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme();
+        let mut bar = div()
+            .id("tabbar")
+            .h(px(TITLEBAR_H))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .pl(px(TRAFFIC_LIGHTS_W))
+            .pr(px(8.))
+            .bg(to_hsla(t.surface))
+            .border_b_1()
+            .border_color(to_hsla(t.border))
+            .text_size(px(12.));
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let active = i == self.active;
+            let leaves = tab.leaves();
+            let title = self.tab_title(i, window, cx);
+            let shown = if active {
+                self.focused_terminal(window, cx)
+            } else {
+                tab.last_focused.clone()
+            }
+            .or_else(|| leaves.first().cloned());
+            let dot = tab
+                .color
+                .or_else(|| shown.as_ref().and_then(|t| self.colors.get(&t.entity_id()).copied()))
+                .unwrap_or(t.muted);
+            let count = if leaves.len() > 1 {
+                format!(" ·{}", leaves.len())
+            } else {
+                String::new()
+            };
+            let drag_title = title.clone();
+            bar = bar.child(
+                div()
+                    .id(("tab", i))
+                    .group("tab")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(26.))
+                    .pl(px(12.))
+                    .pr(px(6.))
+                    .max_w(px(220.))
+                    .rounded(px(6.))
+                    .text_color(to_hsla(if active { t.foreground } else { t.muted }))
+                    .when(active, |d| d.bg(to_hsla(t.background)))
+                    .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                    .when_some(tab.color, |d, c| d.border_b_2().border_color(to_hsla(c)))
+                    .child(div().flex_none().size(px(6.)).rounded_full().bg(to_hsla(dot)))
+                    .child(
+                        div()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .child(format!("{title}{count}")),
+                    )
+                    .child(
+                        div()
+                            .id(("tab-close", i))
+                            .flex_none()
+                            .size(px(16.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .text_size(px(11.))
+                            .invisible()
+                            .group_hover("tab", |s| s.visible())
+                            .when(active, |d| d.visible())
+                            .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
+                            .child("×")
+                            .on_click(cx.listener(move |ws, _, window, cx| {
+                                cx.stop_propagation();
+                                ws.close_tab(i, window, cx);
+                            })),
+                    )
+                    .on_click(cx.listener(move |ws, ev: &ClickEvent, window, cx| {
+                        if ev.click_count() >= 2 {
+                            ws.rename_tab(i, window, cx);
+                        } else {
+                            ws.switch_tab(i, window, cx);
+                        }
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                            ws.tab_menu = Some((i, ev.position));
+                            cx.notify();
+                        }),
+                    )
+                    .on_drag(
+                        DraggedTab {
+                            index: i,
+                            title: drag_title,
+                        },
+                        |d, _, _, cx| cx.new(|_| d.clone()),
+                    )
+                    .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(to_hsla(t.accent).opacity(0.25)))
+                    .on_drop(cx.listener(move |ws, d: &DraggedTab, _, cx| ws.move_tab(d.index, i, cx))),
+            );
+        }
+        bar.child(
+            div()
+                .id("newtab")
+                .flex()
+                .items_center()
+                .justify_center()
+                .size(px(26.))
+                .rounded(px(6.))
+                .text_color(to_hsla(t.muted))
+                .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
+                .child("+")
+                .on_click(cx.listener(|ws, _, window, cx| {
+                    let launch = ws.local_here(window, cx);
+                    ws.open_tab(launch, window, cx)
+                })),
+        )
+        .child(div().flex_1())
+        .child(
+            div()
+                .id("sftp-toggle")
+                .px(px(10.))
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .text_color(to_hsla(if self.sftp_open { t.accent } else { t.muted }))
+                .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                .child("SFTP")
+                .on_click(cx.listener(|ws, _, window, cx| ws.toggle_sftp(window, cx))),
+        )
+        .child(
+            div()
+                .id("settings")
+                .px(px(8.))
+                .h(px(24.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .text_size(px(14.))
+                .text_color(to_hsla(t.muted))
+                .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
+                .child("⚙")
+                .on_click(cx.listener(|ws, _, window, cx| ws.open_settings(window, cx))),
+        )
+    }
+}
+
+impl Focusable for Workspace {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme();
+        let opacity = crate::settings::get().opacity;
+        if opacity != self.applied_opacity {
+            self.applied_opacity = opacity;
+            window.set_background_appearance(if opacity < 1.0 {
+                WindowBackgroundAppearance::Blurred
+            } else {
+                WindowBackgroundAppearance::Opaque
+            });
+        }
+        let multi = self.tabs.get(self.active).is_some_and(|t| t.leaves().len() > 1);
+        let active_id = self.focused_terminal(window, cx).map(|t| t.entity_id());
+        let bounds = self.split_bounds.clone();
+        let body = self
+            .tabs
+            .get(self.active)
+            .map(|tab| tab.root.render(active_id, multi, &bounds, cx));
+        let sftp = if self.sftp_open {
+            self.sftp_panel(window, cx)
+        } else {
+            None
+        };
+        let modal = self.modal.clone();
+        let tab_menu = self.tab_menu.map(|(i, pos)| self.render_tab_menu(i, pos, cx));
+
+        div()
+            .key_context("Workspace")
+            .track_focus(&self.focus)
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(to_hsla(t.background).opacity(opacity))
+            .text_color(to_hsla(t.foreground))
+            .font_family(".SystemUIFont")
+            .on_action(cx.listener(|ws, _: &NewTab, window, cx| {
+                let launch = ws.local_here(window, cx);
+                ws.open_tab(launch, window, cx)
+            }))
+            .on_action(cx.listener(|_, _: &NewWindow, _, cx| cx.defer(|cx| open_window(Initial::Default, cx))))
+            .on_action(cx.listener(|ws, _: &CloseActive, window, cx| {
+                if ws.modal.is_some() {
+                    ws.close_modal(window, cx);
+                } else if let Some(t) = ws.focused_terminal(window, cx) {
+                    ws.close_pane(t.entity_id(), window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &SplitRight, window, cx| ws.split(Axis::Row, window, cx)))
+            .on_action(cx.listener(|ws, _: &SplitDown, window, cx| ws.split(Axis::Column, window, cx)))
+            .on_action(cx.listener(|ws, _: &NextTab, window, cx| {
+                let n = (ws.active + 1) % ws.tabs.len().max(1);
+                ws.switch_tab(n, window, cx)
+            }))
+            .on_action(cx.listener(|ws, _: &PrevTab, window, cx| {
+                let len = ws.tabs.len().max(1);
+                let n = (ws.active + len - 1) % len;
+                ws.switch_tab(n, window, cx)
+            }))
+            .on_action(cx.listener(|ws, _: &NextPane, window, cx| ws.cycle_pane(1, window, cx)))
+            .on_action(cx.listener(|ws, _: &PrevPane, window, cx| ws.cycle_pane(-1, window, cx)))
+            .on_action(cx.listener(|_, _: &Quit, _, cx| {
+                cx.defer(|cx| {
+                    save_session(cx);
+                    cx.quit();
+                })
+            }))
+            .on_action(cx.listener(|ws, _: &ToggleSidebar, _, cx| {
+                ws.show_sidebar = !ws.show_sidebar;
+                cx.notify();
+            }))
+            .on_action(cx.listener(|ws, _: &ToggleSftp, window, cx| ws.toggle_sftp(window, cx)))
+            .on_action(cx.listener(|ws, _: &OpenSettings, window, cx| ws.open_settings(window, cx)))
+            .on_action(cx.listener(|ws, _: &QuickConnect, window, cx| {
+                ws.show_sidebar = true;
+                if let Some(sb) = ws.sidebar.clone() {
+                    sb.update(cx, |sb, cx| sb.focus_search(window, cx));
+                }
+                cx.notify();
+            }))
+            .on_key_down(cx.listener(|ws, ev: &KeyDownEvent, window, cx| {
+                // cmd-1..9 jump to a tab.
+                let k = &ev.keystroke;
+                if k.modifiers.platform && !k.modifiers.shift {
+                    if let Ok(n @ 1..=9) = k.key.parse::<usize>() {
+                        let i = if n == 9 { ws.tabs.len().saturating_sub(1) } else { n - 1 };
+                        ws.switch_tab(i, window, cx);
+                        cx.stop_propagation();
+                    }
+                }
+            }))
+            .on_mouse_move(cx.listener(|ws, ev: &MouseMoveEvent, _, cx| {
+                if ws.dragging_split.is_some() {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        ws.drag_split(ev.position, cx);
+                    } else {
+                        ws.dragging_split = None;
+                        ws.changed(cx);
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|ws, _, _, cx| {
+                    if ws.dragging_split.take().is_some() {
+                        ws.changed(cx);
+                    }
+                }),
+            )
+            .child(self.render_tab_bar(window, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .flex_1()
+                    .min_h_0()
+                    .when_some(self.sidebar.clone().filter(|_| self.show_sidebar), |d, sb| d.child(sb))
+                    .child(div().flex().flex_1().min_w_0().min_h_0().children(body))
+                    .when_some(sftp, |d, p| d.child(p)),
+            )
+            .children(tab_menu)
+            .when_some(modal, |d, m| {
+                d.child(
+                    div()
+                        .id("modal-backdrop")
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .bg(black().opacity(0.45))
+                        .occlude()
+                        .child(m),
+                )
+            })
+    }
+}

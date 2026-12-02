@@ -1,0 +1,434 @@
+//! Zmodem (`sz` / `rz` on the remote side), driven by the session's reader
+//! thread. The protocol itself is the `zmodem2` crate.
+
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use zmodem2::{Action, Event, FileInfo, Position};
+
+/// Start of a hex header: ZPAD ZPAD ZDLE 'B'.
+const HEX: &[u8] = b"**\x18B";
+
+#[derive(Debug, PartialEq)]
+pub enum Detect {
+    None,
+    /// `sz` on the other side (ZRQINIT): we receive. Offset of the header.
+    Receive(usize),
+    /// `rz` on the other side (ZRINIT): we send.
+    Send(usize),
+}
+
+pub fn detect(buf: &[u8]) -> Detect {
+    let Some(at) = buf.windows(HEX.len()).position(|w| w == HEX) else {
+        return Detect::None;
+    };
+    match buf.get(at + 4..at + 6) {
+        Some(b"00") => Detect::Receive(at),
+        Some(b"01") => Detect::Send(at),
+        _ => Detect::None,
+    }
+}
+
+/// What the transfer needs from the session.
+pub struct Io<'a> {
+    pub read: &'a mut dyn FnMut(&mut [u8]) -> std::io::Result<usize>,
+    pub write: &'a mut dyn FnMut(&[u8]),
+    /// One-line progress shown in the terminal.
+    pub status: &'a mut dyn FnMut(&str),
+    pub cancelled: &'a dyn Fn() -> bool,
+}
+
+fn human(n: u64) -> String {
+    crate::sftp_panel::human_size(n)
+}
+
+/// Throttled progress line.
+struct Progress {
+    last: Instant,
+    started: Instant,
+}
+
+impl Progress {
+    fn new() -> Self {
+        Self {
+            last: Instant::now(),
+            started: Instant::now(),
+        }
+    }
+
+    fn line(&mut self, arrow: &str, name: &str, done: u64, total: Option<u64>, force: bool) -> Option<String> {
+        if !force && self.last.elapsed().as_millis() < 150 {
+            return None;
+        }
+        self.last = Instant::now();
+        let speed = done as f64 / self.started.elapsed().as_secs_f64().max(0.001);
+        let pct = total
+            .filter(|t| *t > 0)
+            .map(|t| format!(" {:>3}%", done * 100 / t))
+            .unwrap_or_default();
+        Some(format!(
+            "{arrow} {name}{pct}  {} · {}/s",
+            human(done),
+            human(speed as u64)
+        ))
+    }
+}
+
+fn safe_name(raw: &[u8]) -> String {
+    let s = String::from_utf8_lossy(raw);
+    let base = s.rsplit('/').next().unwrap_or("").trim();
+    if base.is_empty() || base == "." || base == ".." {
+        "archivo".into()
+    } else {
+        base.to_string()
+    }
+}
+
+fn unique(dir: &Path, name: &str) -> PathBuf {
+    let p = dir.join(name);
+    if !p.exists() {
+        return p;
+    }
+    let (stem, ext) = match name.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
+        _ => (name.to_string(), String::new()),
+    };
+    (1..)
+        .map(|i| dir.join(format!("{stem} ({i}){ext}")))
+        .find(|c| !c.exists())
+        .unwrap()
+}
+
+/// Feed `pending` and read more when the engine is idle. Returns false at EOF.
+fn refill(
+    pending: &mut Vec<u8>,
+    submit: &mut dyn FnMut(&[u8]) -> Result<usize, zmodem2::Error>,
+    io: &mut Io,
+) -> Result<(), String> {
+    if pending.is_empty() {
+        let mut buf = [0u8; 16 * 1024];
+        let n = (io.read)(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("la conexión se cerró durante la transferencia".into());
+        }
+        pending.extend_from_slice(&buf[..n]);
+    }
+    let n = submit(pending).map_err(|e| format!("{e:?}"))?;
+    pending.drain(..n);
+    Ok(())
+}
+
+/// Receive files sent by `sz` into `dir`. Returns the files and any bytes
+/// that came after the session (for the terminal).
+pub fn receive(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf>, Vec<u8>), String> {
+    let mut rx = zmodem2::Receiver::new().map_err(|e| format!("{e:?}"))?;
+    let mut pending = initial.to_vec();
+    let mut saved = Vec::new();
+    let mut file: Option<(File, PathBuf, String, Option<u64>, u64)> = None;
+    let mut progress = Progress::new();
+    loop {
+        if (io.cancelled)() {
+            rx.abort().ok();
+            if let Action::WriteWire(b) = rx.poll() {
+                (io.write)(b);
+            }
+            if let Some((_, p, ..)) = file.take() {
+                let _ = std::fs::remove_file(p);
+            }
+            return Err("cancelado".into());
+        }
+        match rx.poll() {
+            Action::WriteWire(b) => {
+                let n = b.len();
+                (io.write)(b);
+                rx.wire_written(n);
+            }
+            Action::WriteFile(b) => {
+                let n = b.len();
+                if let Some((f, _, name, total, done)) = file.as_mut() {
+                    f.write_all(b).map_err(|e| e.to_string())?;
+                    *done += n as u64;
+                    if let Some(l) = progress.line("↓", name, *done, *total, false) {
+                        (io.status)(&l);
+                    }
+                }
+                rx.file_written(n).map_err(|e| format!("{e:?}"))?;
+            }
+            Action::Event(Event::FileStarted(info)) => {
+                let name = safe_name(info.name);
+                let path = unique(dir, &name);
+                let f = File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                progress = Progress::new();
+                file = Some((f, path, name, info.size.map(|s| s.get() as u64), 0));
+            }
+            Action::Event(Event::FileCompleted) => {
+                if let Some((f, path, name, total, done)) = file.take() {
+                    drop(f);
+                    if let Some(l) = progress.line("↓", &name, done, total, true) {
+                        (io.status)(&format!("{l}  ✓"));
+                    }
+                    saved.push(path);
+                }
+            }
+            Action::Event(Event::SessionCompleted) => {
+                // Events come before queued bytes: flush what is left.
+                while let Action::WriteWire(b) = rx.poll() {
+                    let n = b.len();
+                    (io.write)(b);
+                    rx.wire_written(n);
+                }
+                // Drop the sender's trailing "OO" (over and out).
+                let rest = pending.strip_prefix(b"OO").map(<[u8]>::to_vec).unwrap_or(pending);
+                return Ok((saved, rest));
+            }
+            Action::Event(Event::Aborted) => {
+                if let Some((_, p, ..)) = file.take() {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err("el otro lado canceló la transferencia".into());
+            }
+            Action::Idle => refill(&mut pending, &mut |b| rx.submit_wire(b), io)?,
+            _ => {}
+        }
+    }
+}
+
+/// Send `files` to `rz`. Returns bytes that came after the session.
+pub fn send(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>, String> {
+    let mut tx = zmodem2::Sender::new().map_err(|e| format!("{e:?}"))?;
+    let mut pending = initial.to_vec();
+    let mut queue: std::collections::VecDeque<PathBuf> = files.iter().cloned().collect();
+    let mut current: Option<(File, String, u64, u64)> = None;
+    let mut want_next = true;
+    let mut finishing = false;
+    let mut progress = Progress::new();
+    loop {
+        if (io.cancelled)() {
+            tx.abort();
+            if let Action::WriteWire(b) = tx.poll() {
+                (io.write)(b);
+            }
+            return Err("cancelado".into());
+        }
+        // Offer the next file (or finish) as soon as the engine accepts it.
+        if want_next {
+            match queue.front() {
+                Some(path) => {
+                    let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                    let meta = f.metadata().map_err(|e| e.to_string())?;
+                    let size = u32::try_from(meta.len()).map_err(|_| "Zmodem no admite archivos de más de 4 GB")?;
+                    let name = path
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let mut info = FileInfo::new(name.as_bytes(), Some(Position::new(size)));
+                    if let Ok(m) = meta
+                        .modified()
+                        .map(|t| t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default())
+                    {
+                        info = info.with_modified(m.as_secs() as u32);
+                    }
+                    match tx.start_file(info) {
+                        Ok(()) => {
+                            queue.pop_front();
+                            progress = Progress::new();
+                            current = Some((f, name, meta.len(), 0));
+                            want_next = false;
+                        }
+                        Err(zmodem2::Error::Backpressure) => {}
+                        Err(e) => return Err(format!("{e:?}")),
+                    }
+                }
+                None if !finishing => match tx.finish() {
+                    Ok(()) => {
+                        finishing = true;
+                        want_next = false;
+                    }
+                    Err(zmodem2::Error::Backpressure) => {}
+                    Err(e) => return Err(format!("{e:?}")),
+                },
+                None => want_next = false,
+            }
+        }
+        match tx.poll() {
+            Action::WriteWire(b) => {
+                let n = b.len();
+                (io.write)(b);
+                tx.wire_written(n);
+            }
+            Action::ReadFile { offset, max_len } => {
+                let Some((f, name, total, done)) = current.as_mut() else {
+                    return Err("petición de datos sin archivo".into());
+                };
+                f.seek(SeekFrom::Start(offset.get() as u64))
+                    .map_err(|e| e.to_string())?;
+                let mut buf = vec![0u8; max_len];
+                let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+                *done = offset.get() as u64 + n as u64;
+                if let Some(l) = progress.line("↑", name, *done, Some(*total), false) {
+                    (io.status)(&l);
+                }
+                tx.submit_file(&buf[..n]).map_err(|e| format!("{e:?}"))?;
+            }
+            Action::Event(Event::FileCompleted) => {
+                if let Some((_, name, total, _)) = current.take() {
+                    if let Some(l) = progress.line("↑", &name, total, Some(total), true) {
+                        (io.status)(&format!("{l}  ✓"));
+                    }
+                }
+                want_next = true;
+            }
+            Action::Event(Event::SessionCompleted) => {
+                // Events come before queued bytes: send the final "OO".
+                while let Action::WriteWire(b) = tx.poll() {
+                    let n = b.len();
+                    (io.write)(b);
+                    tx.wire_written(n);
+                }
+                return Ok(pending);
+            }
+            Action::Event(Event::Aborted) => return Err("el otro lado canceló la transferencia".into()),
+            Action::Idle => {
+                if !want_next {
+                    refill(&mut pending, &mut |b| tx.submit_wire(b), io)?;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Where received files go.
+pub fn download_dir() -> PathBuf {
+    std::env::var_os("RUSTY_ZMODEM_DIR")
+        .map(PathBuf::from)
+        .or_else(dirs::download_dir)
+        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detection() {
+        assert_eq!(detect(b"rz\r**\x18B00000000000000\r\x8a\x11"), Detect::Receive(3));
+        assert_eq!(detect(b"**\x18B0100000023be50\r\x8a\x11"), Detect::Send(0));
+        assert_eq!(detect(b"hola **B00"), Detect::None);
+        assert_eq!(safe_name(b"../../etc/passwd"), "passwd");
+        assert_eq!(safe_name(b".."), "archivo");
+    }
+}
+
+/// Against real rsz/rrz (`cargo install rzsz`), through a local shell.
+/// RUSTY_RZSZ_BIN = folder with rsz and rrz.
+#[cfg(test)]
+mod real {
+    use std::time::{Duration, Instant};
+
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::index::{Column, Line, Point};
+
+    use crate::profiles::LocalOpts;
+    use crate::session::{GridSize, Session, SessionEvent};
+
+    fn screen(s: &Session) -> String {
+        let t = s.term.lock();
+        let g = t.grid();
+        (0..g.screen_lines() as i32)
+            .map(|l| {
+                (0..g.columns())
+                    .map(|c| g[Point::new(Line(l), Column(c))].c)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn run(cmd: &str) -> Session {
+        let opts = LocalOpts {
+            shell: Some("/bin/sh".into()),
+            args: vec!["-c".into(), cmd.into()],
+            ..Default::default()
+        };
+        Session::local_shell(GridSize { cols: 100, rows: 30 }, &opts).unwrap()
+    }
+
+    fn wait(s: &Session, needle: &str) {
+        let start = Instant::now();
+        while !screen(s).contains(needle) {
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "esperando {needle:?}:\n{}",
+                screen(s)
+            );
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn with_rzsz() {
+        let bin = std::env::var("RUSTY_RZSZ_BIN").unwrap();
+        let base = std::env::temp_dir().join(format!("rusty-zmodem-{}", std::process::id()));
+        let (remote, local) = (base.join("remoto"), base.join("local"));
+        std::fs::create_dir_all(&remote).unwrap();
+        std::fs::create_dir_all(&local).unwrap();
+        unsafe { std::env::set_var("RUSTY_ZMODEM_DIR", &local) };
+        let data: Vec<u8> = (0..1_500_000u32)
+            .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
+            .collect();
+        std::fs::write(remote.join("datos ñ.bin"), &data).unwrap();
+
+        // Remote `sz`: Rusty receives into RUSTY_ZMODEM_DIR.
+        let s = run(&format!(
+            "cd '{}' && '{bin}/rsz' 'datos ñ.bin'; echo FIN-SZ; sleep 5",
+            remote.display()
+        ));
+        wait(&s, "FIN-SZ");
+        assert!(screen(&s).contains("Zmodem: recibido"), "{}", screen(&s));
+        assert_eq!(std::fs::read(local.join("datos ñ.bin")).unwrap(), data);
+
+        // Remote `rz`: Rusty asks for files, then sends them.
+        let up = base.join("subir.txt");
+        std::fs::write(&up, "hola desde Rusty\n".repeat(5000)).unwrap();
+        let s = run(&format!(
+            "cd '{}' && '{bin}/rrz'; echo FIN-RZ; sleep 5",
+            remote.display()
+        ));
+        let start = Instant::now();
+        loop {
+            if let Ok(SessionEvent::ZmodemPick) = s.events.recv_timeout(Duration::from_millis(100)) {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(20),
+                "sin petición de archivos:\n{}",
+                screen(&s)
+            );
+        }
+        s.zmodem_answer(Some(vec![up.clone()]));
+        wait(&s, "FIN-RZ");
+        assert!(screen(&s).contains("enviados"), "{}", screen(&s));
+        assert_eq!(
+            std::fs::read(remote.join("subir.txt")).unwrap(),
+            std::fs::read(&up).unwrap()
+        );
+
+        // ⌃C in the middle of a big download cancels it; the shell carries on.
+        let big: Vec<u8> = (0..60_000_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(remote.join("grande.bin"), &big).unwrap();
+        let s = run(&format!(
+            "cd '{}' && '{bin}/rsz' grande.bin; echo FIN-CANCEL; sleep 5",
+            remote.display()
+        ));
+        wait(&s, "grande.bin");
+        s.write(vec![0x03]);
+        wait(&s, "FIN-CANCEL");
+        assert!(screen(&s).contains("cancel"), "{}", screen(&s));
+        assert!(!local.join("grande.bin").exists(), "el archivo a medias se borra");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

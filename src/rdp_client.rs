@@ -1,0 +1,595 @@
+//! RDP sessions with IronRDP: TLS + NLA (CredSSP/NTLM), desktop sized to the
+//! pane (Retina aware), keyboard (scancodes + Unicode) and mouse.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Result, anyhow, bail};
+use ironrdp_connector::{ClientConnector, Credentials, DesktopSize, ServerName};
+use ironrdp_graphics::image_processing::PixelFormat;
+use ironrdp_input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
+use ironrdp_pdu::gcc::KeyboardType;
+use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
+use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
+use ironrdp_session::image::DecodedImage;
+use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
+use ironrdp_tokio::{FramedWrite, NetworkClient, TokioFramed, split_tokio_framed};
+use serde::{Deserialize, Serialize};
+use sha2::Digest;
+
+use crate::profiles::Launch;
+use crate::remote::{Input, Remote, mod_scancode, scancode};
+use crate::session::{GridSize, Resizer, Session};
+use crate::ssh::{ChanReader, ChanWriter, Tty, runtime};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RdpTarget {
+    pub host: String,
+    pub port: u16,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub domain: String,
+    #[serde(default)]
+    pub keychain_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+}
+
+impl RdpTarget {
+    pub fn label(&self) -> String {
+        self.name.clone().unwrap_or_else(|| format!("rdp {}", self.host))
+    }
+}
+
+struct NoResize;
+impl Resizer for NoResize {
+    fn resize(&self, _: GridSize, _: u16, _: u16) {}
+}
+
+/// Kerberos would need network access to a KDC; NTLM does not.
+struct NoNetwork;
+impl NetworkClient for NoNetwork {
+    async fn send(
+        &mut self,
+        _req: &ironrdp_connector::sspi::generator::NetworkRequest,
+    ) -> ironrdp_connector::ConnectorResult<Vec<u8>> {
+        Err(ironrdp_connector::general_err!(
+            "Kerberos no está soportado; se usa NTLM"
+        ))
+    }
+}
+
+pub fn connect_session(target: RdpTarget) -> Session {
+    let (screen_tx, screen_rx) = flume::unbounded::<Vec<u8>>();
+    let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
+    let mut session = Session::from_streams(
+        GridSize { cols: 80, rows: 24 },
+        Box::new(ChanReader {
+            rx: screen_rx,
+            pending: Vec::new(),
+        }),
+        Box::new(ChanWriter(keys_tx)),
+        Box::new(NoResize),
+    );
+    session.launch = Some(Launch::Rdp(target.clone()));
+    let (remote, input) = Remote::new(session.waker());
+    session.remote = Some(remote.clone());
+    let tty = Tty::new(screen_tx, keys_rx);
+
+    runtime().spawn(async move {
+        loop {
+            // A panic in the connection must not leave the tab stuck.
+            let (t, y, rm, i) = (target.clone(), tty.clone(), remote.clone(), input.clone());
+            let r = match runtime().spawn(async move { run(&t, &y, &rm, &i).await }).await {
+                Ok(r) => r,
+                Err(e) => Err(anyhow!("error interno de la conexión RDP: {e}")),
+            };
+            remote.set_active(false);
+            let why = match r {
+                Ok(()) => break,
+                Err(e) => format!("{e:#}"),
+            };
+            tty.error(&format!("\n{why}"));
+            tty.info("Pulsa R o Intro para reconectar · cualquier otra tecla cierra la pestaña.");
+            while tty.keys.try_recv().is_ok() {}
+            match tty.keys.recv_async().await {
+                Ok(k) if matches!(k.first(), Some(b'r' | b'R' | b'\r')) => continue,
+                _ => break,
+            }
+        }
+    });
+    session
+}
+
+fn known_hosts_path() -> std::path::PathBuf {
+    dirs::home_dir()
+        .unwrap_or_default()
+        .join(".config/rusty/rdp_known_hosts")
+}
+
+fn fingerprint(key: &[u8]) -> String {
+    let d = sha2::Sha256::digest(key);
+    d.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
+}
+
+/// Trust on first use, like SSH: remember the server key's fingerprint.
+async fn check_server_key(tty: &Tty, host: &str, port: u16, key: &[u8]) -> Result<()> {
+    let id = format!("{host}:{port}");
+    let fp = fingerprint(key);
+    let text = std::fs::read_to_string(known_hosts_path()).unwrap_or_default();
+    match text
+        .lines()
+        .find_map(|l| l.split_once(' ').filter(|(h, _)| *h == id).map(|(_, f)| f.to_string()))
+    {
+        Some(known) if known == fp => Ok(()),
+        Some(_) => bail!(
+            "¡ATENCIÓN! LA CLAVE DEL SERVIDOR RDP HA CAMBIADO.\n\
+             Alguien podría estar interceptando la conexión. Si el cambio es legítimo,\n\
+             borra la línea de {id} en {}.",
+            known_hosts_path().display()
+        ),
+        None => {
+            tty.print(&format!(
+                "No se conoce el servidor '{host}'.\nHuella SHA256 de su clave:\n{fp}\n"
+            ));
+            loop {
+                let a = tty.read_line("¿Seguro que quieres conectar? (yes/no): ", true).await?;
+                match a.trim().to_ascii_lowercase().as_str() {
+                    "yes" | "y" | "si" | "sí" => break,
+                    "no" | "n" => bail!("conexión cancelada"),
+                    _ => {}
+                }
+            }
+            let p = known_hosts_path();
+            if let Some(dir) = p.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = std::fs::write(&p, format!("{text}{id} {fp}\n"));
+            Ok(())
+        }
+    }
+}
+
+fn config(user: String, password: String, domain: Option<String>, size: (u16, u16, u32)) -> ironrdp_connector::Config {
+    ironrdp_connector::Config {
+        desktop_size: DesktopSize {
+            width: size.0,
+            height: size.1,
+        },
+        monitor_layout: None,
+        desktop_scale_factor: size.2,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        monitor_extended_layout: None,
+        relative_mouse_input: false,
+        enable_tls: true,
+        enable_credssp: true,
+        enable_standard_rdp_security: false,
+        credentials: Credentials::UsernamePassword {
+            username: user,
+            password,
+        },
+        domain,
+        client_build: 0,
+        client_name: "Rusty".into(),
+        keyboard_type: KeyboardType::IBM_ENHANCED,
+        keyboard_subtype: 0,
+        keyboard_functional_keys_count: 12,
+        keyboard_layout: 0,
+        connection_type: ironrdp_pdu::gcc::ConnectionType::NotUsed,
+        ime_file_name: String::new(),
+        bitmap: None,
+        dig_product_id: String::new(),
+        client_dir: "C:\\Windows\\System32\\mstscax.dll".into(),
+        alternate_shell: String::new(),
+        work_dir: String::new(),
+        remote_application_mode: false,
+        rail_support_level: ironrdp_pdu::rdp::capability_sets::RailSupportLevel::empty(),
+        platform: MajorPlatformType::MACINTOSH,
+        hardware_id: None,
+        request_data: None,
+        autologon: false,
+        enable_audio_playback: false,
+        enable_audio_capture: false,
+        performance_flags: PerformanceFlags::default(),
+        license_cache: None,
+        timezone_info: TimezoneInfo::default(),
+        compression_type: None,
+        enable_server_pointer: true,
+        // The pointer is drawn into the image: one cursor, at the right place.
+        pointer_software_rendering: true,
+        multitransport_flags: None,
+        support_dyn_vc_gfx_protocol: false,
+    }
+}
+
+/// rustls is built with two crypto backends here; pick one, once.
+fn init_tls() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    });
+}
+
+async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume::Receiver<Input>) -> Result<()> {
+    init_tls();
+    let user = if target.user.is_empty() {
+        tty.read_line("Usuario: ", true).await?
+    } else {
+        target.user.clone()
+    };
+    let saved = target.keychain_id.as_deref().and_then(crate::keychain::get);
+    let password = match saved.clone() {
+        Some(p) => p,
+        None => {
+            tty.read_line(&format!("Contraseña de {user} en {}: ", target.host), false)
+                .await?
+        }
+    };
+    let domain = (!target.domain.is_empty()).then(|| target.domain.clone());
+
+    // Give the pane a moment to report its size.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let size = remote.wanted_size();
+    tty.info(&format!(
+        "Conectando a {}:{} (RDP, {}×{})…",
+        target.host, target.port, size.0, size.1
+    ));
+
+    let stream = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
+    )
+    .await
+    .map_err(|_| anyhow!("tiempo de espera agotado"))??;
+    let client_addr = stream.local_addr()?;
+    let mut framed = TokioFramed::new(stream);
+    let mut connector = ClientConnector::new(config(user, password.clone(), domain, size), client_addr);
+
+    let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
+        .await
+        .map_err(|e| anyhow!("{e}"))?;
+    let (stream, leftover) = framed.into_inner();
+    let (tls, cert) = ironrdp_tls::upgrade(stream, &target.host)
+        .await
+        .map_err(|e| anyhow!("TLS: {e}"))?;
+    let key = ironrdp_tls::extract_tls_server_public_key(&cert)
+        .ok_or_else(|| anyhow!("el servidor no presentó una clave pública"))?
+        .to_vec();
+    check_server_key(tty, &target.host, target.port, &key).await?;
+    let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+    let mut framed = TokioFramed::new_with_leftover(tls, leftover);
+    let outcome = ironrdp_tokio::connect_finalize(
+        upgraded,
+        connector,
+        &mut framed,
+        &mut NoNetwork,
+        ServerName::new(target.host.clone()),
+        key,
+        None,
+    )
+    .await
+    .map_err(|e| {
+        if saved.is_some() {
+            if let Some(id) = &target.keychain_id {
+                crate::keychain::forget(id);
+            }
+        }
+        anyhow!("RDP: {e}")
+    })?;
+    let result = outcome.into_connected().map_err(|e| anyhow!("RDP: {e}"))?;
+    if let Some(id) = &target.keychain_id {
+        if saved.is_none() {
+            crate::keychain::set(id, &password);
+        }
+    }
+
+    let ds = result.desktop_size;
+    let mut image = DecodedImage::new(PixelFormat::BgrA32, ds.width, ds.height);
+    remote.screen.lock().unwrap().resize(ds.width as u32, ds.height as u32);
+    remote.set_active(true);
+    let mut stage: ActiveStage = ActiveStageBuilder {
+        static_channels: result.static_channels,
+        user_channel_id: result.user_channel_id,
+        io_channel_id: result.io_channel_id,
+        message_channel_id: result.message_channel_id,
+        share_id: result.share_id,
+        compression_type: result.compression_type,
+        enable_server_pointer: result.enable_server_pointer,
+        pointer_software_rendering: result.pointer_software_rendering,
+    }
+    .build();
+    let (mut reader, mut writer) = split_tokio_framed(framed);
+    let mut db = Database::new();
+
+    loop {
+        let outputs = tokio::select! {
+            frame = reader.read_pdu() => {
+                let (action, payload) = frame.map_err(|e| anyhow!("conexión: {e}"))?;
+                stage.process(&mut image, action, &payload, None).map_err(|e| anyhow!("RDP: {e}"))?
+            }
+            i = input.recv_async() => {
+                let Ok(i) = i else { break };
+                if i == Input::Close {
+                    stage.graceful_shutdown().map_err(|e| anyhow!("{e}"))?
+                } else {
+                    let ops = operations(&i, &db);
+                    let events = db.apply(ops);
+                    if events.is_empty() {
+                        Vec::new()
+                    } else {
+                        stage.process_fastpath_input(&mut image, &events).map_err(|e| anyhow!("RDP: {e}"))?
+                    }
+                }
+            }
+        };
+        let mut dirty = false;
+        for out in outputs {
+            match out {
+                ActiveStageOutput::ResponseFrame(frame) => {
+                    writer.write_all(&frame).await.map_err(|e| anyhow!("conexión: {e}"))?;
+                }
+                ActiveStageOutput::GraphicsUpdate(_) => dirty = true,
+                ActiveStageOutput::Terminate(reason) => {
+                    tty.info(&format!("Sesión RDP terminada: {reason}"));
+                    return Ok(());
+                }
+                ActiveStageOutput::DeactivateAll => {
+                    bail!("el servidor reinició la sesión (reactivación no soportada); vuelve a conectar")
+                }
+                _ => {}
+            }
+        }
+        if dirty {
+            let mut s = remote.screen.lock().unwrap();
+            let (w, h) = (image.width() as u32, image.height() as u32);
+            if s.width != w || s.height != h {
+                s.resize(w, h);
+            }
+            s.bgra.copy_from_slice(image.data());
+            for a in s.bgra.iter_mut().skip(3).step_by(4) {
+                *a = 255;
+            }
+            drop(s);
+            remote.changed();
+        }
+    }
+    Ok(())
+}
+
+/// Translate one input event into IronRDP operations.
+fn operations(i: &Input, db: &Database) -> Vec<Operation> {
+    let _ = db;
+    let sc = |code: u16| Scancode::from_u16(code);
+    match i {
+        Input::Mouse { x, y, buttons } => {
+            let mut ops = vec![Operation::MouseMove(MousePosition { x: *x, y: *y })];
+            for (bit, b) in [
+                (1u8, MouseButton::Left),
+                (2, MouseButton::Middle),
+                (4, MouseButton::Right),
+            ] {
+                ops.push(if buttons & bit != 0 {
+                    Operation::MouseButtonPressed(b)
+                } else {
+                    Operation::MouseButtonReleased(b)
+                });
+            }
+            ops
+        }
+        Input::Wheel { x, y, dy, dx } => {
+            let mut ops = vec![Operation::MouseMove(MousePosition { x: *x, y: *y })];
+            if *dy != 0 {
+                ops.push(Operation::WheelRotations(WheelRotations {
+                    is_vertical: true,
+                    rotation_units: (*dy * 120) as i16,
+                }));
+            }
+            if *dx != 0 {
+                ops.push(Operation::WheelRotations(WheelRotations {
+                    is_vertical: false,
+                    rotation_units: (*dx * 120) as i16,
+                }));
+            }
+            ops
+        }
+        Input::Key { key, down } => match scancode(key) {
+            Some(code) if *down => vec![Operation::KeyPressed(sc(code))],
+            Some(code) => vec![Operation::KeyReleased(sc(code))],
+            None => Vec::new(),
+        },
+        Input::Modifier { which, down } => {
+            let code = sc(mod_scancode(*which));
+            vec![if *down {
+                Operation::KeyPressed(code)
+            } else {
+                Operation::KeyReleased(code)
+            }]
+        }
+        Input::Text(t) => t
+            .chars()
+            .flat_map(|c| {
+                if c == '\n' || c == '\r' {
+                    [Operation::KeyPressed(sc(0x1c)), Operation::KeyReleased(sc(0x1c))]
+                } else {
+                    [Operation::UnicodeKeyPressed(c), Operation::UnicodeKeyReleased(c)]
+                }
+            })
+            .collect(),
+        Input::Close => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_to_operations() {
+        let db = Database::new();
+        let ops = operations(&Input::Text("ñA\n".into()), &db);
+        assert_eq!(ops.len(), 6);
+        assert!(matches!(ops[0], Operation::UnicodeKeyPressed('ñ')));
+        assert!(matches!(ops[4], Operation::KeyPressed(_)));
+        let ops = operations(
+            &Input::Key {
+                key: "left".into(),
+                down: true,
+            },
+            &db,
+        );
+        assert!(matches!(ops.as_slice(), [Operation::KeyPressed(sc)] if *sc == Scancode::from_u16(0xe04b)));
+        assert_eq!(fingerprint(b"x").len(), 32 * 3 - 1);
+    }
+}
+
+/// Against a real RDP server process (IronRDP's server, NLA):
+/// RUSTY_RDP_SERVER="<binary> <cert.pem> <key.pem>".
+#[cfg(test)]
+mod real {
+    use std::io::BufRead;
+    use std::time::{Duration, Instant};
+
+    use alacritty_terminal::grid::Dimensions;
+    use alacritty_terminal::index::{Column, Line, Point};
+
+    use super::{RdpTarget, connect_session};
+    use crate::remote::{Input, Mod};
+    use crate::session::Session;
+
+    fn screen(s: &Session) -> String {
+        let t = s.term.lock();
+        let g = t.grid();
+        (0..g.screen_lines() as i32)
+            .map(|l| {
+                (0..g.columns())
+                    .map(|c| g[Point::new(Line(l), Column(c))].c)
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    fn wait(s: &Session, needle: &str) {
+        let start = Instant::now();
+        while !screen(s).contains(needle) {
+            assert!(
+                start.elapsed() < Duration::from_secs(15),
+                "esperando {needle:?}:\n{}",
+                screen(s)
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn against_ironrdp_server() {
+        let spec = std::env::var("RUSTY_RDP_SERVER").unwrap();
+        let mut parts = spec.split_whitespace();
+        let (bin, cert, key) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+        let home = std::env::temp_dir().join(format!("rusty-rdp-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        unsafe { std::env::set_var("HOME", &home) };
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let mut child = std::process::Command::new(bin)
+            .args([&port.to_string(), cert, key, "ana", "s3cr3t"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (tx, rx) = flume::unbounded::<String>();
+        let out = child.stdout.take().unwrap();
+        std::thread::spawn(move || {
+            for l in std::io::BufReader::new(out).lines().map_while(Result::ok) {
+                let _ = tx.send(l);
+            }
+        });
+        assert_eq!(rx.recv_timeout(Duration::from_secs(10)).unwrap(), "READY");
+
+        let target = RdpTarget {
+            host: "127.0.0.1".into(),
+            port,
+            user: "ana".into(),
+            ..Default::default()
+        };
+        let s = connect_session(target.clone());
+        wait(&s, "Contraseña de ana");
+        s.write(b"s3cr3t\r".to_vec());
+        wait(&s, "(yes/no)");
+        s.write(b"yes\r".to_vec());
+        let r = s.remote.clone().unwrap();
+        let start = Instant::now();
+        loop {
+            {
+                let sc = r.screen.lock().unwrap();
+                if r.is_active() && sc.width == 640 && sc.height == 400 {
+                    let px = |x: usize, y: usize| {
+                        let o = (y * 640 + x) * 4;
+                        [sc.bgra[o], sc.bgra[o + 1], sc.bgra[o + 2], sc.bgra[o + 3]]
+                    };
+                    if px(10, 10) == [0, 0, 255, 255]
+                        && px(600, 10) == [0, 255, 0, 255]
+                        && px(10, 390) == [255, 0, 0, 255]
+                        && px(600, 390) == [255, 255, 255, 255]
+                    {
+                        break;
+                    }
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(15), "sin imagen:\n{}", screen(&s));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        r.input
+            .send(Input::Mouse {
+                x: 123,
+                y: 45,
+                buttons: 1,
+            })
+            .unwrap();
+        r.input
+            .send(Input::Modifier {
+                which: Mod::Control,
+                down: true,
+            })
+            .unwrap();
+        r.input
+            .send(Input::Key {
+                key: "c".into(),
+                down: true,
+            })
+            .unwrap();
+        r.input.send(Input::Text("ñ".into())).unwrap();
+        let (mut moved, mut clicked, mut ctrl, mut c, mut enye) = (false, false, false, false, false);
+        let start = Instant::now();
+        while !(moved && clicked && ctrl && c && enye) {
+            if let Ok(l) = rx.recv_timeout(Duration::from_millis(200)) {
+                moved |= l.contains("Move") && l.contains("x: 123") && l.contains("y: 45");
+                clicked |= l.contains("LeftPressed");
+                ctrl |= l.starts_with("KEY Pressed") && l.contains("code: 29");
+                c |= l.starts_with("KEY Pressed") && l.contains("code: 46");
+                enye |= l.contains("UnicodePressed") && l.contains("241");
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "movido={moved} clic={clicked} ctrl={ctrl} c={c} ñ={enye}"
+            );
+        }
+
+        // Second time: same server key, no question; a wrong password is refused.
+        drop(s);
+        let s = connect_session(target);
+        wait(&s, "Contraseña de ana");
+        s.write(b"mala\r".to_vec());
+        wait(&s, "Pulsa R");
+        assert!(!screen(&s).contains("(yes/no)"), "{}", screen(&s));
+        let _ = child.kill();
+        let _ = std::fs::remove_dir_all(&home);
+    }
+}

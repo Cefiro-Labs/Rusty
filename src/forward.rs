@@ -1,0 +1,468 @@
+//! SSH port forwarding: local (-L), remote (-R) and dynamic SOCKS (-D).
+//! Forwards belong to a tab and are (re)started on every (re)connection.
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+
+use crate::ssh::SshHandle;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum ForwardKind {
+    #[default]
+    Local,
+    Remote,
+    Dynamic,
+}
+
+impl ForwardKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            ForwardKind::Local => "Local",
+            ForwardKind::Remote => "Remota",
+            ForwardKind::Dynamic => "SOCKS",
+        }
+    }
+}
+
+/// A forward as the user writes it, OpenSSH style:
+/// local/remote `[bind:]port:host:hostport`, dynamic `[bind:]port`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct Forward {
+    pub kind: ForwardKind,
+    pub spec: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Parsed {
+    pub bind_addr: String,
+    pub bind_port: u16,
+    /// Destination (not used for dynamic forwards).
+    pub host: String,
+    pub port: u16,
+}
+
+/// Split on ':' but keep "[v6::addr]" together.
+fn fields(spec: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_br = false;
+    for c in spec.chars() {
+        match c {
+            '[' => in_br = true,
+            ']' => in_br = false,
+            ':' if !in_br => {
+                out.push(std::mem::take(&mut cur));
+                continue;
+            }
+            _ => {}
+        }
+        if c != '[' && c != ']' {
+            cur.push(c);
+        }
+    }
+    out.push(cur);
+    out
+}
+
+impl Forward {
+    pub fn parse(&self) -> Result<Parsed, String> {
+        let f = fields(self.spec.trim());
+        let port = |s: &str| s.trim().parse::<u16>().map_err(|_| format!("puerto no válido: «{s}»"));
+        let default_bind = "127.0.0.1".to_string();
+        match (self.kind, f.as_slice()) {
+            (ForwardKind::Dynamic, [p]) => Ok(Parsed {
+                bind_addr: default_bind,
+                bind_port: port(p)?,
+                host: String::new(),
+                port: 0,
+            }),
+            (ForwardKind::Dynamic, [b, p]) => Ok(Parsed {
+                bind_addr: b.clone(),
+                bind_port: port(p)?,
+                host: String::new(),
+                port: 0,
+            }),
+            (ForwardKind::Local | ForwardKind::Remote, [p, h, hp]) => Ok(Parsed {
+                bind_addr: default_bind,
+                bind_port: port(p)?,
+                host: h.clone(),
+                port: port(hp)?,
+            }),
+            (ForwardKind::Local | ForwardKind::Remote, [b, p, h, hp]) => Ok(Parsed {
+                bind_addr: b.clone(),
+                bind_port: port(p)?,
+                host: h.clone(),
+                port: port(hp)?,
+            }),
+            (ForwardKind::Dynamic, _) => Err("formato: [dirección:]puerto".into()),
+            _ => Err("formato: [dirección:]puerto:destino:puerto".into()),
+        }
+    }
+
+    /// "localhost:8080 → db:5432" style description.
+    pub fn describe(&self) -> String {
+        match (self.kind, self.parse()) {
+            (ForwardKind::Dynamic, Ok(p)) => format!("SOCKS en {}:{}", p.bind_addr, p.bind_port),
+            (ForwardKind::Local, Ok(p)) => format!("{}:{} → {}:{}", p.bind_addr, p.bind_port, p.host, p.port),
+            (ForwardKind::Remote, Ok(p)) => {
+                format!("remoto {}:{} → {}:{}", p.bind_addr, p.bind_port, p.host, p.port)
+            }
+            (_, Err(e)) => format!("{} (error: {e})", self.spec),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Status {
+    /// Waiting for the connection.
+    Pending,
+    Active,
+    Failed(String),
+}
+
+#[derive(Debug, Clone)]
+pub struct Entry {
+    pub id: u64,
+    pub forward: Forward,
+    pub status: Status,
+}
+
+/// The forwards of one SSH tab.
+#[derive(Default)]
+pub struct Forwards {
+    entries: Mutex<Vec<Entry>>,
+    tasks: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
+    /// Remote forwards: (address, port) the server listens on -> local target.
+    remote: Mutex<HashMap<(String, u32), (String, u16)>>,
+    /// Remote forwards to cancel, by id.
+    remote_ids: Mutex<HashMap<u64, (String, u32)>>,
+    next: AtomicU64,
+}
+
+impl Forwards {
+    pub fn new(list: &[Forward]) -> Arc<Self> {
+        let f = Arc::new(Forwards::default());
+        for fw in list {
+            f.push(fw.clone());
+        }
+        f
+    }
+
+    fn push(&self, forward: Forward) -> u64 {
+        let id = self.next.fetch_add(1, Ordering::Relaxed);
+        self.entries.lock().unwrap().push(Entry {
+            id,
+            forward,
+            status: Status::Pending,
+        });
+        id
+    }
+
+    pub fn list(&self) -> Vec<Entry> {
+        self.entries.lock().unwrap().clone()
+    }
+
+    pub fn specs(&self) -> Vec<Forward> {
+        self.entries.lock().unwrap().iter().map(|e| e.forward.clone()).collect()
+    }
+
+    fn set_status(&self, id: u64, s: Status) {
+        if let Some(e) = self.entries.lock().unwrap().iter_mut().find(|e| e.id == id) {
+            e.status = s;
+        }
+    }
+
+    /// Local target for a connection the server opened on a remote forward.
+    pub fn remote_target(&self, address: &str, port: u32) -> Option<(String, u16)> {
+        let map = self.remote.lock().unwrap();
+        map.get(&(address.to_string(), port))
+            .or_else(|| map.iter().find(|((_, p), _)| *p == port).map(|(_, v)| v))
+            .cloned()
+    }
+
+    /// Start every forward on a fresh connection (stops the old listeners).
+    pub fn start_all(self: &Arc<Self>, handle: &SshHandle) {
+        for (_, t) in self.tasks.lock().unwrap().drain() {
+            t.abort();
+        }
+        self.remote.lock().unwrap().clear();
+        self.remote_ids.lock().unwrap().clear();
+        for e in self.list() {
+            self.start(e.id, e.forward, handle.clone());
+        }
+    }
+
+    /// Add a forward while connected (or for the next connection).
+    pub fn add(self: &Arc<Self>, forward: Forward, handle: Option<SshHandle>) -> Result<(), String> {
+        forward.parse()?;
+        let id = self.push(forward.clone());
+        if let Some(h) = handle {
+            self.start(id, forward, h);
+        }
+        Ok(())
+    }
+
+    pub fn remove(self: &Arc<Self>, id: u64, handle: Option<SshHandle>) {
+        self.entries.lock().unwrap().retain(|e| e.id != id);
+        if let Some(t) = self.tasks.lock().unwrap().remove(&id) {
+            t.abort();
+        }
+        if let Some((addr, port)) = self.remote_ids.lock().unwrap().remove(&id) {
+            self.remote.lock().unwrap().remove(&(addr.clone(), port));
+            if let Some(h) = handle {
+                crate::ssh::runtime().spawn(async move {
+                    let _ = h.cancel_tcpip_forward(addr, port).await;
+                });
+            }
+        }
+    }
+
+    fn start(self: &Arc<Self>, id: u64, forward: Forward, handle: SshHandle) {
+        let p = match forward.parse() {
+            Ok(p) => p,
+            Err(e) => return self.set_status(id, Status::Failed(e)),
+        };
+        let me = self.clone();
+        let task = crate::ssh::runtime().spawn(async move {
+            let r = match forward.kind {
+                ForwardKind::Local => me.run_local(id, p, handle).await,
+                ForwardKind::Dynamic => me.run_socks(id, p, handle).await,
+                ForwardKind::Remote => me.run_remote(id, p, handle).await,
+            };
+            if let Err(e) = r {
+                me.set_status(id, Status::Failed(e));
+            }
+        });
+        self.tasks.lock().unwrap().insert(id, task.abort_handle());
+    }
+
+    async fn run_local(&self, id: u64, p: Parsed, handle: SshHandle) -> Result<(), String> {
+        let listener = TcpListener::bind((p.bind_addr.as_str(), p.bind_port))
+            .await
+            .map_err(|e| e.to_string())?;
+        self.set_status(id, Status::Active);
+        loop {
+            let (sock, peer) = listener.accept().await.map_err(|e| e.to_string())?;
+            let (h, host, port) = (handle.clone(), p.host.clone(), p.port);
+            tokio::spawn(async move {
+                if let Ok(ch) = h
+                    .channel_open_direct_tcpip(host, port as u32, peer.ip().to_string(), peer.port() as u32)
+                    .await
+                {
+                    pipe(sock, ch.into_stream()).await;
+                }
+            });
+        }
+    }
+
+    async fn run_socks(&self, id: u64, p: Parsed, handle: SshHandle) -> Result<(), String> {
+        let listener = TcpListener::bind((p.bind_addr.as_str(), p.bind_port))
+            .await
+            .map_err(|e| e.to_string())?;
+        self.set_status(id, Status::Active);
+        loop {
+            let (mut sock, peer) = listener.accept().await.map_err(|e| e.to_string())?;
+            let h = handle.clone();
+            tokio::spawn(async move {
+                let Ok((host, port, reply)) = socks_handshake(&mut sock).await else {
+                    return;
+                };
+                match h
+                    .channel_open_direct_tcpip(host, port as u32, peer.ip().to_string(), peer.port() as u32)
+                    .await
+                {
+                    Ok(ch) => {
+                        if sock.write_all(&reply(true)).await.is_ok() {
+                            pipe(sock, ch.into_stream()).await;
+                        }
+                    }
+                    Err(_) => {
+                        let _ = sock.write_all(&reply(false)).await;
+                    }
+                }
+            });
+        }
+    }
+
+    async fn run_remote(&self, id: u64, p: Parsed, handle: SshHandle) -> Result<(), String> {
+        let bound = handle
+            .tcpip_forward(p.bind_addr.clone(), p.bind_port as u32)
+            .await
+            .map_err(|e| format!("el servidor no lo permite ({e})"))?;
+        let port = if p.bind_port == 0 { bound } else { p.bind_port as u32 };
+        self.remote
+            .lock()
+            .unwrap()
+            .insert((p.bind_addr.clone(), port), (p.host, p.port));
+        self.remote_ids.lock().unwrap().insert(id, (p.bind_addr, port));
+        self.set_status(id, Status::Active);
+        Ok(())
+    }
+}
+
+/// Copy both ways until either side closes.
+pub async fn pipe<A, B>(mut a: A, mut b: B)
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let _ = tokio::io::copy_bidirectional(&mut a, &mut b).await;
+}
+
+type Reply = Box<dyn Fn(bool) -> Vec<u8> + Send>;
+
+/// SOCKS4/4a/5 server side (CONNECT only, no auth). Returns the target and a
+/// builder for the success/failure reply.
+pub async fn socks_handshake(s: &mut TcpStream) -> Result<(String, u16, Reply), String> {
+    let e = |e: std::io::Error| e.to_string();
+    let ver = s.read_u8().await.map_err(e)?;
+    match ver {
+        5 => {
+            let n = s.read_u8().await.map_err(e)? as usize;
+            let mut methods = vec![0u8; n];
+            s.read_exact(&mut methods).await.map_err(e)?;
+            if !methods.contains(&0) {
+                let _ = s.write_all(&[5, 0xff]).await;
+                return Err("SOCKS5 sin método admitido".into());
+            }
+            s.write_all(&[5, 0]).await.map_err(e)?;
+            let mut hdr = [0u8; 4];
+            s.read_exact(&mut hdr).await.map_err(e)?;
+            if hdr[1] != 1 {
+                let _ = s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
+                return Err("solo CONNECT".into());
+            }
+            let host = match hdr[3] {
+                1 => {
+                    let mut a = [0u8; 4];
+                    s.read_exact(&mut a).await.map_err(e)?;
+                    std::net::Ipv4Addr::from(a).to_string()
+                }
+                3 => {
+                    let n = s.read_u8().await.map_err(e)? as usize;
+                    let mut d = vec![0u8; n];
+                    s.read_exact(&mut d).await.map_err(e)?;
+                    String::from_utf8_lossy(&d).to_string()
+                }
+                4 => {
+                    let mut a = [0u8; 16];
+                    s.read_exact(&mut a).await.map_err(e)?;
+                    std::net::Ipv6Addr::from(a).to_string()
+                }
+                _ => return Err("tipo de dirección desconocido".into()),
+            };
+            let port = s.read_u16().await.map_err(e)?;
+            Ok((
+                host,
+                port,
+                Box::new(|ok| vec![5, if ok { 0 } else { 5 }, 0, 1, 0, 0, 0, 0, 0, 0]),
+            ))
+        }
+        4 => {
+            let cmd = s.read_u8().await.map_err(e)?;
+            let port = s.read_u16().await.map_err(e)?;
+            let mut ip = [0u8; 4];
+            s.read_exact(&mut ip).await.map_err(e)?;
+            // User id, NUL terminated.
+            while s.read_u8().await.map_err(e)? != 0 {}
+            let host = if ip[0] == 0 && ip[3] != 0 {
+                // SOCKS4a: the domain follows.
+                let mut d = Vec::new();
+                loop {
+                    let b = s.read_u8().await.map_err(e)?;
+                    if b == 0 {
+                        break;
+                    }
+                    d.push(b);
+                }
+                String::from_utf8_lossy(&d).to_string()
+            } else {
+                std::net::Ipv4Addr::from(ip).to_string()
+            };
+            if cmd != 1 {
+                return Err("solo CONNECT".into());
+            }
+            Ok((
+                host,
+                port,
+                Box::new(|ok| vec![0, if ok { 90 } else { 91 }, 0, 0, 0, 0, 0, 0]),
+            ))
+        }
+        _ => Err("no es SOCKS".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fw(kind: ForwardKind, spec: &str) -> Forward {
+        Forward {
+            kind,
+            spec: spec.into(),
+        }
+    }
+
+    #[test]
+    fn parsing() {
+        let p = fw(ForwardKind::Local, "8080:db.interna:5432").parse().unwrap();
+        assert_eq!(
+            (p.bind_addr.as_str(), p.bind_port, p.host.as_str(), p.port),
+            ("127.0.0.1", 8080, "db.interna", 5432)
+        );
+        let p = fw(ForwardKind::Remote, "0.0.0.0:9000:localhost:3000").parse().unwrap();
+        assert_eq!((p.bind_addr.as_str(), p.bind_port, p.port), ("0.0.0.0", 9000, 3000));
+        let p = fw(ForwardKind::Local, "[::1]:8080:[fe80::1]:80").parse().unwrap();
+        assert_eq!((p.bind_addr.as_str(), p.host.as_str()), ("::1", "fe80::1"));
+        assert_eq!(fw(ForwardKind::Dynamic, "1080").parse().unwrap().bind_port, 1080);
+        assert!(fw(ForwardKind::Local, "8080").parse().is_err());
+        assert!(fw(ForwardKind::Dynamic, "x").parse().is_err());
+    }
+
+    #[test]
+    fn socks5_and_4a() {
+        crate::ssh::runtime().block_on(async {
+            let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = l.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let mut out = Vec::new();
+                for _ in 0..2 {
+                    let (mut s, _) = l.accept().await.unwrap();
+                    let (h, p, reply) = socks_handshake(&mut s).await.unwrap();
+                    s.write_all(&reply(true)).await.unwrap();
+                    out.push((h, p));
+                }
+                out
+            });
+            // SOCKS5 with a domain name.
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            c.write_all(&[5, 1, 0]).await.unwrap();
+            let mut r = [0u8; 2];
+            c.read_exact(&mut r).await.unwrap();
+            assert_eq!(r, [5, 0]);
+            c.write_all(&[5, 1, 0, 3, 7]).await.unwrap();
+            c.write_all(b"ejemplo").await.unwrap();
+            c.write_all(&443u16.to_be_bytes()).await.unwrap();
+            let mut r = [0u8; 10];
+            c.read_exact(&mut r).await.unwrap();
+            assert_eq!(r[1], 0);
+            // SOCKS4a.
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            c.write_all(&[4, 1, 0, 80, 0, 0, 0, 1, b'u', 0]).await.unwrap();
+            c.write_all(b"web\0").await.unwrap();
+            let mut r = [0u8; 8];
+            c.read_exact(&mut r).await.unwrap();
+            assert_eq!(r[1], 90);
+            assert_eq!(
+                srv.await.unwrap(),
+                vec![("ejemplo".to_string(), 443), ("web".to_string(), 80)]
+            );
+        });
+    }
+}

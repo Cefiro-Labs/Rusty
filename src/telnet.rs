@@ -1,0 +1,328 @@
+//! Telnet client: minimal option negotiation (ECHO, SGA, NAWS, TERMINAL-TYPE).
+
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use crate::profiles::Launch;
+use crate::session::{GridSize, Resizer, Session};
+use crate::ssh::{ChanReader, ChanWriter};
+
+const IAC: u8 = 255;
+const DONT: u8 = 254;
+const DO: u8 = 253;
+const WONT: u8 = 252;
+const WILL: u8 = 251;
+const SB: u8 = 250;
+const SE: u8 = 240;
+const ECHO: u8 = 1;
+const SGA: u8 = 3;
+const TTYPE: u8 = 24;
+const NAWS: u8 = 31;
+
+#[derive(Default, Clone, Copy, PartialEq)]
+enum St {
+    #[default]
+    Data,
+    Iac,
+    Cmd(u8),
+    Sb,
+    SbIac,
+    /// Saw CR in the data stream; a following NUL is dropped.
+    Cr,
+}
+
+/// Telnet stream decoder. Feed it bytes from the server; it returns the
+/// payload for the screen and the replies to send back.
+#[derive(Default)]
+pub struct Decoder {
+    st: St,
+    sb: Vec<u8>,
+    pub naws: bool,
+}
+
+impl Decoder {
+    pub fn feed(&mut self, input: &[u8], size: GridSize) -> (Vec<u8>, Vec<u8>) {
+        let (mut out, mut reply) = (Vec::new(), Vec::new());
+        for &b in input {
+            self.st = match (self.st, b) {
+                (St::Data | St::Cr, IAC) => St::Iac,
+                (St::Cr, 0) => St::Data,
+                (St::Data | St::Cr, b'\r') => {
+                    out.push(b);
+                    St::Cr
+                }
+                (St::Data | St::Cr, _) => {
+                    out.push(b);
+                    St::Data
+                }
+                (St::Iac, IAC) => {
+                    out.push(IAC);
+                    St::Data
+                }
+                (St::Iac, DO | DONT | WILL | WONT) => St::Cmd(b),
+                (St::Iac, SB) => {
+                    self.sb.clear();
+                    St::Sb
+                }
+                (St::Iac, _) => St::Data, // NOP, GA, etc.
+                (St::Cmd(cmd), opt) => {
+                    match cmd {
+                        DO if opt == NAWS => {
+                            reply.extend([IAC, WILL, NAWS]);
+                            self.naws = true;
+                            reply.extend(naws(size));
+                        }
+                        DO if opt == TTYPE => reply.extend([IAC, WILL, TTYPE]),
+                        DO => reply.extend([IAC, WONT, opt]),
+                        WILL if opt == ECHO || opt == SGA => reply.extend([IAC, DO, opt]),
+                        WILL => reply.extend([IAC, DONT, opt]),
+                        DONT if opt == NAWS => self.naws = false,
+                        _ => {}
+                    }
+                    St::Data
+                }
+                (St::Sb, IAC) => St::SbIac,
+                (St::Sb, _) => {
+                    self.sb.push(b);
+                    St::Sb
+                }
+                (St::SbIac, SE) => {
+                    // TERMINAL-TYPE SEND -> IS xterm-256color
+                    if self.sb.as_slice() == [TTYPE, 1] {
+                        reply.extend([IAC, SB, TTYPE, 0]);
+                        reply.extend(b"XTERM-256COLOR");
+                        reply.extend([IAC, SE]);
+                    }
+                    St::Data
+                }
+                (St::SbIac, _) => {
+                    self.sb.push(b);
+                    St::Sb
+                }
+            };
+        }
+        (out, reply)
+    }
+}
+
+pub fn naws(size: GridSize) -> Vec<u8> {
+    let mut v = vec![IAC, SB, NAWS];
+    for n in [size.cols, size.rows] {
+        for b in n.to_be_bytes() {
+            v.push(b);
+            if b == IAC {
+                v.push(IAC);
+            }
+        }
+    }
+    v.extend([IAC, SE]);
+    v
+}
+
+/// Escape IAC and send CR as CR NUL, as the protocol requires.
+pub fn encode(input: &[u8]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(input.len());
+    for (i, &b) in input.iter().enumerate() {
+        v.push(b);
+        if b == IAC {
+            v.push(IAC);
+        }
+        if b == b'\r' && input.get(i + 1) != Some(&b'\n') {
+            v.push(0);
+        }
+    }
+    v
+}
+
+struct NawsResizer(flume::Sender<GridSize>);
+
+impl Resizer for NawsResizer {
+    fn resize(&self, size: GridSize, _w: u16, _h: u16) {
+        let _ = self.0.send(size);
+    }
+}
+
+pub fn connect_session(host: String, port: u16) -> Session {
+    let (screen_tx, screen_rx) = flume::unbounded::<Vec<u8>>();
+    let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
+    let (resize_tx, resize_rx) = flume::unbounded::<GridSize>();
+    let mut session = Session::from_streams(
+        GridSize { cols: 80, rows: 24 },
+        Box::new(ChanReader {
+            rx: screen_rx,
+            pending: Vec::new(),
+        }),
+        Box::new(ChanWriter(keys_tx)),
+        Box::new(NawsResizer(resize_tx)),
+    );
+    session.launch = Some(Launch::Telnet {
+        host: host.clone(),
+        port,
+    });
+
+    std::thread::spawn(move || {
+        let say = |s: String| {
+            let _ = screen_tx.send(s.replace('\n', "\r\n").into_bytes());
+        };
+        say(format!("\x1b[2mConectando a {host}:{port} (telnet)…\x1b[0m\n"));
+        let stream = (host.as_str(), port)
+            .to_socket_addrs()
+            .map_err(|e| e.to_string())
+            .and_then(|mut a| a.next().ok_or_else(|| "dirección no encontrada".to_string()))
+            .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_secs(15)).map_err(|e| e.to_string()));
+        let stream = match stream {
+            Ok(s) => s,
+            Err(e) => {
+                say(format!(
+                    "\x1b[31m{e}\x1b[0m\n\x1b[2mPulsa una tecla para cerrar.\x1b[0m\n"
+                ));
+                let _ = keys_rx.recv();
+                return;
+            }
+        };
+        let _ = stream.set_nodelay(true);
+        let size = Arc::new(Mutex::new(GridSize { cols: 80, rows: 24 }));
+        let naws_on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = Arc::new(Mutex::new(stream.try_clone().expect("clone tcp")));
+
+        // Keys and resizes -> server.
+        {
+            let (writer, size, naws_on) = (writer.clone(), size.clone(), naws_on.clone());
+            let stream = stream.try_clone().expect("clone tcp");
+            std::thread::spawn(move || {
+                loop {
+                    let alive = flume::Selector::new()
+                        .recv(&keys_rx, |k| match k {
+                            Ok(bytes) => writer.lock().unwrap().write_all(&encode(&bytes)).is_ok(),
+                            Err(_) => false,
+                        })
+                        .recv(&resize_rx, |r| match r {
+                            Ok(s) => {
+                                *size.lock().unwrap() = s;
+                                if naws_on.load(std::sync::atomic::Ordering::Relaxed) {
+                                    let _ = writer.lock().unwrap().write_all(&naws(s));
+                                }
+                                true
+                            }
+                            Err(_) => false,
+                        })
+                        .wait();
+                    if !alive {
+                        // Tab closed: unblock the reader too.
+                        let _ = stream.shutdown(std::net::Shutdown::Both);
+                        break;
+                    }
+                }
+            });
+        }
+
+        // Server -> screen.
+        let mut reader = stream;
+        let mut dec = Decoder::default();
+        let mut buf = vec![0u8; 32 * 1024];
+        loop {
+            match reader.read(&mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let (out, reply) = dec.feed(&buf[..n], *size.lock().unwrap());
+                    naws_on.store(dec.naws, std::sync::atomic::Ordering::Relaxed);
+                    if !reply.is_empty() {
+                        let _ = writer.lock().unwrap().write_all(&reply);
+                    }
+                    if !out.is_empty() && screen_tx.send(out).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+        say("\n\x1b[2mConexión cerrada.\x1b[0m\n".into());
+        // Dropping screen_tx closes the tab.
+    });
+    session
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SZ: GridSize = GridSize { cols: 100, rows: 30 };
+
+    #[test]
+    fn negotiation() {
+        let mut d = Decoder::default();
+        let (out, reply) = d.feed(&[IAC, WILL, ECHO, b'h', b'i', IAC, DO, NAWS, IAC, DO, 39], SZ);
+        assert_eq!(out, b"hi");
+        assert_eq!(reply[..3], [IAC, DO, ECHO]);
+        assert_eq!(reply[3..6], [IAC, WILL, NAWS]);
+        assert_eq!(reply[6..15], [IAC, SB, NAWS, 0, 100, 0, 30, IAC, SE]);
+        assert_eq!(reply[15..], [IAC, WONT, 39]);
+        assert!(d.naws);
+    }
+
+    #[test]
+    fn ttype_and_escapes() {
+        let mut d = Decoder::default();
+        // Split across reads, with an escaped 255 and a CR NUL.
+        let (o1, _) = d.feed(&[b'a', IAC], SZ);
+        let (o2, r) = d.feed(&[IAC, b'\r', 0, b'b', IAC, SB, TTYPE, 1, IAC, SE], SZ);
+        assert_eq!([o1, o2].concat(), vec![b'a', 255, b'\r', b'b']);
+        assert!(r.windows(14).any(|w| w == b"XTERM-256COLOR"));
+    }
+
+    #[test]
+    fn encoding() {
+        assert_eq!(encode(&[b'l', b's', b'\r']), vec![b'l', b's', b'\r', 0]);
+        assert_eq!(encode(&[255]), vec![255, 255]);
+        assert_eq!(encode(b"\r\n"), b"\r\n".to_vec());
+    }
+
+    #[test]
+    fn against_local_server() {
+        use std::net::TcpListener;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            c.write_all(&[IAC, DO, NAWS, IAC, WILL, ECHO]).unwrap();
+            c.write_all(b"login: ").unwrap();
+            let mut got = Vec::new();
+            let mut b = [0u8; 256];
+            while !got.ends_with(&[b'\r', 0]) {
+                let n = c.read(&mut b).unwrap();
+                got.extend_from_slice(&b[..n]);
+            }
+            c.write_all(b"\r\nhola ana\r\n").unwrap();
+            got
+        });
+        let s = connect_session("127.0.0.1".into(), port);
+        let screen = || {
+            use alacritty_terminal::grid::Dimensions;
+            use alacritty_terminal::index::{Column, Line, Point};
+            let t = s.term.lock();
+            let g = t.grid();
+            (0..g.screen_lines() as i32)
+                .map(|l| {
+                    (0..g.columns())
+                        .map(|c| g[Point::new(Line(l), Column(c))].c)
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let start = std::time::Instant::now();
+        while !screen().contains("login:") {
+            assert!(start.elapsed() < Duration::from_secs(5), "{}", screen());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        s.write(b"ana\r".to_vec());
+        let got = srv.join().unwrap();
+        assert!(got.starts_with(&[IAC, WILL, NAWS]), "{got:?}");
+        assert!(got.windows(5).any(|w| w == [b'a', b'n', b'a', b'\r', 0]));
+        while !screen().contains("hola ana") {
+            assert!(start.elapsed() < Duration::from_secs(5), "{}", screen());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+}

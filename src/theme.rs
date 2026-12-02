@@ -1,0 +1,402 @@
+//! Colors and built-in themes (default: Catppuccin Mocha).
+
+use alacritty_terminal::term::color::Colors;
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
+use gpui::{Hsla, Rgba};
+
+pub struct Theme {
+    pub name: &'static str,
+    pub foreground: Rgb,
+    pub background: Rgb,
+    pub cursor: Rgb,
+    pub selection: Rgb,
+    pub ansi: [Rgb; 16],
+    /// UI chrome (tab bar, sidebar).
+    pub surface: Rgb,
+    pub surface_hover: Rgb,
+    pub border: Rgb,
+    pub muted: Rgb,
+    pub accent: Rgb,
+}
+
+const fn hex(v: u32) -> Rgb {
+    Rgb {
+        r: (v >> 16) as u8,
+        g: (v >> 8) as u8,
+        b: v as u8,
+    }
+}
+
+pub const THEMES: &[Theme] = &[
+    Theme {
+        name: "Catppuccin Mocha",
+        foreground: hex(0xcdd6f4),
+        background: hex(0x1e1e2e),
+        cursor: hex(0xf5e0dc),
+        selection: hex(0x45475a),
+        ansi: [
+            hex(0x45475a),
+            hex(0xf38ba8),
+            hex(0xa6e3a1),
+            hex(0xf9e2af),
+            hex(0x89b4fa),
+            hex(0xf5c2e7),
+            hex(0x94e2d5),
+            hex(0xbac2de),
+            hex(0x585b70),
+            hex(0xf38ba8),
+            hex(0xa6e3a1),
+            hex(0xf9e2af),
+            hex(0x89b4fa),
+            hex(0xf5c2e7),
+            hex(0x94e2d5),
+            hex(0xa6adc8),
+        ],
+        surface: hex(0x181825),
+        surface_hover: hex(0x313244),
+        border: hex(0x11111b),
+        muted: hex(0x7f849c),
+        accent: hex(0xcba6f7),
+    },
+    Theme {
+        name: "Catppuccin Latte",
+        foreground: hex(0x4c4f69),
+        background: hex(0xeff1f5),
+        cursor: hex(0xdc8a78),
+        selection: hex(0xacb0be),
+        ansi: [
+            hex(0x5c5f77),
+            hex(0xd20f39),
+            hex(0x40a02b),
+            hex(0xdf8e1d),
+            hex(0x1e66f5),
+            hex(0xea76cb),
+            hex(0x179299),
+            hex(0xacb0be),
+            hex(0x6c6f85),
+            hex(0xd20f39),
+            hex(0x40a02b),
+            hex(0xdf8e1d),
+            hex(0x1e66f5),
+            hex(0xea76cb),
+            hex(0x179299),
+            hex(0xbcc0cc),
+        ],
+        surface: hex(0xe6e9ef),
+        surface_hover: hex(0xccd0da),
+        border: hex(0xdce0e8),
+        muted: hex(0x8c8fa1),
+        accent: hex(0x8839ef),
+    },
+    Theme {
+        name: "Dracula",
+        foreground: hex(0xf8f8f2),
+        background: hex(0x282a36),
+        cursor: hex(0xf8f8f2),
+        selection: hex(0x44475a),
+        ansi: [
+            hex(0x21222c),
+            hex(0xff5555),
+            hex(0x50fa7b),
+            hex(0xf1fa8c),
+            hex(0xbd93f9),
+            hex(0xff79c6),
+            hex(0x8be9fd),
+            hex(0xf8f8f2),
+            hex(0x6272a4),
+            hex(0xff6e6e),
+            hex(0x69ff94),
+            hex(0xffffa5),
+            hex(0xd6acff),
+            hex(0xff92df),
+            hex(0xa4ffff),
+            hex(0xffffff),
+        ],
+        surface: hex(0x21222c),
+        surface_hover: hex(0x44475a),
+        border: hex(0x191a21),
+        muted: hex(0x7c84ad),
+        accent: hex(0xbd93f9),
+    },
+    Theme {
+        name: "Nord",
+        foreground: hex(0xd8dee9),
+        background: hex(0x2e3440),
+        cursor: hex(0xd8dee9),
+        selection: hex(0x434c5e),
+        ansi: [
+            hex(0x3b4252),
+            hex(0xbf616a),
+            hex(0xa3be8c),
+            hex(0xebcb8b),
+            hex(0x81a1c1),
+            hex(0xb48ead),
+            hex(0x88c0d0),
+            hex(0xe5e9f0),
+            hex(0x4c566a),
+            hex(0xbf616a),
+            hex(0xa3be8c),
+            hex(0xebcb8b),
+            hex(0x81a1c1),
+            hex(0xb48ead),
+            hex(0x8fbcbb),
+            hex(0xeceff4),
+        ],
+        surface: hex(0x272c36),
+        surface_hover: hex(0x3b4252),
+        border: hex(0x22262e),
+        muted: hex(0x7b88a1),
+        accent: hex(0x88c0d0),
+    },
+    Theme {
+        name: "Gruvbox Dark",
+        foreground: hex(0xebdbb2),
+        background: hex(0x282828),
+        cursor: hex(0xebdbb2),
+        selection: hex(0x504945),
+        ansi: [
+            hex(0x282828),
+            hex(0xcc241d),
+            hex(0x98971a),
+            hex(0xd79921),
+            hex(0x458588),
+            hex(0xb16286),
+            hex(0x689d6a),
+            hex(0xa89984),
+            hex(0x928374),
+            hex(0xfb4934),
+            hex(0xb8bb26),
+            hex(0xfabd2f),
+            hex(0x83a598),
+            hex(0xd3869b),
+            hex(0x8ec07c),
+            hex(0xebdbb2),
+        ],
+        surface: hex(0x1d2021),
+        surface_hover: hex(0x3c3836),
+        border: hex(0x141617),
+        muted: hex(0x928374),
+        accent: hex(0xfe8019),
+    },
+    Theme {
+        name: "Solarized Dark",
+        foreground: hex(0x839496),
+        background: hex(0x002b36),
+        cursor: hex(0x93a1a1),
+        selection: hex(0x073642),
+        ansi: [
+            hex(0x073642),
+            hex(0xdc322f),
+            hex(0x859900),
+            hex(0xb58900),
+            hex(0x268bd2),
+            hex(0xd33682),
+            hex(0x2aa198),
+            hex(0xeee8d5),
+            hex(0x002b36),
+            hex(0xcb4b16),
+            hex(0x586e75),
+            hex(0x657b83),
+            hex(0x839496),
+            hex(0x6c71c4),
+            hex(0x93a1a1),
+            hex(0xfdf6e3),
+        ],
+        surface: hex(0x00212b),
+        surface_hover: hex(0x073642),
+        border: hex(0x001a21),
+        muted: hex(0x658088),
+        accent: hex(0x268bd2),
+    },
+    Theme {
+        name: "Solarized Light",
+        foreground: hex(0x657b83),
+        background: hex(0xfdf6e3),
+        cursor: hex(0x586e75),
+        selection: hex(0xeee8d5),
+        ansi: [
+            hex(0x073642),
+            hex(0xdc322f),
+            hex(0x859900),
+            hex(0xb58900),
+            hex(0x268bd2),
+            hex(0xd33682),
+            hex(0x2aa198),
+            hex(0xeee8d5),
+            hex(0x002b36),
+            hex(0xcb4b16),
+            hex(0x586e75),
+            hex(0x657b83),
+            hex(0x839496),
+            hex(0x6c71c4),
+            hex(0x93a1a1),
+            hex(0xfdf6e3),
+        ],
+        surface: hex(0xeee8d5),
+        surface_hover: hex(0xe4ddc8),
+        border: hex(0xd9d2bf),
+        muted: hex(0x93a1a1),
+        accent: hex(0x268bd2),
+    },
+    Theme {
+        name: "One Dark",
+        foreground: hex(0xabb2bf),
+        background: hex(0x282c34),
+        cursor: hex(0x528bff),
+        selection: hex(0x3e4451),
+        ansi: [
+            hex(0x282c34),
+            hex(0xe06c75),
+            hex(0x98c379),
+            hex(0xe5c07b),
+            hex(0x61afef),
+            hex(0xc678dd),
+            hex(0x56b6c2),
+            hex(0xabb2bf),
+            hex(0x5c6370),
+            hex(0xe06c75),
+            hex(0x98c379),
+            hex(0xe5c07b),
+            hex(0x61afef),
+            hex(0xc678dd),
+            hex(0x56b6c2),
+            hex(0xffffff),
+        ],
+        surface: hex(0x21252b),
+        surface_hover: hex(0x2c313a),
+        border: hex(0x181a1f),
+        muted: hex(0x7f848e),
+        accent: hex(0x61afef),
+    },
+    Theme {
+        name: "Tokyo Night",
+        foreground: hex(0xc0caf5),
+        background: hex(0x1a1b26),
+        cursor: hex(0xc0caf5),
+        selection: hex(0x33467c),
+        ansi: [
+            hex(0x15161e),
+            hex(0xf7768e),
+            hex(0x9ece6a),
+            hex(0xe0af68),
+            hex(0x7aa2f7),
+            hex(0xbb9af7),
+            hex(0x7dcfff),
+            hex(0xa9b1d6),
+            hex(0x414868),
+            hex(0xf7768e),
+            hex(0x9ece6a),
+            hex(0xe0af68),
+            hex(0x7aa2f7),
+            hex(0xbb9af7),
+            hex(0x7dcfff),
+            hex(0xc0caf5),
+        ],
+        surface: hex(0x16161e),
+        surface_hover: hex(0x292e42),
+        border: hex(0x101014),
+        muted: hex(0x737aa2),
+        accent: hex(0x7aa2f7),
+    },
+];
+
+static CURRENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// The active theme.
+pub fn theme() -> &'static Theme {
+    &THEMES[CURRENT.load(std::sync::atomic::Ordering::Relaxed).min(THEMES.len() - 1)]
+}
+
+pub fn set_theme(name: &str) {
+    let i = THEMES.iter().position(|t| t.name == name).unwrap_or(0);
+    CURRENT.store(i, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn to_hsla(c: Rgb) -> Hsla {
+    Rgba {
+        r: c.r as f32 / 255.0,
+        g: c.g as f32 / 255.0,
+        b: c.b as f32 / 255.0,
+        a: 1.0,
+    }
+    .into()
+}
+
+fn dim(c: Rgb) -> Rgb {
+    Rgb {
+        r: (c.r as u16 * 2 / 3) as u8,
+        g: (c.g as u16 * 2 / 3) as u8,
+        b: (c.b as u16 * 2 / 3) as u8,
+    }
+}
+
+fn indexed(theme: &Theme, i: u8) -> Rgb {
+    match i {
+        0..=15 => theme.ansi[i as usize],
+        16..=231 => {
+            const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
+            let i = i - 16;
+            Rgb {
+                r: LEVELS[(i / 36) as usize],
+                g: LEVELS[((i / 6) % 6) as usize],
+                b: LEVELS[(i % 6) as usize],
+            }
+        }
+        _ => {
+            let v = 8 + 10 * (i - 232);
+            Rgb { r: v, g: v, b: v }
+        }
+    }
+}
+
+/// Resolve a cell color, honoring palette overrides set by programs (OSC 4/10/11).
+pub fn resolve(theme: &Theme, overrides: &Colors, color: Color) -> Rgb {
+    match color {
+        Color::Spec(rgb) => rgb,
+        Color::Indexed(i) => overrides[i as usize].unwrap_or_else(|| indexed(theme, i)),
+        Color::Named(n) => {
+            if let Some(c) = overrides[n] {
+                return c;
+            }
+            match n {
+                NamedColor::Foreground | NamedColor::BrightForeground => theme.foreground,
+                NamedColor::Background => theme.background,
+                NamedColor::Cursor => theme.cursor,
+                NamedColor::DimForeground => dim(theme.foreground),
+                n if (n as usize) < 16 => theme.ansi[n as usize],
+                // Dim variants (DimBlack..DimWhite) follow the normal colors.
+                n => {
+                    let base = (n as usize).saturating_sub(NamedColor::DimBlack as usize);
+                    dim(theme.ansi[base.min(7)])
+                }
+            }
+        }
+    }
+}
+
+/// Profile color names -> theme colors.
+pub fn color_by_name(name: &str) -> Rgb {
+    let a = &theme().ansi;
+    match name {
+        "red" => a[1],
+        "green" => a[2],
+        "yellow" => a[3],
+        "blue" => a[4],
+        "magenta" => a[5],
+        "cyan" => a[6],
+        "white" => a[7],
+        _ => theme().muted,
+    }
+}
+
+/// Default dot color per profile kind.
+pub fn kind_color(kind: crate::profiles::KindTag) -> Rgb {
+    use crate::profiles::KindTag;
+    match kind {
+        KindTag::Local => theme().muted,
+        KindTag::Ssh => theme().ansi[2],
+        KindTag::Telnet => theme().ansi[3],
+        KindTag::Serial => theme().ansi[5],
+        KindTag::Vnc | KindTag::Rdp => theme().ansi[4],
+    }
+}

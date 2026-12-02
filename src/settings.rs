@@ -1,0 +1,121 @@
+//! User settings (~/.config/rusty/settings.toml), applied live.
+
+use std::path::PathBuf;
+use std::sync::{LazyLock, RwLock};
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CursorKind {
+    #[default]
+    Block,
+    Beam,
+    Underline,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum RightClick {
+    #[default]
+    Menu,
+    Paste,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Settings {
+    pub theme: String,
+    pub font_family: String,
+    pub font_size: f32,
+    pub line_height: f32,
+    pub cursor: CursorKind,
+    /// Window opacity, 0.5..=1.0 (below 1 the window background is blurred).
+    pub opacity: f32,
+    pub copy_on_select: bool,
+    pub right_click: RightClick,
+    pub restore_session: bool,
+    pub scrollback: usize,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            theme: "Catppuccin Mocha".into(),
+            font_family: "Menlo".into(),
+            font_size: 13.0,
+            line_height: 1.35,
+            cursor: CursorKind::Block,
+            opacity: 1.0,
+            copy_on_select: false,
+            right_click: RightClick::Menu,
+            restore_session: true,
+            scrollback: 10_000,
+        }
+    }
+}
+
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Bumped on every change, so views can re-apply cheaply.
+pub fn generation() -> u64 {
+    GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+static SETTINGS: LazyLock<RwLock<Settings>> = LazyLock::new(|| RwLock::new(Settings::default()));
+
+pub fn path() -> PathBuf {
+    dirs::home_dir().unwrap_or_default().join(".config/rusty/settings.toml")
+}
+
+/// Current settings (cheap clone).
+pub fn get() -> Settings {
+    SETTINGS.read().unwrap().clone()
+}
+
+pub fn load() {
+    let s: Settings = std::fs::read_to_string(path())
+        .ok()
+        .and_then(|t| toml::from_str(&t).ok())
+        .unwrap_or_default();
+    apply(s);
+}
+
+fn apply(mut s: Settings) {
+    s.font_size = s.font_size.clamp(8.0, 32.0);
+    s.line_height = s.line_height.clamp(1.0, 2.0);
+    s.opacity = s.opacity.clamp(0.5, 1.0);
+    s.scrollback = s.scrollback.clamp(100, 200_000);
+    crate::theme::set_theme(&s.theme);
+    *SETTINGS.write().unwrap() = s;
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Change settings, persist them, and return the new value.
+pub fn update(f: impl FnOnce(&mut Settings)) -> Settings {
+    let mut s = get();
+    f(&mut s);
+    apply(s);
+    let s = get();
+    if let Some(dir) = path().parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Ok(text) = toml::to_string_pretty(&s) {
+        let _ = std::fs::write(path(), text);
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_file_uses_defaults() {
+        let s: Settings = toml::from_str("font_size = 15.0\ncursor = \"beam\"").unwrap();
+        assert_eq!(s.font_size, 15.0);
+        assert_eq!(s.cursor, CursorKind::Beam);
+        assert_eq!(s.font_family, "Menlo");
+        assert!(s.restore_session);
+    }
+}

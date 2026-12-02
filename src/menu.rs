@@ -1,0 +1,285 @@
+//! Popup context menus and a one-field text prompt dialog.
+
+use std::rc::Rc;
+
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+
+use crate::profiles::COLORS;
+use crate::text_input::{InputEvent, TextInput};
+use crate::theme::{color_by_name, theme, to_hsla};
+use crate::workspace::Workspace;
+
+pub type Callback = Rc<dyn Fn(&mut Window, &mut App)>;
+
+pub enum Entry {
+    Item {
+        label: SharedString,
+        shortcut: Option<&'static str>,
+        danger: bool,
+        enabled: bool,
+        action: Callback,
+    },
+    Separator,
+    /// A row of color dots; None = no color.
+    Colors(Rc<dyn Fn(Option<&'static str>, &mut Window, &mut App)>),
+}
+
+impl Entry {
+    pub fn item(label: impl Into<SharedString>, action: impl Fn(&mut Window, &mut App) + 'static) -> Self {
+        Entry::Item {
+            label: label.into(),
+            shortcut: None,
+            danger: false,
+            enabled: true,
+            action: Rc::new(action),
+        }
+    }
+
+    pub fn shortcut(mut self, s: &'static str) -> Self {
+        if let Entry::Item { shortcut, .. } = &mut self {
+            *shortcut = Some(s);
+        }
+        self
+    }
+
+    pub fn danger(mut self) -> Self {
+        if let Entry::Item { danger, .. } = &mut self {
+            *danger = true;
+        }
+        self
+    }
+
+    pub fn enabled(mut self, on: bool) -> Self {
+        if let Entry::Item { enabled, .. } = &mut self {
+            *enabled = on;
+        }
+        self
+    }
+}
+
+/// A menu at `position` (window coordinates). `on_close` runs after any
+/// choice and on a click outside.
+pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Callback) -> impl IntoElement {
+    let t = theme();
+    let mut menu = div()
+        .id("context-menu")
+        .min_w(px(200.))
+        .py(px(4.))
+        .flex()
+        .flex_col()
+        .rounded(px(8.))
+        .bg(to_hsla(t.surface))
+        .border_1()
+        .border_color(to_hsla(t.surface_hover))
+        .shadow_lg()
+        .text_size(px(12.5))
+        .text_color(to_hsla(t.foreground))
+        .font_family(".SystemUIFont")
+        .occlude()
+        .on_mouse_down_out({
+            let close = on_close.clone();
+            move |_, window, cx| close(window, cx)
+        });
+    for (i, e) in entries.into_iter().enumerate() {
+        match e {
+            Entry::Separator => menu = menu.child(div().my(px(4.)).h(px(1.)).bg(to_hsla(t.surface_hover))),
+            Entry::Item {
+                label,
+                shortcut,
+                danger,
+                enabled,
+                action,
+            } => {
+                let close = on_close.clone();
+                menu = menu.child(
+                    div()
+                        .id(("menu-item", i))
+                        .mx(px(4.))
+                        .px(px(10.))
+                        .h(px(26.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(20.))
+                        .rounded(px(5.))
+                        .when(danger, |d| d.text_color(to_hsla(t.ansi[1])))
+                        .when(!enabled, |d| d.text_color(to_hsla(t.muted)).opacity(0.6))
+                        .when(enabled, |d| d.hover(|d| d.bg(to_hsla(t.accent).opacity(0.25))))
+                        .child(label)
+                        .when_some(shortcut, |d, s| d.child(div().text_color(to_hsla(t.muted)).child(s)))
+                        .when(enabled, |d| {
+                            d.on_click(move |_, window, cx| {
+                                cx.stop_propagation();
+                                close(window, cx);
+                                action(window, cx);
+                            })
+                        }),
+                );
+            }
+            Entry::Colors(pick) => {
+                let mut row = div().flex().items_center().gap(px(7.)).px(px(14.)).py(px(6.));
+                let none = {
+                    let (pick, close) = (pick.clone(), on_close.clone());
+                    div()
+                        .id(("menu-color-none", i))
+                        .size(px(16.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(to_hsla(t.muted))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(9.))
+                        .text_color(to_hsla(t.muted))
+                        .child("∅")
+                        .on_click(move |_, window, cx| {
+                            close(window, cx);
+                            pick(None, window, cx);
+                        })
+                };
+                row = row.child(none);
+                for c in COLORS {
+                    let (pick, close) = (pick.clone(), on_close.clone());
+                    row = row.child(
+                        div()
+                            .id(SharedString::from(format!("menu-color-{c}-{i}")))
+                            .size(px(16.))
+                            .rounded_full()
+                            .bg(to_hsla(color_by_name(c)))
+                            .hover(|d| d.border_2().border_color(to_hsla(t.foreground)))
+                            .on_click(move |_, window, cx| {
+                                close(window, cx);
+                                pick(Some(c), window, cx);
+                            }),
+                    );
+                }
+                menu = menu.child(row);
+            }
+        }
+    }
+    deferred(
+        anchored()
+            .position(position)
+            .snap_to_window_with_margin(px(8.))
+            .child(menu),
+    )
+    .with_priority(2)
+}
+
+// ---- text prompt ---------------------------------------------------------------
+
+pub struct PromptDialog {
+    title: SharedString,
+    confirm: SharedString,
+    input: Entity<TextInput>,
+    error: Option<String>,
+    /// Returns Err(message) to keep the dialog open.
+    on_submit: Rc<dyn Fn(String, &mut Window, &mut App) -> Result<(), String>>,
+    _sub: Subscription,
+}
+
+impl PromptDialog {
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let text = self.input.read(cx).text().to_string();
+        let cb = self.on_submit.clone();
+        match cb(text, window, cx) {
+            Ok(()) => close_modal(window, cx),
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+            }
+        }
+    }
+}
+
+fn close_modal(window: &mut Window, cx: &mut App) {
+    if let Some(Some(ws)) = window.root::<Workspace>() {
+        ws.update(cx, |ws, cx| ws.close_modal(window, cx));
+    }
+}
+
+/// Ask for one line of text in a modal over this window's workspace.
+pub fn prompt_text(
+    window: &mut Window,
+    cx: &mut App,
+    title: impl Into<SharedString>,
+    initial: impl Into<String>,
+    confirm: impl Into<SharedString>,
+    on_submit: impl Fn(String, &mut Window, &mut App) -> Result<(), String> + 'static,
+) {
+    let Some(Some(ws)) = window.root::<Workspace>() else {
+        return;
+    };
+    let (title, initial, confirm) = (title.into(), initial.into(), confirm.into());
+    let dialog = cx.new(|cx| {
+        let input = cx.new(|cx| TextInput::new("", cx).with_text(initial));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |d: &mut PromptDialog, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Submit => d.submit(window, cx),
+                InputEvent::Cancel => close_modal(window, cx),
+                _ => {}
+            },
+        );
+        input.read(cx).focus(window);
+        // Select everything so typing replaces the suggestion.
+        input.update(cx, |i, _| i.select_all());
+        PromptDialog {
+            title,
+            confirm,
+            input,
+            error: None,
+            on_submit: Rc::new(on_submit),
+            _sub: sub,
+        }
+    });
+    ws.update(cx, |ws, cx| ws.open_modal(dialog.into(), cx));
+}
+
+impl Render for PromptDialog {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme();
+        crate::profile_editor::dialog_frame(380.)
+            .id("prompt-dialog")
+            .child(
+                div()
+                    .px(px(16.))
+                    .pt(px(14.))
+                    .pb(px(10.))
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(self.title.clone()),
+            )
+            .child(
+                div()
+                    .px(px(16.))
+                    .pb(px(14.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(self.input.clone())
+                    .when_some(self.error.clone(), |d, e| {
+                        d.child(div().text_size(px(12.)).text_color(to_hsla(t.ansi[1])).child(e))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .p(px(14.))
+                    .border_t_1()
+                    .border_color(to_hsla(t.border))
+                    .child(div().flex_1())
+                    .child(
+                        crate::profile_editor::button("p-cancel", "Cancelar", false)
+                            .on_click(|_, window, cx| close_modal(window, cx)),
+                    )
+                    .child(
+                        crate::profile_editor::button("p-ok", self.confirm.clone(), true)
+                            .on_click(cx.listener(|d, _, window, cx| d.submit(window, cx))),
+                    ),
+            )
+    }
+}

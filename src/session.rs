@@ -1,0 +1,660 @@
+//! A terminal session: an emulated screen (alacritty_terminal) fed by a byte
+//! stream from some backend (local PTY today, SSH channel later).
+
+use std::io::{Read, Write};
+use std::sync::Arc;
+use std::thread;
+
+use alacritty_terminal::event::{Event, EventListener};
+use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::sync::FairMutex;
+use alacritty_terminal::term::{Config, Term};
+use alacritty_terminal::vte::ansi::Processor;
+use anyhow::Result;
+use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+/// Events the UI cares about.
+#[derive(Debug)]
+pub enum SessionEvent {
+    /// New content to draw.
+    Wakeup,
+    Title(String),
+    Bell,
+    /// The process or connection on the other side is gone.
+    Exited,
+    /// `rz` started on the other side: pick files to send
+    /// (answer with `Session::zmodem_answer`).
+    ZmodemPick,
+}
+
+/// State shared between the UI and the reader thread.
+#[derive(Default)]
+struct Shared {
+    script: std::sync::Mutex<Option<crate::script::Runner>>,
+    /// Recent output, so a script set just after start still sees the prompt.
+    recent: std::sync::Mutex<Vec<u8>>,
+    zmodem_active: std::sync::atomic::AtomicBool,
+    zmodem_cancel: std::sync::atomic::AtomicBool,
+}
+
+/// Size of the terminal grid in cells.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GridSize {
+    pub cols: u16,
+    pub rows: u16,
+}
+
+impl Dimensions for GridSize {
+    fn total_lines(&self) -> usize {
+        self.rows as usize
+    }
+    fn screen_lines(&self) -> usize {
+        self.rows as usize
+    }
+    fn columns(&self) -> usize {
+        self.cols as usize
+    }
+}
+
+/// Forwards emulator events to the UI and terminal replies to the backend.
+#[derive(Clone)]
+pub struct Listener {
+    ui: flume::Sender<SessionEvent>,
+    to_backend: flume::Sender<BackendMsg>,
+}
+
+/// Messages for the writer thread.
+pub enum BackendMsg {
+    Data(Vec<u8>),
+    /// The session is gone: release the backend so the connection/process ends.
+    Close,
+}
+
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        match event {
+            Event::PtyWrite(text) => {
+                let _ = self.to_backend.send(BackendMsg::Data(text.into_bytes()));
+            }
+            Event::Title(title) => {
+                let _ = self.ui.send(SessionEvent::Title(title));
+            }
+            Event::ResetTitle => {
+                let _ = self.ui.send(SessionEvent::Title("Rusty".into()));
+            }
+            Event::Bell => {
+                let _ = self.ui.send(SessionEvent::Bell);
+            }
+            Event::Exit | Event::ChildExit(_) => {
+                let _ = self.ui.send(SessionEvent::Exited);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Something that can be resized (the PTY, or later the SSH channel).
+pub trait Resizer: Send {
+    fn resize(&self, size: GridSize, cell_w: u16, cell_h: u16);
+}
+
+pub struct Session {
+    pub term: Arc<FairMutex<Term<Listener>>>,
+    to_backend: flume::Sender<BackendMsg>,
+    /// How this session was started (used to clone it on split).
+    pub launch: Option<crate::profiles::Launch>,
+    /// The live SSH connection, once authenticated (shared with SFTP).
+    /// Replaced on reconnect.
+    pub ssh_handle: crate::ssh::HandleSlot,
+    /// Local shell process (for its current directory).
+    pub pid: Option<u32>,
+    /// SSH port forwards of this tab.
+    pub forwards: Option<Arc<crate::forward::Forwards>>,
+    /// Remote desktop (VNC / RDP) shown instead of the text grid once connected.
+    pub remote: Option<Arc<crate::remote::Remote>>,
+    ui: flume::Sender<SessionEvent>,
+    /// Login script of the profile (kept for splits and restore).
+    pub script: Vec<crate::script::Step>,
+    shared: Arc<Shared>,
+    zmodem_pick: flume::Sender<Option<Vec<std::path::PathBuf>>>,
+    /// Directory reported by the shell with OSC 7 (`file://host/path`).
+    pub reported_cwd: Arc<std::sync::Mutex<Option<String>>>,
+    settings_gen: u64,
+    resizer: Box<dyn Resizer>,
+    size: GridSize,
+    pub events: flume::Receiver<SessionEvent>,
+}
+
+impl Session {
+    /// Build a session around any reader/writer pair.
+    pub fn from_streams(
+        size: GridSize,
+        mut reader: Box<dyn Read + Send>,
+        mut writer: Box<dyn Write + Send>,
+        resizer: Box<dyn Resizer>,
+    ) -> Self {
+        let (ui_tx, ui_rx) = flume::unbounded();
+        let (backend_tx, backend_rx) = flume::unbounded::<BackendMsg>();
+        let listener = Listener {
+            ui: ui_tx.clone(),
+            to_backend: backend_tx.clone(),
+        };
+        let term = Arc::new(FairMutex::new(Term::new(term_config(), &size, listener)));
+        let reported_cwd: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
+        let cwd_r = reported_cwd.clone();
+        let shared: Arc<Shared> = Arc::default();
+        let shared_r = shared.clone();
+        let to_backend_r = backend_tx.clone();
+        let (pick_tx, pick_rx) = flume::unbounded::<Option<Vec<std::path::PathBuf>>>();
+
+        // Reader: bytes from the backend -> emulator.
+        let term_r = term.clone();
+        let ui_r = ui_tx.clone();
+        thread::Builder::new()
+            .name("rusty-reader".into())
+            .spawn(move || {
+                let mut parser: Processor = Processor::new();
+                let mut buf = vec![0u8; 64 * 1024];
+                let show = |parser: &mut Processor, bytes: &[u8]| {
+                    let mut t = term_r.lock();
+                    parser.advance(&mut *t, bytes);
+                };
+                loop {
+                    match reader.read(&mut buf) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let chunk = buf[..n].to_vec();
+                            if let Some(dir) = sniff_osc7(&chunk) {
+                                *cwd_r.lock().unwrap() = Some(dir);
+                            }
+                            {
+                                let mut script = shared_r.script.lock().unwrap();
+                                match script.as_mut() {
+                                    Some(r) => {
+                                        for reply in r.feed(&chunk) {
+                                            let _ = to_backend_r.send(BackendMsg::Data(reply));
+                                        }
+                                        if r.done() {
+                                            *script = None;
+                                        }
+                                    }
+                                    None => {
+                                        let mut recent = shared_r.recent.lock().unwrap();
+                                        recent.extend_from_slice(&chunk);
+                                        if recent.len() > 8192 {
+                                            let cut = recent.len() - 8192;
+                                            recent.drain(..cut);
+                                        }
+                                    }
+                                }
+                            }
+                            match crate::zmodem::detect(&chunk) {
+                                crate::zmodem::Detect::None => show(&mut parser, &chunk),
+                                d => {
+                                    let at = match d {
+                                        crate::zmodem::Detect::Receive(a) | crate::zmodem::Detect::Send(a) => a,
+                                        crate::zmodem::Detect::None => 0,
+                                    };
+                                    show(&mut parser, &chunk[..at]);
+                                    let _ = ui_r.send(SessionEvent::Wakeup);
+                                    let rest = run_zmodem(
+                                        d,
+                                        &chunk[at..],
+                                        &mut reader,
+                                        &to_backend_r,
+                                        &shared_r,
+                                        &ui_r,
+                                        &pick_rx,
+                                        &mut |text: &str| {
+                                            let mut t = term_r.lock();
+                                            parser.advance(&mut *t, text.as_bytes());
+                                            drop(t);
+                                            let _ = ui_r.send(SessionEvent::Wakeup);
+                                        },
+                                    );
+                                    show(&mut parser, &rest);
+                                }
+                            }
+                            // Coalescing happens on the UI side.
+                            let _ = ui_r.send(SessionEvent::Wakeup);
+                        }
+                    }
+                }
+                let _ = ui_r.send(SessionEvent::Exited);
+            })
+            .expect("spawn reader thread");
+
+        // Writer: keyboard input and terminal replies -> backend.
+        thread::Builder::new()
+            .name("rusty-writer".into())
+            .spawn(move || {
+                while let Ok(BackendMsg::Data(bytes)) = backend_rx.recv() {
+                    if writer.write_all(&bytes).is_err() {
+                        break;
+                    }
+                    let _ = writer.flush();
+                }
+            })
+            .expect("spawn writer thread");
+
+        Self {
+            term,
+            to_backend: backend_tx,
+            resizer,
+            size,
+            events: ui_rx,
+            launch: None,
+            ssh_handle: Arc::default(),
+            pid: None,
+            forwards: None,
+            remote: None,
+            ui: ui_tx.clone(),
+            reported_cwd,
+            script: Vec::new(),
+            shared,
+            zmodem_pick: pick_tx,
+            settings_gen: crate::settings::generation(),
+        }
+    }
+
+    /// Sends repaint requests to the view (for remote desktops).
+    pub fn waker(&self) -> flume::Sender<SessionEvent> {
+        self.ui.clone()
+    }
+
+    /// Re-apply scrollback / cursor settings if they changed.
+    pub fn refresh_settings(&mut self) {
+        let g = crate::settings::generation();
+        if g != self.settings_gen {
+            self.settings_gen = g;
+            self.term.lock().set_options(term_config());
+        }
+    }
+
+    /// Current directory of the local shell.
+    pub fn local_cwd(&self) -> Option<std::path::PathBuf> {
+        process_cwd(self.pid?)
+    }
+
+    /// Spawn the user's login shell in a local PTY.
+    pub fn local_shell(size: GridSize, opts: &crate::profiles::LocalOpts) -> Result<Self> {
+        let pty = native_pty_system().openpty(PtySize {
+            rows: size.rows,
+            cols: size.cols,
+            pixel_width: 0,
+            pixel_height: 0,
+        })?;
+        let mut cmd = match &opts.shell {
+            Some(shell) => {
+                let mut c = CommandBuilder::new(shell);
+                c.args(&opts.args);
+                c
+            }
+            None => CommandBuilder::new_default_prog(),
+        };
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        cmd.env("TERM_PROGRAM", "Rusty");
+        // Launched from Finder there is no LANG: UTF-8 would break.
+        if std::env::var_os("LANG").is_none_or(|v| v.is_empty()) {
+            cmd.env("LANG", default_lang());
+        }
+        for (k, v) in &opts.env {
+            cmd.env(k, v);
+        }
+        match opts.cwd.as_ref().filter(|d| d.is_dir()) {
+            Some(dir) => cmd.cwd(dir),
+            None => {
+                // portable-pty falls back to $HOME by itself, so always give a real folder.
+                match std::env::var_os("HOME").filter(|h| std::path::Path::new(h).is_dir()) {
+                    Some(home) => cmd.cwd(home),
+                    None => cmd.cwd("/"),
+                }
+            }
+        }
+        let child = pty.slave.spawn_command(cmd)?;
+        let pid = child.process_id();
+        drop(pty.slave);
+        let reader = pty.master.try_clone_reader()?;
+        let writer = pty.master.take_writer()?;
+        // Keep the child handle alive alongside the master.
+        let resizer = Box::new(LocalPty {
+            master: pty.master,
+            _child: child,
+        });
+        let mut s = Self::from_streams(size, reader, writer, resizer);
+        s.launch = Some(crate::profiles::Launch::Local(opts.clone()));
+        s.pid = pid;
+        Ok(s)
+    }
+
+    /// Show text on screen directly (not sent to the backend).
+    pub fn write_to_screen(&self, text: impl AsRef<[u8]>) {
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut *self.term.lock(), text.as_ref());
+    }
+
+    pub fn write(&self, bytes: impl Into<Vec<u8>>) {
+        let bytes = bytes.into();
+        if self.shared.zmodem_active.load(std::sync::atomic::Ordering::Relaxed) {
+            // During a transfer the keyboard only cancels (⌃C).
+            if bytes.contains(&0x03) {
+                self.shared
+                    .zmodem_cancel
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+                let mut cancel = vec![0x18u8; 10];
+                cancel.extend([0x08u8; 10]);
+                let _ = self.to_backend.send(BackendMsg::Data(cancel));
+            }
+            return;
+        }
+        let _ = self.to_backend.send(BackendMsg::Data(bytes));
+    }
+
+    /// Run a login script on this session's output from now on.
+    pub fn set_login_script(&mut self, steps: Vec<crate::script::Step>) {
+        if steps.is_empty() {
+            return;
+        }
+        match crate::script::Runner::new(&steps) {
+            Ok(mut r) => {
+                // Catch up with what was already printed.
+                let mut script = self.shared.script.lock().unwrap();
+                let recent = std::mem::take(&mut *self.shared.recent.lock().unwrap());
+                for reply in r.feed(&recent) {
+                    let _ = self.to_backend.send(BackendMsg::Data(reply));
+                }
+                *script = Some(r);
+            }
+            Err(e) => self.write_to_screen(format!("\x1b[31mScript de inicio: {e}\x1b[0m\r\n")),
+        }
+        self.script = steps;
+    }
+
+    /// Files chosen for a Zmodem upload (None = cancel).
+    pub fn zmodem_answer(&self, files: Option<Vec<std::path::PathBuf>>) {
+        let _ = self.zmodem_pick.send(files);
+    }
+
+    pub fn size(&self) -> GridSize {
+        self.size
+    }
+
+    pub fn resize(&mut self, size: GridSize, cell_w: u16, cell_h: u16) {
+        if size == self.size || size.cols == 0 || size.rows == 0 {
+            return;
+        }
+        self.size = size;
+        self.term.lock().resize(size);
+        self.resizer.resize(size, cell_w, cell_h);
+    }
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        if let Some(r) = &self.remote {
+            let _ = r.input.send(crate::remote::Input::Close);
+        }
+        let _ = self.to_backend.send(BackendMsg::Close);
+    }
+}
+
+struct LocalPty {
+    master: Box<dyn MasterPty + Send>,
+    _child: Box<dyn portable_pty::Child + Send + Sync>,
+}
+
+impl Resizer for LocalPty {
+    fn resize(&self, size: GridSize, cell_w: u16, cell_h: u16) {
+        let _ = self.master.resize(PtySize {
+            rows: size.rows,
+            cols: size.cols,
+            pixel_width: size.cols * cell_w,
+            pixel_height: size.rows * cell_h,
+        });
+    }
+}
+
+impl Drop for LocalPty {
+    fn drop(&mut self) {
+        let _ = self._child.kill();
+    }
+}
+
+/// Run a Zmodem transfer that started in this chunk; returns the bytes after it.
+#[allow(clippy::too_many_arguments)]
+fn run_zmodem(
+    kind: crate::zmodem::Detect,
+    initial: &[u8],
+    reader: &mut Box<dyn Read + Send>,
+    to_backend: &flume::Sender<BackendMsg>,
+    shared: &Shared,
+    ui: &flume::Sender<SessionEvent>,
+    pick: &flume::Receiver<Option<Vec<std::path::PathBuf>>>,
+    show: &mut dyn FnMut(&str),
+) -> Vec<u8> {
+    use std::sync::atomic::Ordering::Relaxed;
+    shared.zmodem_cancel.store(false, Relaxed);
+    shared.zmodem_active.store(true, Relaxed);
+    let mut read = |b: &mut [u8]| reader.read(b);
+    let mut write = |b: &[u8]| {
+        let _ = to_backend.send(BackendMsg::Data(b.to_vec()));
+    };
+    let cancelled = || shared.zmodem_cancel.load(Relaxed);
+    let result = match kind {
+        crate::zmodem::Detect::Receive(_) => {
+            let dir = crate::zmodem::download_dir();
+            show("\r\n");
+            let mut line = |text: &str| show(&format!("\r\x1b[2K\x1b[2mZmodem\x1b[0m {text}"));
+            let mut io = crate::zmodem::Io {
+                read: &mut read,
+                write: &mut write,
+                status: &mut line,
+                cancelled: &cancelled,
+            };
+            crate::zmodem::receive(initial, &mut io, &dir).map(|(files, rest)| {
+                let names: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
+                (format!("recibido en {}", names.join(", ")), rest)
+            })
+        }
+        _ => {
+            show("\r\n\x1b[2mZmodem: elige los archivos que enviar…\x1b[0m");
+            let _ = ui.send(SessionEvent::ZmodemPick);
+            match pick.recv_timeout(std::time::Duration::from_secs(600)) {
+                Ok(Some(files)) if !files.is_empty() => {
+                    let mut line = |text: &str| show(&format!("\r\x1b[2K\x1b[2mZmodem\x1b[0m {text}"));
+                    let mut io = crate::zmodem::Io {
+                        read: &mut read,
+                        write: &mut write,
+                        status: &mut line,
+                        cancelled: &cancelled,
+                    };
+                    crate::zmodem::send(initial, &mut io, &files)
+                        .map(|rest| (format!("{} archivo(s) enviados", files.len()), rest))
+                }
+                _ => {
+                    // Tell rz to stop.
+                    let mut cancel = vec![0x18u8; 10];
+                    cancel.extend([0x08u8; 10]);
+                    write(&cancel);
+                    Err("envío cancelado".into())
+                }
+            }
+        }
+    };
+    shared.zmodem_active.store(false, Relaxed);
+    match result {
+        Ok((msg, rest)) => {
+            show(&format!("\r\n\x1b[32mZmodem: {msg}\x1b[0m\r\n"));
+            rest
+        }
+        Err(e) => {
+            show(&format!("\r\n\x1b[31mZmodem: {e}\x1b[0m\r\n"));
+            Vec::new()
+        }
+    }
+}
+
+fn term_config() -> Config {
+    use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle};
+    let st = crate::settings::get();
+    Config {
+        scrolling_history: st.scrollback,
+        default_cursor_style: CursorStyle {
+            shape: match st.cursor {
+                crate::settings::CursorKind::Block => CursorShape::Block,
+                crate::settings::CursorKind::Beam => CursorShape::Beam,
+                crate::settings::CursorKind::Underline => CursorShape::Underline,
+            },
+            blinking: false,
+        },
+        ..Config::default()
+    }
+}
+
+/// e.g. "es_ES.UTF-8" from the macOS locale.
+pub fn default_lang() -> String {
+    std::process::Command::new("defaults")
+        .args(["read", "-g", "AppleLocale"])
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|l| l.trim().split('@').next().unwrap_or("").to_string())
+        .filter(|l| l.contains('_'))
+        .map(|l| format!("{l}.UTF-8"))
+        .unwrap_or_else(|| "en_US.UTF-8".into())
+}
+
+/// Current directory of a process (macOS).
+pub fn process_cwd(pid: u32) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: proc_pidinfo writes at most `size` bytes into `info`.
+    unsafe {
+        let mut info: libc::proc_vnodepathinfo = std::mem::zeroed();
+        let size = std::mem::size_of::<libc::proc_vnodepathinfo>() as i32;
+        let n = libc::proc_pidinfo(
+            pid as i32,
+            libc::PROC_PIDVNODEPATHINFO,
+            0,
+            &mut info as *mut _ as *mut libc::c_void,
+            size,
+        );
+        if n != size {
+            return None;
+        }
+        let raw = &info.pvi_cdir.vip_path;
+        let bytes: Vec<u8> = raw
+            .iter()
+            .flatten()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        let p = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(&bytes));
+        p.is_dir().then_some(p)
+    }
+}
+
+/// Find an OSC 7 cwd report (`ESC ] 7 ; file://host/path BEL|ST`) in a chunk.
+pub fn sniff_osc7(buf: &[u8]) -> Option<String> {
+    let start = buf.windows(4).rposition(|w| w == b"\x1b]7;")? + 4;
+    let rest = &buf[start..];
+    let end = rest.iter().position(|&b| b == 0x07 || b == 0x1b)?;
+    let url = std::str::from_utf8(&rest[..end]).ok()?;
+    let path = url.strip_prefix("file://")?;
+    let path = &path[path.find('/')?..];
+    Some(percent_decode(path))
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' && i + 2 < b.len() {
+            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
+                out.push(v);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(b[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn osc7() {
+        assert_eq!(
+            sniff_osc7(b"x\x1b]7;file://web1/var/log\x07$ ").as_deref(),
+            Some("/var/log")
+        );
+        assert_eq!(
+            sniff_osc7(b"\x1b]7;file://h/home/ana/Mis%20cosas\x1b\\").as_deref(),
+            Some("/home/ana/Mis cosas")
+        );
+        assert_eq!(sniff_osc7(b"no osc here"), None);
+    }
+
+    #[test]
+    fn login_script_answers_prompts() {
+        use crate::script::Step;
+        let opts = crate::profiles::LocalOpts {
+            shell: Some("/bin/sh".into()),
+            args: vec![
+                "-c".into(),
+                "printf 'usuario: '; read u; printf 'Clave: '; read p; echo \"OK-$u-$p\"; sleep 3".into(),
+            ],
+            ..Default::default()
+        };
+        let mut s = Session::local_shell(GridSize { cols: 80, rows: 10 }, &opts).unwrap();
+        // Set late on purpose: the first prompt may already be out.
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        s.set_login_script(vec![
+            Step {
+                expect: "usuario:".into(),
+                send: "ana".into(),
+            },
+            Step {
+                expect: "/[Cc]lave: $/".into(),
+                send: "s3cr3t".into(),
+            },
+        ]);
+        let start = std::time::Instant::now();
+        loop {
+            let text: String = {
+                use alacritty_terminal::index::{Column, Line, Point};
+                let t = s.term.lock();
+                let g = t.grid();
+                (0..g.screen_lines() as i32)
+                    .flat_map(|l| (0..g.columns()).map(move |c| (l, c)))
+                    .map(|(l, c)| g[Point::new(Line(l), Column(c))].c)
+                    .collect()
+            };
+            if text.contains("OK-ana-s3cr3t") {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 5, "{text}");
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+    }
+
+    #[test]
+    fn lang_is_utf8_locale() {
+        let l = default_lang();
+        assert!(l.ends_with(".UTF-8") && l.contains('_'), "{l}");
+    }
+
+    #[test]
+    fn own_cwd() {
+        let cwd = process_cwd(std::process::id()).unwrap();
+        assert_eq!(
+            cwd.canonicalize().unwrap(),
+            std::env::current_dir().unwrap().canonicalize().unwrap()
+        );
+    }
+}
