@@ -117,6 +117,8 @@ pub enum Input {
     },
     /// Typed text (after IME, accents, dead keys).
     Text(String),
+    /// The Mac clipboard's text, offered to the remote clipboard.
+    Clipboard(String),
     Close,
 }
 
@@ -139,6 +141,8 @@ pub struct Remote {
     pub viewport: Mutex<(f32, f32, f32)>,
     /// Connection state shown on the tab (shared with the session).
     pub link: crate::session::Link,
+    /// The session shares the Mac clipboard with the remote one (RDP).
+    pub clipboard_sync: AtomicBool,
     wake: flume::Sender<SessionEvent>,
 }
 
@@ -164,6 +168,7 @@ impl Remote {
             input: tx,
             viewport: Mutex::new((0.0, 0.0, 1.0)),
             link: crate::session::Link::default(),
+            clipboard_sync: AtomicBool::new(false),
             wake,
         });
         (r, rx)
@@ -187,15 +192,9 @@ impl Remote {
         self.active.load(Ordering::Relaxed)
     }
 
-    /// Desktop size to ask for: the pane in device pixels (even, within limits).
-    pub fn wanted_size(&self) -> (u16, u16, u32) {
-        let (w, h, s) = *self.viewport.lock().unwrap_or_else(|e| e.into_inner());
-        if w < 64.0 || h < 64.0 {
-            return (1280, 800, 100);
-        }
-        let s = s.clamp(1.0, 3.0);
-        let even = |v: f32| ((v * s) as u32 & !1).clamp(200, 8192) as u16;
-        (even(w), even(h), (s * 100.0) as u32)
+    /// Pane size in points and its backing scale.
+    pub fn pane(&self) -> (f32, f32, f32) {
+        *self.viewport.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 
