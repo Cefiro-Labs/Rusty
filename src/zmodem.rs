@@ -10,6 +10,8 @@ use zmodem2::{Action, Event, FileInfo, Position};
 
 /// Start of a hex header: ZPAD ZPAD ZDLE 'B'.
 const HEX: &[u8] = b"**\x18B";
+/// Bytes `detect` needs to see: the header start plus the two-digit frame type.
+pub const SIGNATURE_LEN: usize = 6;
 
 /// Zmodem session abort: enough CANs to stop the peer, then backspaces to
 /// erase them from a shell that is already back at its prompt.

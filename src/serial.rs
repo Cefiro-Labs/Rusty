@@ -40,7 +40,15 @@ fn open_port(device: &str, baud: u32) -> std::io::Result<File> {
         tio.c_cc[libc::VMIN] = 1;
         tio.c_cc[libc::VTIME] = 0;
 
-        let speed_ok = libc::cfsetspeed(&mut tio, baud as libc::speed_t) == 0;
+        // termios only takes the classic rates: tcsetattr rejects anything
+        // else, so a custom rate is applied afterwards with IOSSIOSPEED and
+        // the port is configured at a placeholder speed first.
+        const STANDARD: [u32; 18] = [
+            50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400,
+        ];
+        let custom = !STANDARD.contains(&baud);
+        let termios_baud = if custom { 9600 } else { baud };
+        let speed_ok = libc::cfsetspeed(&mut tio, termios_baud as libc::speed_t) == 0 && !custom;
         if libc::tcsetattr(fd, libc::TCSANOW, &tio) != 0 {
             return Err(std::io::Error::last_os_error());
         }
