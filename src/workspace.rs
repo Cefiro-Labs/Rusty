@@ -1062,7 +1062,11 @@ impl Workspace {
         let name = v.title.to_string();
         match &s.launch {
             Some(Launch::Local(_)) | None => s.busy_program().map(|p| format!("«{p}» sigue en marcha en «{name}»")),
-            Some(Launch::Vnc(_) | Launch::Rdp(_)) => Some(format!("escritorio remoto «{name}»")),
+            Some(Launch::Vnc(_) | Launch::Rdp(_)) => matches!(
+                s.link.load(std::sync::atomic::Ordering::Relaxed),
+                LINK_UP | LINK_CONNECTING
+            )
+            .then(|| format!("escritorio remoto «{name}»")),
             Some(_) => matches!(
                 s.link.load(std::sync::atomic::Ordering::Relaxed),
                 LINK_UP | LINK_CONNECTING

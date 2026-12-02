@@ -53,10 +53,12 @@ pub fn connect_session(target: VncTarget) -> Session {
     session.launch = Some(Launch::Vnc(target.clone()));
     let (remote, input) = Remote::new(session.waker());
     session.remote = Some(remote.clone());
+    session.link = remote.link.clone();
     let tty = Tty::new(screen_tx, keys_rx);
 
     runtime().spawn(async move {
         loop {
+            crate::session::set_link(&remote.link, crate::session::LINK_CONNECTING);
             // A panic in the connection must not leave the tab stuck.
             let (t, y, rm, i) = (target.clone(), tty.clone(), remote.clone(), input.clone());
             let r = match runtime().spawn(async move { run(&t, &y, &rm, &i).await }).await {
@@ -65,15 +67,17 @@ pub fn connect_session(target: VncTarget) -> Session {
             };
             remote.set_active(false);
             let why = match r {
-                Ok(()) => break,
+                Ok(()) => {
+                    crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
+                    break;
+                }
                 Err(e) => format!("{e:#}"),
             };
+            crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
             tty.error(&format!("\n{why}"));
-            tty.info("Pulsa R o Intro para reconectar · cualquier otra tecla cierra la pestaña.");
-            while tty.keys.try_recv().is_ok() {}
-            match tty.keys.recv_async().await {
-                Ok(k) if matches!(k.first(), Some(b'r' | b'R' | b'\r')) => continue,
-                _ => break,
+            tty.info(crate::session::RECONNECT_HINT);
+            if !crate::session::wait_reconnect_choice_async(&tty.keys).await {
+                break;
             }
         }
     });
