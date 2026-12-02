@@ -12,6 +12,7 @@ use crate::ui::{self, ButtonKind};
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
     Appearance,
+    Gradients,
     Typography,
     Behavior,
 }
@@ -314,6 +315,213 @@ impl SettingsDialog {
             )
     }
 
+    fn render_gradients(&self, st: &Settings) -> Div {
+        let t = theme();
+        let active = crate::gradients::by_id(&st.gradient);
+
+        let intensities = [0.15f32, 0.30, 0.45, 0.70, 1.0]
+            .into_iter()
+            .fold(div().flex().flex_wrap().gap(px(6.)), |d, v| {
+                let pct = (v * 100.0).round() as u8;
+                let on = (st.gradient_intensity - v).abs() < 0.03;
+                d.child(
+                    ui::chip(SharedString::from(format!("gi-{pct}")), format!("{pct}%"), on)
+                        .on_click(move |_, _, cx| change(|s| s.gradient_intensity = v, cx)),
+                )
+            });
+
+        let dirs = crate::gradients::Direction::ALL
+            .into_iter()
+            .fold(div().flex().flex_wrap().gap(px(6.)), |d, (dir, label)| {
+                d.child(
+                    ui::chip(
+                        SharedString::from(format!("gdir-{label}")),
+                        label,
+                        st.gradient_direction == dir,
+                    )
+                    .on_click(move |_, _, cx| change(|s| s.gradient_direction = dir, cx)),
+                )
+            });
+
+        let active_title = match active {
+            Some(g) => format!("{:02}/20 · {} ({})", g.index, g.name, g.effect_label),
+            None => "Ninguno · fondo sólido del tema".into(),
+        };
+
+        let mut grid = div().flex().flex_wrap().gap(px(10.));
+        for g in crate::gradients::GRADIENTS {
+            let on = st.gradient == g.id;
+            let id = g.id;
+            let thumb = crate::gradients::thumbnail(g, st.gradient_direction, st.gradient_effect);
+
+            let mut swatch_bar = div().w_full().h(px(4.)).flex().flex_row();
+            for c in g.stops {
+                swatch_bar = swatch_bar.child(div().flex_1().h_full().bg(to_hsla(c)));
+            }
+
+            let preview = div()
+                .relative()
+                .w_full()
+                .h(px(82.))
+                .overflow_hidden()
+                .bg(to_hsla(g.stops[0]))
+                .child(
+                    canvas(
+                        move |_, _, _| thumb.clone(),
+                        move |bounds, img, window, _| {
+                            if let Some(img) = img {
+                                let _ = window.paint_image(bounds, Corners::default(), img, 0, false);
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(6.))
+                        .left(px(6.))
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(black().opacity(0.48))
+                        .font_family(crate::theme::mono_font())
+                        .text_size(px(9.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(white().opacity(0.92))
+                        .child(format!("{:02}", g.index)),
+                )
+                .when(on, |d| {
+                    d.child(
+                        div()
+                            .absolute()
+                            .top(px(6.))
+                            .right(px(6.))
+                            .size(px(16.))
+                            .rounded_full()
+                            .bg(to_hsla(t.accent))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(ui::icon("check", 10., crate::theme::on_accent(t))),
+                    )
+                });
+
+            let card = div()
+                .id(SharedString::from(format!("grad-{id}")))
+                .w(px(154.))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .rounded(px(8.))
+                .cursor_pointer()
+                .border_1()
+                .border_color(if on { to_hsla(t.accent) } else { hairline_strong(t) })
+                .bg(surface_elevated(t))
+                .hover(|d| d.border_color(to_hsla(t.accent).opacity(0.7)))
+                .child(preview)
+                .child(swatch_bar)
+                .child(
+                    div()
+                        .px(px(9.))
+                        .py(px(7.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                .text_color(to_hsla(t.foreground))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(g.name),
+                        )
+                        .child(
+                            div()
+                                .font_family(crate::theme::mono_font())
+                                .text_size(px(10.))
+                                .text_color(to_hsla(t.muted))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(format!("{} · {}", g.effect_label, g.param_label)),
+                        ),
+                )
+                .on_click(move |_, _, cx| change(|s| s.gradient = id.to_string(), cx));
+
+            grid = grid.child(card);
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(
+                div().child(ui::section_heading("AJUSTES DE GRADIENTE")).child(
+                    ui::card()
+                        .child(
+                            div()
+                                .w_full()
+                                .px(px(14.))
+                                .py(px(11.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(to_hsla(t.foreground))
+                                                .child("Gradiente activo"),
+                                        )
+                                        .child(
+                                            div()
+                                                .font_family(crate::theme::mono_font())
+                                                .text_size(px(11.))
+                                                .text_color(to_hsla(t.muted))
+                                                .child(active_title),
+                                        ),
+                                )
+                                .when(active.is_some(), |d| {
+                                    d.child(
+                                        ui::btn("grad-clear", "Desactivar", ButtonKind::Secondary)
+                                            .on_click(|_, _, cx| change(|s| s.gradient.clear(), cx)),
+                                    )
+                                }),
+                        )
+                        .child(ui::divider())
+                        .child(setting_row(
+                            "Intensidad en terminal",
+                            Some("Mezcla sobre el fondo del tema para mantener contraste al escribir"),
+                            intensities,
+                        ))
+                        .child(ui::divider())
+                        .child(setting_row("Dirección", None, dirs))
+                        .child(ui::divider())
+                        .child(
+                            div().px(px(14.)).py(px(11.)).child(
+                                ui::switch_row(
+                                    "grad-effect",
+                                    st.gradient_effect,
+                                    "Efecto de textura procedural",
+                                    Some("Aplica la trama propia de cada gradiente (fluted glass, CRT, dither…)"),
+                                )
+                                .on_click(|_, _, cx| change(|s| s.gradient_effect = !s.gradient_effect, cx)),
+                            ),
+                        ),
+                ),
+            )
+            .child(div().child(ui::section_heading("COLECCIÓN · 20 GRADIENTES")).child(grid))
+    }
+
     fn render_typography(&self, st: &Settings, cx: &mut Context<Self>) -> Div {
         let t = theme();
         let resolved_family = settings::resolved_font_family(&st.font_family);
@@ -594,6 +802,7 @@ impl Render for SettingsDialog {
 
         let body = match self.tab {
             Tab::Appearance => self.render_appearance(&st),
+            Tab::Gradients => self.render_gradients(&st),
             Tab::Typography => self.render_typography(&st, cx),
             Tab::Behavior => self.render_behavior(&st),
         };
@@ -684,6 +893,7 @@ impl Render for SettingsDialog {
                                     .child("Ajustes"),
                             )
                             .child(nav_item("nav-app", Tab::Appearance, "palette", "Apariencia"))
+                            .child(nav_item("nav-grad", Tab::Gradients, "layers", "Gradientes"))
                             .child(nav_item("nav-typ", Tab::Typography, "type", "Tipografía"))
                             .child(nav_item("nav-beh", Tab::Behavior, "sliders", "Comportamiento"))
                             .child(div().flex_1())

@@ -1388,7 +1388,8 @@ impl Workspace {
                 .as_ref()
                 .and_then(|tv| tv.read(cx).session().launch.as_ref().map(Launch::tag))
                 .unwrap_or(crate::profiles::KindTag::Local);
-            let accent_bar = tab.color.unwrap_or(t.accent);
+            let grad_accent = crate::gradients::by_id(&crate::settings::get().gradient).map(|g| g.stops[2]);
+            let accent_bar = tab.color.or(grad_accent).unwrap_or(t.accent);
             let icon_tint = tab
                 .color
                 .or_else(|| {
@@ -1837,8 +1838,15 @@ impl Workspace {
             );
         }
 
+        let active_grad = crate::gradients::by_id(&crate::settings::get().gradient);
+        let grad_meta = match active_grad {
+            Some(g) => format!("{:02}/20 · {} · {}", g.index, g.name, g.effect_label),
+            None => "20 texturas · fluted glass, CRT, dither…".into(),
+        };
+
         div()
             .id("welcome-screen")
+            .relative()
             .size_full()
             .flex()
             .items_center()
@@ -1846,11 +1854,19 @@ impl Workspace {
             .p(px(32.))
             .child(
                 div()
-                    .w(px(460.))
+                    .w(px(480.))
                     .max_w_full()
                     .flex()
                     .flex_col()
                     .gap(px(18.))
+                    .when(active_grad.is_some(), |d| {
+                        d.p(px(24.))
+                            .rounded(px(12.))
+                            .bg(to_hsla(t.surface).opacity(0.92))
+                            .border_1()
+                            .border_color(crate::theme::hairline_strong(t))
+                            .shadow_lg()
+                    })
                     // Architectural brand header
                     .child(
                         div()
@@ -1942,6 +1958,13 @@ impl Workspace {
                                 })),
                             )
                             .child(
+                                cmd_row("welcome-gradients", "layers", "Gradientes…", grad_meta, None).on_click(
+                                    cx.listener(|ws, _, window, cx| {
+                                        ws.open_settings_tab(crate::settings_dialog::Tab::Gradients, window, cx);
+                                    }),
+                                ),
+                            )
+                            .child(
                                 cmd_row(
                                     "welcome-settings",
                                     "settings",
@@ -1993,6 +2016,34 @@ impl Workspace {
                             .child(shell_strip),
                     ),
             )
+            .when_some(active_grad, |d, g| {
+                d.child(
+                    div()
+                        .id("welcome-grad-pill")
+                        .absolute()
+                        .bottom(px(14.))
+                        .right(px(16.))
+                        .px(px(9.))
+                        .py(px(4.))
+                        .rounded(px(6.))
+                        .bg(to_hsla(t.surface).opacity(0.86))
+                        .border_1()
+                        .border_color(crate::theme::hairline_strong(t))
+                        .cursor_pointer()
+                        .hover(|d| d.border_color(to_hsla(t.accent).opacity(0.75)))
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .font_family(mono_font())
+                        .text_size(px(10.5))
+                        .text_color(to_hsla(t.muted))
+                        .child(crate::ui::icon("layers", 11.5, to_hsla(t.accent)))
+                        .child(format!("{:02}/20 · {} · {}", g.index, g.name, g.effect_label))
+                        .on_click(cx.listener(|ws, _, window, cx| {
+                            ws.open_settings_tab(crate::settings_dialog::Tab::Gradients, window, cx);
+                        })),
+                )
+            })
             .into_any_element()
     }
 }
@@ -2006,7 +2057,8 @@ impl Focusable for Workspace {
 impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
-        let opacity = crate::settings::get().opacity;
+        let st = crate::settings::get();
+        let opacity = st.opacity;
         if opacity != self.applied_opacity {
             self.applied_opacity = opacity;
             window.set_background_appearance(if opacity < 1.0 {
@@ -2019,11 +2071,41 @@ impl Render for Workspace {
         let active_id = self.focused_terminal(window, cx).map(|t| t.entity_id());
         self.split_bounds.borrow_mut().clear();
         let bounds = self.split_bounds.clone();
+        let is_welcome = self.tabs.is_empty();
         let body = self
             .tabs
             .get(self.active)
             .map(|tab| tab.root.render(active_id, multi, &bounds, cx))
             .unwrap_or_else(|| self.render_welcome(cx));
+        let gradient_layer = crate::gradients::by_id(&st.gradient).map(|preset| {
+            let intensity = if is_welcome {
+                st.gradient_intensity.max(0.88)
+            } else {
+                st.gradient_intensity
+            };
+            let dir = st.gradient_direction;
+            let with_effect = st.gradient_effect;
+            let base_bg = t.background;
+            div()
+                .absolute()
+                .inset_0()
+                .opacity(opacity)
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            let bw = f32::from(bounds.size.width);
+                            let bh = f32::from(bounds.size.height);
+                            crate::gradients::canvas_image(preset, bw, bh, dir, with_effect, base_bg, intensity)
+                        },
+                        move |bounds, img, window, _| {
+                            if let Some(img) = img {
+                                let _ = window.paint_image(bounds, Corners::default(), img, 0, false);
+                            }
+                        },
+                    )
+                    .size_full(),
+                )
+        });
         let sftp = if self.sftp_open && self.active_is_ssh(window, cx) {
             self.sftp_panel(window, cx)
         } else {
@@ -2174,7 +2256,16 @@ impl Render for Workspace {
                     .flex_1()
                     .min_h_0()
                     .when_some(self.sidebar.clone().filter(|_| self.show_sidebar), |d, sb| d.child(sb))
-                    .child(div().flex().flex_1().min_w_0().min_h_0().child(body))
+                    .child(
+                        div()
+                            .relative()
+                            .flex()
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .children(gradient_layer)
+                            .child(div().relative().flex().flex_1().min_w_0().min_h_0().child(body)),
+                    )
                     .when_some(sftp, |d, p| d.child(p)),
             )
             .children(tab_menu)
