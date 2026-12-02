@@ -569,7 +569,21 @@ impl ProfileEditor {
                 return;
             }
         };
+        fn auth_target(k: &ProfileKind) -> (&'static str, &str, &str) {
+            match k {
+                ProfileKind::Ssh { host, user, .. } => ("ssh", host.as_str(), user.as_str()),
+                ProfileKind::Rdp { host, user, .. } => ("rdp", host.as_str(), user.as_str()),
+                ProfileKind::Vnc { host, user, .. } => ("vnc", host.as_str(), user.as_str()),
+                ProfileKind::Telnet { host, .. } => ("telnet", host.as_str(), ""),
+                ProfileKind::Serial { device, .. } => ("serial", device.as_str(), ""),
+                ProfileKind::Local { .. } => ("local", "", ""),
+            }
+        }
+        let mut target_changed = false;
         let res = Store::load().and_then(|mut s| {
+            if let Some(prev) = s.profiles.iter().find(|p| p.id == profile.id) {
+                target_changed = auth_target(&prev.kind) != auth_target(&profile.kind);
+            }
             s.upsert(profile.clone());
             s.save()
         });
@@ -578,8 +592,8 @@ impl ProfileEditor {
             cx.notify();
             return;
         }
-        // Without "save password" any stored one must go.
-        if !matches!(
+        // Forget stored password if disabled OR if protocol/host/user changed (prevents credential leak).
+        let keep_password = matches!(
             profile.kind,
             ProfileKind::Ssh {
                 save_password: true,
@@ -591,7 +605,8 @@ impl ProfileEditor {
                 save_password: true,
                 ..
             }
-        ) {
+        );
+        if !keep_password || target_changed {
             crate::keychain::forget(&profile.id);
         }
         let ws = self.workspace.clone();
@@ -607,7 +622,14 @@ impl ProfileEditor {
     }
 
     fn duplicate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Ok(mut p) = self.build(cx) else { return };
+        let mut p = match self.build(cx) {
+            Ok(p) => p,
+            Err(e) => {
+                self.error = Some(e);
+                cx.notify();
+                return;
+            }
+        };
         p.id = new_id("p");
         p.name = format!("{} (copia)", p.name);
         let ws = self.workspace.clone();

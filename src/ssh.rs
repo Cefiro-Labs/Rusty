@@ -235,13 +235,44 @@ pub struct Extras {
     pub x11: Option<crate::x11::Display>,
 }
 
+/// Strip control/escape characters from untrusted server banners and prompts.
+fn sanitize_server_text(s: &str) -> String {
+    s.chars()
+        .filter(|&c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
+        .collect()
+}
+
+/// Check if a public key is explicitly listed as `@revoked` in known_hosts.
+fn is_revoked_key(key: &russh::keys::PublicKey) -> bool {
+    let path = expand_tilde("~/.ssh/known_hosts");
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let target_fp = key.fingerprint(HashAlg::Sha256);
+    text.lines().any(|l| {
+        let mut f = l.split_whitespace();
+        if f.next() != Some("@revoked") {
+            return false;
+        }
+        let _patterns = f.next();
+        let _alg = f.next();
+        f.next()
+            .and_then(|b64| russh::keys::parse_public_key_base64(b64).ok())
+            .is_some_and(|k| k.fingerprint(HashAlg::Sha256) == target_fp)
+    })
+}
+
 /// CA keys from `@cert-authority` lines in known_hosts that apply to this host.
 fn cert_authorities(host: &str, port: u16) -> Vec<russh::keys::PublicKey> {
     let path = expand_tilde("~/.ssh/known_hosts");
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
-    let names = [host.to_string(), format!("[{host}]:{port}")];
+    let names: Vec<String> = if port == 22 {
+        vec![host.to_string(), format!("[{host}]:{port}")]
+    } else {
+        vec![format!("[{host}]:{port}")]
+    };
     text.lines()
         .filter_map(|l| {
             let mut f = l.split_whitespace();
@@ -271,6 +302,14 @@ fn cert_authorities(host: &str, port: u16) -> Vec<russh::keys::PublicKey> {
 impl Client {
     /// A certificate signed by a trusted CA, valid now, for this host.
     fn check_certificate(&self, cert: &russh::keys::Certificate) -> Result<(), String> {
+        let host_key = russh::keys::PublicKey::from(cert.public_key().clone());
+        let ca_key = russh::keys::PublicKey::from(cert.signature_key().clone());
+        if is_revoked_key(&host_key) || is_revoked_key(&ca_key) {
+            return Err("clave o CA revocada en known_hosts".into());
+        }
+        if !cert.critical_options().is_empty() {
+            return Err("el certificado contiene opciones críticas no admitidas".into());
+        }
         let cas = cert_authorities(&self.host, self.port);
         if cas.is_empty() {
             return Err("ninguna @cert-authority de known_hosts cubre este host".into());
@@ -356,7 +395,7 @@ impl client::Handler for Client {
     }
 
     async fn auth_banner(&mut self, banner: &str, _s: &mut client::Session) -> Result<(), Self::Error> {
-        self.tty.print(banner);
+        self.tty.print(&sanitize_server_text(banner));
         Ok(())
     }
 
@@ -487,12 +526,13 @@ fn client_config(target: &SshTarget) -> Arc<client::Config> {
 }
 
 /// Connect (through ProxyJump if configured) and authenticate.
+/// Returns the target handle alongside any jump-host handles that must stay alive.
 fn connect_and_auth<'a>(
     target: &'a SshTarget,
     tty: &'a Tty,
     depth: usize,
     extras: Option<Arc<Extras>>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Handle<Client>>> + Send + 'a>> {
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(Handle<Client>, Vec<Handle<Client>>)>> + Send + 'a>> {
     Box::pin(async move {
         if depth > 4 {
             bail!("demasiados saltos ProxyJump");
@@ -503,45 +543,48 @@ fn connect_and_auth<'a>(
             tty: tty.weak(),
             extras,
         };
+        let timeout = std::time::Duration::from_secs(15);
+        let late = || anyhow!("tiempo de espera agotado conectando a {}:{}", target.host, target.port);
+        let mut jumps = Vec::new();
         let mut handle = if let Some(jump) = &target.proxy_jump {
             // Only the first hop of a comma-separated list is honored per level;
             // the jump host's own config can chain further.
             let first = jump.split(',').next().unwrap_or(jump).trim();
             let jt = SshTarget::resolve(first, &SshConfig::load_default());
             tty.info(&format!("Saltando a través de {}…", jt.label()));
-            let jh = connect_and_auth(&jt, tty, depth + 1, None).await?;
+            let (jh, mut inner_jumps) = connect_and_auth(&jt, tty, depth + 1, None).await?;
             let ch = jh
                 .channel_open_direct_tcpip(target.host.clone(), target.port as u32, "127.0.0.1", 0)
                 .await
                 .context("abriendo túnel ProxyJump")?;
             let stream = ch.into_stream();
-            // Keep the jump connection alive for as long as the tunnel.
-            std::mem::forget(jh);
-            client::connect_stream(client_config(target), stream, handler).await?
-        } else {
-            let timeout = std::time::Duration::from_secs(15);
-            let late = || anyhow!("tiempo de espera agotado conectando a {}:{}", target.host, target.port);
-            if target.proxy.kind == crate::proxy::ProxyKind::None {
-                tokio::time::timeout(
-                    timeout,
-                    client::connect(client_config(target), (target.host.as_str(), target.port), handler),
-                )
+            jumps.push(jh);
+            jumps.append(&mut inner_jumps);
+            tokio::time::timeout(timeout, client::connect_stream(client_config(target), stream, handler))
                 .await
                 .map_err(|_| late())??
-            } else {
-                tty.info(&format!("Usando proxy {}…", target.proxy.kind.label()));
-                let stream = tokio::time::timeout(
-                    timeout,
-                    crate::proxy::connect(&target.proxy, &target.host, target.port, &target.user),
-                )
+        } else if target.proxy.kind == crate::proxy::ProxyKind::None {
+            tokio::time::timeout(
+                timeout,
+                client::connect(client_config(target), (target.host.as_str(), target.port), handler),
+            )
+            .await
+            .map_err(|_| late())??
+        } else {
+            tty.info(&format!("Usando proxy {}…", target.proxy.kind.label()));
+            let stream = tokio::time::timeout(
+                timeout,
+                crate::proxy::connect(&target.proxy, &target.host, target.port, &target.user),
+            )
+            .await
+            .map_err(|_| late())?
+            .map_err(|e| anyhow!("{e}"))?;
+            tokio::time::timeout(timeout, client::connect_stream(client_config(target), stream, handler))
                 .await
-                .map_err(|_| late())?
-                .map_err(|e| anyhow!("{e}"))?;
-                client::connect_stream(client_config(target), stream, handler).await?
-            }
+                .map_err(|_| late())??
         };
         authenticate(&mut handle, target, tty).await?;
-        Ok(handle)
+        Ok((handle, jumps))
     })
 }
 
@@ -665,29 +708,34 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
                         break;
                     }
                     if !name.is_empty() {
-                        tty.print(&format!("{name}\n"));
+                        tty.print(&format!("{}\n", sanitize_server_text(&name)));
                     }
                     if !instructions.is_empty() {
-                        tty.print(&format!("{instructions}\n"));
+                        tty.print(&format!("{}\n", sanitize_server_text(&instructions)));
                     }
-                    let lone_secret = prompts.len() == 1 && !prompts[0].echo;
+                    let looks_like_password = prompts.len() == 1
+                        && !prompts[0].echo
+                        && (prompts[0].prompt.is_empty()
+                            || prompts[0].prompt.to_ascii_lowercase().contains("pass"));
                     let mut answers = Vec::new();
-                    if lone_secret && rounds == 1 {
-                        if let Some(p) = saved.take() {
-                            used_saved = true;
-                            answers.push(p);
-                        }
+                    if looks_like_password && rounds == 1
+                        && let Some(p) = saved.take()
+                    {
+                        used_saved = true;
+                        answers.push(p);
                     }
                     if answers.is_empty() {
                         for p in prompts {
                             let label = if p.prompt.is_empty() {
                                 format!("{user}@{} password: ", target.host)
                             } else {
-                                p.prompt
+                                sanitize_server_text(&p.prompt)
                             };
                             answers.push(tty.read_line(&label, p.echo).await?);
                         }
-                        typed = lone_secret.then(|| answers[0].clone());
+                        if rounds == 1 && looks_like_password {
+                            typed = Some(answers[0].clone());
+                        }
                     }
                     resp = handle.authenticate_keyboard_interactive_respond(answers).await?;
                 }
@@ -794,7 +842,7 @@ pub fn connect_session(target: SshTarget) -> Session {
                 target.user, target.host, target.port
             ));
             let result = run_shell(&target, &tty, &resize_rx, &handle_slot, &forwards).await;
-            *handle_slot.lock().unwrap() = None;
+            *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let why = match result {
                 Ok(End::Exited) | Ok(End::TabClosed) => break,
                 Ok(End::Lost) => "Se ha perdido la conexión.".to_string(),
@@ -851,8 +899,9 @@ async fn run_shell(
         agent: target.agent_forward,
         x11: x11.clone(),
     });
-    let handle = Arc::new(connect_and_auth(target, tty, 0, Some(extras)).await?);
-    *handle_slot.lock().unwrap() = Some(handle.clone());
+    let (handle, jumps) = connect_and_auth(target, tty, 0, Some(extras)).await?;
+    let handle = Arc::new(handle);
+    *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
     forwards.start_all(&handle);
     for f in forwards.specs() {
         tty.info(&format!("Redirección: {}", f.describe()));
@@ -912,16 +961,27 @@ async fn run_shell(
             },
             r = resize_rx.recv_async() => {
                 if let Ok((s, w, h)) = r {
-                    let _ = channel.window_change(s.cols as u32, s.rows as u32, (s.cols * w) as u32, (s.rows * h) as u32).await;
+                    let _ = channel
+                        .window_change(
+                            s.cols as u32,
+                            s.rows as u32,
+                            (s.cols as u32) * (w as u32),
+                            (s.rows as u32) * (h as u32),
+                        )
+                        .await;
                 }
             }
         }
     };
     let _ = channel.close().await;
+    forwards.stop_all();
     // Only disconnect if no SFTP panel still holds the connection.
-    *handle_slot.lock().unwrap() = None;
+    *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if Arc::strong_count(&handle) <= 1 {
         let _ = handle.disconnect(Disconnect::ByApplication, "", "es").await;
+    }
+    for jh in jumps {
+        let _ = jh.disconnect(Disconnect::ByApplication, "", "es").await;
     }
     Ok(end)
 }

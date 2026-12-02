@@ -14,26 +14,42 @@ pub struct Screen {
     pub bgra: Vec<u8>,
 }
 
+const MAX_SCREEN_DIM: u32 = 16_384;
+
 impl Screen {
     pub fn resize(&mut self, w: u32, h: u32) {
+        let w = w.min(MAX_SCREEN_DIM);
+        let h = h.min(MAX_SCREEN_DIM);
+        let Some(bytes) = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(4)) else {
+            return;
+        };
         self.width = w;
         self.height = h;
-        self.bgra = vec![0; (w * h * 4) as usize];
+        self.bgra = vec![0; bytes];
     }
 
-    /// Copy a BGRA rectangle into the screen (clipped).
+    /// Copy a BGRA rectangle into the screen (clipped, overflow-safe).
     pub fn blit(&mut self, x: u32, y: u32, w: u32, h: u32, data: &[u8]) {
         let (sw, sh) = (self.width, self.height);
-        if x >= sw || y >= sh {
+        if x >= sw || y >= sh || w == 0 || h == 0 {
             return;
         }
         let cw = w.min(sw - x) as usize;
-        for row in 0..h.min(sh - y) as usize {
-            let src = row * w as usize * 4;
-            let dst = ((y as usize + row) * sw as usize + x as usize) * 4;
-            if src + cw * 4 <= data.len() {
-                let out = &mut self.bgra[dst..dst + cw * 4];
-                out.copy_from_slice(&data[src..src + cw * 4]);
+        let ch = h.min(sh - y) as usize;
+        let Some(row_bytes) = cw.checked_mul(4) else { return };
+        let Some(src_stride) = (w as usize).checked_mul(4) else { return };
+        let Some(dst_stride) = (sw as usize).checked_mul(4) else { return };
+        for row in 0..ch {
+            let Some(src) = row.checked_mul(src_stride) else { break };
+            let Some(dst) = (y as usize + row)
+                .checked_mul(dst_stride)
+                .and_then(|o| o.checked_add((x as usize) * 4))
+            else {
+                break;
+            };
+            if src.saturating_add(row_bytes) <= data.len() && dst.saturating_add(row_bytes) <= self.bgra.len() {
+                let out = &mut self.bgra[dst..dst + row_bytes];
+                out.copy_from_slice(&data[src..src + row_bytes]);
                 // Servers leave the padding byte at 0: make it opaque.
                 for a in out.iter_mut().skip(3).step_by(4) {
                     *a = 255;
@@ -44,16 +60,30 @@ impl Screen {
 
     /// Move a rectangle within the screen (VNC CopyRect).
     pub fn copy_rect(&mut self, sx: u32, sy: u32, dx: u32, dy: u32, w: u32, h: u32) {
-        let mut tmp = Vec::with_capacity((w * h * 4) as usize);
+        if w == 0 || h == 0 || w > MAX_SCREEN_DIM || h > MAX_SCREEN_DIM {
+            return;
+        }
+        let Some(cap) = (w as usize).checked_mul(h as usize).and_then(|p| p.checked_mul(4)) else {
+            return;
+        };
+        let mut tmp = Vec::with_capacity(cap);
         for row in 0..h {
-            let y = sy + row;
+            let Some(y) = sy.checked_add(row) else {
+                tmp.extend(std::iter::repeat_n(0, (w as usize) * 4));
+                continue;
+            };
             if y >= self.height || sx >= self.width {
-                tmp.extend(std::iter::repeat_n(0, (w * 4) as usize));
+                tmp.extend(std::iter::repeat_n(0, (w as usize) * 4));
                 continue;
             }
             let cw = w.min(self.width - sx) as usize;
-            let start = ((y * self.width + sx) * 4) as usize;
-            tmp.extend_from_slice(&self.bgra[start..start + cw * 4]);
+            let start = ((y as usize) * (self.width as usize) + (sx as usize)) * 4;
+            let end = start + cw * 4;
+            if end <= self.bgra.len() {
+                tmp.extend_from_slice(&self.bgra[start..end]);
+            } else {
+                tmp.extend(std::iter::repeat_n(0, cw * 4));
+            }
             tmp.extend(std::iter::repeat_n(0, (w as usize - cw) * 4));
         }
         self.blit(dx, dy, w, h, &tmp);
@@ -141,7 +171,7 @@ impl Remote {
 
     /// Desktop size to ask for: the pane in device pixels (even, within limits).
     pub fn wanted_size(&self) -> (u16, u16, u32) {
-        let (w, h, s) = *self.viewport.lock().unwrap();
+        let (w, h, s) = *self.viewport.lock().unwrap_or_else(|e| e.into_inner());
         if w < 64.0 || h < 64.0 {
             return (1280, 800, 100);
         }

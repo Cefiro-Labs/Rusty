@@ -76,9 +76,18 @@ impl Progress {
     }
 }
 
+const MAX_RECEIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 fn safe_name(raw: &[u8]) -> String {
     let s = String::from_utf8_lossy(raw);
-    let base = s.rsplit('/').next().unwrap_or("").trim();
+    let base = s
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or("")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>();
+    let base = base.trim().trim_start_matches('.');
     if base.is_empty() || base == "." || base == ".." {
         "archivo".into()
     } else {
@@ -86,19 +95,31 @@ fn safe_name(raw: &[u8]) -> String {
     }
 }
 
-fn unique(dir: &Path, name: &str) -> PathBuf {
-    let p = dir.join(name);
-    if !p.exists() {
-        return p;
+/// Atomically create a unique file in `dir` with `O_CREAT | O_EXCL` (never follows symlinks).
+fn create_unique(dir: &Path, name: &str) -> Result<(File, PathBuf), String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    let first = dir.join(name);
+    match opts.open(&first) {
+        Ok(f) => return Ok((f, first)),
+        Err(e) if e.kind() != std::io::ErrorKind::AlreadyExists => {
+            return Err(format!("{}: {e}", first.display()));
+        }
+        Err(_) => {}
     }
     let (stem, ext) = match name.rsplit_once('.') {
         Some((s, e)) if !s.is_empty() => (s.to_string(), format!(".{e}")),
         _ => (name.to_string(), String::new()),
     };
-    (1..)
-        .map(|i| dir.join(format!("{stem} ({i}){ext}")))
-        .find(|c| !c.exists())
-        .unwrap()
+    for i in 1..=10_000u32 {
+        let p = dir.join(format!("{stem} ({i}){ext}"));
+        match opts.open(&p) {
+            Ok(f) => return Ok((f, p)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("{}: {e}", p.display())),
+        }
+    }
+    Err("demasiados archivos con el mismo nombre".into())
 }
 
 /// Feed `pending` and read more when the engine is idle. Returns false at EOF.
@@ -127,16 +148,21 @@ pub fn receive(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf>,
     let mut pending = initial.to_vec();
     let mut saved = Vec::new();
     let mut file: Option<(File, PathBuf, String, Option<u64>, u64)> = None;
+    let mut total_received = 0u64;
     let mut progress = Progress::new();
+    let cleanup = |file: &mut Option<(File, PathBuf, String, Option<u64>, u64)>| {
+        if let Some((f, p, ..)) = file.take() {
+            drop(f);
+            let _ = std::fs::remove_file(p);
+        }
+    };
     loop {
         if (io.cancelled)() {
             rx.abort().ok();
             if let Action::WriteWire(b) = rx.poll() {
                 (io.write)(b);
             }
-            if let Some((_, p, ..)) = file.take() {
-                let _ = std::fs::remove_file(p);
-            }
+            cleanup(&mut file);
             return Err("cancelado".into());
         }
         match rx.poll() {
@@ -147,19 +173,33 @@ pub fn receive(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf>,
             }
             Action::WriteFile(b) => {
                 let n = b.len();
+                total_received = total_received.saturating_add(n as u64);
+                if total_received > MAX_RECEIVE_BYTES {
+                    rx.abort().ok();
+                    if let Action::WriteWire(w) = rx.poll() {
+                        (io.write)(w);
+                    }
+                    cleanup(&mut file);
+                    return Err("transferencia Zmodem excede el límite máximo (2 GB)".into());
+                }
                 if let Some((f, _, name, total, done)) = file.as_mut() {
-                    f.write_all(b).map_err(|e| e.to_string())?;
+                    if let Err(e) = f.write_all(b) {
+                        cleanup(&mut file);
+                        return Err(e.to_string());
+                    }
                     *done += n as u64;
                     if let Some(l) = progress.line("↓", name, *done, *total, false) {
                         (io.status)(&l);
                     }
                 }
-                rx.file_written(n).map_err(|e| format!("{e:?}"))?;
+                if let Err(e) = rx.file_written(n) {
+                    cleanup(&mut file);
+                    return Err(format!("{e:?}"));
+                }
             }
             Action::Event(Event::FileStarted(info)) => {
                 let name = safe_name(info.name);
-                let path = unique(dir, &name);
-                let f = File::create(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let (f, path) = create_unique(dir, &name)?;
                 progress = Progress::new();
                 file = Some((f, path, name, info.size.map(|s| s.get() as u64), 0));
             }
@@ -184,12 +224,15 @@ pub fn receive(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf>,
                 return Ok((saved, rest));
             }
             Action::Event(Event::Aborted) => {
-                if let Some((_, p, ..)) = file.take() {
-                    let _ = std::fs::remove_file(p);
-                }
+                cleanup(&mut file);
                 return Err("el otro lado canceló la transferencia".into());
             }
-            Action::Idle => refill(&mut pending, &mut |b| rx.submit_wire(b), io)?,
+            Action::Idle => {
+                if let Err(e) = refill(&mut pending, &mut |b| rx.submit_wire(b), io) {
+                    cleanup(&mut file);
+                    return Err(e);
+                }
+            }
             _ => {}
         }
     }
@@ -202,8 +245,10 @@ pub fn send(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>, S
     let mut queue: std::collections::VecDeque<PathBuf> = files.iter().cloned().collect();
     let mut current: Option<(File, String, u64, u64)> = None;
     let mut want_next = true;
+    let mut backpressured = false;
     let mut finishing = false;
     let mut progress = Progress::new();
+    let mut read_buf = Vec::new();
     loop {
         if (io.cancelled)() {
             tx.abort();
@@ -214,6 +259,7 @@ pub fn send(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>, S
         }
         // Offer the next file (or finish) as soon as the engine accepts it.
         if want_next {
+            backpressured = false;
             match queue.front() {
                 Some(path) => {
                     let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
@@ -228,7 +274,7 @@ pub fn send(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>, S
                         .modified()
                         .map(|t| t.duration_since(std::time::UNIX_EPOCH).unwrap_or_default())
                     {
-                        info = info.with_modified(m.as_secs() as u32);
+                        info = info.with_modified(m.as_secs().min(u32::MAX as u64) as u32);
                     }
                     match tx.start_file(info) {
                         Ok(()) => {
@@ -237,7 +283,7 @@ pub fn send(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>, S
                             current = Some((f, name, meta.len(), 0));
                             want_next = false;
                         }
-                        Err(zmodem2::Error::Backpressure) => {}
+                        Err(zmodem2::Error::Backpressure) => backpressured = true,
                         Err(e) => return Err(format!("{e:?}")),
                     }
                 }
@@ -246,7 +292,7 @@ pub fn send(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>, S
                         finishing = true;
                         want_next = false;
                     }
-                    Err(zmodem2::Error::Backpressure) => {}
+                    Err(zmodem2::Error::Backpressure) => backpressured = true,
                     Err(e) => return Err(format!("{e:?}")),
                 },
                 None => want_next = false,
@@ -264,19 +310,19 @@ pub fn send(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>, S
                 };
                 f.seek(SeekFrom::Start(offset.get() as u64))
                     .map_err(|e| e.to_string())?;
-                let mut buf = vec![0u8; max_len];
-                let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+                read_buf.resize(max_len, 0);
+                let n = f.read(&mut read_buf).map_err(|e| e.to_string())?;
                 *done = offset.get() as u64 + n as u64;
                 if let Some(l) = progress.line("↑", name, *done, Some(*total), false) {
                     (io.status)(&l);
                 }
-                tx.submit_file(&buf[..n]).map_err(|e| format!("{e:?}"))?;
+                tx.submit_file(&read_buf[..n]).map_err(|e| format!("{e:?}"))?;
             }
             Action::Event(Event::FileCompleted) => {
-                if let Some((_, name, total, _)) = current.take() {
-                    if let Some(l) = progress.line("↑", &name, total, Some(total), true) {
-                        (io.status)(&format!("{l}  ✓"));
-                    }
+                if let Some((_, name, total, _)) = current.take()
+                    && let Some(l) = progress.line("↑", &name, total, Some(total), true)
+                {
+                    (io.status)(&format!("{l}  ✓"));
                 }
                 want_next = true;
             }
@@ -290,22 +336,24 @@ pub fn send(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>, S
                 return Ok(pending);
             }
             Action::Event(Event::Aborted) => return Err("el otro lado canceló la transferencia".into()),
-            Action::Idle => {
-                if !want_next {
-                    refill(&mut pending, &mut |b| tx.submit_wire(b), io)?;
-                }
+            Action::Idle if !want_next || backpressured => {
+                refill(&mut pending, &mut |b| tx.submit_wire(b), io)?;
             }
             _ => {}
         }
     }
 }
 
-/// Where received files go.
+/// Where received files go (never falls back to $HOME or CWD).
 pub fn download_dir() -> PathBuf {
     std::env::var_os("RUSTY_ZMODEM_DIR")
         .map(PathBuf::from)
         .or_else(dirs::download_dir)
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default())
+        .unwrap_or_else(|| {
+            let d = std::env::temp_dir().join("rusty-zmodem");
+            let _ = std::fs::create_dir_all(&d);
+            d
+        })
 }
 
 #[cfg(test)]
@@ -319,6 +367,8 @@ mod tests {
         assert_eq!(detect(b"hola **B00"), Detect::None);
         assert_eq!(safe_name(b"../../etc/passwd"), "passwd");
         assert_eq!(safe_name(b".."), "archivo");
+        assert_eq!(safe_name(b".zshenv"), "zshenv");
+        assert_eq!(safe_name(b"..\\..\\evil\x1b[31m.txt"), "evil[31m.txt");
     }
 }
 

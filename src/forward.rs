@@ -156,7 +156,7 @@ impl Forwards {
 
     fn push(&self, forward: Forward) -> u64 {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
-        self.entries.lock().unwrap().push(Entry {
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).push(Entry {
             id,
             forward,
             status: Status::Pending,
@@ -165,34 +165,54 @@ impl Forwards {
     }
 
     pub fn list(&self) -> Vec<Entry> {
-        self.entries.lock().unwrap().clone()
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn specs(&self) -> Vec<Forward> {
-        self.entries.lock().unwrap().iter().map(|e| e.forward.clone()).collect()
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .map(|e| e.forward.clone())
+            .collect()
     }
 
     fn set_status(&self, id: u64, s: Status) {
-        if let Some(e) = self.entries.lock().unwrap().iter_mut().find(|e| e.id == id) {
+        if let Some(e) = self
+            .entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter_mut()
+            .find(|e| e.id == id)
+        {
             e.status = s;
         }
     }
 
     /// Local target for a connection the server opened on a remote forward.
     pub fn remote_target(&self, address: &str, port: u32) -> Option<(String, u16)> {
-        let map = self.remote.lock().unwrap();
+        let map = self.remote.lock().unwrap_or_else(|e| e.into_inner());
         map.get(&(address.to_string(), port))
-            .or_else(|| map.iter().find(|((_, p), _)| *p == port).map(|(_, v)| v))
+            .or_else(|| {
+                ["", "0.0.0.0", "::", "*"]
+                    .iter()
+                    .find_map(|w| map.get(&((*w).to_string(), port)))
+            })
             .cloned()
+    }
+
+    /// Stop all active forward listeners and clear remote forward state.
+    pub fn stop_all(&self) {
+        for (_, t) in self.tasks.lock().unwrap_or_else(|e| e.into_inner()).drain() {
+            t.abort();
+        }
+        self.remote.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.remote_ids.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 
     /// Start every forward on a fresh connection (stops the old listeners).
     pub fn start_all(self: &Arc<Self>, handle: &SshHandle) {
-        for (_, t) in self.tasks.lock().unwrap().drain() {
-            t.abort();
-        }
-        self.remote.lock().unwrap().clear();
-        self.remote_ids.lock().unwrap().clear();
+        self.stop_all();
         for e in self.list() {
             self.start(e.id, e.forward, handle.clone());
         }
@@ -209,12 +229,18 @@ impl Forwards {
     }
 
     pub fn remove(self: &Arc<Self>, id: u64, handle: Option<SshHandle>) {
-        self.entries.lock().unwrap().retain(|e| e.id != id);
-        if let Some(t) = self.tasks.lock().unwrap().remove(&id) {
+        self.entries
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|e| e.id != id);
+        if let Some(t) = self.tasks.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
             t.abort();
         }
-        if let Some((addr, port)) = self.remote_ids.lock().unwrap().remove(&id) {
-            self.remote.lock().unwrap().remove(&(addr.clone(), port));
+        if let Some((addr, port)) = self.remote_ids.lock().unwrap_or_else(|e| e.into_inner()).remove(&id) {
+            self.remote
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&(addr.clone(), port));
             if let Some(h) = handle {
                 crate::ssh::runtime().spawn(async move {
                     let _ = h.cancel_tcpip_forward(addr, port).await;
@@ -229,6 +255,7 @@ impl Forwards {
             Err(e) => return self.set_status(id, Status::Failed(e)),
         };
         let me = self.clone();
+        let mut tasks = self.tasks.lock().unwrap_or_else(|e| e.into_inner());
         let task = crate::ssh::runtime().spawn(async move {
             let r = match forward.kind {
                 ForwardKind::Local => me.run_local(id, p, handle).await,
@@ -239,7 +266,7 @@ impl Forwards {
                 me.set_status(id, Status::Failed(e));
             }
         });
-        self.tasks.lock().unwrap().insert(id, task.abort_handle());
+        tasks.insert(id, task.abort_handle());
     }
 
     async fn run_local(&self, id: u64, p: Parsed, handle: SshHandle) -> Result<(), String> {
@@ -291,18 +318,41 @@ impl Forwards {
     }
 
     async fn run_remote(&self, id: u64, p: Parsed, handle: SshHandle) -> Result<(), String> {
-        let bound = handle
-            .tcpip_forward(p.bind_addr.clone(), p.bind_port as u32)
-            .await
-            .map_err(|e| format!("el servidor no lo permite ({e})"))?;
+        if p.bind_port != 0 {
+            self.remote
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert((p.bind_addr.clone(), p.bind_port as u32), (p.host.clone(), p.port));
+        }
+        let bound = match handle.tcpip_forward(p.bind_addr.clone(), p.bind_port as u32).await {
+            Ok(b) => b,
+            Err(e) => {
+                if p.bind_port != 0 {
+                    self.remote
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .remove(&(p.bind_addr, p.bind_port as u32));
+                }
+                return Err(format!("el servidor no lo permite ({e})"));
+            }
+        };
         let port = if p.bind_port == 0 { bound } else { p.bind_port as u32 };
         self.remote
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .insert((p.bind_addr.clone(), port), (p.host, p.port));
-        self.remote_ids.lock().unwrap().insert(id, (p.bind_addr, port));
+        self.remote_ids
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(id, (p.bind_addr, port));
         self.set_status(id, Status::Active);
         Ok(())
+    }
+}
+
+impl Drop for Forwards {
+    fn drop(&mut self) {
+        self.stop_all();
     }
 }
 
@@ -320,6 +370,12 @@ type Reply = Box<dyn Fn(bool) -> Vec<u8> + Send>;
 /// SOCKS4/4a/5 server side (CONNECT only, no auth). Returns the target and a
 /// builder for the success/failure reply.
 pub async fn socks_handshake(s: &mut TcpStream) -> Result<(String, u16, Reply), String> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), socks_handshake_inner(s))
+        .await
+        .map_err(|_| "tiempo de espera agotado en handshake SOCKS".to_string())?
+}
+
+async fn socks_handshake_inner(s: &mut TcpStream) -> Result<(String, u16, Reply), String> {
     let e = |e: std::io::Error| e.to_string();
     let ver = s.read_u8().await.map_err(e)?;
     match ver {
@@ -334,6 +390,9 @@ pub async fn socks_handshake(s: &mut TcpStream) -> Result<(String, u16, Reply), 
             s.write_all(&[5, 0]).await.map_err(e)?;
             let mut hdr = [0u8; 4];
             s.read_exact(&mut hdr).await.map_err(e)?;
+            if hdr[0] != 5 {
+                return Err("SOCKS5: versión inválida en petición".into());
+            }
             if hdr[1] != 1 {
                 let _ = s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
                 return Err("solo CONNECT".into());
@@ -369,15 +428,24 @@ pub async fn socks_handshake(s: &mut TcpStream) -> Result<(String, u16, Reply), 
             let port = s.read_u16().await.map_err(e)?;
             let mut ip = [0u8; 4];
             s.read_exact(&mut ip).await.map_err(e)?;
-            // User id, NUL terminated.
-            while s.read_u8().await.map_err(e)? != 0 {}
-            let host = if ip[0] == 0 && ip[3] != 0 {
-                // SOCKS4a: the domain follows.
+            // User id, NUL terminated (bounded to prevent DoS).
+            let mut uid_len = 0usize;
+            while s.read_u8().await.map_err(e)? != 0 {
+                uid_len += 1;
+                if uid_len > 255 {
+                    return Err("SOCKS4: user id demasiado largo".into());
+                }
+            }
+            let host = if ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] != 0 {
+                // SOCKS4a: the domain follows (bounded to 255 bytes).
                 let mut d = Vec::new();
                 loop {
                     let b = s.read_u8().await.map_err(e)?;
                     if b == 0 {
                         break;
+                    }
+                    if d.len() >= 255 {
+                        return Err("SOCKS4a: dominio demasiado largo".into());
                     }
                     d.push(b);
                 }

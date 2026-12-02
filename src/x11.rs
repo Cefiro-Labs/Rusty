@@ -29,15 +29,15 @@ pub fn parse_display(d: &str) -> Option<(Socket, u32)> {
     } else if head.is_empty() || head == "unix" {
         Socket::Unix(PathBuf::from(format!("/tmp/.X11-unix/X{num}")))
     } else {
-        Socket::Tcp(head.to_string(), 6000 + num)
+        Socket::Tcp(head.to_string(), 6000u16.checked_add(num)?)
     };
     Some((socket, screen))
 }
 
-fn random_cookie() -> String {
+fn random_cookie() -> Result<String, String> {
     let mut b = [0u8; 16];
-    let _ = getrandom_fill(&mut b);
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    getrandom_fill(&mut b).map_err(|e| format!("no se pudo generar cookie X11: {e}"))?;
+    Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
 fn getrandom_fill(b: &mut [u8]) -> std::io::Result<()> {
@@ -51,8 +51,11 @@ pub fn local_display() -> Result<Display, String> {
         .ok()
         .filter(|d| !d.is_empty())
         .ok_or("no hay DISPLAY: instala XQuartz y ábrelo para usar X11")?;
+    if d.starts_with('-') {
+        return Err(format!("DISPLAY no válido: {d}"));
+    }
     let (socket, screen) = parse_display(&d).ok_or_else(|| format!("DISPLAY no válido: {d}"))?;
-    let cookie = ["xauth", "/opt/X11/bin/xauth"]
+    let cookie = ["/opt/X11/bin/xauth", "xauth"]
         .iter()
         .find_map(|bin| {
             let out = std::process::Command::new(bin).args(["list", &d]).output().ok()?;
@@ -63,7 +66,8 @@ pub fn local_display() -> Result<Display, String> {
                 (proto == "MIT-MAGIC-COOKIE-1").then(|| hex.to_string())
             })
         })
-        .unwrap_or_else(random_cookie);
+        .map(Ok)
+        .unwrap_or_else(random_cookie)?;
     Ok(Display { socket, screen, cookie })
 }
 
@@ -83,6 +87,7 @@ mod tests {
             Some((Socket::Tcp("10.0.0.2".into(), 6010), 1))
         );
         assert_eq!(parse_display("nada"), None);
-        assert_eq!(random_cookie().len(), 32);
+        assert_eq!(parse_display("host:60000"), None);
+        assert_eq!(random_cookie().unwrap().len(), 32);
     }
 }

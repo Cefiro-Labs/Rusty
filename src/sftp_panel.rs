@@ -262,18 +262,49 @@ pub async fn upload_dir(
     Ok(())
 }
 
-type RemoteTree = (Vec<String>, Vec<(String, String, u64)>);
+/// Validate a single remote filename before joining it onto any local path.
+/// Rejects path traversal (`..`, `.`), separators (`/`, `\`), NUL bytes, and absolute paths.
+fn validate_remote_name(name: &str) -> Result<&str, String> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return Err(format!("nombre de archivo remoto no válido: «{name}»"));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(name),
+        _ => Err(format!("nombre de archivo remoto inseguro: «{name}»")),
+    }
+}
 
-/// Everything under a remote folder: relative dirs, and (path, relative path, size).
+type RemoteTree = (Vec<String>, Vec<(String, String, u64)>, Vec<String>);
+
+/// Everything under a remote folder: relative dirs, regular files (path, rel, size), and symlinks.
+/// Enforces max depth and skips symlinks instead of recursing into them.
 async fn walk_remote(sftp: &SftpSession, root: &str) -> Result<RemoteTree, String> {
-    let (mut dirs, mut files) = (Vec::new(), Vec::new());
-    let mut stack = vec![(root.to_string(), String::new())];
-    while let Some((dir, rel)) = stack.pop() {
+    const MAX_DEPTH: usize = 64;
+    const MAX_ENTRIES: usize = 50_000;
+    let (mut dirs, mut files, mut symlinks) = (Vec::new(), Vec::new(), Vec::new());
+    let mut stack = vec![(root.to_string(), String::new(), 0usize)];
+    let mut seen = 0usize;
+    while let Some((dir, rel, depth)) = stack.pop() {
+        if depth > MAX_DEPTH {
+            return Err("árbol de carpetas demasiado profundo (>64 niveles)".into());
+        }
         dirs.push(rel.clone());
         for e in sftp.read_dir(dir.clone()).await.map_err(|e| e.to_string())? {
             let name = e.file_name();
             if name == "." || name == ".." {
                 continue;
+            }
+            validate_remote_name(&name)?;
+            seen += 1;
+            if seen > MAX_ENTRIES {
+                return Err("demasiados elementos en la carpeta (>50.000)".into());
             }
             let m = e.metadata();
             let r = if rel.is_empty() {
@@ -282,17 +313,19 @@ async fn walk_remote(sftp: &SftpSession, root: &str) -> Result<RemoteTree, Strin
                 format!("{rel}/{name}")
             };
             let full = join_remote(&dir, &name);
-            if m.is_dir() {
-                stack.push((full, r));
+            if m.is_symlink() {
+                symlinks.push(full);
+            } else if m.is_dir() {
+                stack.push((full, r, depth + 1));
             } else {
                 files.push((full, r, m.len()));
             }
         }
     }
-    Ok((dirs, files))
+    Ok((dirs, files, symlinks))
 }
 
-/// Download a remote folder into `local`.
+/// Download a remote folder into `local` (symlinks are skipped for safety).
 pub async fn download_dir(
     sftp: &SftpSession,
     remote: &str,
@@ -300,7 +333,7 @@ pub async fn download_dir(
     mut on_total: impl FnMut(u64),
     mut on_bytes: impl FnMut(u64),
 ) -> Result<(), String> {
-    let (dirs, files) = walk_remote(sftp, remote).await?;
+    let (dirs, files, _symlinks) = walk_remote(sftp, remote).await?;
     on_total(files.iter().map(|f| f.2).sum());
     for d in dirs {
         tokio::fs::create_dir_all(local.join(&d))
@@ -313,9 +346,12 @@ pub async fn download_dir(
     Ok(())
 }
 
-/// Delete a remote folder and everything in it (symlinks are removed, not followed).
+/// Delete a remote folder and everything in it (symlinks are unlinked, never followed).
 pub async fn remove_dir_all(sftp: &SftpSession, remote: &str) -> Result<(), String> {
-    let (mut dirs, files) = walk_remote(sftp, remote).await?;
+    let (mut dirs, files, symlinks) = walk_remote(sftp, remote).await?;
+    for path in symlinks {
+        sftp.remove_file(path).await.map_err(|e| e.to_string())?;
+    }
     for (path, _, _) in files {
         sftp.remove_file(path).await.map_err(|e| e.to_string())?;
     }
@@ -356,17 +392,30 @@ fn mtime(p: &Path) -> Option<SystemTime> {
 }
 
 fn open_in_editor(path: &Path) {
-    // Files with no associated app open in the default text editor.
-    let ok = std::process::Command::new("open")
-        .arg(path)
-        .status()
-        .is_ok_and(|s| s.success());
-    if !ok {
-        let _ = std::process::Command::new("open").arg("-t").arg(path).spawn();
-    }
+    let path = path.to_path_buf();
+    // Run off the UI thread so LaunchServices never blocks rendering.
+    std::thread::spawn(move || {
+        let ok = std::process::Command::new("open")
+            .arg(&path)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !ok {
+            let _ = std::process::Command::new("open").arg("-t").arg(&path).spawn();
+        }
+    });
 }
 
 // ---- panel ---------------------------------------------------------------------------
+
+impl Drop for SftpPanel {
+    fn drop(&mut self) {
+        for e in self.editing.drain(..) {
+            if let Some(dir) = e.local.parent() {
+                let _ = std::fs::remove_dir_all(dir);
+            }
+        }
+    }
+}
 
 impl SftpPanel {
     pub fn new(source: Option<Source>, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -643,8 +692,17 @@ impl SftpPanel {
 
     fn download(&mut self, entry: &Entry, cx: &mut Context<Self>) {
         let Some(sftp) = self.sftp.clone() else { return };
-        let downloads = dirs::download_dir().unwrap_or_else(|| dirs::home_dir().unwrap_or_default());
-        let local = unique_path(downloads.join(&entry.name));
+        let Ok(safe_name) = validate_remote_name(&entry.name) else {
+            self.status = Some(format!("Nombre remoto no válido: {}", entry.name));
+            cx.notify();
+            return;
+        };
+        let downloads = dirs::download_dir().unwrap_or_else(|| {
+            let d = std::env::temp_dir().join("rusty-downloads");
+            let _ = std::fs::create_dir_all(&d);
+            d
+        });
+        let local = unique_path(downloads.join(safe_name));
         let remote = join_remote(&self.cwd, &entry.name);
         let is_dir = entry.is_dir;
         let label = if is_dir {
@@ -740,10 +798,11 @@ impl SftpPanel {
         let Some(sftp) = self.sftp.clone() else { return };
         let task = cx.spawn(async move |this, cx| {
             let res = on_tokio(f(sftp)).await;
-            let _ = this.update(cx, |p, cx| {
-                p.refresh(cx);
-                if let Err(e) = res {
-                    p.status = Some(format!("{what}: {e}"));
+            let _ = this.update(cx, |p, cx| match res {
+                Ok(()) => p.refresh(cx),
+                Err(e) => {
+                    p.handle_error(format!("{what}: {e}"), cx);
+                    cx.notify();
                 }
             });
         });
@@ -756,7 +815,7 @@ impl SftpPanel {
         window.defer(cx, move |window, cx| {
             prompt_text(window, cx, "Nueva carpeta", "", "Crear", move |name, _, cx| {
                 let name = name.trim().to_string();
-                if name.is_empty() || name.contains('/') {
+                if validate_remote_name(&name).is_err() {
                     return Err("Nombre no válido.".into());
                 }
                 let path = join_remote(&cwd, &name);
@@ -870,11 +929,16 @@ impl SftpPanel {
         self._tasks.push(task);
     }
 
-    /// Download to a cache folder and open with the default editor; saves are
-    /// uploaded back by `check_edits`.
+    /// Download to a private (0700/0600) cache folder and open with the default editor;
+    /// saves are uploaded back by `check_edits` and cleaned up on stop/drop.
     fn edit(&mut self, entry: &Entry, cx: &mut Context<Self>) {
         let Some(sftp) = self.sftp.clone() else { return };
-        let remote = join_remote(&self.cwd, &entry.name);
+        let Ok(safe_name) = validate_remote_name(&entry.name) else {
+            self.status = Some(format!("Nombre remoto no válido: {}", entry.name));
+            cx.notify();
+            return;
+        };
+        let remote = join_remote(&self.cwd, safe_name);
         if let Some(e) = self.editing.iter().find(|e| e.remote == remote) {
             open_in_editor(&e.local);
             return;
@@ -884,28 +948,41 @@ impl SftpPanel {
             .join("Rusty/edit")
             .join(crate::profiles::new_id("e"));
         let _ = std::fs::create_dir_all(&dir);
-        let local = dir.join(&entry.name);
-        let idx = self.new_transfer(format!("{} (editar)", entry.name), Dir::Down, entry.size, None);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+        let local = dir.join(safe_name);
+        let idx = self.new_transfer(format!("{safe_name} (editar)"), Dir::Down, entry.size, None);
         let tx = self.progress_tx.clone();
         let (l, r) = (local.clone(), remote.clone());
         let task = cx.spawn(async move |this, cx| {
             let tx2 = tx.clone();
             let res = on_tokio(async move {
-                download_file(&sftp, r, &l, |n| {
+                let r = download_file(&sftp, r, &l, |n| {
                     let _ = tx2.send(Progress::Bytes(idx, n));
                 })
-                .await
+                .await;
+                #[cfg(unix)]
+                if r.is_ok() {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&l, std::fs::Permissions::from_mode(0o600));
+                }
+                r
             })
             .await;
             let ok = res.is_ok();
             let _ = tx.send(Progress::Finished(idx, res));
             if ok {
                 let _ = this.update(cx, |p, cx| {
-                    p.editing.push(Editing {
-                        modified: mtime(&local),
-                        local: local.clone(),
-                        remote,
-                    });
+                    if !p.editing.iter().any(|e| e.remote == remote) {
+                        p.editing.push(Editing {
+                            modified: mtime(&local),
+                            local: local.clone(),
+                            remote,
+                        });
+                    }
                     open_in_editor(&local);
                     cx.notify();
                 });
@@ -1274,7 +1351,10 @@ impl Render for SftpPanel {
                                 .child("dejar")
                                 .on_click(cx.listener(move |p, _, _, cx| {
                                     if i < p.editing.len() {
-                                        p.editing.remove(i);
+                                        let removed = p.editing.remove(i);
+                                        if let Some(dir) = removed.local.parent() {
+                                            let _ = std::fs::remove_dir_all(dir);
+                                        }
                                     }
                                     cx.notify();
                                 })),

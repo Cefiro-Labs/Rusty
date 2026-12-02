@@ -64,46 +64,67 @@ pub fn generation() -> u64 {
 
 static SETTINGS: LazyLock<RwLock<Settings>> = LazyLock::new(|| RwLock::new(Settings::default()));
 
-pub fn path() -> PathBuf {
-    dirs::home_dir().unwrap_or_default().join(".config/rusty/settings.toml")
+pub fn path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".config/rusty/settings.toml"))
 }
 
 /// Current settings (cheap clone).
 pub fn get() -> Settings {
-    SETTINGS.read().unwrap().clone()
+    SETTINGS.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 pub fn load() {
-    let s: Settings = std::fs::read_to_string(path())
-        .ok()
+    let s: Settings = path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
         .and_then(|t| toml::from_str(&t).ok())
         .unwrap_or_default();
     apply(s);
 }
 
-fn apply(mut s: Settings) {
-    s.font_size = s.font_size.clamp(8.0, 32.0);
-    s.line_height = s.line_height.clamp(1.0, 2.0);
-    s.opacity = s.opacity.clamp(0.5, 1.0);
+fn sanitize(mut s: Settings) -> Settings {
+    let def = Settings::default();
+    s.font_size = if s.font_size.is_finite() {
+        s.font_size.clamp(8.0, 32.0)
+    } else {
+        def.font_size
+    };
+    s.line_height = if s.line_height.is_finite() {
+        s.line_height.clamp(1.0, 2.0)
+    } else {
+        def.line_height
+    };
+    s.opacity = if s.opacity.is_finite() {
+        s.opacity.clamp(0.5, 1.0)
+    } else {
+        def.opacity
+    };
     s.scrollback = s.scrollback.clamp(100, 200_000);
+    s
+}
+
+fn apply(s: Settings) {
+    let s = sanitize(s);
     crate::theme::set_theme(&s.theme);
-    *SETTINGS.write().unwrap() = s;
+    *SETTINGS.write().unwrap_or_else(|e| e.into_inner()) = s;
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Change settings, persist them, and return the new value.
+/// Change settings, persist them atomically, and return the new value.
 pub fn update(f: impl FnOnce(&mut Settings)) -> Settings {
-    let mut s = get();
-    f(&mut s);
-    apply(s);
-    let s = get();
-    if let Some(dir) = path().parent() {
-        let _ = std::fs::create_dir_all(dir);
+    let snapshot = {
+        let mut guard = SETTINGS.write().unwrap_or_else(|e| e.into_inner());
+        let mut next = guard.clone();
+        f(&mut next);
+        let next = sanitize(next);
+        crate::theme::set_theme(&next.theme);
+        *guard = next.clone();
+        GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        next
+    };
+    if let (Some(p), Ok(text)) = (path(), toml::to_string_pretty(&snapshot)) {
+        let _ = crate::profiles::atomic_write_private(&p, &text);
     }
-    if let Ok(text) = toml::to_string_pretty(&s) {
-        let _ = std::fs::write(path(), text);
-    }
-    s
+    snapshot
 }
 
 #[cfg(test)]

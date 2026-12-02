@@ -102,10 +102,8 @@ pub fn connect_session(target: RdpTarget) -> Session {
     session
 }
 
-fn known_hosts_path() -> std::path::PathBuf {
-    dirs::home_dir()
-        .unwrap_or_default()
-        .join(".config/rusty/rdp_known_hosts")
+fn known_hosts_path() -> Option<std::path::PathBuf> {
+    dirs::home_dir().map(|h| h.join(".config/rusty/rdp_known_hosts"))
 }
 
 fn fingerprint(key: &[u8]) -> String {
@@ -115,9 +113,14 @@ fn fingerprint(key: &[u8]) -> String {
 
 /// Trust on first use, like SSH: remember the server key's fingerprint.
 async fn check_server_key(tty: &Tty, host: &str, port: u16, key: &[u8]) -> Result<()> {
-    let id = format!("{host}:{port}");
+    let clean_host = host.trim().to_ascii_lowercase();
+    if clean_host.is_empty() || clean_host.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        bail!("nombre de host RDP no válido: «{host}»");
+    }
+    let id = format!("{clean_host}:{port}");
     let fp = fingerprint(key);
-    let text = std::fs::read_to_string(known_hosts_path()).unwrap_or_default();
+    let path = known_hosts_path().ok_or_else(|| anyhow!("no se pudo localizar el directorio HOME"))?;
+    let text = std::fs::read_to_string(&path).unwrap_or_default();
     match text
         .lines()
         .find_map(|l| l.split_once(' ').filter(|(h, _)| *h == id).map(|(_, f)| f.to_string()))
@@ -127,11 +130,11 @@ async fn check_server_key(tty: &Tty, host: &str, port: u16, key: &[u8]) -> Resul
             "¡ATENCIÓN! LA CLAVE DEL SERVIDOR RDP HA CAMBIADO.\n\
              Alguien podría estar interceptando la conexión. Si el cambio es legítimo,\n\
              borra la línea de {id} en {}.",
-            known_hosts_path().display()
+            path.display()
         ),
         None => {
             tty.print(&format!(
-                "No se conoce el servidor '{host}'.\nHuella SHA256 de su clave:\n{fp}\n"
+                "No se conoce el servidor '{clean_host}'.\nHuella SHA256 de su clave:\n{fp}\n"
             ));
             loop {
                 let a = tty.read_line("¿Seguro que quieres conectar? (yes/no): ", true).await?;
@@ -141,11 +144,28 @@ async fn check_server_key(tty: &Tty, host: &str, port: u16, key: &[u8]) -> Resul
                     _ => {}
                 }
             }
-            let p = known_hosts_path();
-            if let Some(dir) = p.parent() {
+            if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let _ = std::fs::write(&p, format!("{text}{id} {fp}\n"));
+            let mut next = text;
+            if !next.is_empty() && !next.ends_with('\n') {
+                next.push('\n');
+            }
+            next.push_str(&format!("{id} {fp}\n"));
+            let tmp = path.with_extension(format!("tmp-{}", crate::profiles::new_id("kh")));
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+                }
+                use std::io::Write;
+                if f.write_all(next.as_bytes()).is_ok() && f.sync_all().is_ok() {
+                    let _ = std::fs::rename(&tmp, &path);
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            }
             Ok(())
         }
     }
@@ -272,23 +292,33 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     )
     .await
     .map_err(|e| {
-        if saved.is_some() {
-            if let Some(id) = &target.keychain_id {
-                crate::keychain::forget(id);
-            }
+        let msg = format!("{e}");
+        // Only forget saved password on authentication/CredSSP rejection, not transient network errors.
+        let is_auth_err = matches!(e.kind(), ironrdp_connector::ConnectorErrorKind::Credssp(_))
+            || msg.to_ascii_lowercase().contains("logon")
+            || msg.to_ascii_lowercase().contains("cred");
+        if is_auth_err
+            && saved.is_some()
+            && let Some(id) = &target.keychain_id
+        {
+            crate::keychain::forget(id);
         }
         anyhow!("RDP: {e}")
     })?;
     let result = outcome.into_connected().map_err(|e| anyhow!("RDP: {e}"))?;
-    if let Some(id) = &target.keychain_id {
-        if saved.is_none() {
-            crate::keychain::set(id, &password);
-        }
+    if saved.is_none()
+        && let Some(id) = &target.keychain_id
+    {
+        crate::keychain::set(id, &password);
     }
 
     let ds = result.desktop_size;
     let mut image = DecodedImage::new(PixelFormat::BgrA32, ds.width, ds.height);
-    remote.screen.lock().unwrap().resize(ds.width as u32, ds.height as u32);
+    remote
+        .screen
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .resize(ds.width as u32, ds.height as u32);
     remote.set_active(true);
     let mut stage: ActiveStage = ActiveStageBuilder {
         static_channels: result.static_channels,
@@ -305,6 +335,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     let mut db = Database::new();
 
     loop {
+        let mut closing = false;
         let outputs = tokio::select! {
             frame = reader.read_pdu() => {
                 let (action, payload) = frame.map_err(|e| anyhow!("conexión: {e}"))?;
@@ -313,6 +344,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
             i = input.recv_async() => {
                 let Ok(i) = i else { break };
                 if i == Input::Close {
+                    closing = true;
                     stage.graceful_shutdown().map_err(|e| anyhow!("{e}"))?
                 } else {
                     let ops = operations(&i, &db);
@@ -325,13 +357,16 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                 }
             }
         };
-        let mut dirty = false;
+        let mut dirty_rects = Vec::new();
         for out in outputs {
             match out {
                 ActiveStageOutput::ResponseFrame(frame) => {
-                    writer.write_all(&frame).await.map_err(|e| anyhow!("conexión: {e}"))?;
+                    let _ = tokio::time::timeout(Duration::from_secs(2), writer.write_all(&frame))
+                        .await
+                        .map_err(|_| anyhow!("tiempo de espera agotado enviando trama RDP"))?
+                        .map_err(|e| anyhow!("conexión: {e}"))?;
                 }
-                ActiveStageOutput::GraphicsUpdate(_) => dirty = true,
+                ActiveStageOutput::GraphicsUpdate(rect) => dirty_rects.push(rect),
                 ActiveStageOutput::Terminate(reason) => {
                     tty.info(&format!("Sesión RDP terminada: {reason}"));
                     return Ok(());
@@ -342,15 +377,43 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                 _ => {}
             }
         }
-        if dirty {
-            let mut s = remote.screen.lock().unwrap();
+        if closing {
+            return Ok(());
+        }
+        if !dirty_rects.is_empty() {
+            let mut s = remote.screen.lock().unwrap_or_else(|e| e.into_inner());
             let (w, h) = (image.width() as u32, image.height() as u32);
-            if s.width != w || s.height != h {
+            let resized = s.width != w || s.height != h;
+            if resized {
                 s.resize(w, h);
             }
-            s.bgra.copy_from_slice(image.data());
-            for a in s.bgra.iter_mut().skip(3).step_by(4) {
-                *a = 255;
+            let src = image.data();
+            if src.len() == s.bgra.len() {
+                let stride = (w as usize) * 4;
+                if resized {
+                    s.bgra.copy_from_slice(src);
+                    for a in s.bgra.iter_mut().skip(3).step_by(4) {
+                        *a = 255;
+                    }
+                } else {
+                    for rect in dirty_rects {
+                        let x0 = (rect.left as usize).min(w as usize);
+                        let x1 = ((rect.right as usize) + 1).min(w as usize);
+                        let y0 = (rect.top as usize).min(h as usize);
+                        let y1 = ((rect.bottom as usize) + 1).min(h as usize);
+                        if x0 >= x1 || y0 >= y1 {
+                            continue;
+                        }
+                        for y in y0..y1 {
+                            let start = y * stride + x0 * 4;
+                            let end = y * stride + x1 * 4;
+                            s.bgra[start..end].copy_from_slice(&src[start..end]);
+                            for a in s.bgra[start..end].iter_mut().skip(3).step_by(4) {
+                                *a = 255;
+                            }
+                        }
+                    }
+                }
             }
             drop(s);
             remote.changed();
@@ -382,15 +445,17 @@ fn operations(i: &Input, db: &Database) -> Vec<Operation> {
         Input::Wheel { x, y, dy, dx } => {
             let mut ops = vec![Operation::MouseMove(MousePosition { x: *x, y: *y })];
             if *dy != 0 {
+                let units = (*dy).saturating_mul(120).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
                 ops.push(Operation::WheelRotations(WheelRotations {
                     is_vertical: true,
-                    rotation_units: (*dy * 120) as i16,
+                    rotation_units: units,
                 }));
             }
             if *dx != 0 {
+                let units = (*dx).saturating_mul(120).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
                 ops.push(Operation::WheelRotations(WheelRotations {
                     is_vertical: false,
-                    rotation_units: (*dx * 120) as i16,
+                    rotation_units: units,
                 }));
             }
             ops

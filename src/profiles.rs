@@ -385,35 +385,64 @@ pub fn new_id(prefix: &str) -> String {
     format!("{prefix}{:x}{:x}", t.as_millis(), N.fetch_add(1, Ordering::Relaxed))
 }
 
+/// Atomically write a config file with private (`0o600`) permissions and `sync_all()`.
+pub(crate) fn atomic_write_private(path: &std::path::Path, content: &str) -> Result<(), String> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let tmp = path.with_extension(format!("tmp-{}", new_id("w")));
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp)
+        .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    use std::io::Write;
+    if let Err(e) = f.write_all(content.as_bytes()).and_then(|()| f.sync_all()) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    drop(f);
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e.to_string());
+    }
+    Ok(())
+}
+
 pub fn path() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join(".config/rusty/profiles.toml")
 }
 
 impl Store {
-    /// Load profiles.toml; on first run, import hosts from the old config.toml.
+    /// Load profiles.toml; on first run (NotFound only), import hosts from the old config.toml.
     pub fn load() -> Result<Store, String> {
         match std::fs::read_to_string(path()) {
             Ok(text) => toml::from_str(&text).map_err(|e| format!("profiles.toml: {e}")),
-            Err(_) => {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let store = Store::import_legacy();
                 if !store.profiles.is_empty() {
                     let _ = store.save();
                 }
                 Ok(store)
             }
+            Err(e) => Err(format!("profiles.toml: {e}")),
         }
     }
 
     pub fn save(&self) -> Result<(), String> {
         let p = path();
-        if let Some(dir) = p.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
         let text = toml::to_string_pretty(self).map_err(|e| e.to_string())?;
-        // Write atomically so a crash never leaves a half-written file.
-        let tmp = p.with_extension("toml.tmp");
-        std::fs::write(&tmp, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &p).map_err(|e| e.to_string())
+        atomic_write_private(&p, &text)
     }
 
     fn import_legacy() -> Store {

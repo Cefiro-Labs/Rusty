@@ -73,6 +73,40 @@ fn base64(input: &[u8]) -> String {
     out
 }
 
+/// Validate a hostname or username before interpolating into ProxyCommand or HTTP CONNECT.
+fn validate_host(host: &str) -> Result<(), String> {
+    if host.is_empty()
+        || host.starts_with('-')
+        || host.bytes().any(|b| {
+            b <= 0x20
+                || b == 0x7f
+                || matches!(
+                    b,
+                    b';' | b'&' | b'|' | b'$' | b'`' | b'(' | b')' | b'<' | b'>' | b'\\' | b'\'' | b'"' | b'*' | b'?'
+                )
+        })
+    {
+        return Err(format!("host no válido para proxy: «{host}»"));
+    }
+    Ok(())
+}
+
+fn validate_user(user: &str) -> Result<(), String> {
+    if user.starts_with('-')
+        || user.bytes().any(|b| {
+            b <= 0x20
+                || b == 0x7f
+                || matches!(
+                    b,
+                    b';' | b'&' | b'|' | b'$' | b'`' | b'(' | b')' | b'<' | b'>' | b'\\' | b'\'' | b'"' | b'*' | b'?'
+                )
+        })
+    {
+        return Err(format!("usuario no válido para proxy: «{user}»"));
+    }
+    Ok(())
+}
+
 /// Expand %h %p %r %% in a ProxyCommand.
 pub fn expand_command(cmd: &str, host: &str, port: u16, user: &str) -> String {
     let mut out = String::new();
@@ -103,6 +137,8 @@ pub async fn connect(proxy: &Proxy, host: &str, port: u16, user: &str) -> Result
     match proxy.kind {
         ProxyKind::None => Ok(Box::new(TcpStream::connect((host, port)).await.map_err(io)?)),
         ProxyKind::Command => {
+            validate_host(host)?;
+            validate_user(user)?;
             let cmd = expand_command(&proxy.value, host, port, user);
             let mut child = tokio::process::Command::new("/bin/sh")
                 .arg("-c")
@@ -122,6 +158,7 @@ pub async fn connect(proxy: &Proxy, host: &str, port: u16, user: &str) -> Result
             }))
         }
         ProxyKind::Socks5 => {
+            validate_host(host)?;
             let (ph, pp, cred) = split_addr(&proxy.value)?;
             let mut s = TcpStream::connect((ph.as_str(), pp))
                 .await
@@ -130,6 +167,7 @@ pub async fn connect(proxy: &Proxy, host: &str, port: u16, user: &str) -> Result
             Ok(Box::new(s))
         }
         ProxyKind::Http => {
+            validate_host(host)?;
             let (ph, pp, cred) = split_addr(&proxy.value)?;
             let mut s = TcpStream::connect((ph.as_str(), pp))
                 .await
@@ -178,9 +216,15 @@ async fn socks5_connect(
     s.write_all(methods).await.map_err(io)?;
     let mut r = [0u8; 2];
     s.read_exact(&mut r).await.map_err(io)?;
+    if r[0] != 5 {
+        return Err(format!("SOCKS5: versión inesperada ({})", r[0]));
+    }
     match (r[1], &cred) {
         (0, _) => {}
         (2, Some((u, p))) => {
+            if u.len() > 255 || p.len() > 255 {
+                return Err("SOCKS5: usuario o contraseña demasiado largos (>255 bytes)".into());
+            }
             let mut m = vec![1, u.len() as u8];
             m.extend(u.as_bytes());
             m.push(p.len() as u8);
@@ -204,6 +248,9 @@ async fn socks5_connect(
             req.extend(a.octets());
         }
         Err(_) => {
+            if host.len() > 255 {
+                return Err("SOCKS5: nombre de host demasiado largo (>255 bytes)".into());
+            }
             req.push(3);
             req.push(host.len() as u8);
             req.extend(host.as_bytes());
@@ -213,6 +260,9 @@ async fn socks5_connect(
     s.write_all(&req).await.map_err(io)?;
     let mut hdr = [0u8; 4];
     s.read_exact(&mut hdr).await.map_err(io)?;
+    if hdr[0] != 5 {
+        return Err(format!("SOCKS5: respuesta inválida (versión {})", hdr[0]));
+    }
     if hdr[1] != 0 {
         return Err(format!("SOCKS5: conexión rechazada (código {})", hdr[1]));
     }
@@ -220,7 +270,7 @@ async fn socks5_connect(
         1 => 4,
         4 => 16,
         3 => s.read_u8().await.map_err(io)? as usize,
-        _ => 0,
+        other => return Err(format!("SOCKS5: tipo de dirección desconocido ({other})")),
     } + 2;
     let mut rest = vec![0u8; skip];
     s.read_exact(&mut rest).await.map_err(io)?;
@@ -283,6 +333,12 @@ mod tests {
             ("proxy.lan", 1080, Some(("ana".into(), "x".into())))
         );
         assert!(split_addr("proxy").is_err());
+        assert!(validate_host("example.com").is_ok());
+        assert!(validate_host("host;id").is_err());
+        assert!(validate_host("host\r\nX-Injected: 1").is_err());
+        assert!(validate_host("-oProxyCommand=id").is_err());
+        assert!(validate_user("ana").is_ok());
+        assert!(validate_user("ana$(id)").is_err());
     }
 
     /// SOCKS5 client against our own SOCKS server, HTTP CONNECT against a fake proxy,

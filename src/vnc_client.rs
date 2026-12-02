@@ -80,22 +80,35 @@ pub fn connect_session(target: VncTarget) -> Session {
     session
 }
 
-/// Copy text to the macOS clipboard.
+/// Copy text to the macOS clipboard off the async executor (capped at 1 MiB).
 pub fn set_clipboard(text: &str) {
-    use std::io::Write;
-    if let Ok(mut p) = std::process::Command::new("pbcopy")
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-    {
-        if let Some(mut i) = p.stdin.take() {
-            let _ = i.write_all(text.as_bytes());
-        }
-        let _ = p.wait();
+    if text.len() > 1024 * 1024 {
+        return;
     }
+    let data = text.as_bytes().to_vec();
+    std::thread::spawn(move || {
+        use std::io::Write;
+        if let Ok(mut p) = std::process::Command::new("pbcopy")
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+        {
+            if let Some(mut i) = p.stdin.take() {
+                let _ = i.write_all(&data);
+            }
+            let _ = p.wait();
+        }
+    });
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    matches!(host.trim().to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
 }
 
 async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume::Receiver<Input>) -> Result<()> {
     tty.info(&format!("Conectando a {}:{} (VNC)…", target.host, target.port));
+    if !is_loopback_host(&target.host) {
+        tty.info("Aviso: VNC no cifra el tráfico de pantalla ni teclado. Usa un túnel SSH en redes no confiables.");
+    }
     let tcp = tokio::time::timeout(
         Duration::from_secs(15),
         tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
@@ -113,12 +126,11 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
             if let Some(p) = saved {
                 return Ok(p);
             }
-            let (tx, rx) = tokio::sync::oneshot::channel();
-            tokio::spawn(async move {
-                let _ = tx.send(t.read_line("Contraseña VNC: ", false).await.ok());
-            });
-            let p = rx.await.ok().flatten().ok_or(vnc::VncError::NoPassword)?;
-            *typed.lock().unwrap() = Some(p.clone());
+            let p = t
+                .read_line("Contraseña VNC: ", false)
+                .await
+                .map_err(|_| vnc::VncError::NoPassword)?;
+            *typed.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
             Ok(p)
         });
     } else {
@@ -128,7 +140,7 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                 let p = tty
                     .read_line(&format!("Contraseña de {} en {}: ", target.user, target.host), false)
                     .await?;
-                *typed.lock().unwrap() = Some(p.clone());
+                *typed.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
                 p
             }
         };
@@ -147,20 +159,24 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
         .try_start()
         .await
         .map_err(|e| {
-            if saved.is_some() {
-                if let Some(id) = &target.keychain_id {
-                    crate::keychain::forget(id);
-                }
+            let msg = format!("{e}").to_ascii_lowercase();
+            let is_auth_err = msg.contains("auth") || msg.contains("password") || msg.contains("wrong");
+            if is_auth_err
+                && saved.is_some()
+                && let Some(id) = &target.keychain_id
+            {
+                crate::keychain::forget(id);
             }
             anyhow!("VNC: {e}")
         })?
         .finish()?;
-    if let (Some(id), Some(p)) = (&target.keychain_id, typed.lock().unwrap().take()) {
+    if let (Some(id), Some(p)) = (&target.keychain_id, typed.lock().unwrap_or_else(|e| e.into_inner()).take()) {
         crate::keychain::set(id, &p);
     }
     tty.info("Conectado.");
 
     let mut refresh = tokio::time::interval(Duration::from_millis(33));
+    refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut buttons = 0u8;
     loop {
         tokio::select! {
@@ -199,7 +215,11 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                     Input::Text(t) => t
                         .chars()
                         .flat_map(|c| {
-                            let k = if c == '\n' || c == '\r' { 0xff0d } else { char_keysym(c) };
+                            let k = match c {
+                                '\n' | '\r' => 0xff0d,
+                                '\t' => 0xff09,
+                                _ => char_keysym(c),
+                            };
                             [X11Event::KeyEvent((k, true).into()), X11Event::KeyEvent((k, false).into())]
                         })
                         .collect(),
@@ -223,18 +243,22 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
 fn handle_event(ev: VncEvent, remote: &Remote) -> Result<()> {
     match ev {
         VncEvent::SetResolution(s) => {
-            remote.screen.lock().unwrap().resize(s.width as u32, s.height as u32);
+            remote
+                .screen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .resize(s.width as u32, s.height as u32);
             remote.set_active(true);
         }
         VncEvent::RawImage(r, data) => {
             remote
                 .screen
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .blit(r.x as u32, r.y as u32, r.width as u32, r.height as u32, &data);
         }
         VncEvent::Copy(dst, src) => {
-            remote.screen.lock().unwrap().copy_rect(
+            remote.screen.lock().unwrap_or_else(|e| e.into_inner()).copy_rect(
                 src.x as u32,
                 src.y as u32,
                 dst.x as u32,
@@ -245,6 +269,7 @@ fn handle_event(ev: VncEvent, remote: &Remote) -> Result<()> {
         }
         VncEvent::JpegImage(r, data) => {
             if let Ok(img) = image::load_from_memory_with_format(&data, image::ImageFormat::Jpeg) {
+                let (iw, ih) = (img.width(), img.height());
                 let mut rgba = img.to_rgba8().into_raw();
                 for px in rgba.chunks_exact_mut(4) {
                     px.swap(0, 2);
@@ -252,8 +277,8 @@ fn handle_event(ev: VncEvent, remote: &Remote) -> Result<()> {
                 remote
                     .screen
                     .lock()
-                    .unwrap()
-                    .blit(r.x as u32, r.y as u32, r.width as u32, r.height as u32, &rgba);
+                    .unwrap_or_else(|e| e.into_inner())
+                    .blit(r.x as u32, r.y as u32, iw, ih, &rgba);
             }
         }
         VncEvent::Text(t) => set_clipboard(&t),

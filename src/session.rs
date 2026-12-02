@@ -161,14 +161,16 @@ impl Session {
                 };
                 loop {
                     match reader.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
                         Ok(n) => {
                             let chunk = buf[..n].to_vec();
                             if let Some(dir) = sniff_osc7(&chunk) {
-                                *cwd_r.lock().unwrap() = Some(dir);
+                                *cwd_r.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
                             }
                             {
-                                let mut script = shared_r.script.lock().unwrap();
+                                let mut script = shared_r.script.lock().unwrap_or_else(|e| e.into_inner());
                                 match script.as_mut() {
                                     Some(r) => {
                                         for reply in r.feed(&chunk) {
@@ -179,7 +181,7 @@ impl Session {
                                         }
                                     }
                                     None => {
-                                        let mut recent = shared_r.recent.lock().unwrap();
+                                        let mut recent = shared_r.recent.lock().unwrap_or_else(|e| e.into_inner());
                                         recent.extend_from_slice(&chunk);
                                         if recent.len() > 8192 {
                                             let cut = recent.len() - 8192;
@@ -319,8 +321,8 @@ impl Session {
         let writer = pty.master.take_writer()?;
         // Keep the child handle alive alongside the master.
         let resizer = Box::new(LocalPty {
-            master: pty.master,
-            _child: child,
+            master: Some(pty.master),
+            child: Some(child),
         });
         let mut s = Self::from_streams(size, reader, writer, resizer);
         s.launch = Some(crate::profiles::Launch::Local(opts.clone()));
@@ -400,24 +402,39 @@ impl Drop for Session {
 }
 
 struct LocalPty {
-    master: Box<dyn MasterPty + Send>,
-    _child: Box<dyn portable_pty::Child + Send + Sync>,
+    master: Option<Box<dyn MasterPty + Send>>,
+    child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
 }
 
 impl Resizer for LocalPty {
     fn resize(&self, size: GridSize, cell_w: u16, cell_h: u16) {
-        let _ = self.master.resize(PtySize {
-            rows: size.rows,
-            cols: size.cols,
-            pixel_width: size.cols * cell_w,
-            pixel_height: size.rows * cell_h,
-        });
+        if let Some(master) = &self.master {
+            let _ = master.resize(PtySize {
+                rows: size.rows,
+                cols: size.cols,
+                pixel_width: size.cols.saturating_mul(cell_w),
+                pixel_height: size.rows.saturating_mul(cell_h),
+            });
+        }
     }
 }
 
 impl Drop for LocalPty {
     fn drop(&mut self) {
-        let _ = self._child.kill();
+        // Close master first so the shell gets SIGHUP and can flush history.
+        drop(self.master.take());
+        if let Some(mut child) = self.child.take() {
+            // Reap off the UI thread to prevent zombie processes without blocking.
+            let _ = thread::Builder::new().name("rusty-reaper".into()).spawn(move || {
+                if child.try_wait().ok().flatten().is_none() {
+                    thread::sleep(std::time::Duration::from_millis(80));
+                    if child.try_wait().ok().flatten().is_none() {
+                        let _ = child.kill();
+                    }
+                    let _ = child.wait();
+                }
+            });
+        }
     }
 }
 
@@ -512,17 +529,22 @@ fn term_config() -> Config {
     }
 }
 
-/// e.g. "es_ES.UTF-8" from the macOS locale.
+/// e.g. "es_ES.UTF-8" from the macOS locale (cached once).
 pub fn default_lang() -> String {
-    std::process::Command::new("defaults")
-        .args(["read", "-g", "AppleLocale"])
-        .output()
-        .ok()
-        .and_then(|o| String::from_utf8(o.stdout).ok())
-        .map(|l| l.trim().split('@').next().unwrap_or("").to_string())
-        .filter(|l| l.contains('_'))
-        .map(|l| format!("{l}.UTF-8"))
-        .unwrap_or_else(|| "en_US.UTF-8".into())
+    static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            std::process::Command::new("defaults")
+                .args(["read", "-g", "AppleLocale"])
+                .output()
+                .ok()
+                .and_then(|o| String::from_utf8(o.stdout).ok())
+                .map(|l| l.trim().split('@').next().unwrap_or("").to_string())
+                .filter(|l| l.contains('_'))
+                .map(|l| format!("{l}.UTF-8"))
+                .unwrap_or_else(|| "en_US.UTF-8".into())
+        })
+        .clone()
 }
 
 /// Current directory of a process (macOS).
@@ -565,17 +587,27 @@ pub fn sniff_osc7(buf: &[u8]) -> Option<String> {
     Some(percent_decode(path))
 }
 
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
 fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'%' && i + 2 < b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if b[i] == b'%'
+            && i + 2 < b.len()
+            && let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
         }
         out.push(b[i]);
         i += 1;

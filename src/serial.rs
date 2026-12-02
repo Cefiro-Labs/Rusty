@@ -22,18 +22,39 @@ fn open_port(device: &str, baud: u32) -> std::io::Result<File> {
             return Err(std::io::Error::last_os_error());
         }
         let file = File::from_raw_fd(fd);
+        // Clear O_NONBLOCK after opening so blocking write_all doesn't fail with EAGAIN on paste.
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags >= 0 {
+            let _ = libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK);
+        }
+        // Best-effort exclusive access (ignored on pseudo-terminals).
+        let _ = libc::ioctl(fd, libc::TIOCEXCL as libc::c_ulong);
+
         let mut tio: libc::termios = std::mem::zeroed();
         if libc::tcgetattr(fd, &mut tio) != 0 {
             return Err(std::io::Error::last_os_error());
         }
         libc::cfmakeraw(&mut tio);
-        tio.c_cflag |= libc::CLOCAL | libc::CREAD;
+        tio.c_cflag &= !(libc::CSIZE | libc::PARENB | libc::CSTOPB | libc::CRTSCTS);
+        tio.c_cflag |= libc::CS8 | libc::CLOCAL | libc::CREAD;
         tio.c_cc[libc::VMIN] = 1;
         tio.c_cc[libc::VTIME] = 0;
-        if libc::cfsetspeed(&mut tio, baud as libc::speed_t) != 0 {
+
+        let speed_ok = libc::cfsetspeed(&mut tio, baud as libc::speed_t) == 0;
+        if libc::tcsetattr(fd, libc::TCSANOW, &tio) != 0 {
             return Err(std::io::Error::last_os_error());
         }
-        if libc::tcsetattr(fd, libc::TCSANOW, &tio) != 0 {
+        if !speed_ok {
+            // macOS IOSSIOSPEED ioctl for non-standard / high baud rates (>230400).
+            #[cfg(target_os = "macos")]
+            {
+                const IOSSIOSPEED: libc::c_ulong = 0x8004_5402;
+                let speed = baud as libc::speed_t;
+                if libc::ioctl(fd, IOSSIOSPEED, &speed) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+            }
+            #[cfg(not(target_os = "macos"))]
             return Err(std::io::Error::last_os_error());
         }
         Ok(file)
@@ -72,7 +93,10 @@ pub fn connect_session(device: String, baud: u32) -> Session {
             }
         };
         say(format!("\x1b[2mConectado a {device} a {baud} baudios.\x1b[0m\n"));
-        let mut writer = port.try_clone().expect("clone serial fd");
+        let Ok(mut writer) = port.try_clone() else {
+            say("\x1b[31mNo se pudo duplicar el descriptor serie.\x1b[0m\n".into());
+            return;
+        };
         // Set when the tab is closed (the key channel disconnects).
         let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let closed_w = closed.clone();
@@ -99,22 +123,34 @@ pub fn connect_session(device: String, baud: u32) -> Session {
             if closed.load(std::sync::atomic::Ordering::Relaxed) {
                 break;
             }
-            if r <= 0 {
+            if r == 0 {
                 continue;
             }
-            if pfd.revents & (libc::POLLHUP | libc::POLLERR) != 0 {
-                say("\n\x1b[31mEl dispositivo se ha desconectado.\x1b[0m\n".into());
+            if r < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
                 break;
             }
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Ok(n) => {
-                    if screen_tx.send(buf[..n].to_vec()).is_err() {
-                        break;
+            if pfd.revents & libc::POLLIN != 0 {
+                match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        if screen_tx.send(buf[..n].to_vec()).is_err() {
+                            break;
+                        }
                     }
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                        ) => {}
+                    Err(_) => break,
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => break,
+            }
+            if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+                say("\n\x1b[31mEl dispositivo se ha desconectado.\x1b[0m\n".into());
+                break;
             }
         }
     });

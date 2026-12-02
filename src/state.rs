@@ -50,25 +50,19 @@ pub enum SavedPane {
     },
 }
 
-pub fn path() -> PathBuf {
-    dirs::home_dir().unwrap_or_default().join(".config/rusty/session.toml")
+pub fn path() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".config/rusty/session.toml"))
 }
 
 pub fn load() -> Option<SavedState> {
-    let text = std::fs::read_to_string(path()).ok()?;
+    let text = std::fs::read_to_string(path()?).ok()?;
     codec::from_str(&text)
 }
 
 pub fn save(state: &SavedState) {
-    let p = path();
-    if let Some(dir) = p.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
+    let Some(p) = path() else { return };
     if let Some(text) = codec::to_string(state) {
-        let tmp = p.with_extension("toml.tmp");
-        if std::fs::write(&tmp, text).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
-        }
+        let _ = crate::profiles::atomic_write_private(&p, &text);
     }
 }
 

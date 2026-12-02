@@ -113,11 +113,17 @@ fn regex_escape(s: &str) -> String {
     out
 }
 
+/// Only allow safe web/mail URI schemes to be launched via macOS LaunchServices.
+pub fn is_safe_url(uri: &str) -> bool {
+    let lower = uri.trim().to_ascii_lowercase();
+    lower.starts_with("https://") || lower.starts_with("http://") || lower.starts_with("mailto:")
+}
+
 /// URL around column `col` of a row of text.
 pub fn find_url(row: &[char], col: usize) -> Option<(usize, usize, String)> {
     let text: String = row.iter().collect();
     let idx: Vec<usize> = text.char_indices().map(|(b, _)| b).collect();
-    for scheme in ["https://", "http://", "ftp://", "file://"] {
+    for scheme in ["https://", "http://"] {
         let mut from = 0;
         while let Some(pos) = text[from..].find(scheme) {
             let bstart = from + pos;
@@ -442,9 +448,16 @@ impl TerminalView {
 
     fn link_at(&self, row: usize, col: usize) -> Option<Link> {
         let term = self.session.term.lock();
+        if row >= term.screen_lines() || col >= term.columns() {
+            return None;
+        }
         let line = Line(row as i32 - term.grid().display_offset() as i32);
         let grid_row = &term.grid()[line];
         if let Some(h) = grid_row[Column(col)].hyperlink() {
+            let uri = h.uri().to_string();
+            if !is_safe_url(&uri) {
+                return None;
+            }
             // OSC 8 link: extend over neighbouring cells with the same link.
             let cols = term.columns();
             let same = |c: usize| grid_row[Column(c)].hyperlink().as_ref() == Some(&h);
@@ -460,7 +473,7 @@ impl TerminalView {
                 row,
                 start,
                 end,
-                uri: h.uri().to_string(),
+                uri,
             });
         }
         let chars: Vec<char> = (0..term.columns()).map(|c| grid_row[Column(c)].c).collect();
@@ -498,7 +511,9 @@ impl TerminalView {
             self.link_at(row, col)
         }) {
             let (u1, u2) = (link.uri.clone(), link.uri.clone());
-            entries.push(Entry::item("Abrir enlace", move |_, cx| cx.open_url(&u1)));
+            if is_safe_url(&u1) {
+                entries.push(Entry::item("Abrir enlace", move |_, cx| cx.open_url(&u1)));
+            }
             entries.push(Entry::item("Copiar enlace", move |_, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(u2.clone()))
             }));
@@ -701,11 +716,12 @@ impl TerminalView {
         let Some((row, col, side)) = self.cell_at(ev.position) else {
             return;
         };
-        if ev.button == MouseButton::Left && ev.modifiers.platform {
-            if let Some(link) = self.link_at(row, col) {
-                cx.open_url(&link.uri);
-                return;
-            }
+        if ev.button == MouseButton::Left && ev.modifiers.platform
+            && let Some(link) = self.link_at(row, col)
+            && is_safe_url(&link.uri)
+        {
+            cx.open_url(&link.uri);
+            return;
         }
         if ev.button == MouseButton::Right && !self.wants_mouse(&ev.modifiers) {
             match crate::settings::get().right_click {
