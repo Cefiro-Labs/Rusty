@@ -53,6 +53,9 @@ enum Dir {
 }
 
 struct Transfer {
+    /// Stable handle for progress messages (positions shift when old rows go).
+    id: usize,
+    cancel: Cancel,
     name: String,
     dir: Dir,
     done: u64,
@@ -63,6 +66,29 @@ struct Transfer {
     local: Option<PathBuf>,
     started: Instant,
 }
+
+/// Asks a running transfer to stop at its next chunk.
+#[derive(Clone, Default)]
+pub struct Cancel(Arc<std::sync::atomic::AtomicBool>);
+
+impl Cancel {
+    pub fn cancel(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    fn check(&self) -> Result<(), String> {
+        if self.0.load(std::sync::atomic::Ordering::Relaxed) {
+            Err(CANCELLED.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+const CANCELLED: &str = "cancelado";
+
+/// Finished transfers kept in the list before the oldest are dropped.
+const MAX_FINISHED_TRANSFERS: usize = 50;
 
 enum Progress {
     Total(usize, u64),
@@ -93,6 +119,7 @@ pub struct SftpPanel {
     show_hidden: bool,
     loading: bool,
     transfers: Vec<Transfer>,
+    next_transfer: usize,
     editing: Vec<Editing>,
     menu: Option<(Entry, Point<Pixels>)>,
     progress_tx: flume::Sender<Progress>,
@@ -166,6 +193,7 @@ pub async fn download_file(
     sftp: &SftpSession,
     remote: String,
     local: &Path,
+    cancel: &Cancel,
     mut on_bytes: impl FnMut(u64),
 ) -> Result<(), String> {
     let r = async {
@@ -173,6 +201,7 @@ pub async fn download_file(
         let mut dst = tokio::fs::File::create(local).await.map_err(|e| e.to_string())?;
         let mut buf = vec![0u8; CHUNK];
         loop {
+            cancel.check()?;
             let n = src.read(&mut buf).await.map_err(|e| e.to_string())?;
             if n == 0 {
                 break;
@@ -195,6 +224,7 @@ pub async fn upload_file(
     sftp: &SftpSession,
     local: &Path,
     remote: String,
+    cancel: &Cancel,
     mut on_bytes: impl FnMut(u64),
 ) -> Result<(), String> {
     let mut src = tokio::fs::File::open(local).await.map_err(|e| e.to_string())?;
@@ -220,6 +250,7 @@ pub async fn upload_file(
     let copied: Result<(), String> = async {
         let mut buf = vec![0u8; CHUNK];
         loop {
+            cancel.check()?;
             let n = src.read(&mut buf).await.map_err(|e| e.to_string())?;
             if n == 0 {
                 break;
@@ -301,6 +332,7 @@ pub async fn upload_dir(
     sftp: &SftpSession,
     local: &Path,
     remote_parent: &str,
+    cancel: &Cancel,
     mut on_total: impl FnMut(u64),
     mut on_bytes: impl FnMut(u64),
 ) -> Result<(), String> {
@@ -324,7 +356,7 @@ pub async fn upload_dir(
         }
     }
     for (path, rel, _) in files {
-        upload_file(sftp, &path, join_remote(&base, &rel), &mut on_bytes).await?;
+        upload_file(sftp, &path, join_remote(&base, &rel), cancel, &mut on_bytes).await?;
     }
     Ok(())
 }
@@ -398,6 +430,7 @@ pub async fn download_dir(
     sftp: &SftpSession,
     remote: &str,
     local: &Path,
+    cancel: &Cancel,
     mut on_total: impl FnMut(u64),
     mut on_bytes: impl FnMut(u64),
 ) -> Result<usize, String> {
@@ -409,7 +442,7 @@ pub async fn download_dir(
             .map_err(|e| e.to_string())?;
     }
     for (path, rel, _) in files {
-        download_file(sftp, path, &local.join(rel), &mut on_bytes).await?;
+        download_file(sftp, path, &local.join(rel), cancel, &mut on_bytes).await?;
     }
     Ok(symlinks.len())
 }
@@ -497,22 +530,22 @@ impl SftpPanel {
                     for msg in batch {
                         match msg {
                             Progress::Total(i, n) => {
-                                if let Some(t) = p.transfers.get_mut(i) {
+                                if let Some(t) = p.transfers.iter_mut().find(|t| t.id == i) {
                                     t.total = n;
                                 }
                             }
                             Progress::Bytes(i, n) => {
-                                if let Some(t) = p.transfers.get_mut(i) {
+                                if let Some(t) = p.transfers.iter_mut().find(|t| t.id == i) {
                                     t.done += n;
                                 }
                             }
                             Progress::Note(i, note) => {
-                                if let Some(t) = p.transfers.get_mut(i) {
+                                if let Some(t) = p.transfers.iter_mut().find(|t| t.id == i) {
                                     t.note = Some(note);
                                 }
                             }
                             Progress::Finished(i, r) => {
-                                if let Some(t) = p.transfers.get_mut(i) {
+                                if let Some(t) = p.transfers.iter_mut().find(|t| t.id == i) {
                                     refresh |= t.dir == Dir::Up && r.is_ok();
                                     t.status = Some(r);
                                 }
@@ -580,6 +613,7 @@ impl SftpPanel {
             show_hidden: false,
             loading: false,
             transfers: Vec::new(),
+            next_transfer: 0,
             editing: Vec::new(),
             menu: None,
             progress_tx,
@@ -625,7 +659,8 @@ impl SftpPanel {
                 }
             }
         });
-        self._tasks.push(task);
+        // One-shot: runs to completion on its own (it only holds a weak panel).
+        task.detach();
     }
 
     fn open(&mut self, handle: SshHandle, cx: &mut Context<Self>) {
@@ -663,7 +698,8 @@ impl SftpPanel {
                 }
             });
         });
-        self._tasks.push(task);
+        // One-shot: runs to completion on its own (it only holds a weak panel).
+        task.detach();
     }
 
     /// The shell's current directory (OSC 7, else the window title).
@@ -740,7 +776,8 @@ impl SftpPanel {
                 cx.notify();
             });
         });
-        self._tasks.push(task);
+        // One-shot: runs to completion on its own (it only holds a weak panel).
+        task.detach();
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -750,8 +787,24 @@ impl SftpPanel {
         }
     }
 
-    fn new_transfer(&mut self, name: String, dir: Dir, total: u64, local: Option<PathBuf>) -> usize {
+    fn new_transfer(&mut self, name: String, dir: Dir, total: u64, local: Option<PathBuf>) -> (usize, Cancel) {
+        // Drop the oldest finished rows so a long session doesn't pile them up.
+        let finished = self.transfers.iter().filter(|t| t.status.is_some()).count();
+        let mut excess = finished.saturating_sub(MAX_FINISHED_TRANSFERS);
+        self.transfers.retain(|t| {
+            if excess > 0 && t.status.is_some() {
+                excess -= 1;
+                false
+            } else {
+                true
+            }
+        });
+        let id = self.next_transfer;
+        self.next_transfer += 1;
+        let cancel = Cancel::default();
         self.transfers.push(Transfer {
+            id,
+            cancel: cancel.clone(),
             name,
             dir,
             done: 0,
@@ -761,7 +814,14 @@ impl SftpPanel {
             local,
             started: Instant::now(),
         });
-        self.transfers.len() - 1
+        (id, cancel)
+    }
+
+    fn cancel_transfer(&mut self, id: usize, cx: &mut Context<Self>) {
+        if let Some(t) = self.transfers.iter().find(|t| t.id == id && t.status.is_none()) {
+            t.cancel.cancel();
+            cx.notify();
+        }
     }
 
     fn download(&mut self, entry: &Entry, cx: &mut Context<Self>) {
@@ -784,7 +844,7 @@ impl SftpPanel {
         } else {
             entry.name.clone()
         };
-        let idx = self.new_transfer(label, Dir::Down, entry.size, Some(local.clone()));
+        let (idx, cancel) = self.new_transfer(label, Dir::Down, entry.size, Some(local.clone()));
         let tx = self.progress_tx.clone();
         runtime().spawn(async move {
             let (t1, t2) = (tx.clone(), tx.clone());
@@ -795,7 +855,7 @@ impl SftpPanel {
                 let _ = t2.send(Progress::Bytes(idx, n));
             };
             let r = if is_dir {
-                download_dir(&sftp, &remote, &local, total, bytes).await.map(|skipped| {
+                download_dir(&sftp, &remote, &local, &cancel, total, bytes).await.map(|skipped| {
                     if skipped > 0 {
                         let _ = tx.send(Progress::Note(
                             idx,
@@ -804,7 +864,7 @@ impl SftpPanel {
                     }
                 })
             } else {
-                download_file(&sftp, remote, &local, bytes).await
+                download_file(&sftp, remote, &local, &cancel, bytes).await
             };
             let _ = tx.send(Progress::Finished(idx, r));
         });
@@ -828,7 +888,7 @@ impl SftpPanel {
                 std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0)
             };
             let cwd = self.cwd.clone();
-            let idx = self.new_transfer(
+            let (idx, cancel) = self.new_transfer(
                 if is_dir { format!("{name}/") } else { name.clone() },
                 Dir::Up,
                 total,
@@ -845,9 +905,9 @@ impl SftpPanel {
                     let _ = t2.send(Progress::Bytes(idx, n));
                 };
                 let r = if is_dir {
-                    upload_dir(&sftp, &local, &cwd, total, bytes).await
+                    upload_dir(&sftp, &local, &cwd, &cancel, total, bytes).await
                 } else {
-                    upload_file(&sftp, &local, join_remote(&cwd, &name), bytes).await
+                    upload_file(&sftp, &local, join_remote(&cwd, &name), &cancel, bytes).await
                 };
                 let _ = tx.send(Progress::Finished(idx, r));
             });
@@ -883,7 +943,8 @@ impl SftpPanel {
                 let _ = this.update(cx, |p, cx| p.upload(paths, cx));
             }
         });
-        self._tasks.push(task);
+        // One-shot: runs to completion on its own (it only holds a weak panel).
+        task.detach();
     }
 
     fn pick_upload(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -898,7 +959,8 @@ impl SftpPanel {
                 let _ = this.update_in(cx, |p, window, cx| p.confirm_upload(paths, window, cx));
             }
         });
-        self._tasks.push(task);
+        // One-shot: runs to completion on its own (it only holds a weak panel).
+        task.detach();
     }
 
     /// Run a remote operation, then refresh (or show the error).
@@ -918,7 +980,8 @@ impl SftpPanel {
                 }
             });
         });
-        self._tasks.push(task);
+        // One-shot: runs to completion on its own (it only holds a weak panel).
+        task.detach();
     }
 
     fn mkdir(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1038,7 +1101,8 @@ impl SftpPanel {
                 )
             });
         });
-        self._tasks.push(task);
+        // One-shot: runs to completion on its own (it only holds a weak panel).
+        task.detach();
     }
 
     /// Download to a private (0700/0600) cache folder and open with the default editor;
@@ -1066,13 +1130,13 @@ impl SftpPanel {
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         }
         let local = dir.join(safe_name);
-        let idx = self.new_transfer(format!("{safe_name} (editar)"), Dir::Down, entry.size, None);
+        let (idx, cancel) = self.new_transfer(format!("{safe_name} (editar)"), Dir::Down, entry.size, None);
         let tx = self.progress_tx.clone();
         let (l, r) = (local.clone(), remote.clone());
         let task = cx.spawn(async move |this, cx| {
             let tx2 = tx.clone();
             let res = on_tokio(async move {
-                let r = download_file(&sftp, r, &l, |n| {
+                let r = download_file(&sftp, r, &l, &cancel, |n| {
                     let _ = tx2.send(Progress::Bytes(idx, n));
                 })
                 .await;
@@ -1100,7 +1164,8 @@ impl SftpPanel {
                 });
             }
         });
-        self._tasks.push(task);
+        // One-shot: runs to completion on its own (it only holds a weak panel).
+        task.detach();
     }
 
     fn check_edits(&mut self, cx: &mut Context<Self>) {
@@ -1119,12 +1184,12 @@ impl SftpPanel {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
             let total = std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
-            let idx = self.new_transfer(format!("{name} (guardado)"), Dir::Up, total, None);
+            let (idx, cancel) = self.new_transfer(format!("{name} (guardado)"), Dir::Up, total, None);
             let tx = self.progress_tx.clone();
             let sftp = sftp.clone();
             runtime().spawn(async move {
                 let t = tx.clone();
-                let r = upload_file(&sftp, &local, remote, |n| {
+                let r = upload_file(&sftp, &local, remote, &cancel, |n| {
                     let _ = t.send(Progress::Bytes(idx, n));
                 })
                 .await;
@@ -1503,7 +1568,8 @@ impl Render for SftpPanel {
                 .overflow_y_scroll()
                 .border_t_1()
                 .border_color(crate::theme::hairline(t));
-            for (i, tr) in self.transfers.iter().enumerate().rev().take(20) {
+            for tr in self.transfers.iter().rev().take(20) {
+                let i = tr.id;
                 let frac = if tr.total > 0 {
                     (tr.done as f32 / tr.total as f32).min(1.0)
                 } else if tr.status.is_some() {
@@ -1532,6 +1598,7 @@ impl Render for SftpPanel {
                             None => (done.to_string(), t.ansi[2]),
                         }
                     }
+                    Some(Err(e)) if e == CANCELLED => ("Cancelado".to_string(), t.muted),
                     Some(Err(e)) => (format!("Error: {e}"), t.ansi[1]),
                 };
                 let reveal = tr.local.clone().filter(|_| matches!(tr.status, Some(Ok(()))));
@@ -1555,7 +1622,21 @@ impl Render for SftpPanel {
                                         .text_ellipsis()
                                         .child(format!("{} {}", if tr.dir == Dir::Up { "↑" } else { "↓" }, tr.name)),
                                 )
-                                .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(to_hsla(color)).child(label)),
+                                .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(to_hsla(color)).child(label))
+                                .when(tr.status.is_none(), |d| {
+                                    d.child(
+                                        div()
+                                            .id(("cancel-transfer", i))
+                                            .flex_none()
+                                            .px(px(4.))
+                                            .rounded(px(4.))
+                                            .cursor_pointer()
+                                            .text_color(to_hsla(t.muted))
+                                            .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                                            .child("✕")
+                                            .on_click(cx.listener(move |p, _, _, cx| p.cancel_transfer(i, cx))),
+                                    )
+                                }),
                         )
                         .child(
                             div()

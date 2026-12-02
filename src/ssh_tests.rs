@@ -440,11 +440,11 @@ fn real_openssh_transfers() {
             .map_err(|e| e.to_string())?;
         let remote = d.join("up.bin").to_string_lossy().to_string();
         let mut up = 0;
-        upload_file(&sftp, &d.join("src.bin"), remote.clone(), |n| up += n)
+        upload_file(&sftp, &d.join("src.bin"), remote.clone(), &Default::default(), |n| up += n)
             .await
             .map_err(|e| format!("upload: {e}"))?;
         let mut down = 0;
-        download_file(&sftp, remote, &d.join("down.bin"), |n| down += n)
+        download_file(&sftp, remote, &d.join("down.bin"), &Default::default(), |n| down += n)
             .await
             .map_err(|e| format!("download: {e}"))?;
         Ok::<_, String>((up, down))
@@ -473,7 +473,7 @@ fn real_openssh_transfers() {
                 .await
                 .map_err(|e| e.to_string())?;
             let mut total = 0;
-            upload_dir(&sftp, &t, &rr, |n| total = n, |_| {}).await?;
+            upload_dir(&sftp, &t, &rr, &Default::default(), |n| total = n, |_| {}).await?;
             assert_eq!(total, 9);
             sftp.rename(format!("{rr}/arbol"), format!("{rr}/árbol"))
                 .await
@@ -490,7 +490,7 @@ fn real_openssh_transfers() {
                 .await
                 .map_err(|e| e.to_string())?;
             assert_eq!(m.permissions.map(|p| p & 0o777), Some(0o600), "chmod aplicado");
-            download_dir(&sftp, &format!("{rr}/árbol"), &d.join("bajado"), |_| {}, |_| {}).await?;
+            download_dir(&sftp, &format!("{rr}/árbol"), &d.join("bajado"), &Default::default(), |_| {}, |_| {}).await?;
             remove_dir_all(&sftp, &format!("{rr}/árbol")).await?;
             Ok::<_, String>(())
         })
