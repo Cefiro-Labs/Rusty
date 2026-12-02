@@ -10,6 +10,27 @@ use zmodem2::{Action, Event, FileInfo, Position};
 
 /// Start of a hex header: ZPAD ZPAD ZDLE 'B'.
 const HEX: &[u8] = b"**\x18B";
+/// Bytes `detect` needs to see: the header start plus the two-digit frame type.
+pub const SIGNATURE_LEN: usize = 6;
+
+/// Zmodem session abort: enough CANs to stop the peer, then backspaces to
+/// erase them from a shell that is already back at its prompt.
+pub const CANCEL: [u8; 20] = [
+    0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
+];
+
+const PEER_ABORTED: &str = "el otro lado canceló la transferencia";
+
+/// A local failure (disk full, unreadable file…) must also stop the peer,
+/// or it keeps pushing protocol bytes into the terminal.
+fn cancel_peer_on_error<T>(res: Result<T, String>, io: &mut Io) -> Result<T, String> {
+    if let Err(e) = &res
+        && e != PEER_ABORTED
+    {
+        (io.write)(&CANCEL);
+    }
+    res
+}
 
 #[derive(Debug, PartialEq)]
 pub enum Detect {
@@ -144,6 +165,11 @@ fn refill(
 /// Receive files sent by `sz` into `dir`. Returns the files and any bytes
 /// that came after the session (for the terminal).
 pub fn receive(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf>, Vec<u8>), String> {
+    let res = receive_inner(initial, io, dir);
+    cancel_peer_on_error(res, io)
+}
+
+fn receive_inner(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf>, Vec<u8>), String> {
     let mut rx = zmodem2::Receiver::new().map_err(|e| format!("{e:?}"))?;
     let mut pending = initial.to_vec();
     let mut saved = Vec::new();
@@ -225,7 +251,7 @@ pub fn receive(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf>,
             }
             Action::Event(Event::Aborted) => {
                 cleanup(&mut file);
-                return Err("el otro lado canceló la transferencia".into());
+                return Err(PEER_ABORTED.into());
             }
             Action::Idle => {
                 if let Err(e) = refill(&mut pending, &mut |b| rx.submit_wire(b), io) {
@@ -240,6 +266,11 @@ pub fn receive(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf>,
 
 /// Send `files` to `rz`. Returns bytes that came after the session.
 pub fn send(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>, String> {
+    let res = send_inner(initial, io, files);
+    cancel_peer_on_error(res, io)
+}
+
+fn send_inner(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>, String> {
     let mut tx = zmodem2::Sender::new().map_err(|e| format!("{e:?}"))?;
     let mut pending = initial.to_vec();
     let mut queue: std::collections::VecDeque<PathBuf> = files.iter().cloned().collect();
@@ -335,7 +366,7 @@ pub fn send(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>, S
                 }
                 return Ok(pending);
             }
-            Action::Event(Event::Aborted) => return Err("el otro lado canceló la transferencia".into()),
+            Action::Event(Event::Aborted) => return Err(PEER_ABORTED.into()),
             Action::Idle if !want_next || backpressured => {
                 refill(&mut pending, &mut |b| tx.submit_wire(b), io)?;
             }
@@ -437,6 +468,8 @@ mod real {
             "cd '{}' && '{bin}/rsz' 'datos ñ.bin'; echo FIN-SZ; sleep 5",
             remote.display()
         ));
+        wait(&s, "Intro para aceptar");
+        s.write(vec![b'\r']);
         wait(&s, "FIN-SZ");
         assert!(screen(&s).contains("Zmodem: recibido"), "{}", screen(&s));
         assert_eq!(std::fs::read(local.join("datos ñ.bin")).unwrap(), data);
@@ -474,6 +507,8 @@ mod real {
             "cd '{}' && '{bin}/rsz' grande.bin; echo FIN-CANCEL; sleep 5",
             remote.display()
         ));
+        wait(&s, "Intro para aceptar");
+        s.write(vec![b'\r']);
         wait(&s, "grande.bin");
         s.write(vec![0x03]);
         wait(&s, "FIN-CANCEL");

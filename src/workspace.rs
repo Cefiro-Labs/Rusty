@@ -110,21 +110,7 @@ pub fn open_window(initial: Initial, cx: &mut App) {
         // Closing the last window keeps its tabs for next time; closing one of
         // several drops them.
         window.on_window_should_close(cx, move |_, cx| {
-            let last = workspaces(cx).len() <= 1;
-            if last {
-                save_session(cx);
-            }
-            if let Some(w) = cx.try_global::<Windows>() {
-                let rest: Vec<_> =
-                    w.0.iter()
-                        .filter(|x| x.entity_id() != weak.entity_id())
-                        .cloned()
-                        .collect();
-                cx.set_global(Windows(rest));
-            }
-            if !last {
-                save_session(cx);
-            }
+            forget_window(weak.entity_id(), cx);
             true
         });
         ws
@@ -152,12 +138,33 @@ pub fn open_initial_windows(cx: &mut App) {
 }
 
 /// Persist all windows (deferred, so it never runs inside an entity update).
+/// Bookkeeping for a window that is going away: the session is saved with it
+/// when it is the last one, and without it otherwise.
+fn forget_window(id: EntityId, cx: &mut App) {
+    let last = workspaces(cx).len() <= 1;
+    if last {
+        save_session(cx);
+    }
+    if let Some(w) = cx.try_global::<Windows>() {
+        let rest: Vec<_> = w.0.iter().filter(|x| x.entity_id() != id).cloned().collect();
+        cx.set_global(Windows(rest));
+    }
+    if !last {
+        save_session(cx);
+    }
+}
+
 pub fn save_session_later(cx: &mut App) {
     cx.defer(save_session);
 }
 
 pub fn save_session(cx: &mut App) {
     let windows: Vec<SavedWindow> = workspaces(cx).iter().map(|ws| ws.read(cx).saved(cx)).collect();
+    // With no window left (last one closed, then Quit) there is nothing new to
+    // record; writing would wipe the session saved when that window closed.
+    if windows.is_empty() {
+        return;
+    }
     crate::state::save(&SavedState { windows });
 }
 
@@ -578,11 +585,22 @@ impl Workspace {
         let session = match &launch {
             Launch::Local(opts) => Session::local_shell(size, opts).unwrap_or_else(|e| {
                 // Bad shell path etc.: fall back to the login shell, telling why.
-                let s = Session::local_shell(size, &Default::default()).expect("start local shell");
-                s.write_to_screen(format!(
-                    "\x1b[31mNo se pudo iniciar el shell del perfil: {e}\x1b[0m\r\n"
-                ));
-                s
+                match Session::local_shell(size, &Default::default()) {
+                    Ok(s) => {
+                        s.write_to_screen(format!(
+                            "\x1b[31mNo se pudo iniciar el shell del perfil: {e}\x1b[0m\r\n"
+                        ));
+                        s
+                    }
+                    // Not even the default shell starts (no PTYs left, say):
+                    // show why in the tab instead of bringing the app down.
+                    Err(e2) => Session::failed(
+                        size,
+                        format!(
+                            "\x1b[31mNo se pudo iniciar el shell del perfil: {e}\r\nTampoco el shell por defecto: {e2}\x1b[0m\r\n\x1b[2mPulsa una tecla para cerrar.\x1b[0m\r\n"
+                        ),
+                    ),
+                }
             }),
             Launch::Ssh(target) => crate::ssh::connect_session(target.clone()),
             Launch::Telnet { host, port } => crate::telnet::connect_session(host.clone(), *port),
@@ -688,10 +706,14 @@ impl Workspace {
     /// Reload the sidebar in every window.
     pub fn profiles_changed(&mut self, cx: &mut Context<Self>) {
         let me = cx.entity_id();
-        if let Some(sb) = &self.sidebar {
-            sb.update(cx, |sb, cx| {
-                sb.reload();
-                cx.notify();
+        // Deferred: this is often reached from inside a sidebar handler, where
+        // the sidebar entity is already leased and a nested update would panic.
+        if let Some(sb) = self.sidebar.clone() {
+            cx.defer(move |cx| {
+                sb.update(cx, |sb, cx| {
+                    sb.reload();
+                    cx.notify();
+                });
             });
         }
         for ws in workspaces(cx).into_iter().filter(|w| w.entity_id() != me) {
@@ -762,6 +784,7 @@ impl Workspace {
             kind: crate::profiles::ProfileKind::Ssh {
                 host: String::new(),
                 port: 22,
+                port_explicit: false,
                 user: String::new(),
                 auth: crate::ssh::AuthMethod::Auto,
                 identity_file: String::new(),
@@ -801,8 +824,16 @@ impl Workspace {
             s.upsert(p);
             s.save()
         });
-        if res.is_ok() {
-            self.profiles_changed(cx);
+        match res {
+            Ok(()) => self.profiles_changed(cx),
+            Err(e) => {
+                // Deferred for the same reason as in `profiles_changed`.
+                if let Some(sb) = self.sidebar.clone() {
+                    cx.defer(move |cx| {
+                        sb.update(cx, |sb, cx| sb.show_error(format!("No se pudo duplicar el perfil: {e}"), cx));
+                    });
+                }
+            }
         }
     }
 
@@ -2131,6 +2162,14 @@ impl Render for Workspace {
                     ws.close_modal(window, cx);
                 } else if let Some(t) = ws.focused_terminal(window, cx) {
                     ws.close_pane(t.entity_id(), window, cx);
+                } else if ws.tabs.is_empty() {
+                    // Nothing left to close but the window itself. Deferred:
+                    // saving the session reads this workspace.
+                    let id = cx.entity_id();
+                    window.defer(cx, move |window, cx| {
+                        forget_window(id, cx);
+                        window.remove_window();
+                    });
                 }
             }))
             .on_action(cx.listener(|ws, _: &SplitRight, window, cx| {
@@ -2270,11 +2309,9 @@ impl Render for Workspace {
                         .items_center()
                         .justify_center()
                         .bg(black().opacity(0.42))
+                        // A stray click outside must not throw away what was
+                        // typed in a dialog: Esc, ⌘W or its buttons close it.
                         .occlude()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|ws, _, window, cx| ws.close_modal(window, cx)),
-                        )
                         .child(m),
                 )
             })

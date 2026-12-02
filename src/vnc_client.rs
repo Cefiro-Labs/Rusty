@@ -116,16 +116,22 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     .await
     .map_err(|_| anyhow!("tiempo de espera agotado"))??;
 
-    let saved = target.keychain_id.as_deref().and_then(crate::keychain::get);
+    let saved = crate::keychain::get_async(target.keychain_id.clone()).await;
     let typed: Arc<Mutex<Option<String>>> = Arc::default();
+    // Set once the server has actually been handed the password.
+    let password_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let user_wait = Arc::new(crate::ssh::UserWait::default());
     let mut connector = VncConnector::new(tcp);
     if target.user.is_empty() {
         // Asked only if the server wants a VNC password.
         let (t, saved, typed) = (tty.clone(), saved.clone(), typed.clone());
+        let (sent, waiting) = (password_sent.clone(), user_wait.clone());
         connector = connector.set_auth_method(async move {
+            sent.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(p) = saved {
                 return Ok(p);
             }
+            let _waiting = crate::ssh::UserWaitGuard::new(&waiting);
             let p = t
                 .read_line("Contraseña VNC: ", false)
                 .await
@@ -146,7 +152,7 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
         };
         connector = connector.set_ard_credentials(target.user.clone(), pass);
     }
-    let vnc = connector
+    let starting = connector
         .add_encoding(VncEncoding::Tight)
         .add_encoding(VncEncoding::Zrle)
         .add_encoding(VncEncoding::Trle)
@@ -156,11 +162,23 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
         .allow_shared(true)
         .set_pixel_format(PixelFormat::bgra())
         .build()?
-        .try_start()
-        .await
+        .try_start();
+    // The handshake has no timeout of its own, and must stop if the tab closes.
+    let started = tokio::select! {
+        r = crate::ssh::timeout_excluding_prompts(Duration::from_secs(20), &user_wait, starting) => {
+            r.ok_or_else(|| anyhow!("tiempo de espera agotado en el saludo VNC"))?
+        }
+        _ = crate::remote::until_closed(input) => return Ok(()),
+    };
+    let vnc = started
         .map_err(|e| {
-            let msg = format!("{e}").to_ascii_lowercase();
-            let is_auth_err = msg.contains("auth") || msg.contains("password") || msg.contains("wrong");
+            // By error type, not message text: a rejection right after the
+            // password went out, or an explicit auth failure.
+            let is_auth_err = match &e {
+                vnc::VncError::WrongPassword | vnc::VncError::ArdAuthFailed(_) => true,
+                vnc::VncError::General(_) => password_sent.load(std::sync::atomic::Ordering::SeqCst),
+                _ => false,
+            };
             if is_auth_err
                 && saved.is_some()
                 && let Some(id) = &target.keychain_id
@@ -178,19 +196,25 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     let mut refresh = tokio::time::interval(Duration::from_millis(33));
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut buttons = 0u8;
+    // The server may push clipboard text at any time. It only replaces the
+    // local clipboard while the user is working on this desktop.
+    let mut last_input: Option<std::time::Instant> = None;
+    let clipboard_ok =
+        |last: Option<std::time::Instant>| last.is_some_and(|t| t.elapsed() < Duration::from_secs(60));
     loop {
         tokio::select! {
             ev = vnc.recv_event() => {
                 let ev = ev.map_err(|e| anyhow!("VNC: {e}"))?;
-                handle_event(ev, remote)?;
+                handle_event(ev, remote, clipboard_ok(last_input))?;
                 // Drain what is already there before repainting.
                 while let Ok(Some(ev)) = vnc.poll_event().await {
-                    handle_event(ev, remote)?;
+                    handle_event(ev, remote, clipboard_ok(last_input))?;
                 }
                 remote.changed();
             }
             i = input.recv_async() => {
                 let Ok(i) = i else { break };
+                last_input = Some(std::time::Instant::now());
                 let events: Vec<X11Event> = match i {
                     Input::Mouse { x, y, buttons: b } => {
                         buttons = b;
@@ -240,7 +264,7 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     Ok(())
 }
 
-fn handle_event(ev: VncEvent, remote: &Remote) -> Result<()> {
+fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool) -> Result<()> {
     match ev {
         VncEvent::SetResolution(s) => {
             remote
@@ -268,12 +292,17 @@ fn handle_event(ev: VncEvent, remote: &Remote) -> Result<()> {
             );
         }
         VncEvent::JpegImage(r, data) => {
-            if let Ok(img) = image::load_from_memory_with_format(&data, image::ImageFormat::Jpeg) {
+            // Decoding is CPU work: tell the runtime so other connections keep moving.
+            let decoded = tokio::task::block_in_place(|| {
+                let img = image::load_from_memory_with_format(&data, image::ImageFormat::Jpeg).ok()?;
                 let (iw, ih) = (img.width(), img.height());
                 let mut rgba = img.to_rgba8().into_raw();
                 for px in rgba.as_chunks_mut::<4>().0 {
                     px.swap(0, 2);
                 }
+                Some((iw, ih, rgba))
+            });
+            if let Some((iw, ih, rgba)) = decoded {
                 remote
                     .screen
                     .lock()
@@ -281,7 +310,11 @@ fn handle_event(ev: VncEvent, remote: &Remote) -> Result<()> {
                     .blit(r.x as u32, r.y as u32, iw, ih, &rgba);
             }
         }
-        VncEvent::Text(t) => set_clipboard(&t),
+        VncEvent::Text(t) => {
+            if allow_clipboard {
+                set_clipboard(&t);
+            }
+        }
         VncEvent::Error(e) => return Err(anyhow!("VNC: {e}")),
         _ => {}
     }

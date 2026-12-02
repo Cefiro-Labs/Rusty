@@ -26,6 +26,7 @@ pub struct Resolved {
     pub proxy_command: Option<String>,
     pub forward_agent: Option<bool>,
     pub forward_x11: Option<bool>,
+    pub identities_only: Option<bool>,
     /// LocalForward / RemoteForward / DynamicForward, all accumulated.
     pub forwards: Vec<crate::forward::Forward>,
 }
@@ -151,6 +152,9 @@ impl SshConfig {
                     options: vec![],
                 }),
                 "include" => {
+                    // The block the Include line sits in; options that follow
+                    // the include belong to it, not to the included file's last Host.
+                    let enclosing = self.blocks.last().map(|b| b.patterns.clone());
                     for inc in value.split_whitespace() {
                         let p = expand_tilde(inc);
                         let p = if p.is_relative() { base.join(p) } else { p };
@@ -164,10 +168,11 @@ impl SshConfig {
                         }
                     }
                     // Continue the enclosing block after the include.
-                    let cont = self.blocks.iter().rev().find(|b| !b.patterns.is_empty()).cloned();
-                    if let Some(mut b) = cont {
-                        b.options.clear();
-                        self.blocks.push(b);
+                    if let Some(patterns) = enclosing {
+                        self.blocks.push(Block {
+                            patterns,
+                            options: vec![],
+                        });
                     }
                 }
                 _ => {
@@ -195,6 +200,9 @@ impl SshConfig {
     /// First value wins, like OpenSSH (IdentityFile accumulates).
     pub fn resolve(&self, host: &str) -> Resolved {
         let mut r = Resolved::default();
+        // "none" is a real first value: it wins and blocks later ProxyJump /
+        // ProxyCommand lines (e.g. a bastion opting out of a `Host *` jump).
+        let (mut jump_set, mut command_set) = (false, false);
         for b in &self.blocks {
             if !block_matches(&b.patterns, host) {
                 continue;
@@ -205,10 +213,23 @@ impl SshConfig {
                     "user" if r.user.is_none() => r.user = Some(v.clone()),
                     "port" if r.port.is_none() => r.port = v.parse().ok(),
                     "identityfile" => r.identity_files.push(expand_tilde(v)),
-                    "proxyjump" if r.proxy_jump.is_none() && v != "none" => r.proxy_jump = Some(v.clone()),
-                    "proxycommand" if r.proxy_command.is_none() && v != "none" => r.proxy_command = Some(v.clone()),
+                    "proxyjump" if !jump_set => {
+                        jump_set = true;
+                        if !v.eq_ignore_ascii_case("none") {
+                            r.proxy_jump = Some(v.clone());
+                        }
+                    }
+                    "proxycommand" if !command_set => {
+                        command_set = true;
+                        if !v.eq_ignore_ascii_case("none") {
+                            r.proxy_command = Some(v.clone());
+                        }
+                    }
                     "forwardagent" if r.forward_agent.is_none() => {
                         r.forward_agent = Some(v.eq_ignore_ascii_case("yes"))
+                    }
+                    "identitiesonly" if r.identities_only.is_none() => {
+                        r.identities_only = Some(v.eq_ignore_ascii_case("yes"))
                     }
                     "forwardx11" if r.forward_x11.is_none() => r.forward_x11 = Some(v.eq_ignore_ascii_case("yes")),
                     "localforward" | "remoteforward" | "dynamicforward" => {
@@ -295,6 +316,38 @@ Host *
         assert_eq!(r.forwards.len(), 2);
         assert_eq!(r.forwards[0].spec, "5433:localhost:5432");
         assert!(r.forwards[0].parse().is_ok() && r.forwards[1].parse().is_ok());
+    }
+
+    #[test]
+    fn none_is_a_value_that_wins() {
+        let cfg = SshConfig::parse(
+            "Host bastion\n    ProxyJump none\n    ProxyCommand NONE\n\nHost *\n    ProxyJump bastion\n    ProxyCommand nc %h %p\n",
+        );
+        let b = cfg.resolve("bastion");
+        assert_eq!(b.proxy_jump, None);
+        assert_eq!(b.proxy_command, None);
+        let other = cfg.resolve("web");
+        assert_eq!(other.proxy_jump.as_deref(), Some("bastion"));
+        assert_eq!(other.proxy_command.as_deref(), Some("nc %h %p"));
+    }
+
+    #[test]
+    fn options_after_include_stay_in_their_block() {
+        let base = std::env::temp_dir().join(format!("rusty-ssh-include-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("extra"), "Host other\n    HostName 10.0.0.9\n").unwrap();
+        let main = base.join("config");
+        std::fs::write(&main, "Host mine\n    Include extra\n    User me\n    IdentitiesOnly yes\n").unwrap();
+
+        let mut cfg = SshConfig::default();
+        cfg.load_file(&main, 0);
+        let mine = cfg.resolve("mine");
+        assert_eq!(mine.user.as_deref(), Some("me"));
+        assert_eq!(mine.identities_only, Some(true));
+        assert_eq!(cfg.resolve("other").user, None);
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

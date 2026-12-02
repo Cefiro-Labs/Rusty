@@ -208,6 +208,12 @@ impl Forwards {
         }
         self.remote.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.remote_ids.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // Nothing is listening any more: don't keep showing them as active.
+        for e in self.entries.lock().unwrap_or_else(|e| e.into_inner()).iter_mut() {
+            if !matches!(e.status, Status::Failed(_)) {
+                e.status = Status::Pending;
+            }
+        }
     }
 
     /// Start every forward on a fresh connection (stops the old listeners).

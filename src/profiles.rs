@@ -44,6 +44,10 @@ pub struct Profile {
 fn is_empty(s: &str) -> bool {
     s.is_empty()
 }
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
 fn default_ssh_port() -> u16 {
     22
 }
@@ -72,6 +76,10 @@ pub enum ProfileKind {
         host: String,
         #[serde(default = "default_ssh_port")]
         port: u16,
+        /// The port was typed in the profile, so it wins over `~/.ssh/config`
+        /// even when it is 22 (an unset port is also stored as 22).
+        #[serde(default, skip_serializing_if = "is_false")]
+        port_explicit: bool,
         #[serde(default, skip_serializing_if = "is_empty")]
         user: String,
         #[serde(default)]
@@ -304,6 +312,7 @@ impl Profile {
             ProfileKind::Ssh {
                 host,
                 port,
+                port_explicit,
                 user,
                 auth,
                 identity_file,
@@ -320,7 +329,7 @@ impl Profile {
                 if !user.is_empty() {
                     t.user = user.clone();
                 }
-                if *port != 22 || t.port == 0 {
+                if *port != 22 || *port_explicit || t.port == 0 {
                     t.port = *port;
                 }
                 if !identity_file.is_empty() {
@@ -393,6 +402,14 @@ pub fn new_id(prefix: &str) -> String {
 
 /// Atomically write a config file with private (`0o600`) permissions and `sync_all()`.
 pub(crate) fn atomic_write_private(path: &std::path::Path, content: &str) -> Result<(), String> {
+    // A config kept as a symlink (dotfiles repo) must stay one: write to
+    // what it points at instead of replacing the link with a regular file.
+    let resolved = if path.is_symlink() {
+        std::fs::canonicalize(path).ok()
+    } else {
+        None
+    };
+    let path = resolved.as_deref().unwrap_or(path);
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         #[cfg(unix)]
@@ -465,6 +482,7 @@ impl Store {
                 kind: ProfileKind::Ssh {
                     host: h.host,
                     port: h.port.unwrap_or(22),
+                    port_explicit: false,
                     user: h.user.unwrap_or_default(),
                     auth: AuthMethod::Auto,
                     identity_file: h.identity_file.unwrap_or_default(),
@@ -776,6 +794,7 @@ mod tests {
                 kind: ProfileKind::Ssh {
                     host: "web1".into(),
                     port: 2222,
+                    port_explicit: false,
                     user: "deploy".into(),
                     auth: AuthMethod::Password,
                     identity_file: String::new(),
@@ -871,6 +890,7 @@ host = "h"
             kind: ProfileKind::Ssh {
                 host: "10.0.0.5".into(),
                 port: 2200,
+                port_explicit: false,
                 user: "ana".into(),
                 auth: AuthMethod::Key,
                 identity_file: "/k".into(),

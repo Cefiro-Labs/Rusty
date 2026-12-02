@@ -18,6 +18,8 @@ pub struct Runner {
     next: usize,
     buf: String,
     ansi: Ansi,
+    /// Bytes of a UTF-8 character still waiting for the rest.
+    pending: Vec<u8>,
 }
 
 enum Matcher {
@@ -63,6 +65,24 @@ pub fn unescape(s: &str) -> Vec<u8> {
     out
 }
 
+/// Length of an unfinished UTF-8 sequence at the end of `data` (0 if none).
+fn incomplete_utf8_tail(data: &[u8]) -> usize {
+    for back in 1..=data.len().min(3) {
+        let b = data[data.len() - back];
+        if b & 0b1100_0000 == 0b1000_0000 {
+            continue; // continuation byte: keep looking for its lead
+        }
+        let need = match b {
+            0xC0..=0xDF => 2,
+            0xE0..=0xEF => 3,
+            0xF0..=0xF7 => 4,
+            _ => 1,
+        };
+        return if need > back { back } else { 0 };
+    }
+    0
+}
+
 impl Runner {
     pub fn new(steps: &[Step]) -> Result<Runner, String> {
         let mut v = Vec::new();
@@ -83,6 +103,7 @@ impl Runner {
             next: 0,
             buf: String::new(),
             ansi: Ansi::Text,
+            pending: Vec::new(),
         })
     }
 
@@ -92,7 +113,13 @@ impl Runner {
 
     /// Strip escape sequences so prompts match however they are colored.
     fn push_plain(&mut self, bytes: &[u8]) {
-        let text = String::from_utf8_lossy(bytes);
+        // A multi-byte character can be split between two reads: hold its
+        // first bytes back until the rest arrives.
+        let mut data = std::mem::take(&mut self.pending);
+        data.extend_from_slice(bytes);
+        let keep = incomplete_utf8_tail(&data);
+        self.pending = data.split_off(data.len() - keep);
+        let text = String::from_utf8_lossy(&data);
         for c in text.chars() {
             self.ansi = match (self.ansi, c) {
                 (Ansi::Text, '\x1b') => Ansi::Esc,

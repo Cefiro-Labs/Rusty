@@ -10,6 +10,13 @@ pub fn get(id: &str) -> Option<String> {
         .and_then(|b| String::from_utf8(b).ok())
 }
 
+/// `get` off the async threads: the Keychain can block on a system dialog,
+/// and the runtime is shared by every connection.
+pub async fn get_async(id: Option<String>) -> Option<String> {
+    let id = id?;
+    tokio::task::spawn_blocking(move || get(&id)).await.ok().flatten()
+}
+
 pub fn set(id: &str, password: &str) {
     let _ = set_generic_password(SERVICE, id, password.as_bytes());
 }

@@ -612,13 +612,18 @@ impl ProfileEditor {
                 env: e,
             } => {
                 shell = s.clone();
-                args = a.join(" ");
+                args = a.iter().map(|a| quote_word(a)).collect::<Vec<_>>().join(" ");
                 cwd = c.clone();
-                env = e.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ");
+                env = e
+                    .iter()
+                    .map(|(k, v)| quote_word(&format!("{k}={v}")))
+                    .collect::<Vec<_>>()
+                    .join(" ");
             }
             ProfileKind::Ssh {
                 host: h,
                 port: p,
+                port_explicit,
                 user: u,
                 auth: a,
                 identity_file,
@@ -636,7 +641,11 @@ impl ProfileEditor {
                 proxy = pr.clone();
                 ssh_shell = sh.clone();
                 host = h.clone();
-                port = if *p == 22 { String::new() } else { p.to_string() };
+                port = if *p == 22 && !*port_explicit {
+                    String::new()
+                } else {
+                    p.to_string()
+                };
                 user = u.clone();
                 auth = *a;
                 identity = identity_file.clone();
@@ -844,7 +853,7 @@ impl ProfileEditor {
         let kind = match self.kind {
             KindTag::Local => {
                 let mut env = BTreeMap::new();
-                for pair in self.text(&self.env, cx).split_whitespace() {
+                for pair in split_words(&self.text(&self.env, cx))? {
                     let (k, v) = pair
                         .split_once('=')
                         .ok_or_else(|| format!("Variable sin «=»: «{pair}»"))?;
@@ -852,7 +861,7 @@ impl ProfileEditor {
                 }
                 ProfileKind::Local {
                     shell: self.text(&self.shell, cx),
-                    args: self.text(&self.args, cx).split_whitespace().map(String::from).collect(),
+                    args: split_words(&self.text(&self.args, cx))?,
                     cwd: self.text(&self.cwd, cx),
                     env,
                 }
@@ -882,6 +891,7 @@ impl ProfileEditor {
                 ProfileKind::Ssh {
                     host,
                     port: parse_port(self.text(&self.port, cx), 22)?,
+                    port_explicit: !self.text(&self.port, cx).is_empty(),
                     user: self.text(&self.user, cx),
                     auth: self.auth,
                     identity_file: self.text(&self.identity, cx),
@@ -2039,5 +2049,81 @@ impl Render for GroupDialog {
             .justify_center()
             .child(main_dialog)
             .children(picker_overlay)
+    }
+}
+
+/// Split a line into words like a shell would: whitespace separates, single
+/// and double quotes group, and a backslash takes the next character as is.
+fn split_words(line: &str) -> Result<Vec<String>, String> {
+    let mut words = Vec::new();
+    let mut word = String::new();
+    let mut started = false;
+    let mut quote: Option<char> = None;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some('"'), '\\') => match chars.next() {
+                Some(n @ ('"' | '\\')) => word.push(n),
+                Some(n) => {
+                    word.push('\\');
+                    word.push(n);
+                }
+                None => word.push('\\'),
+            },
+            (Some(_), c) => word.push(c),
+            (None, '\'' | '"') => {
+                quote = Some(c);
+                started = true;
+            }
+            (None, '\\') => {
+                word.push(chars.next().unwrap_or('\\'));
+                started = true;
+            }
+            (None, c) if c.is_whitespace() => {
+                if started {
+                    words.push(std::mem::take(&mut word));
+                    started = false;
+                }
+            }
+            (None, c) => {
+                word.push(c);
+                started = true;
+            }
+        }
+    }
+    if quote.is_some() {
+        return Err("Faltan comillas de cierre".into());
+    }
+    if started {
+        words.push(word);
+    }
+    Ok(words)
+}
+
+/// The inverse of `split_words` for one word.
+fn quote_word(word: &str) -> String {
+    let plain = !word.is_empty() && !word.chars().any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\'));
+    if plain {
+        word.to_string()
+    } else if !word.contains('\'') {
+        format!("'{word}'")
+    } else {
+        format!("\"{}\"", word.replace('\\', "\\\\").replace('"', "\\\""))
+    }
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::{quote_word, split_words};
+
+    #[test]
+    fn quoting_round_trips() {
+        assert_eq!(split_words("-l  -c 'echo hola'").unwrap(), ["-l", "-c", "echo hola"]);
+        assert_eq!(split_words(r#"A="x y" B=z\ w ''"#).unwrap(), ["A=x y", "B=z w", ""]);
+        assert!(split_words("'sin cerrar").is_err());
+        for w in ["simple", "con espacio", "it's", r#"both ' and ""#, "", r"back\slash"] {
+            assert_eq!(split_words(&quote_word(w)).unwrap(), [w], "{w:?}");
+        }
     }
 }

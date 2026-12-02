@@ -40,7 +40,15 @@ fn open_port(device: &str, baud: u32) -> std::io::Result<File> {
         tio.c_cc[libc::VMIN] = 1;
         tio.c_cc[libc::VTIME] = 0;
 
-        let speed_ok = libc::cfsetspeed(&mut tio, baud as libc::speed_t) == 0;
+        // termios only takes the classic rates: tcsetattr rejects anything
+        // else, so a custom rate is applied afterwards with IOSSIOSPEED and
+        // the port is configured at a placeholder speed first.
+        const STANDARD: [u32; 18] = [
+            50, 75, 110, 134, 150, 200, 300, 600, 1200, 1800, 2400, 4800, 9600, 19200, 38400, 57600, 115200, 230400,
+        ];
+        let custom = !STANDARD.contains(&baud);
+        let termios_baud = if custom { 9600 } else { baud };
+        let speed_ok = libc::cfsetspeed(&mut tio, termios_baud as libc::speed_t) == 0 && !custom;
         if libc::tcsetattr(fd, libc::TCSANOW, &tio) != 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -62,7 +70,7 @@ fn open_port(device: &str, baud: u32) -> std::io::Result<File> {
 }
 
 pub fn connect_session(device: String, baud: u32) -> Session {
-    let (screen_tx, screen_rx) = flume::unbounded::<Vec<u8>>();
+    let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
     let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
     let mut session = Session::from_streams(
         GridSize { cols: 80, rows: 24 },
@@ -100,6 +108,7 @@ pub fn connect_session(device: String, baud: u32) -> Session {
         // Set when the tab is closed (the key channel disconnects).
         let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let closed_w = closed.clone();
+        let keys_after = keys_rx.clone();
         std::thread::spawn(move || {
             while let Ok(bytes) = keys_rx.recv() {
                 if writer.write_all(&bytes).is_err() {
@@ -149,7 +158,10 @@ pub fn connect_session(device: String, baud: u32) -> Session {
                 }
             }
             if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-                say("\n\x1b[31mEl dispositivo se ha desconectado.\x1b[0m\n".into());
+                // Stay on screen until a key is pressed: closing at once
+                // would hide the reason.
+                say("\n\x1b[31mEl dispositivo se ha desconectado.\x1b[0m\n\x1b[2mPulsa una tecla para cerrar.\x1b[0m\n".into());
+                let _ = keys_after.recv();
                 break;
             }
         }

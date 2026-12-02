@@ -142,8 +142,25 @@ pub fn get() -> Settings {
 
 pub fn load() {
     let s: Settings = path()
-        .and_then(|p| std::fs::read_to_string(p).ok())
-        .and_then(|t| toml::from_str(&t).ok())
+        .and_then(|p| {
+            let text = std::fs::read_to_string(&p).ok()?;
+            match toml::from_str(&text) {
+                Ok(s) => Some(s),
+                Err(e) => {
+                    // Defaults are used, and the next change rewrites the file:
+                    // keep the unreadable one so hand edits are not lost.
+                    let mut keep = p.clone().into_os_string();
+                    keep.push(".invalid");
+                    let _ = std::fs::copy(&p, &keep);
+                    eprintln!(
+                        "rusty: {} no se pudo leer ({e}); se usan los valores por defecto. Copia en {}",
+                        p.display(),
+                        std::path::Path::new(&keep).display()
+                    );
+                    None
+                }
+            }
+        })
         .unwrap_or_default();
     apply(s);
 }

@@ -19,7 +19,7 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .enable_all()
             .thread_name("rusty-ssh")
             .build()
@@ -91,10 +91,7 @@ impl SshTarget {
             Some((u, r)) => (Some(u.to_string()), r),
             None => (None, spec),
         };
-        let (name, port) = match rest.rsplit_once(':') {
-            Some((h, p)) if p.parse::<u16>().is_ok() => (h, p.parse().ok()),
-            _ => (rest, None),
-        };
+        let (name, port) = split_host_port(rest);
         let r = cfg.resolve(name);
         let is_alias = cfg.hosts().iter().any(|h| h == name);
         SshTarget {
@@ -130,6 +127,24 @@ impl SshTarget {
     }
 }
 
+/// Split "host", "host:port", "[v6]", "[v6]:port" or a bare IPv6 address.
+/// A bare IPv6 address has several colons and never carries a port.
+fn split_host_port(rest: &str) -> (&str, Option<u16>) {
+    if let Some(inner) = rest.strip_prefix('[')
+        && let Some((host, tail)) = inner.split_once(']')
+    {
+        let port = tail.strip_prefix(':').and_then(|p| p.parse().ok());
+        return (host, port);
+    }
+    if rest.matches(':').count() > 1 {
+        return (rest, None);
+    }
+    match rest.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => (h, p.parse().ok()),
+        _ => (rest, None),
+    }
+}
+
 // ---- in-terminal I/O for prompts --------------------------------------------
 
 #[derive(Clone)]
@@ -159,6 +174,27 @@ impl Tty {
         match &self.screen {
             Screen::Strong(tx) => tx.send(bytes).is_ok(),
             Screen::Weak(w) => w.upgrade().is_some_and(|tx| tx.send(bytes).is_ok()),
+        }
+    }
+
+    /// Wait while the terminal is behind on output, so a fast producer (say,
+    /// `cat` of a huge file) is slowed by SSH flow control instead of piling
+    /// up in memory.
+    pub(crate) async fn wait_room(&self) {
+        const MAX_QUEUED_CHUNKS: usize = 256;
+        loop {
+            let tx = match &self.screen {
+                Screen::Strong(tx) => tx.clone(),
+                Screen::Weak(w) => match w.upgrade() {
+                    Some(tx) => tx,
+                    None => return,
+                },
+            };
+            if tx.is_disconnected() || tx.len() < MAX_QUEUED_CHUNKS {
+                return;
+            }
+            drop(tx);
+            tokio::time::sleep(std::time::Duration::from_millis(4)).await;
         }
     }
 
@@ -231,6 +267,57 @@ pub struct Client {
     tty: Tty,
     /// Forwards, agent and X11: only on the final host, not on jump hosts.
     extras: Option<Arc<Extras>>,
+    /// Lets the connect timeout stand still while the user answers a prompt.
+    user_wait: Arc<UserWait>,
+}
+
+/// Tracks whether the handshake is blocked on the user (host-key question),
+/// so that time is not charged against the connect timeout.
+#[derive(Default)]
+pub(crate) struct UserWait {
+    active: std::sync::atomic::AtomicBool,
+    touched: std::sync::atomic::AtomicBool,
+}
+
+pub(crate) struct UserWaitGuard(Arc<UserWait>);
+
+impl UserWaitGuard {
+    pub(crate) fn new(w: &Arc<UserWait>) -> Self {
+        use std::sync::atomic::Ordering::SeqCst;
+        w.active.store(true, SeqCst);
+        w.touched.store(true, SeqCst);
+        Self(w.clone())
+    }
+}
+
+impl Drop for UserWaitGuard {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0.active.store(false, SeqCst);
+        self.0.touched.store(true, SeqCst);
+    }
+}
+
+/// `tokio::time::timeout`, except the clock restarts whenever the user was
+/// being asked something during the window. `None` means it timed out.
+pub(crate) async fn timeout_excluding_prompts<F: std::future::Future>(
+    limit: std::time::Duration,
+    wait: &UserWait,
+    fut: F,
+) -> Option<F::Output> {
+    use std::sync::atomic::Ordering::SeqCst;
+    tokio::pin!(fut);
+    loop {
+        match tokio::time::timeout(limit, &mut fut).await {
+            Ok(v) => return Some(v),
+            Err(_) => {
+                let touched = wait.touched.swap(false, SeqCst);
+                if !touched && !wait.active.load(SeqCst) {
+                    return None;
+                }
+            }
+        }
+    }
 }
 
 pub struct Extras {
@@ -365,6 +452,7 @@ impl client::Handler for Client {
                     key.algorithm().as_str(),
                     fp
                 ));
+                let _waiting = UserWaitGuard::new(&self.user_wait);
                 loop {
                     let a = self
                         .tty
@@ -474,9 +562,13 @@ impl client::Handler for Client {
         let tty = self.tty.clone();
         tokio::spawn(async move {
             if let Err(e) = x11_bridge(&display, channel).await {
-                tty.error(&format!(
-                    "X11: no se pudo abrir el servidor X local ({e}). ¿Está XQuartz abierto?"
-                ));
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    tty.error(&format!("X11: conexión rechazada ({e})."));
+                } else {
+                    tty.error(&format!(
+                        "X11: no se pudo abrir el servidor X local ({e}). ¿Está XQuartz abierto?"
+                    ));
+                }
             }
         });
         Ok(())
@@ -484,14 +576,27 @@ impl client::Handler for Client {
 }
 
 async fn x11_bridge(display: &crate::x11::Display, channel: russh::Channel<client::Msg>) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // The remote side only knows a throwaway cookie: check it and swap in the
+    // real one before anything reaches the local X server.
+    let mut remote = channel.into_stream();
+    let bad = |e: String| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e);
+    let mut header = [0u8; crate::x11::SETUP_HEADER];
+    remote.read_exact(&mut header).await?;
+    let body_len = crate::x11::setup_body_len(&header).ok_or_else(|| bad("petición X11 mal formada".into()))?;
+    let mut body = vec![0u8; body_len];
+    remote.read_exact(&mut body).await?;
+    let setup = display.rewrite_setup(&header, &body).map_err(bad)?;
     match &display.socket {
         crate::x11::Socket::Unix(p) => {
-            let s = tokio::net::UnixStream::connect(p).await?;
-            crate::forward::pipe(s, channel.into_stream()).await;
+            let mut s = tokio::net::UnixStream::connect(p).await?;
+            s.write_all(&setup).await?;
+            crate::forward::pipe(s, remote).await;
         }
         crate::x11::Socket::Tcp(h, port) => {
-            let s = tokio::net::TcpStream::connect((h.as_str(), *port)).await?;
-            crate::forward::pipe(s, channel.into_stream()).await;
+            let mut s = tokio::net::TcpStream::connect((h.as_str(), *port)).await?;
+            s.write_all(&setup).await?;
+            crate::forward::pipe(s, remote).await;
         }
     }
     Ok(())
@@ -541,23 +646,31 @@ fn connect_and_auth<'a>(
     extras: Option<Arc<Extras>>,
 ) -> ConnectFut<'a> {
     Box::pin(async move {
-        if depth > 4 {
+        if depth > 8 {
             bail!("demasiados saltos ProxyJump");
         }
+        let user_wait = Arc::new(UserWait::default());
         let handler = Client {
             host: target.host.clone(),
             port: target.port,
             tty: tty.weak(),
             extras,
+            user_wait: user_wait.clone(),
         };
         let timeout = std::time::Duration::from_secs(15);
         let late = || anyhow!("tiempo de espera agotado conectando a {}:{}", target.host, target.port);
         let mut jumps = Vec::new();
         let mut handle = if let Some(jump) = &target.proxy_jump {
-            // Only the first hop of a comma-separated list is honored per level;
-            // the jump host's own config can chain further.
-            let first = jump.split(',').next().unwrap_or(jump).trim();
-            let jt = SshTarget::resolve(first, &SshConfig::load_default());
+            // "a,b,c" means a -> b -> c -> target: connect to the last hop
+            // through the ones before it, which replace its own ProxyJump.
+            let hops: Vec<&str> = jump.split(',').map(str::trim).filter(|h| !h.is_empty()).collect();
+            let Some((last, earlier)) = hops.split_last() else {
+                bail!("ProxyJump vacío");
+            };
+            let mut jt = SshTarget::resolve(last, &SshConfig::load_default());
+            if !earlier.is_empty() {
+                jt.proxy_jump = Some(earlier.join(","));
+            }
             tty.info(&format!("Saltando a través de {}…", jt.label()));
             let (jh, mut inner_jumps) = connect_and_auth(&jt, tty, depth + 1, None).await?;
             let ch = jh
@@ -567,28 +680,40 @@ fn connect_and_auth<'a>(
             let stream = ch.into_stream();
             jumps.push(jh);
             jumps.append(&mut inner_jumps);
-            tokio::time::timeout(timeout, client::connect_stream(client_config(target), stream, handler))
-                .await
-                .map_err(|_| late())??
-        } else if target.proxy.kind == crate::proxy::ProxyKind::None {
-            tokio::time::timeout(
+            timeout_excluding_prompts(
                 timeout,
+                &user_wait,
+                client::connect_stream(client_config(target), stream, handler),
+            )
+            .await
+            .ok_or_else(late)??
+        } else if target.proxy.kind == crate::proxy::ProxyKind::None {
+            timeout_excluding_prompts(
+                timeout,
+                &user_wait,
                 client::connect(client_config(target), (target.host.as_str(), target.port), handler),
             )
             .await
-            .map_err(|_| late())??
+            .ok_or_else(late)??
         } else {
             tty.info(&format!("Usando proxy {}…", target.proxy.kind.label()));
             let stream = tokio::time::timeout(
                 timeout,
-                crate::proxy::connect(&target.proxy, &target.host, target.port, &target.user),
+                crate::proxy::connect_logged(&target.proxy, &target.host, target.port, &target.user, {
+                    let tty = tty.clone();
+                    move |line| tty.error(&format!("ProxyCommand: {}", sanitize_server_text(&line)))
+                }),
             )
             .await
             .map_err(|_| late())?
             .map_err(|e| anyhow!("{e}"))?;
-            tokio::time::timeout(timeout, client::connect_stream(client_config(target), stream, handler))
-                .await
-                .map_err(|_| late())??
+            timeout_excluding_prompts(
+                timeout,
+                &user_wait,
+                client::connect_stream(client_config(target), stream, handler),
+            )
+            .await
+            .ok_or_else(late)??
         };
         authenticate(&mut handle, target, tty).await?;
         Ok((handle, jumps))
@@ -603,31 +728,60 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
     let use_agent = matches!(m, AuthMethod::Auto | AuthMethod::Agent);
     let use_keys = matches!(m, AuthMethod::Auto | AuthMethod::Key);
     let use_password = matches!(m, AuthMethod::Auto | AuthMethod::Password);
-    // A saved password is tried once, silently, before asking.
-    let mut saved = target
-        .keychain_id
-        .as_deref()
-        .filter(|_| use_password)
-        .and_then(crate::keychain::get);
+    // A saved password is tried once, silently, before asking. The Keychain
+    // can block (it may show a dialog), so it is read off the async threads.
+    let mut saved = crate::keychain::get_async(target.keychain_id.clone().filter(|_| use_password)).await;
     let remember = |pass: &str| {
         if let Some(id) = &target.keychain_id {
             crate::keychain::set(id, pass);
         }
     };
 
+    // Servers count every rejected key against MaxAuthTries (6 by default),
+    // so the keys configured for this host go first and the rest of the agent
+    // is capped, leaving room for the key files and the password.
+    const MAX_AGENT_TRIES: usize = 5;
+    let config_name = target.alias.clone().unwrap_or_else(|| target.host.clone());
+    let identities_only = tokio::task::spawn_blocking(move || {
+        SshConfig::load_default().resolve(&config_name).identities_only
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false);
+    let configured: Vec<russh::keys::PublicKey> = if use_keys {
+        target.identity_files.iter().filter_map(|p| public_half(p)).collect()
+    } else {
+        Vec::new()
+    };
+    let is_configured =
+        |k: &russh::keys::PublicKey| configured.iter().any(|c| c.key_data() == k.key_data());
+    // Keys the server already turned down through the agent.
+    let mut rejected: Vec<russh::keys::PublicKey> = Vec::new();
+
     // 1. ssh-agent
     if use_agent && let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_env().await
         && let Ok(ids) = agent.request_identities().await {
-            for id in ids {
-                let russh::keys::agent::AgentIdentity::PublicKey { key, .. } = id else {
-                    continue;
-                };
+            let mut keys: Vec<russh::keys::PublicKey> = ids
+                .into_iter()
+                .filter_map(|id| match id {
+                    russh::keys::agent::AgentIdentity::PublicKey { key, .. } => Some(key),
+                    _ => None,
+                })
+                .collect();
+            if identities_only {
+                keys.retain(|k| is_configured(k));
+            }
+            keys.sort_by_key(|k| !is_configured(k));
+            let limit = if m == AuthMethod::Agent { keys.len() } else { MAX_AGENT_TRIES };
+            for key in keys.into_iter().take(limit) {
                 if let Ok(AuthResult::Success) = handle
-                    .authenticate_publickey_with(&user, key, rsa_hash, &mut agent)
+                    .authenticate_publickey_with(&user, key.clone(), rsa_hash, &mut agent)
                     .await
                 {
                     return Ok(());
                 }
+                rejected.push(key);
             }
         }
 
@@ -643,6 +797,12 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
         }
     }
     for path in files.iter().filter(|p| p.exists()) {
+        // Same key the agent already offered: no point asking for its passphrase.
+        if let Some(public) = public_half(path)
+            && rejected.iter().any(|r| r.key_data() == public.key_data())
+        {
+            continue;
+        }
         let key = match russh::keys::load_secret_key(path, None) {
             Ok(k) => k,
             Err(russh::keys::Error::KeyIsEncrypted) => {
@@ -686,6 +846,10 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
         // The answer to a lone hidden prompt is the password: keep it to save it.
         let mut typed: Option<String> = None;
         let mut used_saved = false;
+        // Whether the server has already shown what it thought of the saved
+        // password: a later failure (say, a wrong 2FA code) says nothing about it.
+        let mut saved_judged = false;
+        let mut password_prompt = String::new();
         loop {
             match resp {
                 KeyboardInteractiveAuthResponse::Success => {
@@ -695,7 +859,7 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
                     return Ok(());
                 }
                 KeyboardInteractiveAuthResponse::Failure { .. } => {
-                    if used_saved {
+                    if used_saved && !saved_judged {
                         // The saved password is stale.
                         if let Some(id) = &target.keychain_id {
                             crate::keychain::forget(id);
@@ -723,11 +887,24 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
                         && !prompts[0].echo
                         && (prompts[0].prompt.is_empty()
                             || prompts[0].prompt.to_ascii_lowercase().contains("pass"));
+                    let mut retyping = false;
+                    if used_saved && !saved_judged {
+                        saved_judged = true;
+                        if looks_like_password && prompts[0].prompt == password_prompt {
+                            // Asked for the password again: the saved one was wrong.
+                            if let Some(id) = &target.keychain_id {
+                                crate::keychain::forget(id);
+                            }
+                            tty.error("La contraseña guardada ya no es válida.");
+                            retyping = true;
+                        }
+                    }
                     let mut answers = Vec::new();
                     if looks_like_password && rounds == 1
                         && let Some(p) = saved.take()
                     {
                         used_saved = true;
+                        password_prompt = prompts[0].prompt.clone();
                         answers.push(p);
                     }
                     if answers.is_empty() {
@@ -739,7 +916,7 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
                             };
                             answers.push(tty.read_line(&label, p.echo).await?);
                         }
-                        if rounds == 1 && looks_like_password {
+                        if (rounds == 1 || retyping) && looks_like_password {
                             typed = Some(answers[0].clone());
                         }
                     }
@@ -770,6 +947,13 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
         tty.error("Permiso denegado, inténtalo de nuevo.");
     }
     bail!("autenticación fallida para {user}@{}", target.host)
+}
+
+/// Public key of an identity file, from its `.pub` sibling (no passphrase needed).
+fn public_half(private: &std::path::Path) -> Option<russh::keys::PublicKey> {
+    let mut name = private.as_os_str().to_owned();
+    name.push(".pub");
+    russh::keys::load_public_key(PathBuf::from(name)).ok()
 }
 
 // ---- glue between the async SSH channel and the blocking Session I/O ----------
@@ -848,6 +1032,12 @@ pub fn connect_session(target: SshTarget) -> Session {
                 target.user, target.host, target.port
             ));
             let result = run_shell(&target, &tty, &resize_rx, &handle_slot, &forwards).await;
+            if result.is_err() {
+                // Failed after connecting: don't leave listeners or the
+                // shared handle behind.
+                forwards.stop_all();
+                *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
             *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let why = match result {
                 Ok(End::Exited) | Ok(End::TabClosed) => break,
@@ -890,7 +1080,11 @@ async fn run_shell(
     forwards: &Arc<crate::forward::Forwards>,
 ) -> Result<End> {
     let x11 = if target.x11 {
-        match crate::x11::local_display() {
+        // Runs `xauth`: keep it off the async threads.
+        let found = tokio::task::spawn_blocking(crate::x11::local_display)
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        match found {
             Ok(d) => Some(d),
             Err(e) => {
                 tty.error(&format!("X11: {e}"));
@@ -935,7 +1129,7 @@ async fn run_shell(
     }
     if let Some(d) = &x11 {
         let _ = channel
-            .request_x11(false, false, "MIT-MAGIC-COOKIE-1", d.cookie.clone(), d.screen)
+            .request_x11(false, false, crate::x11::AUTH_PROTOCOL, d.fake_cookie.clone(), d.screen)
             .await;
     }
     let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
@@ -964,6 +1158,7 @@ async fn run_shell(
             msg = channel.wait() => match msg {
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                     if !tty.send(data.to_vec()) { break End::TabClosed; }
+                    tty.wait_room().await;
                 }
                 Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::ExitSignal { .. }) => exited = true,
                 Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
@@ -993,13 +1188,28 @@ async fn run_shell(
     };
     let _ = channel.close().await;
     forwards.stop_all();
-    // Only disconnect if no SFTP panel still holds the connection.
     *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    // The forward tasks just aborted still hold the connection until they are
+    // dropped: give them a moment before counting who else uses it.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // Only disconnect if no SFTP panel still holds the connection.
     if Arc::strong_count(&handle) <= 1 {
         let _ = handle.disconnect(Disconnect::ByApplication, "", "es").await;
-    }
-    for jh in jumps {
-        let _ = jh.disconnect(Disconnect::ByApplication, "", "es").await;
+        for jh in jumps {
+            let _ = jh.disconnect(Disconnect::ByApplication, "", "es").await;
+        }
+    } else if !jumps.is_empty() {
+        // Still in use (SFTP): the jump hosts carry it, so they stay up
+        // until the last user lets go.
+        let in_use = Arc::downgrade(&handle);
+        tokio::spawn(async move {
+            while in_use.strong_count() > 0 {
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+            for jh in jumps {
+                let _ = jh.disconnect(Disconnect::ByApplication, "", "es").await;
+            }
+        });
     }
     Ok(end)
 }

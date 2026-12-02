@@ -140,6 +140,18 @@ pub struct Remote {
     wake: flume::Sender<SessionEvent>,
 }
 
+/// Resolves when the tab is closed, so a handshake still in flight can be
+/// abandoned instead of leaking. Input that arrives before the desktop is up
+/// has nowhere to go and is dropped.
+pub async fn until_closed(input: &flume::Receiver<Input>) {
+    loop {
+        match input.recv_async().await {
+            Ok(Input::Close) | Err(_) => return,
+            Ok(_) => {}
+        }
+    }
+}
+
 impl Remote {
     pub fn new(wake: flume::Sender<SessionEvent>) -> (Arc<Remote>, flume::Receiver<Input>) {
         let (tx, rx) = flume::unbounded();

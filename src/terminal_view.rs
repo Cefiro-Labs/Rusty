@@ -61,6 +61,7 @@ pub struct TerminalView {
     remote_mods: Modifiers,
     /// Keys sent as key-down, to send their key-up.
     remote_keys: std::collections::HashSet<String>,
+    _focus_subs: Vec<Subscription>,
     _events: Task<()>,
 }
 
@@ -191,9 +192,21 @@ impl TerminalView {
                 }
             }
         });
+        // Key-ups never arrive once focus is gone, so anything held on the
+        // remote desktop is released when the pane or the window loses it.
+        let focus = cx.focus_handle();
+        let focus_subs = vec![
+            cx.on_blur(&focus, window, |view, _, _| view.release_remote_input()),
+            cx.observe_window_activation(window, |view, window, _| {
+                if !window.is_window_active() {
+                    view.release_remote_input();
+                }
+            }),
+        ];
         Self {
             session,
-            focus: cx.focus_handle(),
+            focus,
+            _focus_subs: focus_subs,
             scroll_accum: 0.0,
             title: title.into(),
             exited: false,
@@ -335,6 +348,23 @@ impl TerminalView {
             self.remote_keys.remove(&k.key);
         }
         cx.stop_propagation();
+    }
+
+    /// Let go of every key and modifier held on the remote desktop.
+    fn release_remote_input(&mut self) {
+        let Some(r) = self.session.remote.clone() else { return };
+        for key in self.remote_keys.drain() {
+            let _ = r.input.send(RemoteInput::Key { key, down: false });
+        }
+        for (held, which) in [
+            (self.remote_mods.shift, Mod::Shift),
+            (self.remote_mods.control, Mod::Control),
+        ] {
+            if held {
+                let _ = r.input.send(RemoteInput::Modifier { which, down: false });
+            }
+        }
+        self.remote_mods = Modifiers::default();
     }
 
     fn on_key_up(&mut self, ev: &KeyUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
@@ -647,8 +677,10 @@ impl TerminalView {
         };
         let text = text.replace("\r\n", "\r").replace('\n', "\r");
         if self.mode().contains(TermMode::BRACKETED_PASTE) {
-            // Strip any embedded end-marker so pasted text can't escape the bracket.
-            let text = text.replace("\x1b[201~", "");
+            // Strip every ESC so pasted text can't smuggle an end-marker and
+            // escape the bracket (a single pass over "\x1b[201~" can be defeated
+            // by nesting one marker inside another).
+            let text = text.replace('\x1b', "");
             self.input(format!("\x1b[200~{text}\x1b[201~"));
         } else {
             self.input(text);
@@ -1437,7 +1469,7 @@ impl Render for TerminalView {
                             let scale = window.scale_factor();
                             entity.update(cx, |view, _| {
                                 if let Some(r) = &view.session.remote {
-                                    *r.viewport.lock().unwrap() =
+                                    *r.viewport.lock().unwrap_or_else(|e| e.into_inner()) =
                                         (f32::from(bounds.size.width), f32::from(bounds.size.height), scale);
                                 }
                                 view.metrics = Some(m);

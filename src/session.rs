@@ -35,6 +35,8 @@ struct Shared {
     recent: std::sync::Mutex<Vec<u8>>,
     zmodem_active: std::sync::atomic::AtomicBool,
     zmodem_cancel: std::sync::atomic::AtomicBool,
+    /// Waiting for the user to accept an incoming Zmodem transfer.
+    zmodem_confirm: std::sync::atomic::AtomicBool,
 }
 
 /// Size of the terminal grid in cells.
@@ -155,6 +157,8 @@ impl Session {
             .spawn(move || {
                 let mut parser: Processor = Processor::new();
                 let mut buf = vec![0u8; 64 * 1024];
+                let mut osc_carry: Vec<u8> = Vec::new();
+                let mut zmodem_tail: Vec<u8> = Vec::new();
                 let show = |parser: &mut Processor, bytes: &[u8]| {
                     let mut t = term_r.lock();
                     parser.advance(&mut *t, bytes);
@@ -166,7 +170,19 @@ impl Session {
                         Err(_) => break,
                         Ok(n) => {
                             let chunk = buf[..n].to_vec();
-                            if let Some(dir) = sniff_osc7(&chunk) {
+                            // Sequences can straddle two reads: an unfinished
+                            // OSC 7 is carried over to the next chunk.
+                            let found = if osc_carry.is_empty() {
+                                let found = sniff_osc7(&chunk);
+                                osc_carry = osc7_unfinished(&chunk);
+                                found
+                            } else {
+                                osc_carry.extend_from_slice(&chunk);
+                                let found = sniff_osc7(&osc_carry);
+                                osc_carry = osc7_unfinished(&osc_carry);
+                                found
+                            };
+                            if let Some(dir) = found {
                                 *cwd_r.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
                             }
                             {
@@ -190,9 +206,29 @@ impl Session {
                                     }
                                 }
                             }
+                            // A Zmodem header split across two reads: look at the
+                            // end of the last chunk joined to the start of this one.
+                            let mut joined = Vec::new();
+                            if !zmodem_tail.is_empty() {
+                                let mut edge = zmodem_tail.clone();
+                                edge.extend_from_slice(&chunk[..chunk.len().min(crate::zmodem::SIGNATURE_LEN - 1)]);
+                                match crate::zmodem::detect(&edge) {
+                                    crate::zmodem::Detect::Receive(a) | crate::zmodem::Detect::Send(a)
+                                        if a < zmodem_tail.len() =>
+                                    {
+                                        joined = zmodem_tail[a..].to_vec();
+                                        joined.extend_from_slice(&chunk);
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            let chunk = if joined.is_empty() { chunk } else { joined };
+                            let keep = chunk.len().min(crate::zmodem::SIGNATURE_LEN - 1);
+                            zmodem_tail = chunk[chunk.len() - keep..].to_vec();
                             match crate::zmodem::detect(&chunk) {
                                 crate::zmodem::Detect::None => show(&mut parser, &chunk),
                                 d => {
+                                    zmodem_tail.clear();
                                     let at = match d {
                                         crate::zmodem::Detect::Receive(a) | crate::zmodem::Detect::Send(a) => a,
                                         crate::zmodem::Detect::None => 0,
@@ -278,6 +314,30 @@ impl Session {
         process_cwd(self.pid?)
     }
 
+    /// A tab with nothing behind it: shows `message` and closes on a key press.
+    pub fn failed(size: GridSize, message: String) -> Self {
+        struct NoResize;
+        impl Resizer for NoResize {
+            fn resize(&self, _: GridSize, _: u16, _: u16) {}
+        }
+        let (screen_tx, screen_rx) = flume::unbounded::<Vec<u8>>();
+        let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
+        let _ = screen_tx.send(message.into_bytes());
+        thread::spawn(move || {
+            let _ = keys_rx.recv();
+            drop(screen_tx);
+        });
+        Self::from_streams(
+            size,
+            Box::new(crate::ssh::ChanReader {
+                rx: screen_rx,
+                pending: Vec::new(),
+            }),
+            Box::new(crate::ssh::ChanWriter(keys_tx)),
+            Box::new(NoResize),
+        )
+    }
+
     /// Spawn the user's login shell in a local PTY.
     pub fn local_shell(size: GridSize, opts: &crate::profiles::LocalOpts) -> Result<Self> {
         let pty = native_pty_system().openpty(PtySize {
@@ -336,12 +396,20 @@ impl Session {
         let child = pty.slave.spawn_command(cmd)?;
         let pid = child.process_id();
         drop(pty.slave);
-        let reader = pty.master.try_clone_reader()?;
+        // A reader that can be told to stop: background jobs that outlive the
+        // shell keep the PTY open, and a plain blocking read would then pin
+        // the reader thread and the terminal state forever.
+        let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let reader: Box<dyn Read + Send> = match PtyReader::new(pty.master.as_ref(), closed.clone()) {
+            Some(r) => Box::new(r),
+            None => pty.master.try_clone_reader()?,
+        };
         let writer = pty.master.take_writer()?;
         // Keep the child handle alive alongside the master.
         let resizer = Box::new(LocalPty {
             master: Some(pty.master),
             child: Some(child),
+            closed,
         });
         let mut s = Self::from_streams(size, reader, writer, resizer);
         s.launch = Some(crate::profiles::Launch::Local(opts.clone()));
@@ -358,14 +426,30 @@ impl Session {
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
         let bytes = bytes.into();
         if self.shared.zmodem_active.load(std::sync::atomic::Ordering::Relaxed) {
+            let confirming = self
+                .shared
+                .zmodem_confirm
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if confirming && !bytes.contains(&0x03) {
+                // Intro accepts the incoming transfer; Esc declines it.
+                if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
+                    let _ = self.zmodem_pick.send(Some(Vec::new()));
+                } else if bytes == [0x1b] {
+                    let _ = self.zmodem_pick.send(None);
+                }
+                return;
+            }
             // During a transfer the keyboard only cancels (⌃C).
             if bytes.contains(&0x03) {
+                if confirming {
+                    let _ = self.zmodem_pick.send(None);
+                }
                 self.shared
                     .zmodem_cancel
                     .store(true, std::sync::atomic::Ordering::Relaxed);
-                let mut cancel = vec![0x18u8; 10];
-                cancel.extend([0x08u8; 10]);
-                let _ = self.to_backend.send(BackendMsg::Data(cancel));
+                let _ = self
+                    .to_backend
+                    .send(BackendMsg::Data(crate::zmodem::CANCEL.to_vec()));
             }
             return;
         }
@@ -380,8 +464,8 @@ impl Session {
         match crate::script::Runner::new(&steps) {
             Ok(mut r) => {
                 // Catch up with what was already printed.
-                let mut script = self.shared.script.lock().unwrap();
-                let recent = std::mem::take(&mut *self.shared.recent.lock().unwrap());
+                let mut script = self.shared.script.lock().unwrap_or_else(|e| e.into_inner());
+                let recent = std::mem::take(&mut *self.shared.recent.lock().unwrap_or_else(|e| e.into_inner()));
                 for reply in r.feed(&recent) {
                     let _ = self.to_backend.send(BackendMsg::Data(reply));
                 }
@@ -423,6 +507,62 @@ impl Drop for Session {
 struct LocalPty {
     master: Option<Box<dyn MasterPty + Send>>,
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
+    /// Tells the reader thread the tab is gone.
+    closed: Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// Reads the PTY master through its own descriptor, waking up now and then
+/// to see whether the session was closed.
+struct PtyReader {
+    file: std::fs::File,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    /// poll() misbehaved once: read without it from then on.
+    plain: bool,
+}
+
+impl PtyReader {
+    fn new(master: &(dyn MasterPty + Send), closed: Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
+        use std::os::fd::FromRawFd;
+        let fd = master.as_raw_fd()?;
+        // SAFETY: duplicating a descriptor we know is open; the copy is ours.
+        let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+        if dup < 0 {
+            return None;
+        }
+        // SAFETY: `dup` is a fresh descriptor owned by nobody else.
+        let file = unsafe { std::fs::File::from_raw_fd(dup) };
+        Some(Self {
+            file,
+            closed,
+            plain: false,
+        })
+    }
+}
+
+impl Read for PtyReader {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::Ordering::Relaxed;
+        while !self.plain {
+            if self.closed.load(Relaxed) {
+                return Ok(0);
+            }
+            let mut pfd = libc::pollfd {
+                fd: self.file.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: one valid pollfd.
+            let r = unsafe { libc::poll(&mut pfd, 1, 250) };
+            if r > 0 {
+                break;
+            }
+            if r < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                self.plain = true;
+            }
+        }
+        self.file.read(buf)
+    }
 }
 
 impl Resizer for LocalPty {
@@ -440,6 +580,7 @@ impl Resizer for LocalPty {
 
 impl Drop for LocalPty {
     fn drop(&mut self) {
+        self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
         // Close master first so the shell gets SIGHUP and can flush history.
         drop(self.master.take());
         if let Some(mut child) = self.child.take() {
@@ -455,6 +596,25 @@ impl Drop for LocalPty {
             });
         }
     }
+}
+
+/// Ask before receiving: any remote output can start a Zmodem download (for
+/// instance `cat` of a crafted file), so files never land on disk unasked.
+fn confirm_receive(
+    shared: &Shared,
+    pick: &flume::Receiver<Option<Vec<std::path::PathBuf>>>,
+    show: &mut dyn FnMut(&str),
+) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    while pick.try_recv().is_ok() {}
+    show(&format!(
+        "\r\n\x1b[2mZmodem: el otro lado quiere enviar archivos a {}. Intro para aceptar, Esc o ⌃C para rechazar.\x1b[0m",
+        crate::zmodem::download_dir().display()
+    ));
+    shared.zmodem_confirm.store(true, Relaxed);
+    let answer = pick.recv_timeout(std::time::Duration::from_secs(60));
+    shared.zmodem_confirm.store(false, Relaxed);
+    matches!(answer, Ok(Some(_))) && !shared.zmodem_cancel.load(Relaxed)
 }
 
 /// Run a Zmodem transfer that started in this chunk; returns the bytes after it.
@@ -478,6 +638,11 @@ fn run_zmodem(
     };
     let cancelled = || shared.zmodem_cancel.load(Relaxed);
     let result = match kind {
+        crate::zmodem::Detect::Receive(_) if !confirm_receive(shared, pick, show) => {
+            // Tell sz to stop.
+            write(&crate::zmodem::CANCEL);
+            Err("recepción rechazada".into())
+        }
         crate::zmodem::Detect::Receive(_) => {
             let dir = crate::zmodem::download_dir();
             show("\r\n");
@@ -510,9 +675,7 @@ fn run_zmodem(
                 }
                 _ => {
                     // Tell rz to stop.
-                    let mut cancel = vec![0x18u8; 10];
-                    cancel.extend([0x08u8; 10]);
-                    write(&cancel);
+                    write(&crate::zmodem::CANCEL);
                     Err("envío cancelado".into())
                 }
             }
@@ -604,6 +767,28 @@ pub fn sniff_osc7(buf: &[u8]) -> Option<String> {
     let path = url.strip_prefix("file://")?;
     let path = &path[path.find('/')?..];
     Some(percent_decode(path))
+}
+
+/// The part of `buf` that may be the beginning of an OSC 7 report whose end
+/// has not arrived yet (empty when there is none).
+fn osc7_unfinished(buf: &[u8]) -> Vec<u8> {
+    const START: &[u8] = b"\x1b]7;";
+    const MAX: usize = 4096;
+    if let Some(at) = buf.windows(START.len()).rposition(|w| w == START) {
+        let rest = &buf[at + START.len()..];
+        let open = !rest.iter().any(|&b| b == 0x07 || b == 0x1b);
+        return if open && buf.len() - at <= MAX {
+            buf[at..].to_vec()
+        } else {
+            Vec::new()
+        };
+    }
+    // The introducer itself may be cut in the middle.
+    (1..START.len())
+        .rev()
+        .find(|&n| buf.ends_with(&START[..n]))
+        .map(|n| buf[buf.len() - n..].to_vec())
+        .unwrap_or_default()
 }
 
 fn hex_val(b: u8) -> Option<u8> {

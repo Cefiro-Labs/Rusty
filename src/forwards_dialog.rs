@@ -84,7 +84,7 @@ impl ForwardsDialog {
         if spec.is_empty() {
             return;
         }
-        let handle = self.slot.lock().unwrap().clone();
+        let handle = self.slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
         match self.forwards.add(Forward { kind: self.kind, spec }, handle) {
             Ok(()) => {
                 self.error = None;
@@ -102,7 +102,7 @@ impl ForwardsDialog {
 impl Render for ForwardsDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
-        let connected = self.slot.lock().unwrap().is_some();
+        let connected = self.slot.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         let mut list = div().flex().flex_col().gap(px(6.));
         let entries = self.forwards.list();
         if entries.is_empty() {
