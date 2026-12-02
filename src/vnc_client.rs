@@ -286,12 +286,17 @@ fn handle_event(ev: VncEvent, remote: &Remote) -> Result<()> {
             );
         }
         VncEvent::JpegImage(r, data) => {
-            if let Ok(img) = image::load_from_memory_with_format(&data, image::ImageFormat::Jpeg) {
+            // Decoding is CPU work: tell the runtime so other connections keep moving.
+            let decoded = tokio::task::block_in_place(|| {
+                let img = image::load_from_memory_with_format(&data, image::ImageFormat::Jpeg).ok()?;
                 let (iw, ih) = (img.width(), img.height());
                 let mut rgba = img.to_rgba8().into_raw();
                 for px in rgba.as_chunks_mut::<4>().0 {
                     px.swap(0, 2);
                 }
+                Some((iw, ih, rgba))
+            });
+            if let Some((iw, ih, rgba)) = decoded {
                 remote
                     .screen
                     .lock()

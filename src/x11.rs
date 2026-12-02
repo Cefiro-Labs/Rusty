@@ -12,8 +12,82 @@ pub enum Socket {
 pub struct Display {
     pub socket: Socket,
     pub screen: u32,
-    /// MIT-MAGIC-COOKIE-1, hex.
-    pub cookie: String,
+    /// The real MIT-MAGIC-COOKIE-1 from `xauth` (hex), if there is one.
+    /// It never leaves this machine.
+    pub cookie: Option<String>,
+    /// Random cookie (hex) given to the remote side instead. Connections
+    /// coming back must present it, and it is swapped for the real one here.
+    pub fake_cookie: String,
+}
+
+pub const AUTH_PROTOCOL: &str = "MIT-MAGIC-COOKIE-1";
+
+/// Fixed part of the X11 connection setup request.
+pub const SETUP_HEADER: usize = 12;
+/// Upper bound for the authorization part; real ones are a few dozen bytes.
+const MAX_SETUP_BODY: usize = 4096;
+
+fn pad4(n: usize) -> usize {
+    (n + 3) & !3
+}
+
+fn setup_lengths(header: &[u8; SETUP_HEADER]) -> Option<(usize, usize)> {
+    let read = |i: usize| -> Option<usize> {
+        let b = [header[i], header[i + 1]];
+        match header[0] {
+            b'B' => Some(u16::from_be_bytes(b) as usize),
+            b'l' => Some(u16::from_le_bytes(b) as usize),
+            _ => None,
+        }
+    };
+    Some((read(6)?, read(8)?))
+}
+
+/// Bytes that follow the setup header (authorization name and data, padded).
+pub fn setup_body_len(header: &[u8; SETUP_HEADER]) -> Option<usize> {
+    let (name, data) = setup_lengths(header)?;
+    let total = pad4(name) + pad4(data);
+    (total <= MAX_SETUP_BODY).then_some(total)
+}
+
+fn unhex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 || !s.is_ascii() {
+        return None;
+    }
+    (0..s.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok())
+        .collect()
+}
+
+impl Display {
+    /// Check that a forwarded client presented the fake cookie and return the
+    /// setup request to pass to the local X server, carrying the real cookie.
+    pub fn rewrite_setup(&self, header: &[u8; SETUP_HEADER], body: &[u8]) -> Result<Vec<u8>, String> {
+        let (name_len, data_len) = setup_lengths(header).ok_or("petición X11 mal formada")?;
+        if body.len() != pad4(name_len) + pad4(data_len) {
+            return Err("petición X11 mal formada".into());
+        }
+        let name = &body[..name_len];
+        let data = &body[pad4(name_len)..pad4(name_len) + data_len];
+        let fake = unhex(&self.fake_cookie).ok_or("cookie X11 no válida")?;
+        if name != AUTH_PROTOCOL.as_bytes() || data != fake.as_slice() {
+            return Err("el cliente X11 remoto no presentó la cookie esperada".into());
+        }
+        // Without a real cookie the server either needs none or will refuse.
+        let real = match self.cookie.as_deref().and_then(unhex) {
+            Some(r) => r,
+            None => fake,
+        };
+        let len = u16::try_from(real.len()).map_err(|_| "cookie X11 demasiado larga")?;
+        let mut out = header.to_vec();
+        let len_bytes = if header[0] == b'B' { len.to_be_bytes() } else { len.to_le_bytes() };
+        out[8..10].copy_from_slice(&len_bytes);
+        out.extend_from_slice(&body[..pad4(name_len)]);
+        out.extend_from_slice(&real);
+        out.resize(SETUP_HEADER + pad4(name_len) + pad4(real.len()), 0);
+        Ok(out)
+    }
 }
 
 /// Parse a DISPLAY value: "/private/tmp/…/org.xquartz:0", ":0", "host:10.0".
@@ -63,12 +137,15 @@ pub fn local_display() -> Result<Display, String> {
             text.lines().find_map(|l| {
                 let mut f = l.split_whitespace();
                 let (_, proto, hex) = (f.next()?, f.next()?, f.next()?);
-                (proto == "MIT-MAGIC-COOKIE-1").then(|| hex.to_string())
+                (proto == AUTH_PROTOCOL).then(|| hex.to_string())
             })
-        })
-        .map(Ok)
-        .unwrap_or_else(random_cookie)?;
-    Ok(Display { socket, screen, cookie })
+        });
+    Ok(Display {
+        socket,
+        screen,
+        cookie,
+        fake_cookie: random_cookie()?,
+    })
 }
 
 #[cfg(test)]
@@ -89,5 +166,36 @@ mod tests {
         assert_eq!(parse_display("nada"), None);
         assert_eq!(parse_display("host:60000"), None);
         assert_eq!(random_cookie().unwrap().len(), 32);
+    }
+
+    #[test]
+    fn cookie_is_swapped_in_the_setup_request() {
+        let d = Display {
+            socket: Socket::Unix("/tmp/x".into()),
+            screen: 0,
+            cookie: Some("00112233445566778899aabbccddeeff".into()),
+            fake_cookie: "ffeeddccbbaa99887766554433221100".into(),
+        };
+        let fake = unhex(&d.fake_cookie).unwrap();
+        for order in [b'l', b'B'] {
+            let u16b = |n: u16| if order == b'B' { n.to_be_bytes() } else { n.to_le_bytes() };
+            let mut header = [0u8; SETUP_HEADER];
+            header[0] = order;
+            header[2..4].copy_from_slice(&u16b(11));
+            header[6..8].copy_from_slice(&u16b(18));
+            header[8..10].copy_from_slice(&u16b(16));
+            assert_eq!(setup_body_len(&header), Some(36));
+            let mut body = AUTH_PROTOCOL.as_bytes().to_vec();
+            body.resize(20, 0);
+            body.extend_from_slice(&fake);
+            let out = d.rewrite_setup(&header, &body).unwrap();
+            assert_eq!(out.len(), SETUP_HEADER + 36);
+            assert_eq!(&out[..SETUP_HEADER], &header);
+            assert_eq!(&out[SETUP_HEADER + 20..], unhex(d.cookie.as_deref().unwrap()).unwrap());
+            // Anything but the fake cookie is refused, including the real one.
+            let mut wrong = body.clone();
+            wrong[20..].copy_from_slice(&unhex(d.cookie.as_deref().unwrap()).unwrap());
+            assert!(d.rewrite_setup(&header, &wrong).is_err());
+        }
     }
 }

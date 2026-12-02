@@ -62,7 +62,7 @@ fn open_port(device: &str, baud: u32) -> std::io::Result<File> {
 }
 
 pub fn connect_session(device: String, baud: u32) -> Session {
-    let (screen_tx, screen_rx) = flume::unbounded::<Vec<u8>>();
+    let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
     let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
     let mut session = Session::from_streams(
         GridSize { cols: 80, rows: 24 },
@@ -100,6 +100,7 @@ pub fn connect_session(device: String, baud: u32) -> Session {
         // Set when the tab is closed (the key channel disconnects).
         let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let closed_w = closed.clone();
+        let keys_after = keys_rx.clone();
         std::thread::spawn(move || {
             while let Ok(bytes) = keys_rx.recv() {
                 if writer.write_all(&bytes).is_err() {
@@ -149,7 +150,10 @@ pub fn connect_session(device: String, baud: u32) -> Session {
                 }
             }
             if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-                say("\n\x1b[31mEl dispositivo se ha desconectado.\x1b[0m\n".into());
+                // Stay on screen until a key is pressed: closing at once
+                // would hide the reason.
+                say("\n\x1b[31mEl dispositivo se ha desconectado.\x1b[0m\n\x1b[2mPulsa una tecla para cerrar.\x1b[0m\n".into());
+                let _ = keys_after.recv();
                 break;
             }
         }

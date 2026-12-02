@@ -156,7 +156,9 @@ impl Resizer for NawsResizer {
 }
 
 pub fn connect_session(host: String, port: u16) -> Session {
-    let (screen_tx, screen_rx) = flume::unbounded::<Vec<u8>>();
+    // Bounded: a flood of output blocks this reader (and so TCP) instead of
+    // growing without limit.
+    let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
     let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
     let (resize_tx, resize_rx) = flume::unbounded::<GridSize>();
     let mut session = Session::from_streams(
@@ -215,6 +217,7 @@ pub fn connect_session(host: String, port: u16) -> Session {
         let (stop_tx, stop_rx) = flume::bounded::<()>(1);
 
         // Keys and resizes -> server.
+        let keys_after = keys_rx.clone();
         {
             let (writer, size, naws_on) = (writer.clone(), size.clone(), naws_on.clone());
             std::thread::spawn(move || {
@@ -256,11 +259,15 @@ pub fn connect_session(host: String, port: u16) -> Session {
         let mut reader = stream;
         let mut dec = Decoder::default();
         let mut buf = vec![0u8; 32 * 1024];
+        let mut failure = None;
         loop {
             match reader.read(&mut buf) {
                 Ok(0) => break,
                 Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => break,
+                Err(e) => {
+                    failure = Some(e);
+                    break;
+                }
                 Ok(n) => {
                     let cur_size = *size.lock().unwrap_or_else(|e| e.into_inner());
                     let (out, reply) = dec.feed(&buf[..n], cur_size);
@@ -275,7 +282,14 @@ pub fn connect_session(host: String, port: u16) -> Session {
             }
         }
         let _ = stop_tx.try_send(());
-        say("\n\x1b[2mConexión cerrada.\x1b[0m\n".into());
+        // A clean close ends the tab like a shell exit. A broken connection
+        // stays on screen until a key is pressed, or nobody would see why.
+        if let Some(e) = failure.filter(|_| !keys_after.is_disconnected()) {
+            say(format!(
+                "\n\x1b[31mConexión perdida: {e}\x1b[0m\n\x1b[2mPulsa una tecla para cerrar.\x1b[0m\n"
+            ));
+            let _ = keys_after.recv();
+        }
         // Dropping screen_tx closes the tab.
     });
     session

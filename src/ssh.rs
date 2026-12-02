@@ -19,7 +19,7 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
     static RT: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     RT.get_or_init(|| {
         tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .enable_all()
             .thread_name("rusty-ssh")
             .build()
@@ -174,6 +174,27 @@ impl Tty {
         match &self.screen {
             Screen::Strong(tx) => tx.send(bytes).is_ok(),
             Screen::Weak(w) => w.upgrade().is_some_and(|tx| tx.send(bytes).is_ok()),
+        }
+    }
+
+    /// Wait while the terminal is behind on output, so a fast producer (say,
+    /// `cat` of a huge file) is slowed by SSH flow control instead of piling
+    /// up in memory.
+    pub(crate) async fn wait_room(&self) {
+        const MAX_QUEUED_CHUNKS: usize = 256;
+        loop {
+            let tx = match &self.screen {
+                Screen::Strong(tx) => tx.clone(),
+                Screen::Weak(w) => match w.upgrade() {
+                    Some(tx) => tx,
+                    None => return,
+                },
+            };
+            if tx.is_disconnected() || tx.len() < MAX_QUEUED_CHUNKS {
+                return;
+            }
+            drop(tx);
+            tokio::time::sleep(std::time::Duration::from_millis(4)).await;
         }
     }
 
@@ -541,9 +562,13 @@ impl client::Handler for Client {
         let tty = self.tty.clone();
         tokio::spawn(async move {
             if let Err(e) = x11_bridge(&display, channel).await {
-                tty.error(&format!(
-                    "X11: no se pudo abrir el servidor X local ({e}). ¿Está XQuartz abierto?"
-                ));
+                if e.kind() == std::io::ErrorKind::PermissionDenied {
+                    tty.error(&format!("X11: conexión rechazada ({e})."));
+                } else {
+                    tty.error(&format!(
+                        "X11: no se pudo abrir el servidor X local ({e}). ¿Está XQuartz abierto?"
+                    ));
+                }
             }
         });
         Ok(())
@@ -551,14 +576,27 @@ impl client::Handler for Client {
 }
 
 async fn x11_bridge(display: &crate::x11::Display, channel: russh::Channel<client::Msg>) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    // The remote side only knows a throwaway cookie: check it and swap in the
+    // real one before anything reaches the local X server.
+    let mut remote = channel.into_stream();
+    let bad = |e: String| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e);
+    let mut header = [0u8; crate::x11::SETUP_HEADER];
+    remote.read_exact(&mut header).await?;
+    let body_len = crate::x11::setup_body_len(&header).ok_or_else(|| bad("petición X11 mal formada".into()))?;
+    let mut body = vec![0u8; body_len];
+    remote.read_exact(&mut body).await?;
+    let setup = display.rewrite_setup(&header, &body).map_err(bad)?;
     match &display.socket {
         crate::x11::Socket::Unix(p) => {
-            let s = tokio::net::UnixStream::connect(p).await?;
-            crate::forward::pipe(s, channel.into_stream()).await;
+            let mut s = tokio::net::UnixStream::connect(p).await?;
+            s.write_all(&setup).await?;
+            crate::forward::pipe(s, remote).await;
         }
         crate::x11::Socket::Tcp(h, port) => {
-            let s = tokio::net::TcpStream::connect((h.as_str(), *port)).await?;
-            crate::forward::pipe(s, channel.into_stream()).await;
+            let mut s = tokio::net::TcpStream::connect((h.as_str(), *port)).await?;
+            s.write_all(&setup).await?;
+            crate::forward::pipe(s, remote).await;
         }
     }
     Ok(())
@@ -1033,7 +1071,11 @@ async fn run_shell(
     forwards: &Arc<crate::forward::Forwards>,
 ) -> Result<End> {
     let x11 = if target.x11 {
-        match crate::x11::local_display() {
+        // Runs `xauth`: keep it off the async threads.
+        let found = tokio::task::spawn_blocking(crate::x11::local_display)
+            .await
+            .unwrap_or_else(|e| Err(e.to_string()));
+        match found {
             Ok(d) => Some(d),
             Err(e) => {
                 tty.error(&format!("X11: {e}"));
@@ -1078,7 +1120,7 @@ async fn run_shell(
     }
     if let Some(d) = &x11 {
         let _ = channel
-            .request_x11(false, false, "MIT-MAGIC-COOKIE-1", d.cookie.clone(), d.screen)
+            .request_x11(false, false, crate::x11::AUTH_PROTOCOL, d.fake_cookie.clone(), d.screen)
             .await;
     }
     let _ = channel.set_env(false, "COLORTERM", "truecolor").await;
@@ -1107,6 +1149,7 @@ async fn run_shell(
             msg = channel.wait() => match msg {
                 Some(ChannelMsg::Data { data }) | Some(ChannelMsg::ExtendedData { data, .. }) => {
                     if !tty.send(data.to_vec()) { break End::TabClosed; }
+                    tty.wait_room().await;
                 }
                 Some(ChannelMsg::ExitStatus { .. }) | Some(ChannelMsg::ExitSignal { .. }) => exited = true,
                 Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
