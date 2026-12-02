@@ -438,6 +438,7 @@ pub struct Workspace {
     dragging_split: Option<u64>,
     split_bounds: SplitBounds,
     applied_opacity: f32,
+    shells: Vec<String>,
     window_handle: Option<AnyWindowHandle>,
     focus: FocusHandle,
 }
@@ -458,6 +459,7 @@ impl Workspace {
             dragging_split: None,
             split_bounds: Rc::default(),
             applied_opacity: crate::settings::get().opacity,
+            shells: crate::profiles::available_shells(),
             window_handle: Some(window.window_handle()),
             focus: cx.focus_handle(),
         };
@@ -750,6 +752,30 @@ impl Workspace {
         self.open_modal(d.into(), cx);
     }
 
+    pub fn new_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let p = Profile {
+            id: crate::profiles::new_id("p"),
+            name: String::new(),
+            group: None,
+            color: None,
+            login_script: Vec::new(),
+            kind: crate::profiles::ProfileKind::Ssh {
+                host: String::new(),
+                port: 22,
+                user: String::new(),
+                auth: crate::ssh::AuthMethod::Auto,
+                identity_file: String::new(),
+                proxy_jump: String::new(),
+                save_password: false,
+                forwards: Vec::new(),
+                agent_forward: false,
+                x11: false,
+                proxy: Default::default(),
+            },
+        };
+        self.edit_profile(p, false, window, cx);
+    }
+
     pub fn new_local_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let p = Profile {
             id: crate::profiles::new_id("p"),
@@ -900,14 +926,12 @@ impl Workspace {
 
     fn after_tab_removed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.tabs.is_empty() {
-            // Last tab: close the window (and the app if it was the last one).
-            let me = cx.entity_id();
-            if let Some(w) = cx.try_global::<Windows>() {
-                let rest: Vec<_> = w.0.iter().filter(|x| x.entity_id() != me).cloned().collect();
-                cx.set_global(Windows(rest));
-            }
-            save_session_later(cx);
-            window.remove_window();
+            // Keep the window open on the Welcome view instead of closing the app.
+            self.active = 0;
+            self.sftp_open = false;
+            self.tab_menu = None;
+            window.focus(&self.focus);
+            self.changed(cx);
             return;
         }
         self.active = self.active.min(self.tabs.len() - 1);
@@ -1081,6 +1105,8 @@ impl Workspace {
             && let Some(t) = tab.last_focused.clone().or_else(|| tab.leaves().first().cloned())
         {
             window.focus(&t.read(cx).focus_handle(cx).clone());
+        } else {
+            window.focus(&self.focus);
         }
     }
 
@@ -1122,7 +1148,17 @@ impl Workspace {
         }
     }
 
+    fn active_is_ssh(&self, window: &Window, cx: &App) -> bool {
+        self.focused_terminal(window, cx)
+            .is_some_and(|term| matches!(term.read(cx).session().launch, Some(Launch::Ssh(_))))
+    }
+
     pub fn toggle_sftp(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.active_is_ssh(window, cx) {
+            self.sftp_open = false;
+            cx.notify();
+            return;
+        }
         self.sftp_open = !self.sftp_open;
         if !self.sftp_open {
             self.focus_active(window, cx);
@@ -1450,6 +1486,7 @@ impl Workspace {
         );
 
         let vsep = || div().flex_none().w(px(1.)).h(px(16.)).mx(px(3.)).bg(crate::theme::hairline(t));
+        let is_ssh = self.active_is_ssh(window, cx);
 
         div()
             .id("tabbar")
@@ -1474,42 +1511,331 @@ impl Workspace {
             .child(vsep())
             .child(strip)
             .child(vsep())
-            .child(
-                div()
-                    .id("sftp-toggle")
-                    .flex_none()
-                    .px(px(9.))
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .text_size(px(12.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(to_hsla(if self.sftp_open { t.accent } else { t.muted }))
-                    .when(self.sftp_open, |d| {
-                        d.bg(to_hsla(t.accent).opacity(0.14))
-                            .border_1()
-                            .border_color(to_hsla(t.accent).opacity(0.3))
-                    })
-                    .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
-                    .child(crate::ui::icon(
-                        "folder",
-                        14.,
-                        if self.sftp_open {
-                            to_hsla(t.accent)
-                        } else {
-                            to_hsla(t.muted)
-                        },
-                    ))
-                    .child("SFTP")
-                    .on_click(cx.listener(|ws, _, window, cx| ws.toggle_sftp(window, cx))),
-            )
+            .when(is_ssh, |d| {
+                d.child(
+                    div()
+                        .id("sftp-toggle")
+                        .flex_none()
+                        .px(px(9.))
+                        .h(px(28.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .rounded(px(7.))
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_hsla(if self.sftp_open { t.accent } else { t.muted }))
+                        .when(self.sftp_open, |d| {
+                            d.bg(to_hsla(t.accent).opacity(0.14))
+                                .border_1()
+                                .border_color(to_hsla(t.accent).opacity(0.3))
+                        })
+                        .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
+                        .child(crate::ui::icon(
+                            "folder",
+                            14.,
+                            if self.sftp_open {
+                                to_hsla(t.accent)
+                            } else {
+                                to_hsla(t.muted)
+                            },
+                        ))
+                        .child("SFTP")
+                        .on_click(cx.listener(|ws, _, window, cx| ws.toggle_sftp(window, cx))),
+                )
+            })
             .child(
                 crate::ui::icon_btn("settings", "settings", 28., false)
                     .on_click(cx.listener(|ws, _, window, cx| ws.open_settings(window, cx))),
             )
+    }
+
+    fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme();
+        let default_shell = crate::settings::effective_default_shell();
+        let default_shell_short = crate::profiles::shell_short_name(&default_shell);
+
+        let action_card = |id: &'static str,
+                           icon_name: &'static str,
+                           title: &'static str,
+                           subtitle: String,
+                           shortcut: Option<&'static str>| {
+            div()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .p(px(14.))
+                .rounded(px(11.))
+                .bg(crate::theme::surface_elevated(t))
+                .border_1()
+                .border_color(crate::theme::hairline(t))
+                .hover(|d| {
+                    d.bg(to_hsla(t.surface_hover))
+                        .border_color(to_hsla(t.accent).opacity(0.45))
+                })
+                .cursor_pointer()
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .size(px(30.))
+                                .rounded(px(8.))
+                                .bg(to_hsla(t.accent).opacity(0.13))
+                                .border_1()
+                                .border_color(to_hsla(t.accent).opacity(0.22))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(crate::ui::icon(icon_name, 15., to_hsla(t.accent))),
+                        )
+                        .when_some(shortcut, |d, sc| {
+                            d.child(
+                                div()
+                                    .px(px(6.))
+                                    .py(px(2.))
+                                    .rounded(px(5.))
+                                    .bg(to_hsla(t.background))
+                                    .border_1()
+                                    .border_color(crate::theme::hairline(t))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(to_hsla(t.muted))
+                                    .child(sc),
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(to_hsla(t.foreground))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(to_hsla(t.muted))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(subtitle),
+                        ),
+                )
+        };
+
+        let locals = self
+            .sidebar
+            .as_ref()
+            .map(|sb| sb.read(cx).local_profiles())
+            .unwrap_or_default();
+        let mut quick_strip = div().flex().flex_wrap().gap(px(6.));
+        if !locals.is_empty() {
+            for (i, p) in locals.into_iter().take(6).enumerate() {
+                let label = p.name.clone();
+                quick_strip = quick_strip.child(
+                    crate::ui::chip(("welcome-loc", i), label, false).on_click(cx.listener(
+                        move |ws, _, window, cx| ws.open_profile(&p, window, cx),
+                    )),
+                );
+            }
+        } else {
+            for (i, path) in self.shells.iter().take(5).enumerate() {
+                let label = crate::profiles::shell_chip_label(path, &self.shells);
+                let shell = path.clone();
+                quick_strip = quick_strip.child(
+                    crate::ui::chip(("welcome-sh", i), label, false).on_click(cx.listener(
+                        move |ws, _, window, cx| {
+                            ws.open_tab(
+                                Launch::Local(LocalOpts {
+                                    shell: Some(shell.clone()),
+                                    ..Default::default()
+                                }),
+                                window,
+                                cx,
+                            );
+                        },
+                    )),
+                );
+            }
+        }
+
+        let hint = |key: &'static str, label: &'static str| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .child(
+                    div()
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(to_hsla(t.surface))
+                        .border_1()
+                        .border_color(crate::theme::hairline(t))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_hsla(t.foreground))
+                        .child(key),
+                )
+                .child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(label))
+        };
+
+        div()
+            .id("welcome-screen")
+            .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p(px(32.))
+            .child(
+                div()
+                    .w(px(520.))
+                    .max_w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(22.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(14.))
+                            .child(
+                                div()
+                                    .size(px(44.))
+                                    .rounded(px(12.))
+                                    .bg(to_hsla(t.accent).opacity(0.14))
+                                    .border_1()
+                                    .border_color(to_hsla(t.accent).opacity(0.28))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(crate::ui::icon("terminal", 22., to_hsla(t.accent))),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        div()
+                                            .text_size(px(20.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(to_hsla(t.foreground))
+                                            .child("Rusty"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .text_color(to_hsla(t.muted))
+                                            .child("Sin sesiones activas · elige una acción o abre una conexión"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(10.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(10.))
+                                    .child(
+                                        action_card(
+                                            "welcome-local",
+                                            "terminal",
+                                            "Terminal local",
+                                            format!("{default_shell_short} · {default_shell}"),
+                                            Some("⌘T"),
+                                        )
+                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                            ws.open_tab(Launch::local(), window, cx);
+                                        })),
+                                    )
+                                    .child(
+                                        action_card(
+                                            "welcome-new-conn",
+                                            "server",
+                                            "Nueva conexión",
+                                            "SSH, zsh, sh, VNC, RDP, Telnet o Serie".into(),
+                                            None,
+                                        )
+                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                            ws.new_connection(window, cx);
+                                        })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(10.))
+                                    .child(
+                                        action_card(
+                                            "welcome-new-folder",
+                                            "folder-plus",
+                                            "Nueva carpeta",
+                                            "Organiza conexiones y subcarpetas".into(),
+                                            None,
+                                        )
+                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                            ws.group_dialog(None, None, window, cx);
+                                        })),
+                                    )
+                                    .child(
+                                        action_card(
+                                            "welcome-settings",
+                                            "settings",
+                                            "Ajustes",
+                                            "Temas, fuente, shell y comportamiento".into(),
+                                            Some("⌘,"),
+                                        )
+                                        .on_click(cx.listener(|ws, _, window, cx| {
+                                            ws.open_settings(window, cx);
+                                        })),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_hsla(t.muted))
+                                    .child("ABRIR TERMINAL DIRECTAMENTE"),
+                            )
+                            .child(quick_strip),
+                    )
+                    .child(
+                        div()
+                            .pt(px(8.))
+                            .border_t_1()
+                            .border_color(crate::theme::hairline(t))
+                            .flex()
+                            .flex_wrap()
+                            .gap(px(16.))
+                            .child(hint("⌘P", "Buscar o conectar"))
+                            .child(hint("⌘B", "Barra lateral"))
+                            .child(hint("⌘N", "Nueva ventana"))
+                            .child(hint("⌘Q", "Salir")),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -1538,8 +1864,9 @@ impl Render for Workspace {
         let body = self
             .tabs
             .get(self.active)
-            .map(|tab| tab.root.render(active_id, multi, &bounds, cx));
-        let sftp = if self.sftp_open {
+            .map(|tab| tab.root.render(active_id, multi, &bounds, cx))
+            .unwrap_or_else(|| self.render_welcome(cx));
+        let sftp = if self.sftp_open && self.active_is_ssh(window, cx) {
             self.sftp_panel(window, cx)
         } else {
             None
@@ -1689,7 +2016,7 @@ impl Render for Workspace {
                     .flex_1()
                     .min_h_0()
                     .when_some(self.sidebar.clone().filter(|_| self.show_sidebar), |d, sb| d.child(sb))
-                    .child(div().flex().flex_1().min_w_0().min_h_0().children(body))
+                    .child(div().flex().flex_1().min_w_0().min_h_0().child(body))
                     .when_some(sftp, |d, p| d.child(p)),
             )
             .children(tab_menu)

@@ -287,6 +287,16 @@ impl Sidebar {
         cx.notify();
     }
 
+    /// Configured local terminal profiles (cached from the last reload).
+    pub fn local_profiles(&self) -> Vec<Profile> {
+        self.items
+            .iter()
+            .filter_map(|i| i.profile.as_ref())
+            .filter(|p| p.kind.tag() == KindTag::Local)
+            .cloned()
+            .collect()
+    }
+
     fn clear_search(&mut self, cx: &mut Context<Self>) {
         self.query.clear();
         self.selected = 0;
