@@ -286,10 +286,29 @@ impl Session {
             pixel_width: 0,
             pixel_height: 0,
         })?;
-        let mut cmd = match &opts.shell {
+        let configured_default = crate::settings::get().default_shell;
+        let configured_default = configured_default.trim();
+        let shell_override: Option<String> = opts
+            .shell
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(String::from)
+            .or_else(|| {
+                (!configured_default.is_empty())
+                    .then(|| crate::ssh_config::expand_tilde(configured_default).to_string_lossy().to_string())
+            });
+        let mut cmd = match shell_override.as_deref() {
             Some(shell) => {
                 let mut c = CommandBuilder::new(shell);
-                c.args(&opts.args);
+                if !opts.args.is_empty() {
+                    c.args(&opts.args);
+                } else if crate::profiles::is_login_shell_bin(shell) {
+                    c.arg("-l");
+                }
+                if !opts.env.iter().any(|(k, _)| k == "SHELL") {
+                    c.env("SHELL", shell);
+                }
                 c
             }
             None => CommandBuilder::new_default_prog(),

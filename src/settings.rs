@@ -72,6 +72,8 @@ pub struct Settings {
     pub right_click: RightClick,
     pub restore_session: bool,
     pub scrollback: usize,
+    /// Default local shell path (empty = system login shell from $SHELL).
+    pub default_shell: String,
 }
 
 impl Default for Settings {
@@ -88,8 +90,27 @@ impl Default for Settings {
             right_click: RightClick::Menu,
             restore_session: true,
             scrollback: 10_000,
+            default_shell: String::new(),
         }
     }
+}
+
+/// Effective default local shell path: user preference if configured, otherwise `$SHELL`.
+pub fn effective_default_shell() -> String {
+    let custom = get().default_shell;
+    let custom = custom.trim();
+    if !custom.is_empty() {
+        return crate::ssh_config::expand_tilde(custom).to_string_lossy().to_string();
+    }
+    system_shell()
+}
+
+/// System login shell from `$SHELL`, falling back to `/bin/zsh`.
+pub fn system_shell() -> String {
+    std::env::var("SHELL")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "/bin/zsh".into())
 }
 
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);

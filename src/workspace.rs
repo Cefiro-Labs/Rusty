@@ -416,6 +416,12 @@ impl Render for DraggedTab {
 
 // ---- workspace ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
+enum TabMenu {
+    Tab(usize),
+    NewTab,
+}
+
 pub struct Workspace {
     pub tabs: Vec<Tab>,
     pub active: usize,
@@ -428,7 +434,7 @@ pub struct Workspace {
     colors: HashMap<EntityId, Rgb>,
     subs: HashMap<EntityId, Subscription>,
     modal: Option<AnyView>,
-    tab_menu: Option<(usize, Point<Pixels>)>,
+    tab_menu: Option<(TabMenu, Point<Pixels>)>,
     dragging_split: Option<u64>,
     split_bounds: SplitBounds,
     applied_opacity: f32,
@@ -731,8 +737,34 @@ impl Workspace {
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let d = cx.new(|cx| crate::settings_dialog::SettingsDialog::new(window, cx));
+        self.open_settings_tab(crate::settings_dialog::Tab::Appearance, window, cx);
+    }
+
+    pub fn open_settings_tab(
+        &mut self,
+        tab: crate::settings_dialog::Tab,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let d = cx.new(|cx| crate::settings_dialog::SettingsDialog::new_on(tab, window, cx));
         self.open_modal(d.into(), cx);
+    }
+
+    pub fn new_local_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let p = Profile {
+            id: crate::profiles::new_id("p"),
+            name: String::new(),
+            group: None,
+            color: None,
+            login_script: Vec::new(),
+            kind: crate::profiles::ProfileKind::Local {
+                shell: String::new(),
+                args: Vec::new(),
+                cwd: String::new(),
+                env: Default::default(),
+            },
+        };
+        self.edit_profile(p, false, window, cx);
     }
 
     pub fn duplicate_profile(&mut self, mut p: Profile, cx: &mut Context<Self>) {
@@ -1187,6 +1219,102 @@ impl Workspace {
         context_menu(pos, entries, on_close).into_any_element()
     }
 
+    fn render_new_tab_menu(&self, pos: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let weak = cx.entity().downgrade();
+        let w = weak.clone();
+        let on_close = Rc::new(move |_: &mut Window, cx: &mut App| {
+            let _ = w.update(cx, |ws, cx| {
+                ws.tab_menu = None;
+                cx.notify();
+            });
+        });
+
+        let mut entries = Vec::new();
+        let locals: Vec<Profile> = Store::load()
+            .map(|s| {
+                s.profiles
+                    .into_iter()
+                    .filter(|p| p.kind.tag() == crate::profiles::KindTag::Local)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if !locals.is_empty() {
+            let def_shell = crate::settings::effective_default_shell();
+            let covers_default = locals.iter().any(|p| {
+                let crate::profiles::ProfileKind::Local { shell, args, cwd, .. } = &p.kind else {
+                    return false;
+                };
+                if !cwd.trim().is_empty() || !args.is_empty() {
+                    return false;
+                }
+                let s = shell.trim();
+                s.is_empty() || crate::ssh_config::expand_tilde(s).to_string_lossy() == def_shell
+            });
+            if !covers_default {
+                let w = weak.clone();
+                let label = format!("Terminal local ({})", crate::profiles::shell_short_name(&def_shell));
+                entries.push(Entry::item(label, move |window, cx| {
+                    let _ = w.update(cx, |ws, cx| {
+                        let cwd = ws.focused_terminal(window, cx).and_then(|t| t.read(cx).local_cwd());
+                        ws.open_tab(
+                            Launch::Local(LocalOpts {
+                                cwd,
+                                ..Default::default()
+                            }),
+                            window,
+                            cx,
+                        );
+                    });
+                }));
+            }
+            for p in locals {
+                let w = weak.clone();
+                let label = p.name.clone();
+                entries.push(Entry::item(label, move |window, cx| {
+                    let p = p.clone();
+                    let _ = w.update(cx, |ws, cx| ws.open_profile(&p, window, cx));
+                }));
+            }
+        } else {
+            let shells = crate::profiles::available_shells();
+            for path in shells.iter().take(6) {
+                let w = weak.clone();
+                let label = crate::profiles::shell_chip_label(path, &shells);
+                let shell = path.clone();
+                entries.push(Entry::item(label, move |window, cx| {
+                    let shell = shell.clone();
+                    let _ = w.update(cx, |ws, cx| {
+                        let cwd = ws.focused_terminal(window, cx).and_then(|t| t.read(cx).local_cwd());
+                        ws.open_tab(
+                            Launch::Local(LocalOpts {
+                                shell: Some(shell),
+                                cwd,
+                                ..Default::default()
+                            }),
+                            window,
+                            cx,
+                        );
+                    });
+                }));
+            }
+        }
+
+        let (w_new, w_def) = (weak.clone(), weak);
+        entries.extend([
+            Entry::Separator,
+            Entry::item("Nueva terminal local…", move |window, cx| {
+                let _ = w_new.update(cx, |ws, cx| ws.new_local_profile(window, cx));
+            }),
+            Entry::item("Cambiar shell por defecto…", move |window, cx| {
+                let _ = w_def.update(cx, |ws, cx| {
+                    ws.open_settings_tab(crate::settings_dialog::Tab::Behavior, window, cx)
+                });
+            }),
+        ]);
+        context_menu(pos, entries, on_close).into_any_element()
+    }
+
     fn render_tab_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
         let mut strip = div()
@@ -1291,7 +1419,7 @@ impl Workspace {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
-                            ws.tab_menu = Some((i, ev.position));
+                            ws.tab_menu = Some((TabMenu::Tab(i), ev.position));
                             cx.notify();
                         }),
                     )
@@ -1307,10 +1435,18 @@ impl Workspace {
             );
         }
         strip = strip.child(
-            crate::ui::icon_btn("newtab", "plus", 28., false).on_click(cx.listener(|ws, _, window, cx| {
-                let launch = ws.local_here(window, cx);
-                ws.open_tab(launch, window, cx)
-            })),
+            crate::ui::icon_btn("newtab", "plus", 28., false)
+                .on_click(cx.listener(|ws, _, window, cx| {
+                    let launch = ws.local_here(window, cx);
+                    ws.open_tab(launch, window, cx)
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                        ws.tab_menu = Some((TabMenu::NewTab, ev.position));
+                        cx.notify();
+                    }),
+                ),
         );
 
         let vsep = || div().flex_none().w(px(1.)).h(px(16.)).mx(px(3.)).bg(crate::theme::hairline(t));
@@ -1409,7 +1545,10 @@ impl Render for Workspace {
             None
         };
         let modal = self.modal.clone();
-        let tab_menu = self.tab_menu.map(|(i, pos)| self.render_tab_menu(i, pos, cx));
+        let tab_menu = self.tab_menu.map(|(target, pos)| match target {
+            TabMenu::Tab(i) => self.render_tab_menu(i, pos, cx),
+            TabMenu::NewTab => self.render_new_tab_menu(pos, cx),
+        });
 
         div()
             .key_context("Workspace")

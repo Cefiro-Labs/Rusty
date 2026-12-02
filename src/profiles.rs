@@ -223,14 +223,9 @@ impl Launch {
             Launch::Local(o) => o
                 .shell
                 .as_deref()
-                .and_then(|s| s.rsplit('/').next())
-                .map(String::from)
-                .or_else(|| {
-                    std::env::var("SHELL")
-                        .ok()
-                        .and_then(|s| s.rsplit('/').next().map(String::from))
-                })
-                .unwrap_or_else(|| "shell".into()),
+                .map(shell_short_name)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| shell_short_name(&crate::settings::effective_default_shell())),
             Launch::Ssh(t) => t.label(),
             Launch::Telnet { host, port } => format!("telnet {host}:{port}"),
             Launch::Serial { device, .. } => device.trim_start_matches("/dev/").to_string(),
@@ -659,6 +654,84 @@ pub fn serial_devices() -> Vec<String> {
     v
 }
 
+/// Shells installed on this Mac (priority order: `$SHELL`, common macOS/Homebrew shells, `/etc/shells`).
+pub fn available_shells() -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push = |p: &str| {
+        let p = p.trim();
+        if !p.is_empty() && std::path::Path::new(p).is_file() && !out.iter().any(|x: &String| x == p) {
+            out.push(p.to_string());
+        }
+    };
+    if let Ok(sh) = std::env::var("SHELL") {
+        push(&sh);
+    }
+    for common in [
+        "/bin/zsh",
+        "/bin/bash",
+        "/bin/sh",
+        "/opt/homebrew/bin/zsh",
+        "/opt/homebrew/bin/bash",
+        "/opt/homebrew/bin/fish",
+        "/opt/homebrew/bin/nu",
+        "/opt/homebrew/bin/pwsh",
+        "/usr/local/bin/zsh",
+        "/usr/local/bin/bash",
+        "/usr/local/bin/fish",
+        "/usr/local/bin/nu",
+        "/usr/local/bin/pwsh",
+    ] {
+        push(common);
+    }
+    if let Ok(text) = std::fs::read_to_string("/etc/shells") {
+        for line in text.lines() {
+            let line = line.trim();
+            if !line.is_empty() && !line.starts_with('#') {
+                push(line);
+            }
+        }
+    }
+    out
+}
+
+/// Short display name for a shell path (e.g. `"/bin/zsh"` -> `"zsh"`).
+pub fn shell_short_name(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return "shell".into();
+    }
+    trimmed
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or(trimmed)
+        .to_string()
+}
+
+/// Compact chip label for a shell path, disambiguating duplicate basenames (e.g. Homebrew vs `/bin`).
+pub fn shell_chip_label(path: &str, all: &[String]) -> String {
+    let name = shell_short_name(path);
+    let dup = all.iter().filter(|p| shell_short_name(p) == name).count() > 1;
+    if !dup || path.starts_with("/bin/") || path.starts_with("/usr/bin/") {
+        return name;
+    }
+    if path.starts_with("/opt/homebrew/") {
+        format!("{name} (Homebrew)")
+    } else if path.starts_with("/usr/local/") {
+        format!("{name} (local)")
+    } else {
+        path.to_string()
+    }
+}
+
+/// True if the binary is a standard interactive shell accepting `-l` for login mode.
+pub fn is_login_shell_bin(path: &str) -> bool {
+    matches!(
+        shell_short_name(path).as_str(),
+        "zsh" | "bash" | "sh" | "fish" | "dash" | "ksh" | "csh" | "tcsh" | "nu"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -838,5 +911,22 @@ host = "h"
         s.remove_group(&eu);
         assert_eq!(s.folder_path(&web), "Producción / Web");
         assert_eq!(s.profiles[0].group.as_deref(), Some(prod.as_str()));
+    }
+
+    #[test]
+    fn shell_helpers_and_detection() {
+        assert_eq!(shell_short_name("/bin/zsh"), "zsh");
+        assert_eq!(shell_short_name("/opt/homebrew/bin/fish"), "fish");
+        assert!(is_login_shell_bin("/bin/sh"));
+        assert!(is_login_shell_bin("/opt/homebrew/bin/fish"));
+        assert!(!is_login_shell_bin("/usr/bin/python3"));
+
+        let list = vec!["/bin/zsh".into(), "/opt/homebrew/bin/zsh".into(), "/bin/sh".into()];
+        assert_eq!(shell_chip_label("/bin/zsh", &list), "zsh");
+        assert_eq!(shell_chip_label("/opt/homebrew/bin/zsh", &list), "zsh (Homebrew)");
+        assert_eq!(shell_chip_label("/bin/sh", &list), "sh");
+
+        let detected = available_shells();
+        assert!(detected.iter().any(|s| s == "/bin/sh"));
     }
 }

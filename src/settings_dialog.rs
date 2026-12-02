@@ -10,7 +10,7 @@ use crate::theme::{THEMES, hairline, hairline_strong, is_light, surface_elevated
 use crate::ui::{self, ButtonKind};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
+pub enum Tab {
     Appearance,
     Typography,
     Behavior,
@@ -56,6 +56,7 @@ pub struct SettingsDialog {
     tab: Tab,
     font: Entity<TextInput>,
     fonts: Vec<String>,
+    shells: Vec<String>,
     font_error: Option<String>,
     focus: FocusHandle,
     _sub: Subscription,
@@ -139,7 +140,7 @@ fn stepper(
 }
 
 impl SettingsDialog {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new_on(tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let st = settings::get();
         let font = cx.new(|cx| TextInput::new("SF Mono", cx).with_text(st.font_family.clone()));
         let sub = cx.subscribe_in(
@@ -165,12 +166,14 @@ impl SettingsDialog {
             },
         );
         let fonts = monospace_fonts(window);
+        let shells = crate::profiles::available_shells();
         let focus = cx.focus_handle();
         window.focus(&focus);
         Self {
-            tab: Tab::Appearance,
+            tab,
             font,
             fonts,
+            shells,
             font_error: None,
             focus,
             _sub: sub,
@@ -488,10 +491,53 @@ impl SettingsDialog {
                 )
             });
 
+        let t = theme();
+        let sys_shell = settings::system_shell();
+        let sys_label = format!("Sistema ({})", crate::profiles::shell_short_name(&sys_shell));
+        let mut shell_chips = div().flex().flex_wrap().gap(px(6.)).child(
+            ui::chip("sh-sys", sys_label, st.default_shell.trim().is_empty())
+                .on_click(|_, _, cx| change(|s| s.default_shell.clear(), cx)),
+        );
+        for (i, path) in self.shells.iter().enumerate() {
+            let label = crate::profiles::shell_chip_label(path, &self.shells);
+            let on = st.default_shell.trim() == path;
+            let p = path.clone();
+            shell_chips = shell_chips.child(
+                ui::chip(("sh", i), label, on).on_click(move |_, _, cx| {
+                    let p = p.clone();
+                    change(|s| s.default_shell = p, cx);
+                }),
+            );
+        }
+
         div()
             .flex()
             .flex_col()
             .gap(px(18.))
+            .child(
+                div().child(ui::section_heading("TERMINAL LOCAL")).child(
+                    ui::card().p(px(14.)).gap(px(10.)).child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(to_hsla(t.foreground))
+                                    .child("Shell por defecto"),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(to_hsla(t.muted))
+                                    .child("Se usa al abrir nuevas pestañas locales (⌘T, + o Terminal local)"),
+                            ),
+                    )
+                    .child(shell_chips),
+                ),
+            )
             .child(
                 div().child(ui::section_heading("RATÓN Y PORTAPAPELES")).child(
                     ui::card()

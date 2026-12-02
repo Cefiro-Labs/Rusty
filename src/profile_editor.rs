@@ -6,7 +6,10 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::forward::{Forward, ForwardKind};
-use crate::profiles::{COLORS, Group, KindTag, Profile, ProfileKind, Store, new_id, serial_devices};
+use crate::profiles::{
+    COLORS, Group, KindTag, Profile, ProfileKind, Store, available_shells, new_id, serial_devices, shell_chip_label,
+    shell_short_name,
+};
 use crate::proxy::{Proxy, ProxyKind};
 use crate::script::Step;
 use crate::ssh::AuthMethod;
@@ -80,6 +83,7 @@ pub struct ProfileEditor {
     save_password: bool,
     groups: Vec<Group>,
     devices: Vec<String>,
+    shells: Vec<String>,
     error: Option<String>,
     focus: FocusHandle,
     name: Entity<TextInput>,
@@ -162,7 +166,7 @@ impl ProfileEditor {
         let mk = |ph: &str, text: String, cx: &mut Context<Self>| {
             cx.new(|cx| TextInput::new(ph.to_string(), cx).with_text(text))
         };
-        let default_shell = std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into());
+        let default_shell = crate::settings::effective_default_shell();
 
         let (mut shell, mut args, mut cwd, mut env) = (String::new(), String::new(), String::new(), String::new());
         let (mut host, mut port, mut user, mut identity, mut jump) = (
@@ -257,11 +261,12 @@ impl ProfileEditor {
             save_password,
             groups,
             devices: serial_devices(),
+            shells: available_shells(),
             error: None,
             focus: cx.focus_handle(),
             name: mk("Mi servidor", profile.name.clone(), cx),
             shell: mk(&default_shell, shell, cx),
-            args: mk("-l", args, cx),
+            args: mk("-l (automático en shells)", args, cx),
             cwd: mk("~ (carpeta personal)", cwd, cx),
             env: mk("CLAVE=valor OTRA=valor", env, cx),
             host: mk("servidor.com, IP o alias de ~/.ssh/config", host, cx),
@@ -369,6 +374,14 @@ impl ProfileEditor {
         };
         self.port.update(cx, |i, cx| {
             i.set_placeholder(ph);
+            cx.notify();
+        });
+        let name_ph = match self.kind {
+            KindTag::Local => "zsh, sh, Proyecto…",
+            _ => "Mi servidor",
+        };
+        self.name.update(cx, |i, cx| {
+            i.set_placeholder(name_ph);
             cx.notify();
         });
     }
@@ -489,7 +502,13 @@ impl ProfileEditor {
         let mut name = self.text(&self.name, cx);
         if name.is_empty() {
             name = match &kind {
-                ProfileKind::Local { .. } => "Local".into(),
+                ProfileKind::Local { shell, .. } => {
+                    if shell.is_empty() {
+                        "Terminal local".into()
+                    } else {
+                        shell_short_name(shell)
+                    }
+                }
                 ProfileKind::Ssh { host, .. }
                 | ProfileKind::Telnet { host, .. }
                 | ProfileKind::Vnc { host, .. }
@@ -634,6 +653,33 @@ impl ProfileEditor {
                     });
                 }
             });
+        })
+        .detach();
+    }
+
+    fn pick_cwd(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Elegir carpeta inicial".into()),
+        });
+        let cwd = self.cwd.clone();
+        cx.spawn(async move |_, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(p) = paths.first()
+            {
+                let home = dirs::home_dir().unwrap_or_default();
+                let shown = match p.strip_prefix(&home) {
+                    Ok(rest) if rest.as_os_str().is_empty() => "~".into(),
+                    Ok(rest) => format!("~/{}", rest.display()),
+                    Err(_) => p.display().to_string(),
+                };
+                let _ = cwd.update(cx, |i, cx| {
+                    i.set_text(shown);
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
@@ -798,11 +844,68 @@ impl ProfileEditor {
         let t = theme();
         let col = div().flex().flex_col().gap(px(12.));
         match self.kind {
-            KindTag::Local => col
-                .child(field("Shell", self.shell.clone()))
+            KindTag::Local => {
+                let cur_shell = self.shell.read(cx).text().trim().to_string();
+                let mut shell_chips = div().flex().flex_wrap().gap(px(6.)).child(
+                    chip("shell-default", "Por defecto", cur_shell.is_empty()).on_click(cx.listener(
+                        |ed, _, _, cx| {
+                            ed.shell.update(cx, |i, cx| {
+                                i.set_text("");
+                                cx.notify();
+                            });
+                            cx.notify();
+                        },
+                    )),
+                );
+                for (i, path) in self.shells.iter().enumerate() {
+                    let label = shell_chip_label(path, &self.shells);
+                    let short = shell_short_name(path);
+                    let path_c = path.clone();
+                    shell_chips = shell_chips.child(
+                        chip(("shell-opt", i), label, cur_shell == *path).on_click(cx.listener(
+                            move |ed, _, _, cx| {
+                                ed.shell.update(cx, |inp, cx| {
+                                    inp.set_text(path_c.clone());
+                                    cx.notify();
+                                });
+                                let cur_name = ed.name.read(cx).text().trim().to_string();
+                                let auto_name = cur_name.is_empty()
+                                    || cur_name == "Terminal local"
+                                    || ed.shells.iter().any(|s| shell_short_name(s) == cur_name);
+                                if auto_name {
+                                    ed.name.update(cx, |inp, cx| {
+                                        inp.set_text(short.clone());
+                                        cx.notify();
+                                    });
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    );
+                }
+                col.child(field(
+                    "Shell",
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(self.shell.clone())
+                        .child(shell_chips),
+                ))
+                .child(field(
+                    "Carpeta inicial",
+                    div()
+                        .flex()
+                        .gap(px(6.))
+                        .child(div().flex_1().child(self.cwd.clone()))
+                        .child(
+                            button("pick-cwd", "Elegir…", false)
+                                .on_click(cx.listener(|ed, _, _, cx| ed.pick_cwd(cx))),
+                        ),
+                ))
                 .child(field("Argumentos", self.args.clone()))
-                .child(field("Carpeta inicial", self.cwd.clone()))
-                .child(field("Variables de entorno", self.env.clone())),
+                .child(field("Variables de entorno", self.env.clone()))
+            }
             KindTag::Ssh => {
                 let auth_row = AuthMethod::ALL
                     .iter()
@@ -1104,8 +1207,12 @@ impl Render for ProfileEditor {
                 button("save", "Guardar", false).on_click(cx.listener(|ed, _, window, cx| ed.save(false, window, cx))),
             )
             .child(
-                button("save-connect", "Conectar", true)
-                    .on_click(cx.listener(|ed, _, window, cx| ed.save(true, window, cx))),
+                button(
+                    "save-connect",
+                    if self.kind == KindTag::Local { "Abrir" } else { "Conectar" },
+                    true,
+                )
+                .on_click(cx.listener(|ed, _, window, cx| ed.save(true, window, cx))),
             );
 
         dialog_frame(560.)

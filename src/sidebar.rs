@@ -68,6 +68,8 @@ enum SelectedNode {
 enum ContextTarget {
     Root,
     Local,
+    LocalSection,
+    LocalProfile(Box<Profile>),
     Folder(Group),
     Profile(Box<Profile>),
     SshHost(Box<Item>),
@@ -396,6 +398,23 @@ impl Sidebar {
         self.with_ws(cx, |ws, cx| ws.edit_profile(p, false, window, cx));
     }
 
+    fn new_local_profile(&self, group: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        let p = Profile {
+            id: new_id("p"),
+            name: String::new(),
+            group,
+            color: None,
+            login_script: Vec::new(),
+            kind: ProfileKind::Local {
+                shell: String::new(),
+                args: Vec::new(),
+                cwd: String::new(),
+                env: Default::default(),
+            },
+        };
+        self.with_ws(cx, |ws, cx| ws.edit_profile(p, false, window, cx));
+    }
+
     /// A ~/.ssh/config host copied into a new, editable profile.
     fn save_as_profile(&self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
         let p = Profile {
@@ -533,7 +552,7 @@ impl Sidebar {
                 ]
             }
             ContextTarget::Local => {
-                let (w1, w2) = (weak.clone(), weak.clone());
+                let (w1, w2, w3, w4) = (weak.clone(), weak.clone(), weak.clone(), weak.clone());
                 vec![
                     MenuEntry::item("Abrir nueva pestaña", move |window, cx| {
                         let _ = w1.update(cx, |sb, cx| {
@@ -547,16 +566,89 @@ impl Sidebar {
                             })
                         });
                     }),
+                    MenuEntry::Separator,
+                    MenuEntry::item("Nueva terminal local…", move |window, cx| {
+                        let _ = w3.update(cx, |sb, cx| sb.new_local_profile(None, window, cx));
+                    }),
+                    MenuEntry::item("Cambiar shell por defecto…", move |window, cx| {
+                        let _ = w4.update(cx, |sb, cx| {
+                            sb.with_ws(cx, |ws, cx| {
+                                ws.open_settings_tab(crate::settings_dialog::Tab::Behavior, window, cx)
+                            })
+                        });
+                    }),
+                ]
+            }
+            ContextTarget::LocalSection => {
+                let (w1, w2) = (weak.clone(), weak.clone());
+                vec![
+                    MenuEntry::item("Nueva terminal local…", move |window, cx| {
+                        let _ = w1.update(cx, |sb, cx| sb.new_local_profile(None, window, cx));
+                    }),
+                    MenuEntry::item("Cambiar shell por defecto…", move |window, cx| {
+                        let _ = w2.update(cx, |sb, cx| {
+                            sb.with_ws(cx, |ws, cx| {
+                                ws.open_settings_tab(crate::settings_dialog::Tab::Behavior, window, cx)
+                            })
+                        });
+                    }),
+                ]
+            }
+            ContextTarget::LocalProfile(p) => {
+                let p = *p;
+                let (w1, w2, w3, w4, w5, w6) = (
+                    weak.clone(),
+                    weak.clone(),
+                    weak.clone(),
+                    weak.clone(),
+                    weak.clone(),
+                    weak.clone(),
+                );
+                let (p1, p2, p3, p4, p5) = (p.clone(), p.clone(), p.clone(), p.clone(), p);
+                vec![
+                    MenuEntry::item("Abrir nueva pestaña", move |window, cx| {
+                        let _ = w1.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.open_profile(&p1, window, cx)));
+                    }),
+                    MenuEntry::item("Abrir en panel dividido", move |window, cx| {
+                        let _ = w2.update(cx, |sb, cx| {
+                            sb.with_ws(cx, |ws, cx| ws.open_profile_in_split(&p2, window, cx))
+                        });
+                    }),
+                    MenuEntry::Separator,
+                    MenuEntry::item("Editar…", move |window, cx| {
+                        let p = p3.clone();
+                        let _ = w3.update(cx, |sb, cx| {
+                            sb.with_ws(cx, |ws, cx| ws.edit_profile(p, true, window, cx))
+                        });
+                    }),
+                    MenuEntry::item("Duplicar", move |_, cx| {
+                        let p = p4.clone();
+                        let _ = w4.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.duplicate_profile(p, cx)));
+                    }),
+                    MenuEntry::item("Nueva terminal local…", move |window, cx| {
+                        let _ = w5.update(cx, |sb, cx| sb.new_local_profile(None, window, cx));
+                    }),
+                    MenuEntry::Separator,
+                    MenuEntry::item("Borrar…", move |window, cx| {
+                        let p = p5.clone();
+                        let _ = w6.update(cx, |sb, cx| {
+                            sb.with_ws(cx, |ws, cx| ws.delete_profile(p, window, cx))
+                        });
+                    })
+                    .danger(),
                 ]
             }
             ContextTarget::Root => {
-                let (w1, w2) = (weak.clone(), weak.clone());
+                let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
                 vec![
                     MenuEntry::item("Nueva conexión…", move |window, cx| {
                         let _ = w1.update(cx, |sb, cx| sb.new_profile(None, window, cx));
                     }),
+                    MenuEntry::item("Nueva terminal local…", move |window, cx| {
+                        let _ = w2.update(cx, |sb, cx| sb.new_local_profile(None, window, cx));
+                    }),
                     MenuEntry::item("Nueva carpeta…", move |window, cx| {
-                        let _ = w2.update(cx, |sb, cx| {
+                        let _ = w3.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.group_dialog(None, None, window, cx))
                         });
                     }),
@@ -897,54 +989,132 @@ impl Render for Sidebar {
                 );
             }
         } else {
-            let shell_sub = {
-                static SHELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-                SHELL
-                    .get_or_init(|| std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()))
-                    .clone()
-            };
-            list = list.child(
-                self.row(
-                    "local",
-                    &Item {
-                        name: "Terminal local".into(),
-                        subtitle: shell_sub,
-                        group: String::new(),
-                        folder_path: String::new(),
-                        color: t.muted,
-                        kind: KindTag::Local,
-                        profile: None,
-                        launch: Launch::local(),
-                    },
-                    false,
-                    0.0,
-                    false,
-                )
-                .active(|d| d.bg(to_hsla(t.accent).opacity(0.16)))
-                .on_click(cx.listener(|sb, _, window, cx| {
-                    cx.stop_propagation();
-                    sb.selected_node = None;
-                    sb.menu = None;
-                    sb.with_ws(cx, |ws, cx| ws.open_tab(Launch::local(), window, cx));
-                    cx.notify();
-                }))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|sb, ev: &MouseDownEvent, _, cx| {
+            let default_shell = crate::settings::effective_default_shell();
+            let root_locals: Vec<(usize, Item)> = self
+                .items
+                .iter()
+                .enumerate()
+                .filter(|(_, i)| i.group == UNGROUPED && i.kind == KindTag::Local)
+                .map(|(i, x)| (i, x.clone()))
+                .collect();
+            let covers_default = root_locals.iter().any(|(_, item)| {
+                let Some(p) = &item.profile else { return false };
+                let ProfileKind::Local { shell, args, cwd, .. } = &p.kind else {
+                    return false;
+                };
+                if !cwd.trim().is_empty() || !args.is_empty() {
+                    return false;
+                }
+                let s = shell.trim();
+                s.is_empty() || crate::ssh_config::expand_tilde(s).to_string_lossy() == default_shell
+            });
+
+            if !root_locals.is_empty() {
+                list = list.child(
+                    div()
+                        .id("local-section-header")
+                        .flex_none()
+                        .mx(px(8.))
+                        .mt(px(2.))
+                        .px(px(8.))
+                        .h(px(24.))
+                        .rounded(px(6.))
+                        .flex()
+                        .items_center()
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|sb, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                sb.menu = Some((ContextTarget::LocalSection, ev.position));
+                                cx.notify();
+                            }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(to_hsla(t.muted))
+                                .child("LOCAL"),
+                        ),
+                );
+            }
+
+            if root_locals.is_empty() || !covers_default {
+                list = list.child(
+                    self.row(
+                        "local",
+                        &Item {
+                            name: "Terminal local".into(),
+                            subtitle: default_shell,
+                            group: String::new(),
+                            folder_path: String::new(),
+                            color: t.muted,
+                            kind: KindTag::Local,
+                            profile: None,
+                            launch: Launch::local(),
+                        },
+                        false,
+                        0.0,
+                        false,
+                    )
+                    .active(|d| d.bg(to_hsla(t.accent).opacity(0.16)))
+                    .on_click(cx.listener(|sb, _, window, cx| {
                         cx.stop_propagation();
                         sb.selected_node = None;
-                        sb.menu = Some((ContextTarget::Local, ev.position));
+                        sb.menu = None;
+                        sb.with_ws(cx, |ws, cx| ws.open_tab(Launch::local(), window, cx));
                         cx.notify();
-                    }),
-                ),
-            );
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|sb, ev: &MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            sb.selected_node = None;
+                            sb.menu = Some((ContextTarget::Local, ev.position));
+                            cx.notify();
+                        }),
+                    ),
+                );
+            }
+
+            for (i, item) in root_locals {
+                let open_item = item.clone();
+                let mut row = self
+                    .row(("local-prof", i), &item, false, 0.0, false)
+                    .active(|d| d.bg(to_hsla(t.accent).opacity(0.16)))
+                    .on_click(cx.listener(move |sb, _, window, cx| {
+                        cx.stop_propagation();
+                        sb.selected_node = None;
+                        sb.menu = None;
+                        sb.open(&open_item, window, cx);
+                        cx.notify();
+                    }));
+                if let Some(p) = item.profile.clone() {
+                    let drag = DraggedNode::Profile {
+                        id: p.id.clone(),
+                        label: p.name.clone(),
+                    };
+                    row = row
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |sb, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                sb.selected_node = None;
+                                sb.menu = Some((ContextTarget::LocalProfile(Box::new(p.clone())), ev.position));
+                                cx.notify();
+                            }),
+                        )
+                        .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()));
+                }
+                list = list.child(row);
+            }
 
             // Root "CONEXIONES" header — drop zone for moving folders/profiles back to root.
             let root_profiles: Vec<(usize, Item)> = self
                 .items
                 .iter()
                 .enumerate()
-                .filter(|(_, i)| i.group == UNGROUPED)
+                .filter(|(_, i)| i.group == UNGROUPED && i.kind != KindTag::Local)
                 .map(|(i, x)| (i, x.clone()))
                 .collect();
 
