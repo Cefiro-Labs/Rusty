@@ -151,6 +151,9 @@ impl SshConfig {
                     options: vec![],
                 }),
                 "include" => {
+                    // The block the Include line sits in; options that follow
+                    // the include belong to it, not to the included file's last Host.
+                    let enclosing = self.blocks.last().map(|b| b.patterns.clone());
                     for inc in value.split_whitespace() {
                         let p = expand_tilde(inc);
                         let p = if p.is_relative() { base.join(p) } else { p };
@@ -164,10 +167,11 @@ impl SshConfig {
                         }
                     }
                     // Continue the enclosing block after the include.
-                    let cont = self.blocks.iter().rev().find(|b| !b.patterns.is_empty()).cloned();
-                    if let Some(mut b) = cont {
-                        b.options.clear();
-                        self.blocks.push(b);
+                    if let Some(patterns) = enclosing {
+                        self.blocks.push(Block {
+                            patterns,
+                            options: vec![],
+                        });
                     }
                 }
                 _ => {
@@ -195,6 +199,9 @@ impl SshConfig {
     /// First value wins, like OpenSSH (IdentityFile accumulates).
     pub fn resolve(&self, host: &str) -> Resolved {
         let mut r = Resolved::default();
+        // "none" is a real first value: it wins and blocks later ProxyJump /
+        // ProxyCommand lines (e.g. a bastion opting out of a `Host *` jump).
+        let (mut jump_set, mut command_set) = (false, false);
         for b in &self.blocks {
             if !block_matches(&b.patterns, host) {
                 continue;
@@ -205,8 +212,18 @@ impl SshConfig {
                     "user" if r.user.is_none() => r.user = Some(v.clone()),
                     "port" if r.port.is_none() => r.port = v.parse().ok(),
                     "identityfile" => r.identity_files.push(expand_tilde(v)),
-                    "proxyjump" if r.proxy_jump.is_none() && v != "none" => r.proxy_jump = Some(v.clone()),
-                    "proxycommand" if r.proxy_command.is_none() && v != "none" => r.proxy_command = Some(v.clone()),
+                    "proxyjump" if !jump_set => {
+                        jump_set = true;
+                        if !v.eq_ignore_ascii_case("none") {
+                            r.proxy_jump = Some(v.clone());
+                        }
+                    }
+                    "proxycommand" if !command_set => {
+                        command_set = true;
+                        if !v.eq_ignore_ascii_case("none") {
+                            r.proxy_command = Some(v.clone());
+                        }
+                    }
                     "forwardagent" if r.forward_agent.is_none() => {
                         r.forward_agent = Some(v.eq_ignore_ascii_case("yes"))
                     }

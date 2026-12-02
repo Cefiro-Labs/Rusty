@@ -35,6 +35,8 @@ struct Shared {
     recent: std::sync::Mutex<Vec<u8>>,
     zmodem_active: std::sync::atomic::AtomicBool,
     zmodem_cancel: std::sync::atomic::AtomicBool,
+    /// Waiting for the user to accept an incoming Zmodem transfer.
+    zmodem_confirm: std::sync::atomic::AtomicBool,
 }
 
 /// Size of the terminal grid in cells.
@@ -358,14 +360,30 @@ impl Session {
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
         let bytes = bytes.into();
         if self.shared.zmodem_active.load(std::sync::atomic::Ordering::Relaxed) {
+            let confirming = self
+                .shared
+                .zmodem_confirm
+                .load(std::sync::atomic::Ordering::Relaxed);
+            if confirming && !bytes.contains(&0x03) {
+                // Intro accepts the incoming transfer; Esc declines it.
+                if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
+                    let _ = self.zmodem_pick.send(Some(Vec::new()));
+                } else if bytes == [0x1b] {
+                    let _ = self.zmodem_pick.send(None);
+                }
+                return;
+            }
             // During a transfer the keyboard only cancels (⌃C).
             if bytes.contains(&0x03) {
+                if confirming {
+                    let _ = self.zmodem_pick.send(None);
+                }
                 self.shared
                     .zmodem_cancel
                     .store(true, std::sync::atomic::Ordering::Relaxed);
-                let mut cancel = vec![0x18u8; 10];
-                cancel.extend([0x08u8; 10]);
-                let _ = self.to_backend.send(BackendMsg::Data(cancel));
+                let _ = self
+                    .to_backend
+                    .send(BackendMsg::Data(crate::zmodem::CANCEL.to_vec()));
             }
             return;
         }
@@ -380,8 +398,8 @@ impl Session {
         match crate::script::Runner::new(&steps) {
             Ok(mut r) => {
                 // Catch up with what was already printed.
-                let mut script = self.shared.script.lock().unwrap();
-                let recent = std::mem::take(&mut *self.shared.recent.lock().unwrap());
+                let mut script = self.shared.script.lock().unwrap_or_else(|e| e.into_inner());
+                let recent = std::mem::take(&mut *self.shared.recent.lock().unwrap_or_else(|e| e.into_inner()));
                 for reply in r.feed(&recent) {
                     let _ = self.to_backend.send(BackendMsg::Data(reply));
                 }
@@ -457,6 +475,25 @@ impl Drop for LocalPty {
     }
 }
 
+/// Ask before receiving: any remote output can start a Zmodem download (for
+/// instance `cat` of a crafted file), so files never land on disk unasked.
+fn confirm_receive(
+    shared: &Shared,
+    pick: &flume::Receiver<Option<Vec<std::path::PathBuf>>>,
+    show: &mut dyn FnMut(&str),
+) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    while pick.try_recv().is_ok() {}
+    show(&format!(
+        "\r\n\x1b[2mZmodem: el otro lado quiere enviar archivos a {}. Intro para aceptar, Esc o ⌃C para rechazar.\x1b[0m",
+        crate::zmodem::download_dir().display()
+    ));
+    shared.zmodem_confirm.store(true, Relaxed);
+    let answer = pick.recv_timeout(std::time::Duration::from_secs(60));
+    shared.zmodem_confirm.store(false, Relaxed);
+    matches!(answer, Ok(Some(_))) && !shared.zmodem_cancel.load(Relaxed)
+}
+
 /// Run a Zmodem transfer that started in this chunk; returns the bytes after it.
 #[allow(clippy::too_many_arguments)]
 fn run_zmodem(
@@ -478,6 +515,11 @@ fn run_zmodem(
     };
     let cancelled = || shared.zmodem_cancel.load(Relaxed);
     let result = match kind {
+        crate::zmodem::Detect::Receive(_) if !confirm_receive(shared, pick, show) => {
+            // Tell sz to stop.
+            write(&crate::zmodem::CANCEL);
+            Err("recepción rechazada".into())
+        }
         crate::zmodem::Detect::Receive(_) => {
             let dir = crate::zmodem::download_dir();
             show("\r\n");
@@ -510,9 +552,7 @@ fn run_zmodem(
                 }
                 _ => {
                     // Tell rz to stop.
-                    let mut cancel = vec![0x18u8; 10];
-                    cancel.extend([0x08u8; 10]);
-                    write(&cancel);
+                    write(&crate::zmodem::CANCEL);
                     Err("envío cancelado".into())
                 }
             }

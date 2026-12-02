@@ -195,18 +195,82 @@ pub async fn upload_file(
     mut on_bytes: impl FnMut(u64),
 ) -> Result<(), String> {
     let mut src = tokio::fs::File::open(local).await.map_err(|e| e.to_string())?;
-    let mut dst = sftp.create(remote).await.map_err(|e| e.to_string())?;
-    let mut buf = vec![0u8; CHUNK];
-    loop {
-        let n = src.read(&mut buf).await.map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
+    // Write to a sibling temp file and rename it over the target, so a failed
+    // upload never leaves the remote file truncated. Falls back to writing in
+    // place when that isn't possible (target is a symlink or special file, or
+    // the folder doesn't allow creating files).
+    let existing = sftp.symlink_metadata(remote.clone()).await.ok();
+    let replaceable = existing
+        .as_ref()
+        .is_none_or(|m| m.permissions.is_none() || m.is_regular());
+    let tmp = format!("{remote}.rusty-part-{:08x}", upload_nonce());
+    let staged = if replaceable {
+        sftp.create(tmp.clone()).await.ok()
+    } else {
+        None
+    };
+    let in_place = staged.is_none();
+    let mut dst = match staged {
+        Some(f) => f,
+        None => sftp.create(remote.clone()).await.map_err(|e| e.to_string())?,
+    };
+    let copied: Result<(), String> = async {
+        let mut buf = vec![0u8; CHUNK];
+        loop {
+            let n = src.read(&mut buf).await.map_err(|e| e.to_string())?;
+            if n == 0 {
+                break;
+            }
+            dst.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
+            on_bytes(n as u64);
         }
-        dst.write_all(&buf[..n]).await.map_err(|e| e.to_string())?;
-        on_bytes(n as u64);
+        dst.shutdown().await.map_err(|e| e.to_string())
     }
-    dst.shutdown().await.map_err(|e| e.to_string())?;
-    Ok(())
+    .await;
+    drop(dst);
+    if in_place {
+        return copied;
+    }
+    if let Err(e) = copied {
+        let _ = sftp.remove_file(tmp).await;
+        return Err(e);
+    }
+    // Keep the mode of the file being replaced (best effort).
+    if let Some(mode) = existing.as_ref().and_then(|m| m.permissions) {
+        let attrs = FileAttributes {
+            permissions: Some(mode & 0o7777),
+            ..FileAttributes::empty()
+        };
+        let _ = sftp.set_metadata(tmp.clone(), attrs).await;
+    }
+    // Atomic replace where the server supports it; plain SFTP rename refuses
+    // to overwrite, so the old file is removed first in that case.
+    if matches!(sftp.posix_rename(tmp.clone(), remote.clone()).await, Ok(true)) {
+        return Ok(());
+    }
+    if sftp.rename(tmp.clone(), remote.clone()).await.is_ok() {
+        return Ok(());
+    }
+    if existing.is_some() {
+        let _ = sftp.remove_file(remote.clone()).await;
+    }
+    match sftp.rename(tmp.clone(), remote).await {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let _ = sftp.remove_file(tmp).await;
+            Err(e.to_string())
+        }
+    }
+}
+
+fn upload_nonce() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static COUNTER: AtomicU32 = AtomicU32::new(0);
+    let t = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    t ^ std::process::id().rotate_left(16) ^ COUNTER.fetch_add(1, Ordering::Relaxed).wrapping_mul(0x9e37_79b9)
 }
 
 /// Every file under a local folder: dirs, and (path, relative path, size).
@@ -774,16 +838,47 @@ impl SftpPanel {
         cx.notify();
     }
 
-    fn pick_upload(&mut self, folders: bool, cx: &mut Context<Self>) {
+    /// Upload after asking, when something with the same name is already there.
+    fn confirm_upload(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        let clashes: Vec<String> = paths
+            .iter()
+            .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .filter(|n| self.entries.iter().any(|e| &e.name == n))
+            .collect();
+        if clashes.is_empty() {
+            self.upload(paths, cx);
+            return;
+        }
+        let title = if clashes.len() == 1 {
+            format!("«{}» ya existe en el servidor", clashes[0])
+        } else {
+            format!("{} elementos ya existen en el servidor", clashes.len())
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &title,
+            Some("Si continúas se sobrescribirán los archivos con el mismo nombre."),
+            &["Sobrescribir", "Cancelar"],
+            cx,
+        );
+        let task = cx.spawn(async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update(cx, |p, cx| p.upload(paths, cx));
+            }
+        });
+        self._tasks.push(task);
+    }
+
+    fn pick_upload(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: !folders,
             directories: folders,
             multiple: true,
             prompt: Some("Subir".into()),
         });
-        let task = cx.spawn(async move |this, cx| {
+        let task = cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
-                let _ = this.update(cx, |p, cx| p.upload(paths, cx));
+                let _ = this.update_in(cx, |p, window, cx| p.confirm_upload(paths, window, cx));
             }
         });
         self._tasks.push(task);
@@ -1125,7 +1220,7 @@ impl Render for SftpPanel {
                                 .gap(px(2.))
                                 .child(
                                     crate::ui::icon_btn("up", "upload", 26., false)
-                                        .on_click(cx.listener(|p, _, _, cx| p.pick_upload(false, cx))),
+                                        .on_click(cx.listener(|p, _, window, cx| p.pick_upload(false, window, cx))),
                                 )
                                 .child(
                                     crate::ui::icon_btn("up-dir", "folder-plus", 26., false)
@@ -1468,7 +1563,9 @@ impl Render for SftpPanel {
             .bg(crate::theme::chrome_bg(t))
             .border_l_1()
             .border_color(crate::theme::hairline(t))
-            .on_drop(cx.listener(|p, paths: &ExternalPaths, _, cx| p.upload(paths.paths().to_vec(), cx)))
+            .on_drop(cx.listener(|p, paths: &ExternalPaths, window, cx| {
+                p.confirm_upload(paths.paths().to_vec(), window, cx)
+            }))
             .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(to_hsla(theme().surface_hover)))
             .child(header)
             .child(list)

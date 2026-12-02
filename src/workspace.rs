@@ -158,6 +158,11 @@ pub fn save_session_later(cx: &mut App) {
 
 pub fn save_session(cx: &mut App) {
     let windows: Vec<SavedWindow> = workspaces(cx).iter().map(|ws| ws.read(cx).saved(cx)).collect();
+    // With no window left (last one closed, then Quit) there is nothing new to
+    // record; writing would wipe the session saved when that window closed.
+    if windows.is_empty() {
+        return;
+    }
     crate::state::save(&SavedState { windows });
 }
 
