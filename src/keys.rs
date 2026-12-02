@@ -33,10 +33,13 @@ pub fn to_bytes(k: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
     };
 
     let bytes = match k.key.as_str() {
+        "enter" if m.alt => b"\x1b\r".to_vec(),
         "enter" => b"\r".to_vec(),
+        "tab" if m.control => return None,
         "tab" if m.shift => b"\x1b[Z".to_vec(),
         "tab" => b"\t".to_vec(),
         "escape" => b"\x1b".to_vec(),
+        "backspace" if m.alt && m.control => b"\x1b\x08".to_vec(),
         "backspace" if m.alt => b"\x1b\x7f".to_vec(),
         "backspace" if m.control => b"\x08".to_vec(),
         "backspace" => b"\x7f".to_vec(),
@@ -76,7 +79,7 @@ pub fn to_bytes(k: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
                 '\\' | '4' => 0x1c,
                 ']' | '5' => 0x1d,
                 '^' | '6' => 0x1e,
-                '_' | '-' | '7' => 0x1f,
+                '_' | '-' | '/' | '7' => 0x1f,
                 '?' | '8' => 0x7f,
                 _ => return None,
             };

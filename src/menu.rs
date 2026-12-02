@@ -134,6 +134,7 @@ pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Call
                         .text_color(to_hsla(t.muted))
                         .child("∅")
                         .on_click(move |_, window, cx| {
+                            cx.stop_propagation();
                             close(window, cx);
                             pick(None, window, cx);
                         })
@@ -149,6 +150,7 @@ pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Call
                             .bg(to_hsla(color_by_name(c)))
                             .hover(|d| d.border_2().border_color(to_hsla(t.foreground)))
                             .on_click(move |_, window, cx| {
+                                cx.stop_propagation();
                                 close(window, cx);
                                 pick(Some(c), window, cx);
                             }),

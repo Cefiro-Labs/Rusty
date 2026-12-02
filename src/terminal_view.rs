@@ -242,19 +242,28 @@ impl TerminalView {
         self.session.remote.clone().filter(|r| r.is_active())
     }
 
-    /// Window position -> remote pixel, if over the picture.
-    fn remote_point(&self, r: &Remote, pos: Point<Pixels>) -> Option<(u16, u16)> {
+    /// Window position -> remote pixel, if over the picture (or clamped when `clamp` is true).
+    fn remote_point_opt(&self, r: &Remote, pos: Point<Pixels>, clamp: bool) -> Option<(u16, u16)> {
         let rect = self.video_rect?;
         let (w, h) = {
-            let s = r.screen.lock().unwrap();
+            let s = r.screen.lock().unwrap_or_else(|e| e.into_inner());
             (s.width, s.height)
         };
-        if w == 0 || !rect.contains(&pos) {
+        let rw = f32::from(rect.size.width);
+        let rh = f32::from(rect.size.height);
+        if w == 0 || h == 0 || rw <= 0.0 || rh <= 0.0 {
             return None;
         }
-        let x = f32::from(pos.x - rect.origin.x) / f32::from(rect.size.width) * w as f32;
-        let y = f32::from(pos.y - rect.origin.y) / f32::from(rect.size.height) * h as f32;
+        if !clamp && !rect.contains(&pos) {
+            return None;
+        }
+        let x = f32::from(pos.x - rect.origin.x) / rw * w as f32;
+        let y = f32::from(pos.y - rect.origin.y) / rh * h as f32;
         Some((x.clamp(0.0, w as f32 - 1.0) as u16, y.clamp(0.0, h as f32 - 1.0) as u16))
+    }
+
+    fn remote_point(&self, r: &Remote, pos: Point<Pixels>) -> Option<(u16, u16)> {
+        self.remote_point_opt(r, pos, false)
     }
 
     fn remote_mouse(&mut self, r: &Remote, pos: Point<Pixels>) {
@@ -618,6 +627,10 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
+        if self.marked.is_some() {
+            // Let the platform IME handle navigation/commit/cancel during composition.
+            return;
+        }
         if let Some(bytes) = keys::to_bytes(k, self.mode()) {
             self.input(bytes);
             cx.stop_propagation();
@@ -811,10 +824,18 @@ impl TerminalView {
     fn on_mouse_up(&mut self, ev: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
         if let Some(r) = self.active_remote() {
             self.remote_buttons &= !Self::button_bit(ev.button);
-            self.remote_mouse(&r, ev.position);
+            if let Some((x, y)) = self.remote_point_opt(&r, ev.position, true) {
+                let _ = r.input.send(RemoteInput::Mouse {
+                    x,
+                    y,
+                    buttons: self.remote_buttons,
+                });
+            }
             return;
         }
-        if let Some(button) = self.reporting_button.take() {
+        if self.reporting_button == Some(ev.button)
+            && let Some(button) = self.reporting_button.take()
+        {
             if let (Some((row, col, _)), Some(code)) = (self.cell_at(ev.position), Self::button_code(button)) {
                 self.report_mouse(code, false, row, col, &ev.modifiers);
             }
@@ -837,18 +858,29 @@ impl TerminalView {
     }
 
     fn on_scroll(&mut self, ev: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let m = metrics(window);
-        let dy: f32 = ev.delta.pixel_delta(m.line_h).y.into();
+        let m = self.metrics.unwrap_or_else(|| metrics(window));
+        let delta = ev.delta.pixel_delta(m.line_h);
+        let dy: f32 = delta.y.into();
+        let dx: f32 = delta.x.into();
         self.scroll_accum += dy / f32::from(m.line_h);
         let lines = self.scroll_accum.trunc() as i32;
-        if lines == 0 {
+        let cols_dx = (dx / f32::from(m.cell_w).max(1.0)).trunc() as i32;
+        if lines == 0 && cols_dx == 0 {
             return;
         }
         self.scroll_accum -= lines as f32;
         if let Some(r) = self.active_remote() {
             if let Some((x, y)) = self.remote_point(&r, ev.position) {
-                let _ = r.input.send(RemoteInput::Wheel { x, y, dy: lines, dx: 0 });
+                let _ = r.input.send(RemoteInput::Wheel {
+                    x,
+                    y,
+                    dy: lines,
+                    dx: cols_dx,
+                });
             }
+            return;
+        }
+        if lines == 0 {
             return;
         }
         let mode = self.mode();
@@ -1024,6 +1056,7 @@ fn snapshot(session: &Session, theme: &Theme, hl: Highlights) -> Frame {
     let mut rows = vec![vec![blank; cols]; nrows];
     let offset = content.display_offset as i32;
     let selection = content.selection;
+    let mut match_idx = 0usize;
 
     for ind in content.display_iter {
         let row = ind.point.line.0 + offset;
@@ -1036,11 +1069,7 @@ fn snapshot(session: &Session, theme: &Theme, hl: Highlights) -> Frame {
         let mut fg = resolve(theme, content.colors, cell.fg);
         let mut bg = resolve(theme, content.colors, cell.bg);
         if flags.contains(Flags::DIM) {
-            fg = Rgb {
-                r: (fg.r as u16 * 2 / 3) as u8,
-                g: (fg.g as u16 * 2 / 3) as u8,
-                b: (fg.b as u16 * 2 / 3) as u8,
-            };
+            fg = blend(fg, theme.background, 0.35);
         }
         if flags.contains(Flags::INVERSE) {
             std::mem::swap(&mut fg, &mut bg);
@@ -1049,10 +1078,13 @@ fn snapshot(session: &Session, theme: &Theme, hl: Highlights) -> Frame {
             bg = theme.selection;
         }
         if !hl.matches.is_empty() {
+            while match_idx < hl.matches.len() && *hl.matches[match_idx].end() < ind.point {
+                match_idx += 1;
+            }
             if hl.current.is_some_and(|m| m.contains(&ind.point)) {
                 bg = theme.ansi[3];
                 fg = theme.background;
-            } else if hl.matches.iter().any(|m| m.contains(&ind.point)) {
+            } else if hl.matches.get(match_idx).is_some_and(|m| m.contains(&ind.point)) {
                 bg = blend(theme.background, theme.ansi[3], 0.35);
             }
         }
@@ -1439,19 +1471,19 @@ impl TerminalView {
                         let (entity, r) = (entity.clone(), r.clone());
                         move |bounds, window, cx| {
                             let scale = window.scale_factor();
-                            *r.viewport.lock().unwrap() =
+                            *r.viewport.lock().unwrap_or_else(|e| e.into_inner()) =
                                 (f32::from(bounds.size.width), f32::from(bounds.size.height), scale);
                             let generation = r.generation.load(std::sync::atomic::Ordering::Relaxed);
                             let cached = entity.read(cx).video.clone();
-                            if let Some((g, img)) = &cached {
-                                if *g == generation {
-                                    return Some(img.clone());
-                                }
+                            if let Some((g, img)) = &cached
+                                && *g == generation
+                            {
+                                return Some(img.clone());
                             }
                             // New frame: upload it, free the previous one.
                             let img = {
-                                let s = r.screen.lock().unwrap();
-                                if s.width == 0 {
+                                let s = r.screen.lock().unwrap_or_else(|e| e.into_inner());
+                                if s.width == 0 || s.height == 0 {
                                     return None;
                                 }
                                 let buf = image::RgbaImage::from_raw(s.width, s.height, s.bgra.clone())?;
@@ -1469,6 +1501,9 @@ impl TerminalView {
                         let Some(img) = img else { return };
                         let isize = img.size(0);
                         let (iw, ih) = (isize.width.0 as f32, isize.height.0 as f32);
+                        if iw <= 0.0 || ih <= 0.0 {
+                            return;
+                        }
                         let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
                         let k = (bw / iw).min(bh / ih);
                         let (dw, dh) = (iw * k, ih * k);

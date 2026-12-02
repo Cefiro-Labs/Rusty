@@ -162,7 +162,9 @@ impl TextInput {
             "tab" if m.shift => window.focus_prev(),
             "tab" => window.focus_next(),
             "backspace" => {
-                if !self.delete_selection() && self.cursor > 0 {
+                self.marked = None;
+                let mut changed = self.delete_selection();
+                if !changed && self.cursor > 0 {
                     let from = if cmd {
                         0
                     } else if m.alt {
@@ -171,18 +173,27 @@ impl TextInput {
                         self.cursor - 1
                     };
                     self.remove_chars(from..self.cursor);
+                    changed = true;
                 }
-                self.changed(cx);
+                if changed {
+                    self.changed(cx);
+                }
             }
             "delete" => {
-                if !self.delete_selection() && self.cursor < self.len() {
+                self.marked = None;
+                let mut changed = self.delete_selection();
+                if !changed && self.cursor < self.len() {
                     let to = if m.alt { self.word_right() } else { self.cursor + 1 };
                     let c = self.cursor;
                     self.remove_chars(c..to);
+                    changed = true;
                 }
-                self.changed(cx);
+                if changed {
+                    self.changed(cx);
+                }
             }
             "left" => {
+                self.marked = None;
                 self.cursor = if self.all_selected || cmd {
                     0
                 } else if m.alt {
@@ -193,6 +204,7 @@ impl TextInput {
                 self.all_selected = false;
             }
             "right" => {
+                self.marked = None;
                 self.cursor = if self.all_selected || cmd {
                     self.len()
                 } else if m.alt {
@@ -203,10 +215,12 @@ impl TextInput {
                 self.all_selected = false;
             }
             "home" => {
+                self.marked = None;
                 self.cursor = 0;
                 self.all_selected = false;
             }
             "end" => {
+                self.marked = None;
                 self.cursor = self.len();
                 self.all_selected = false;
             }
@@ -222,8 +236,12 @@ impl TextInput {
             }
             "v" if cmd => {
                 if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    self.insert(t.lines().next().unwrap_or(""));
-                    self.changed(cx);
+                    let clean = t.trim_matches(['\r', '\n']);
+                    if !clean.is_empty() {
+                        self.marked = None;
+                        self.insert(clean);
+                        self.changed(cx);
+                    }
                 }
             }
             // Printable text arrives through the input handler; other
@@ -236,6 +254,7 @@ impl TextInput {
 
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
+        self.marked = None;
         if ev.click_count >= 2 {
             self.all_selected = !self.text.is_empty();
         } else {
@@ -432,7 +451,10 @@ impl Render for TextInput {
                                     to_hsla(theme().accent),
                                 ));
                             }
-                            entity.update(cx, |this, _| this.layout = Some((line, point(bounds.left(), y))));
+                            entity.update(cx, |this, _| {
+                                this.scroll_x = px(0.);
+                                this.layout = Some((line, point(bounds.left(), y)));
+                            });
                             return;
                         }
                         // Composition text is shown inline at the cursor, underlined.
@@ -453,7 +475,7 @@ impl Render for TextInput {
 
                         // Keep the caret visible by scrolling horizontally.
                         let width = bounds.size.width - px(2.);
-                        let mut sx = scroll_x;
+                        let mut sx = if line.width <= width { px(0.) } else { scroll_x };
                         if caret - sx > width {
                             sx = caret - width;
                         }

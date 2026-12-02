@@ -9,32 +9,37 @@ use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{THEMES, theme, to_hsla};
 use crate::workspace::Workspace;
 
-/// Installed fonts whose glyphs all have the same width.
+/// Installed fonts whose glyphs all have the same width (cached once).
 pub fn monospace_fonts(window: &Window) -> Vec<String> {
-    let ts = window.text_system();
-    let fallback = ts.resolve_font(&font("Rusty-no-existe"));
-    let mut v: Vec<String> = ts
-        .all_font_names()
-        .into_iter()
-        .filter(|n| !n.starts_with('.'))
-        // Symbol fonts have equal widths too.
-        .filter(|n| {
-            !["Wingdings", "Webdings", "Dingbats", "Symbol"]
-                .iter()
-                .any(|s| n.contains(s))
+    static CACHED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            let ts = window.text_system();
+            let fallback = ts.resolve_font(&font("Rusty-no-existe"));
+            let mut v: Vec<String> = ts
+                .all_font_names()
+                .into_iter()
+                .filter(|n| !n.starts_with('.'))
+                // Symbol fonts have equal widths too.
+                .filter(|n| {
+                    !["Wingdings", "Webdings", "Dingbats", "Symbol"]
+                        .iter()
+                        .any(|s| n.contains(s))
+                })
+                .filter(|n| {
+                    let id = ts.resolve_font(&font(n.clone()));
+                    if id == fallback {
+                        return false;
+                    }
+                    let w = |c| ts.advance(id, px(13.), c).map(|s| s.width).ok();
+                    matches!((w('i'), w('m'), w('W')), (Some(a), Some(b), Some(c)) if a == b && b == c && a > px(0.))
+                })
+                .collect();
+            v.sort_by_key(|n| n.to_lowercase());
+            v.dedup();
+            v
         })
-        .filter(|n| {
-            let id = ts.resolve_font(&font(n.clone()));
-            if id == fallback {
-                return false;
-            }
-            let w = |c| ts.advance(id, px(13.), c).map(|s| s.width).ok();
-            matches!((w('i'), w('m'), w('W')), (Some(a), Some(b), Some(c)) if a == b && b == c && a > px(0.))
-        })
-        .collect();
-    v.sort_by_key(|n| n.to_lowercase());
-    v.dedup();
-    v
+        .clone()
 }
 
 pub struct SettingsDialog {
@@ -174,11 +179,13 @@ impl SettingsDialog {
             },
         );
         let fonts = monospace_fonts(window);
+        let focus = cx.focus_handle();
+        window.focus(&focus);
         Self {
             font,
             fonts,
             font_error: None,
-            focus: cx.focus_handle(),
+            focus,
             _sub: sub,
         }
     }
@@ -330,6 +337,8 @@ impl Render for SettingsDialog {
             .child(
                 div()
                     .id("settings-body")
+                    .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
                     .gap(px(16.))
@@ -355,8 +364,8 @@ impl Render for SettingsDialog {
                         stepper(
                             "size",
                             format!("{fs:.0}"),
-                            move |cx| change(|s| s.font_size = (fs - 1.0).round(), cx),
-                            move |cx| change(|s| s.font_size = (fs + 1.0).round(), cx),
+                            |cx| change(|s| s.font_size = (s.font_size - 1.0).round(), cx),
+                            |cx| change(|s| s.font_size = (s.font_size + 1.0).round(), cx),
                         ),
                     ))
                     .child(row(
@@ -364,8 +373,8 @@ impl Render for SettingsDialog {
                         stepper(
                             "lh",
                             format!("{lh:.2}"),
-                            move |cx| change(|s| s.line_height = ((lh - 0.05) * 100.0).round() / 100.0, cx),
-                            move |cx| change(|s| s.line_height = ((lh + 0.05) * 100.0).round() / 100.0, cx),
+                            |cx| change(|s| s.line_height = ((s.line_height - 0.05) * 100.0).round() / 100.0, cx),
+                            |cx| change(|s| s.line_height = ((s.line_height + 0.05) * 100.0).round() / 100.0, cx),
                         ),
                     ))
                     .child(row("Cursor", cursor))
@@ -410,6 +419,7 @@ impl Render for SettingsDialog {
                     .border_color(to_hsla(t.border))
                     .child(
                         button("reset", "Restablecer", false).on_click(cx.listener(|d, _, _, cx| {
+                            d.font_error = None;
                             change(|s| *s = Settings::default(), cx);
                             d.font.update(cx, |i, cx| {
                                 i.set_text(Settings::default().font_family);

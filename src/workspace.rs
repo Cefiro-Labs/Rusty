@@ -239,6 +239,9 @@ impl Pane {
     }
 
     fn set_ratio(&mut self, target: u64, value: f32) -> bool {
+        if !value.is_finite() {
+            return false;
+        }
         match self {
             Pane::Leaf(_) => false,
             Pane::Split { id, ratio, a, b, .. } => {
@@ -876,6 +879,9 @@ impl Workspace {
     }
 
     fn move_tab_to(&mut self, i: usize, target: Entity<Workspace>, window: &mut Window, cx: &mut Context<Self>) {
+        if target.read(cx).window_handle.is_none() {
+            return;
+        }
         let Some((tab, colors)) = self.take_tab(i) else { return };
         cx.defer(move |cx| {
             let Some(handle) = target.read(cx).window_handle else {
@@ -959,10 +965,10 @@ impl Workspace {
         if i >= self.tabs.len() {
             return;
         }
-        if let Some(cur) = self.focused_terminal(window, cx) {
-            if let Some(tab) = self.tabs.get_mut(self.active) {
-                tab.last_focused = Some(cur);
-            }
+        if let Some(cur) = self.focused_terminal(window, cx)
+            && let Some(tab) = self.tabs.get_mut(self.active)
+        {
+            tab.last_focused = Some(cur);
         }
         self.active = i;
         self.focus_active(window, cx);
@@ -970,10 +976,10 @@ impl Workspace {
     }
 
     pub fn focus_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(tab) = self.tabs.get(self.active) {
-            if let Some(t) = tab.last_focused.clone().or_else(|| tab.leaves().first().cloned()) {
-                window.focus(&t.read(cx).focus_handle(cx).clone());
-            }
+        if let Some(tab) = self.tabs.get(self.active)
+            && let Some(t) = tab.last_focused.clone().or_else(|| tab.leaves().first().cloned())
+        {
+            window.focus(&t.read(cx).focus_handle(cx).clone());
         }
     }
 
@@ -998,11 +1004,18 @@ impl Workspace {
             return;
         };
         let Some(axis) = tab.root.axis_of(id) else { return };
-        let ratio = if axis == Axis::Row {
-            f32::from(pos.x - b.origin.x) / f32::from(b.size.width)
+        let (num, denom) = if axis == Axis::Row {
+            (f32::from(pos.x - b.origin.x), f32::from(b.size.width))
         } else {
-            f32::from(pos.y - b.origin.y) / f32::from(b.size.height)
+            (f32::from(pos.y - b.origin.y), f32::from(b.size.height))
         };
+        if denom <= 0.0 {
+            return;
+        }
+        let ratio = num / denom;
+        if !ratio.is_finite() {
+            return;
+        }
         if tab.root.set_ratio(id, ratio) {
             cx.notify();
         }
@@ -1275,6 +1288,7 @@ impl Render for Workspace {
         }
         let multi = self.tabs.get(self.active).is_some_and(|t| t.leaves().len() > 1);
         let active_id = self.focused_terminal(window, cx).map(|t| t.entity_id());
+        self.split_bounds.borrow_mut().clear();
         let bounds = self.split_bounds.clone();
         let body = self
             .tabs
@@ -1299,6 +1313,9 @@ impl Render for Workspace {
             .text_color(to_hsla(t.foreground))
             .font_family(".SystemUIFont")
             .on_action(cx.listener(|ws, _: &NewTab, window, cx| {
+                if ws.modal.is_some() {
+                    return;
+                }
                 let launch = ws.local_here(window, cx);
                 ws.open_tab(launch, window, cx)
             }))
@@ -1310,19 +1327,41 @@ impl Render for Workspace {
                     ws.close_pane(t.entity_id(), window, cx);
                 }
             }))
-            .on_action(cx.listener(|ws, _: &SplitRight, window, cx| ws.split(Axis::Row, window, cx)))
-            .on_action(cx.listener(|ws, _: &SplitDown, window, cx| ws.split(Axis::Column, window, cx)))
+            .on_action(cx.listener(|ws, _: &SplitRight, window, cx| {
+                if ws.modal.is_none() {
+                    ws.split(Axis::Row, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &SplitDown, window, cx| {
+                if ws.modal.is_none() {
+                    ws.split(Axis::Column, window, cx);
+                }
+            }))
             .on_action(cx.listener(|ws, _: &NextTab, window, cx| {
+                if ws.modal.is_some() {
+                    return;
+                }
                 let n = (ws.active + 1) % ws.tabs.len().max(1);
                 ws.switch_tab(n, window, cx)
             }))
             .on_action(cx.listener(|ws, _: &PrevTab, window, cx| {
+                if ws.modal.is_some() {
+                    return;
+                }
                 let len = ws.tabs.len().max(1);
                 let n = (ws.active + len - 1) % len;
                 ws.switch_tab(n, window, cx)
             }))
-            .on_action(cx.listener(|ws, _: &NextPane, window, cx| ws.cycle_pane(1, window, cx)))
-            .on_action(cx.listener(|ws, _: &PrevPane, window, cx| ws.cycle_pane(-1, window, cx)))
+            .on_action(cx.listener(|ws, _: &NextPane, window, cx| {
+                if ws.modal.is_none() {
+                    ws.cycle_pane(1, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &PrevPane, window, cx| {
+                if ws.modal.is_none() {
+                    ws.cycle_pane(-1, window, cx);
+                }
+            }))
             .on_action(cx.listener(|_, _: &Quit, _, cx| {
                 cx.defer(|cx| {
                     save_session(cx);
@@ -1330,12 +1369,26 @@ impl Render for Workspace {
                 })
             }))
             .on_action(cx.listener(|ws, _: &ToggleSidebar, _, cx| {
+                if ws.modal.is_some() {
+                    return;
+                }
                 ws.show_sidebar = !ws.show_sidebar;
                 cx.notify();
             }))
-            .on_action(cx.listener(|ws, _: &ToggleSftp, window, cx| ws.toggle_sftp(window, cx)))
-            .on_action(cx.listener(|ws, _: &OpenSettings, window, cx| ws.open_settings(window, cx)))
+            .on_action(cx.listener(|ws, _: &ToggleSftp, window, cx| {
+                if ws.modal.is_none() {
+                    ws.toggle_sftp(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &OpenSettings, window, cx| {
+                if ws.modal.is_none() {
+                    ws.open_settings(window, cx);
+                }
+            }))
             .on_action(cx.listener(|ws, _: &QuickConnect, window, cx| {
+                if ws.modal.is_some() {
+                    return;
+                }
                 ws.show_sidebar = true;
                 if let Some(sb) = ws.sidebar.clone() {
                     sb.update(cx, |sb, cx| sb.focus_search(window, cx));
@@ -1343,14 +1396,23 @@ impl Render for Workspace {
                 cx.notify();
             }))
             .on_key_down(cx.listener(|ws, ev: &KeyDownEvent, window, cx| {
-                // cmd-1..9 jump to a tab.
                 let k = &ev.keystroke;
-                if k.modifiers.platform && !k.modifiers.shift {
-                    if let Ok(n @ 1..=9) = k.key.parse::<usize>() {
-                        let i = if n == 9 { ws.tabs.len().saturating_sub(1) } else { n - 1 };
-                        ws.switch_tab(i, window, cx);
-                        cx.stop_propagation();
-                    }
+                if k.key == "escape" && ws.tab_menu.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
+                if ws.modal.is_some() {
+                    return;
+                }
+                // cmd-1..9 jump to a tab.
+                if k.modifiers.platform
+                    && !k.modifiers.shift
+                    && let Ok(n @ 1..=9) = k.key.parse::<usize>()
+                {
+                    let i = if n == 9 { ws.tabs.len().saturating_sub(1) } else { n - 1 };
+                    ws.switch_tab(i, window, cx);
+                    cx.stop_propagation();
                 }
             }))
             .on_mouse_move(cx.listener(|ws, ev: &MouseMoveEvent, _, cx| {
