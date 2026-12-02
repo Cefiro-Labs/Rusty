@@ -688,10 +688,14 @@ impl Workspace {
     /// Reload the sidebar in every window.
     pub fn profiles_changed(&mut self, cx: &mut Context<Self>) {
         let me = cx.entity_id();
-        if let Some(sb) = &self.sidebar {
-            sb.update(cx, |sb, cx| {
-                sb.reload();
-                cx.notify();
+        // Deferred: this is often reached from inside a sidebar handler, where
+        // the sidebar entity is already leased and a nested update would panic.
+        if let Some(sb) = self.sidebar.clone() {
+            cx.defer(move |cx| {
+                sb.update(cx, |sb, cx| {
+                    sb.reload();
+                    cx.notify();
+                });
             });
         }
         for ws in workspaces(cx).into_iter().filter(|w| w.entity_id() != me) {

@@ -647,8 +647,10 @@ impl TerminalView {
         };
         let text = text.replace("\r\n", "\r").replace('\n', "\r");
         if self.mode().contains(TermMode::BRACKETED_PASTE) {
-            // Strip any embedded end-marker so pasted text can't escape the bracket.
-            let text = text.replace("\x1b[201~", "");
+            // Strip every ESC so pasted text can't smuggle an end-marker and
+            // escape the bracket (a single pass over "\x1b[201~" can be defeated
+            // by nesting one marker inside another).
+            let text = text.replace('\x1b', "");
             self.input(format!("\x1b[200~{text}\x1b[201~"));
         } else {
             self.input(text);

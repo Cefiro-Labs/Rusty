@@ -91,10 +91,7 @@ impl SshTarget {
             Some((u, r)) => (Some(u.to_string()), r),
             None => (None, spec),
         };
-        let (name, port) = match rest.rsplit_once(':') {
-            Some((h, p)) if p.parse::<u16>().is_ok() => (h, p.parse().ok()),
-            _ => (rest, None),
-        };
+        let (name, port) = split_host_port(rest);
         let r = cfg.resolve(name);
         let is_alias = cfg.hosts().iter().any(|h| h == name);
         SshTarget {
@@ -127,6 +124,24 @@ impl SshTarget {
         self.alias
             .clone()
             .unwrap_or_else(|| format!("{}@{}", self.user, self.host))
+    }
+}
+
+/// Split "host", "host:port", "[v6]", "[v6]:port" or a bare IPv6 address.
+/// A bare IPv6 address has several colons and never carries a port.
+fn split_host_port(rest: &str) -> (&str, Option<u16>) {
+    if let Some(inner) = rest.strip_prefix('[') {
+        if let Some((host, tail)) = inner.split_once(']') {
+            let port = tail.strip_prefix(':').and_then(|p| p.parse().ok());
+            return (host, port);
+        }
+    }
+    if rest.matches(':').count() > 1 {
+        return (rest, None);
+    }
+    match rest.rsplit_once(':') {
+        Some((h, p)) if p.parse::<u16>().is_ok() => (h, p.parse().ok()),
+        _ => (rest, None),
     }
 }
 
@@ -231,6 +246,57 @@ pub struct Client {
     tty: Tty,
     /// Forwards, agent and X11: only on the final host, not on jump hosts.
     extras: Option<Arc<Extras>>,
+    /// Lets the connect timeout stand still while the user answers a prompt.
+    user_wait: Arc<UserWait>,
+}
+
+/// Tracks whether the handshake is blocked on the user (host-key question),
+/// so that time is not charged against the connect timeout.
+#[derive(Default)]
+struct UserWait {
+    active: std::sync::atomic::AtomicBool,
+    touched: std::sync::atomic::AtomicBool,
+}
+
+struct UserWaitGuard(Arc<UserWait>);
+
+impl UserWaitGuard {
+    fn new(w: &Arc<UserWait>) -> Self {
+        use std::sync::atomic::Ordering::SeqCst;
+        w.active.store(true, SeqCst);
+        w.touched.store(true, SeqCst);
+        Self(w.clone())
+    }
+}
+
+impl Drop for UserWaitGuard {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        self.0.active.store(false, SeqCst);
+        self.0.touched.store(true, SeqCst);
+    }
+}
+
+/// `tokio::time::timeout`, except the clock restarts whenever the user was
+/// being asked something during the window. `None` means it timed out.
+async fn timeout_excluding_prompts<F: std::future::Future>(
+    limit: std::time::Duration,
+    wait: &UserWait,
+    fut: F,
+) -> Option<F::Output> {
+    use std::sync::atomic::Ordering::SeqCst;
+    tokio::pin!(fut);
+    loop {
+        match tokio::time::timeout(limit, &mut fut).await {
+            Ok(v) => return Some(v),
+            Err(_) => {
+                let touched = wait.touched.swap(false, SeqCst);
+                if !touched && !wait.active.load(SeqCst) {
+                    return None;
+                }
+            }
+        }
+    }
 }
 
 pub struct Extras {
@@ -365,6 +431,7 @@ impl client::Handler for Client {
                     key.algorithm().as_str(),
                     fp
                 ));
+                let _waiting = UserWaitGuard::new(&self.user_wait);
                 loop {
                     let a = self
                         .tty
@@ -541,23 +608,31 @@ fn connect_and_auth<'a>(
     extras: Option<Arc<Extras>>,
 ) -> ConnectFut<'a> {
     Box::pin(async move {
-        if depth > 4 {
+        if depth > 8 {
             bail!("demasiados saltos ProxyJump");
         }
+        let user_wait = Arc::new(UserWait::default());
         let handler = Client {
             host: target.host.clone(),
             port: target.port,
             tty: tty.weak(),
             extras,
+            user_wait: user_wait.clone(),
         };
         let timeout = std::time::Duration::from_secs(15);
         let late = || anyhow!("tiempo de espera agotado conectando a {}:{}", target.host, target.port);
         let mut jumps = Vec::new();
         let mut handle = if let Some(jump) = &target.proxy_jump {
-            // Only the first hop of a comma-separated list is honored per level;
-            // the jump host's own config can chain further.
-            let first = jump.split(',').next().unwrap_or(jump).trim();
-            let jt = SshTarget::resolve(first, &SshConfig::load_default());
+            // "a,b,c" means a -> b -> c -> target: connect to the last hop
+            // through the ones before it, which replace its own ProxyJump.
+            let hops: Vec<&str> = jump.split(',').map(str::trim).filter(|h| !h.is_empty()).collect();
+            let Some((last, earlier)) = hops.split_last() else {
+                bail!("ProxyJump vacío");
+            };
+            let mut jt = SshTarget::resolve(last, &SshConfig::load_default());
+            if !earlier.is_empty() {
+                jt.proxy_jump = Some(earlier.join(","));
+            }
             tty.info(&format!("Saltando a través de {}…", jt.label()));
             let (jh, mut inner_jumps) = connect_and_auth(&jt, tty, depth + 1, None).await?;
             let ch = jh
@@ -567,16 +642,21 @@ fn connect_and_auth<'a>(
             let stream = ch.into_stream();
             jumps.push(jh);
             jumps.append(&mut inner_jumps);
-            tokio::time::timeout(timeout, client::connect_stream(client_config(target), stream, handler))
-                .await
-                .map_err(|_| late())??
-        } else if target.proxy.kind == crate::proxy::ProxyKind::None {
-            tokio::time::timeout(
+            timeout_excluding_prompts(
                 timeout,
+                &user_wait,
+                client::connect_stream(client_config(target), stream, handler),
+            )
+            .await
+            .ok_or_else(late)??
+        } else if target.proxy.kind == crate::proxy::ProxyKind::None {
+            timeout_excluding_prompts(
+                timeout,
+                &user_wait,
                 client::connect(client_config(target), (target.host.as_str(), target.port), handler),
             )
             .await
-            .map_err(|_| late())??
+            .ok_or_else(late)??
         } else {
             tty.info(&format!("Usando proxy {}…", target.proxy.kind.label()));
             let stream = tokio::time::timeout(
@@ -586,9 +666,13 @@ fn connect_and_auth<'a>(
             .await
             .map_err(|_| late())?
             .map_err(|e| anyhow!("{e}"))?;
-            tokio::time::timeout(timeout, client::connect_stream(client_config(target), stream, handler))
-                .await
-                .map_err(|_| late())??
+            timeout_excluding_prompts(
+                timeout,
+                &user_wait,
+                client::connect_stream(client_config(target), stream, handler),
+            )
+            .await
+            .ok_or_else(late)??
         };
         authenticate(&mut handle, target, tty).await?;
         Ok((handle, jumps))
