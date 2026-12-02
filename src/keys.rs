@@ -8,7 +8,9 @@ fn modifier_param(k: &Keystroke) -> u8 {
     1 + k.modifiers.shift as u8 + 2 * k.modifiers.alt as u8 + 4 * k.modifiers.control as u8
 }
 
-pub fn to_bytes(k: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
+/// `option_as_meta`: Option+key sends Esc+key (Meta, for readline, emacs,
+/// tmux) instead of letting macOS compose a symbol (@, #, |, ñ...).
+pub fn to_bytes(k: &Keystroke, mode: TermMode, option_as_meta: bool) -> Option<Vec<u8>> {
     let m = &k.modifiers;
     let app_cursor = mode.contains(TermMode::APP_CURSOR);
     let param = modifier_param(k);
@@ -90,6 +92,14 @@ pub fn to_bytes(k: &Keystroke, mode: TermMode) -> Option<Vec<u8>> {
             v.push(code);
             v
         }
+        key if option_as_meta && m.alt && !m.control && !m.platform && key.chars().count() == 1 => {
+            let c = key.chars().next()?;
+            let c = if m.shift { c.to_ascii_uppercase() } else { c };
+            let mut v = vec![0x1b];
+            v.extend_from_slice(c.to_string().as_bytes());
+            v
+        }
+        "space" if option_as_meta && m.alt && !m.control && !m.platform => b"\x1b ".to_vec(),
         // Plain text (including Option+key on intl layouts, dead keys, IME)
         // is left to the platform text input system, which calls back into
         // the view's input handler with the composed text (á, ñ, @...).
@@ -103,5 +113,26 @@ fn cursor_ss3(c: char, param: u8) -> Vec<u8> {
         format!("\x1b[1;{param}{c}").into_bytes()
     } else {
         format!("\x1bO{c}").into_bytes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ks(s: &str) -> Keystroke {
+        Keystroke::parse(s).unwrap()
+    }
+
+    #[test]
+    fn option_as_meta() {
+        let mode = TermMode::empty();
+        // Off: Option+b is left to macOS (it composes a symbol).
+        assert_eq!(to_bytes(&ks("alt-b"), mode, false), None);
+        // On: Esc + b, as readline expects for word-back.
+        assert_eq!(to_bytes(&ks("alt-b"), mode, true), Some(b"\x1bb".to_vec()));
+        assert_eq!(to_bytes(&ks("alt-shift-b"), mode, true), Some(b"\x1bB".to_vec()));
+        // Arrows keep their xterm encoding either way.
+        assert_eq!(to_bytes(&ks("alt-left"), mode, true), Some(b"\x1b[1;3D".to_vec()));
     }
 }

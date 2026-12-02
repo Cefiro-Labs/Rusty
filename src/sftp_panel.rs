@@ -18,7 +18,6 @@ use crate::terminal_view::TerminalView;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{theme, to_hsla};
 
-pub const SFTP_W: f32 = 360.0;
 const CHUNK: usize = 256 * 1024;
 
 /// The SSH tab this panel belongs to.
@@ -122,6 +121,8 @@ pub struct SftpPanel {
     next_transfer: usize,
     editing: Vec<Editing>,
     menu: Option<(Entry, Point<Pixels>)>,
+    /// Row picked with a single click (by name).
+    selected: Option<String>,
     progress_tx: flume::Sender<Progress>,
     _tasks: Vec<Task<()>>,
     _sub: Subscription,
@@ -139,6 +140,16 @@ pub fn human_size(n: u64) -> String {
         format!("{n} B")
     } else {
         format!("{v:.1} {}", U[i])
+    }
+}
+
+/// "3 s", "2 min 5 s", "1 h 4 min".
+pub fn human_duration(secs: f32) -> String {
+    let s = secs.max(0.0).round() as u64;
+    match s {
+        0..=59 => format!("{s} s"),
+        60..=3599 => format!("{} min {} s", s / 60, s % 60),
+        _ => format!("{} h {} min", s / 3600, (s % 3600) / 60),
     }
 }
 
@@ -616,6 +627,7 @@ impl SftpPanel {
             next_transfer: 0,
             editing: Vec::new(),
             menu: None,
+            selected: None,
             progress_tx,
             _tasks: vec![progress_task, watch_task],
             _sub: sub,
@@ -730,6 +742,7 @@ impl SftpPanel {
 
     fn cd(&mut self, path: String, cx: &mut Context<Self>) {
         let Some(sftp) = self.sftp.clone() else { return };
+        self.selected = None;
         self.loading = true;
         cx.notify();
         let task = cx.spawn(async move |this, cx| {
@@ -1302,14 +1315,22 @@ impl Render for SftpPanel {
                                 .gap(px(2.))
                                 .child(
                                     crate::ui::icon_btn("up", "upload", 26., false)
+                                        .tooltip(crate::ui::tooltip("Subir archivos…"))
                                         .on_click(cx.listener(|p, _, window, cx| p.pick_upload(false, window, cx))),
                                 )
                                 .child(
+                                    crate::ui::icon_btn("up-folder", "folder-up", 26., false)
+                                        .tooltip(crate::ui::tooltip("Subir carpeta…"))
+                                        .on_click(cx.listener(|p, _, window, cx| p.pick_upload(true, window, cx))),
+                                )
+                                .child(
                                     crate::ui::icon_btn("up-dir", "folder-plus", 26., false)
+                                        .tooltip(crate::ui::tooltip("Nueva carpeta…"))
                                         .on_click(cx.listener(|p, _, w, cx| p.mkdir(w, cx))),
                                 )
                                 .child(
                                     crate::ui::icon_btn("refresh", "refresh", 26., false)
+                                        .tooltip(crate::ui::tooltip("Actualizar"))
                                         .on_click(cx.listener(|p, _, _, cx| p.refresh(cx))),
                                 ),
                         )
@@ -1322,18 +1343,18 @@ impl Render for SftpPanel {
                         .flex()
                         .items_center()
                         .gap(px(4.))
-                        .child(crate::ui::icon_btn("parent", "arrow-left", 26., false).on_click(cx.listener(
+                        .child(crate::ui::icon_btn("parent", "arrow-left", 26., false).tooltip(crate::ui::tooltip("Carpeta superior")).on_click(cx.listener(
                             |p, _, _, cx| {
                                 let parent = parent_remote(&p.cwd);
                                 p.cd(parent, cx)
                             },
                         )))
                         .child(div().flex_1().min_w_0().child(self.path_input.clone()))
-                        .child(crate::ui::icon_btn("home", "home", 26., false).on_click(cx.listener(|p, _, _, cx| {
+                        .child(crate::ui::icon_btn("home", "home", 26., false).tooltip(crate::ui::tooltip("Carpeta de inicio")).on_click(cx.listener(|p, _, _, cx| {
                             let h = p.home.clone();
                             p.cd(h, cx)
                         })))
-                        .child(crate::ui::icon_btn("term-dir", "target", 26., false).on_click(cx.listener(
+                        .child(crate::ui::icon_btn("term-dir", "target", 26., false).tooltip(crate::ui::tooltip("Ir a la carpeta del terminal")).on_click(cx.listener(
                             |p, _, _, cx| match p.terminal_dir(cx) {
                                 Some(d) => p.cd(d, cx),
                                 None => {
@@ -1419,6 +1440,7 @@ impl Render for SftpPanel {
                 continue;
             }
             let (entry, entry_menu, entry_ctx) = (e.clone(), e.clone(), e.clone());
+            let is_selected = self.selected.as_deref() == Some(e.name.as_str());
             let (icon_name, icon_color) = if e.is_dir {
                 ("folder", to_hsla(t.accent))
             } else if e.is_link {
@@ -1439,7 +1461,8 @@ impl Render for SftpPanel {
                     .items_center()
                     .gap(px(9.))
                     .text_size(px(12.5))
-                    .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                    .when(is_selected, |d| d.bg(to_hsla(t.accent).opacity(0.2)))
+                    .when(!is_selected, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
                     .child(crate::ui::icon(icon_name, 15., icon_color))
                     .child(
                         div()
@@ -1471,20 +1494,22 @@ impl Render for SftpPanel {
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(move |p, ev: &MouseDownEvent, _, cx| {
+                            p.selected = Some(entry_ctx.name.clone());
                             p.menu = Some((entry_ctx.clone(), ev.position));
                             cx.notify();
                         }),
                     )
+                    // Click selects, double click opens (Finder style).
                     .on_click(cx.listener(move |p, ev: &ClickEvent, _, cx| {
-                        if entry.is_dir {
-                            p.open_entry(&entry, cx);
-                        } else if ev.click_count() >= 2 {
-                            if entry.is_link {
+                        p.selected = Some(entry.name.clone());
+                        if ev.click_count() >= 2 {
+                            if entry.is_dir || entry.is_link {
                                 p.open_entry(&entry, cx);
                             } else {
                                 p.download(&entry, cx);
                             }
                         }
+                        cx.notify();
                     })),
             );
         }
@@ -1500,7 +1525,7 @@ impl Render for SftpPanel {
                 .border_color(crate::theme::hairline(t))
                 .child(
                     div()
-                        .text_size(px(10.5))
+                        .text_size(px(11.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(to_hsla(t.muted))
                         .child("EDITANDO EN LOCAL"),
@@ -1568,6 +1593,38 @@ impl Render for SftpPanel {
                 .overflow_y_scroll()
                 .border_t_1()
                 .border_color(crate::theme::hairline(t));
+            let finished = self.transfers.iter().filter(|t| t.status.is_some()).count();
+            col = col.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(to_hsla(t.muted))
+                            .child("TRANSFERENCIAS"),
+                    )
+                    .when(finished > 0, |d| {
+                        d.child(
+                            div()
+                                .id("clear-transfers")
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .cursor_pointer()
+                                .text_size(px(11.))
+                                .text_color(to_hsla(t.accent))
+                                .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                                .child("Limpiar")
+                                .on_click(cx.listener(|p, _, _, cx| {
+                                    p.transfers.retain(|t| t.status.is_none());
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            );
             for tr in self.transfers.iter().rev().take(20) {
                 let i = tr.id;
                 let frac = if tr.total > 0 {
@@ -1579,14 +1636,15 @@ impl Render for SftpPanel {
                 };
                 let secs = tr.started.elapsed().as_secs_f32().max(0.001);
                 let (label, color) = match &tr.status {
-                    None => (
-                        format!(
-                            "{} · {}/s",
-                            human_size(tr.done),
-                            human_size((tr.done as f32 / secs) as u64)
-                        ),
-                        t.accent,
-                    ),
+                    None => {
+                        let rate = tr.done as f32 / secs;
+                        let eta = if tr.total > tr.done && rate > 1.0 && secs > 1.0 {
+                            format!(" · quedan {}", human_duration((tr.total - tr.done) as f32 / rate))
+                        } else {
+                            String::new()
+                        };
+                        (format!("{} · {}/s{eta}", human_size(tr.done), human_size(rate as u64)), t.accent)
+                    }
                     Some(Ok(())) => {
                         let done = if tr.dir == Dir::Down && tr.local.is_some() {
                             "Mostrar"
@@ -1601,7 +1659,11 @@ impl Render for SftpPanel {
                     Some(Err(e)) if e == CANCELLED => ("Cancelado".to_string(), t.muted),
                     Some(Err(e)) => (format!("Error: {e}"), t.ansi[1]),
                 };
-                let reveal = tr.local.clone().filter(|_| matches!(tr.status, Some(Ok(()))));
+                let reveal = tr
+                    .local
+                    .clone()
+                    .filter(|_| tr.dir == Dir::Down && matches!(tr.status, Some(Ok(()))));
+                let is_link = reveal.is_some();
                 col = col.child(
                     div()
                         .id(("transfer", i))
@@ -1622,18 +1684,19 @@ impl Render for SftpPanel {
                                         .text_ellipsis()
                                         .child(format!("{} {}", if tr.dir == Dir::Up { "↑" } else { "↓" }, tr.name)),
                                 )
-                                .child(div().flex_none().font_weight(FontWeight::MEDIUM).text_color(to_hsla(color)).child(label))
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(to_hsla(if is_link { t.accent } else { color }))
+                                        .when(is_link, |d| d.underline())
+                                        .child(label),
+                                )
                                 .when(tr.status.is_none(), |d| {
                                     d.child(
-                                        div()
-                                            .id(("cancel-transfer", i))
+                                        crate::ui::icon_btn(("cancel-transfer", i), "close", 18., false)
                                             .flex_none()
-                                            .px(px(4.))
-                                            .rounded(px(4.))
-                                            .cursor_pointer()
-                                            .text_color(to_hsla(t.muted))
-                                            .hover(|d| d.bg(to_hsla(t.surface_hover)))
-                                            .child("✕")
+                                            .tooltip(crate::ui::tooltip("Cancelar"))
                                             .on_click(cx.listener(move |p, _, _, cx| p.cancel_transfer(i, cx))),
                                     )
                                 }),
@@ -1656,7 +1719,7 @@ impl Render for SftpPanel {
 
         div()
             .id("sftp-panel")
-            .w(px(SFTP_W))
+            .w(px(crate::settings::get().sftp_width))
             .flex_none()
             .h_full()
             .flex()
@@ -1687,6 +1750,13 @@ mod tests {
         assert_eq!(parent_remote("/home/u"), "/home");
         assert_eq!(parent_remote("/home"), "/");
         assert_eq!(parent_remote("/"), "/");
+    }
+
+    #[test]
+    fn durations() {
+        assert_eq!(super::human_duration(4.4), "4 s");
+        assert_eq!(super::human_duration(125.0), "2 min 5 s");
+        assert_eq!(super::human_duration(3840.0), "1 h 4 min");
     }
 
     #[test]

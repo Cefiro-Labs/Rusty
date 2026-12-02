@@ -335,7 +335,7 @@ pub const THEMES: &[Theme] = &[
         surface: hex(0xe6e9ef),
         surface_hover: hex(0xd4d8e2),
         border: hex(0xd0d4de),
-        muted: hex(0x63677d),
+        muted: hex(0x62667c),
         accent: hex(0x8839ef),
         gradient: None,
     },
@@ -366,7 +366,7 @@ pub const THEMES: &[Theme] = &[
         surface: hex(0x21222c),
         surface_hover: hex(0x44475a),
         border: hex(0x191a21),
-        muted: hex(0x7c84ad),
+        muted: hex(0x8a91b5),
         accent: hex(0xbd93f9),
         gradient: None,
     },
@@ -397,7 +397,7 @@ pub const THEMES: &[Theme] = &[
         surface: hex(0x272c36),
         surface_hover: hex(0x3b4252),
         border: hex(0x22262e),
-        muted: hex(0x7b88a1),
+        muted: hex(0x929eb3),
         accent: hex(0x88c0d0),
         gradient: None,
     },
@@ -428,7 +428,7 @@ pub const THEMES: &[Theme] = &[
         surface: hex(0x1d2021),
         surface_hover: hex(0x3c3836),
         border: hex(0x141617),
-        muted: hex(0x928374),
+        muted: hex(0x9d8e7b),
         accent: hex(0xfe8019),
         gradient: None,
     },
@@ -459,7 +459,7 @@ pub const THEMES: &[Theme] = &[
         surface: hex(0x00212b),
         surface_hover: hex(0x073642),
         border: hex(0x001a21),
-        muted: hex(0x658088),
+        muted: hex(0x7f9294),
         accent: hex(0x268bd2),
         gradient: None,
     },
@@ -490,7 +490,7 @@ pub const THEMES: &[Theme] = &[
         surface: hex(0xeee8d5),
         surface_hover: hex(0xe4ddc8),
         border: hex(0xd9d2bf),
-        muted: hex(0x93a1a1),
+        muted: hex(0x536a71),
         accent: hex(0x268bd2),
         gradient: None,
     },
@@ -521,7 +521,7 @@ pub const THEMES: &[Theme] = &[
         surface: hex(0x21252b),
         surface_hover: hex(0x2c313a),
         border: hex(0x181a1f),
-        muted: hex(0x7f848e),
+        muted: hex(0x8f95a0),
         accent: hex(0x61afef),
         gradient: None,
     },
@@ -552,7 +552,7 @@ pub const THEMES: &[Theme] = &[
         surface: hex(0x16161e),
         surface_hover: hex(0x292e42),
         border: hex(0x101014),
-        muted: hex(0x737aa2),
+        muted: hex(0x7b83ab),
         accent: hex(0x7aa2f7),
         gradient: None,
     },
@@ -563,17 +563,17 @@ pub const THEMES: &[Theme] = &[
     dark_grad_theme("Kyoto dusk", "kyoto-dusk", 0x0b1530, 0x121f42, 0x1d315e, 0x223663, 0xf3efe9, 0x8ea0bc, 0xe76c27, 0x274073),
     dark_grad_theme("Harbor dawn", "harbor-dawn", 0x0f1a30, 0x16243e, 0x243652, 0x283a56, 0xf2eef0, 0x919db3, 0xd9ab9e, 0x2e4260),
     dark_grad_theme("Moss light", "moss-light", 0x0e1610, 0x152118, 0x233426, 0x27392b, 0xedf1e7, 0x8fa390, 0xa7b79b, 0x2c4230),
-    light_grad_theme("Yuzu grove", "yuzu-grove", 0xf4f0d8, 0xe9e3c4, 0xdbd3ad, 0xcfc69c, 0x232917, 0x626b4a, 0x6d7f3d, 0xe0d8a8),
+    light_grad_theme("Yuzu grove", "yuzu-grove", 0xf4f0d8, 0xe9e3c4, 0xdbd3ad, 0xcfc69c, 0x232917, 0x5e6747, 0x6d7f3d, 0xe0d8a8),
     dark_grad_theme("Aurora field", "aurora-field", 0x0a140e, 0x102017, 0x1b3324, 0x1f3a2a, 0xedf5ef, 0x89aa93, 0x92c89b, 0x22422d),
     dark_grad_theme("Sage horizon", "sage-horizon", 0x0e192e, 0x152540, 0x22395d, 0x263e63, 0xeef3f7, 0x8ca2bc, 0x9dbb87, 0x2a466e),
     dark_grad_theme("Kelp forest", "kelp-forest", 0x091410, 0x10221c, 0x1b362d, 0x203e34, 0xeff2ea, 0x87a193, 0xc9c27f, 0x224237),
     dark_grad_theme("Low tide", "low-tide", 0x0b1c26, 0x122836, 0x1d3b4d, 0x224256, 0xebf3f4, 0x82a3ae, 0x87b1ad, 0x21485c),
-    light_grad_theme("Fuji morning", "fuji-morning", 0xf5ece4, 0xebe0d7, 0xded0c6, 0xd1c2b8, 0x1e2436, 0x63697b, 0x4b5f90, 0xe3d1c8),
-    light_grad_theme("Snow country", "snow-country", 0xe2e5ea, 0xd6dae1, 0xc7ccd5, 0xbac0ca, 0x1b1f27, 0x5c6270, 0x434b5c, 0xcdd2dc),
+    light_grad_theme("Fuji morning", "fuji-morning", 0xf5ece4, 0xebe0d7, 0xded0c6, 0xd1c2b8, 0x1e2436, 0x5d6375, 0x4b5f90, 0xe3d1c8),
+    light_grad_theme("Snow country", "snow-country", 0xe2e5ea, 0xd6dae1, 0xc7ccd5, 0xbac0ca, 0x1b1f27, 0x585e6c, 0x434b5c, 0xcdd2dc),
     dark_grad_theme("Lantern dusk", "lantern-dusk", 0x1d253a, 0x262f49, 0x36405e, 0x3b4564, 0xf3f0ec, 0xa2a5b8, 0xd9bf9c, 0x404968),
     dark_grad_theme("Tottori dunes", "tottori-dunes", 0x15233c, 0x1e3050, 0x2c436b, 0x314870, 0xf3f0ea, 0x94a4bd, 0xd4a46d, 0x324d78),
     dark_grad_theme("Autumn ridge", "autumn-ridge", 0x1c110b, 0x291810, 0x3d2519, 0x442a1c, 0xf5efe8, 0xb09482, 0xe09c63, 0x52311f),
-    light_grad_theme("Persimmon haze", "persimmon-haze", 0xe8e4e1, 0xddd6d0, 0xd0c6be, 0xc4b8af, 0x241c19, 0x6b5d56, 0xc94d29, 0xe6c8ba),
+    light_grad_theme("Persimmon haze", "persimmon-haze", 0xe8e4e1, 0xddd6d0, 0xd0c6be, 0xc4b8af, 0x241c19, 0x675a53, 0xc94d29, 0xe6c8ba),
     dark_grad_theme("Plum ember", "plum-ember", 0x1f0c11, 0x2d131a, 0x421d26, 0x4a212b, 0xf5eef0, 0xb3949b, 0xd6896d, 0x57242e),
     dark_grad_theme("Shrine gate", "shrine-gate", 0x11121d, 0x1c1926, 0x2e2230, 0x342636, 0xf4eeed, 0xa8979d, 0xcb6a63, 0x47252e),
     dark_grad_theme("Red horizon", "red-horizon", 0x0e0d0e, 0x1a1516, 0x2d1f21, 0x342325, 0xf5efef, 0xab9799, 0xdf5c63, 0x4a2022),
@@ -771,6 +771,29 @@ pub fn kind_color(kind: crate::profiles::KindTag) -> Rgb {
 mod tests {
     use super::*;
     use std::collections::HashSet;
+
+    fn contrast(a: Rgb, b: Rgb) -> f32 {
+        let lum = |c: Rgb| {
+            let f = |v: u8| {
+                let v = v as f32 / 255.0;
+                if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
+        };
+        let (x, y) = (lum(a), lum(b));
+        (x.max(y) + 0.05) / (x.min(y) + 0.05)
+    }
+
+    /// Secondary text (subtitles, headings, hints) must stay readable: WCAG AA.
+    #[test]
+    fn muted_text_is_readable() {
+        for t in THEMES {
+            for (what, bg) in [("background", t.background), ("surface", t.surface)] {
+                let c = contrast(t.muted, bg);
+                assert!(c >= 4.5, "{}: muted on {what} is {c:.2}", t.name);
+            }
+        }
+    }
 
     #[test]
     fn all_themes_unique_and_every_gradient_has_theme() {

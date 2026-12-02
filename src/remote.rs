@@ -137,6 +137,8 @@ pub struct Remote {
     pub input: flume::Sender<Input>,
     /// Pane size in points and the display scale, for the desktop size.
     pub viewport: Mutex<(f32, f32, f32)>,
+    /// Connection state shown on the tab (shared with the session).
+    pub link: crate::session::Link,
     wake: flume::Sender<SessionEvent>,
 }
 
@@ -161,6 +163,7 @@ impl Remote {
             active: AtomicBool::new(false),
             input: tx,
             viewport: Mutex::new((0.0, 0.0, 1.0)),
+            link: crate::session::Link::default(),
             wake,
         });
         (r, rx)
@@ -174,6 +177,9 @@ impl Remote {
 
     pub fn set_active(&self, on: bool) {
         self.active.store(on, Ordering::Relaxed);
+        if on {
+            crate::session::set_link(&self.link, crate::session::LINK_UP);
+        }
         self.changed();
     }
 

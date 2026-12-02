@@ -80,6 +80,19 @@ pub struct Settings {
     pub gradient_effect: bool,
     /// Gradient axis direction for gradient themes.
     pub gradient_direction: crate::gradients::Direction,
+    /// Ask before closing a tab, window or the app while a connection or a
+    /// program (other than the shell) is running in it.
+    pub confirm_close: bool,
+    /// Option sends Esc+key (Meta) instead of typing symbols like @ # |.
+    pub option_as_meta: bool,
+    /// Dim the panes without focus when a tab is split.
+    pub dim_inactive_panes: bool,
+    /// Width of the connections sidebar, in points.
+    pub sidebar_width: f32,
+    /// Width of the SFTP panel, in points.
+    pub sftp_width: f32,
+    /// Sidebar folders left collapsed.
+    pub collapsed_folders: Vec<String>,
 }
 
 impl Default for Settings {
@@ -100,6 +113,12 @@ impl Default for Settings {
             gradient_intensity: 0.30,
             gradient_effect: true,
             gradient_direction: crate::gradients::Direction::Vertical,
+            confirm_close: true,
+            option_as_meta: false,
+            dim_inactive_panes: true,
+            sidebar_width: 248.0,
+            sftp_width: 360.0,
+            collapsed_folders: Vec::new(),
         }
     }
 }
@@ -188,7 +207,31 @@ fn sanitize(mut s: Settings) -> Settings {
         def.gradient_intensity
     };
     s.scrollback = s.scrollback.clamp(100, 200_000);
+    s.sidebar_width = if s.sidebar_width.is_finite() {
+        s.sidebar_width.clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
+    } else {
+        def.sidebar_width
+    };
+    s.sftp_width = if s.sftp_width.is_finite() {
+        s.sftp_width.clamp(SFTP_MIN_W, SFTP_MAX_W)
+    } else {
+        def.sftp_width
+    };
     s
+}
+
+pub const SIDEBAR_MIN_W: f32 = 180.0;
+pub const SIDEBAR_MAX_W: f32 = 480.0;
+pub const SFTP_MIN_W: f32 = 260.0;
+pub const SFTP_MAX_W: f32 = 720.0;
+
+/// Change settings in memory only (e.g. while dragging a panel edge); call
+/// [`update`] with no change afterwards to persist.
+pub fn set_transient(f: impl FnOnce(&mut Settings)) {
+    let mut guard = SETTINGS.write().unwrap_or_else(|e| e.into_inner());
+    let mut next = guard.clone();
+    f(&mut next);
+    *guard = sanitize(next);
 }
 
 fn apply(s: Settings) {

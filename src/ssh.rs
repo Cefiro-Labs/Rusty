@@ -1020,23 +1020,25 @@ pub fn connect_session(target: SshTarget) -> Session {
     let forwards = crate::forward::Forwards::new(&target.forwards);
     session.forwards = Some(forwards.clone());
     let handle_slot = session.ssh_handle.clone();
+    let link = session.link.clone();
     let tty = Tty {
         screen: Screen::Strong(screen_tx),
         keys: keys_rx,
     };
 
     runtime().spawn(async move {
+        use crate::session::{LINK_CONNECTING, LINK_DOWN, set_link};
         loop {
+            set_link(&link, LINK_CONNECTING);
             tty.info(&format!(
                 "Conectando a {}@{}:{}…",
                 target.user, target.host, target.port
             ));
-            let result = run_shell(&target, &tty, &resize_rx, &handle_slot, &forwards).await;
+            let result = run_shell(&target, &tty, &resize_rx, &handle_slot, &forwards, &link).await;
             if result.is_err() {
                 // Failed after connecting: don't leave listeners or the
                 // shared handle behind.
                 forwards.stop_all();
-                *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
             *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
             let why = match result {
@@ -1044,17 +1046,14 @@ pub fn connect_session(target: SshTarget) -> Session {
                 Ok(End::Lost) => "Se ha perdido la conexión.".to_string(),
                 Err(e) => format!("{e:#}"),
             };
+            set_link(&link, LINK_DOWN);
             tty.error(&format!("\n{why}"));
-            tty.info("Pulsa R o Intro para reconectar · cualquier otra tecla cierra la pestaña.");
-            // Ignore anything typed before the prompt.
-            while tty.keys.try_recv().is_ok() {}
-            match tty.keys.recv_async().await {
-                Ok(k) if matches!(k.first(), Some(b'r' | b'R' | b'\r')) => {
-                    tty.print("\n");
-                    continue;
-                }
-                _ => break,
+            tty.info(crate::session::RECONNECT_HINT);
+            if crate::session::wait_reconnect_choice_async(&tty.keys).await {
+                tty.print("\n");
+                continue;
             }
+            break;
         }
         // Dropping `tty` closes the screen stream -> the tab closes.
     });
@@ -1078,6 +1077,7 @@ async fn run_shell(
     resize_rx: &flume::Receiver<(GridSize, u16, u16)>,
     handle_slot: &HandleSlot,
     forwards: &Arc<crate::forward::Forwards>,
+    link: &crate::session::Link,
 ) -> Result<End> {
     let x11 = if target.x11 {
         // Runs `xauth`: keep it off the async threads.
@@ -1102,6 +1102,7 @@ async fn run_shell(
     let (handle, jumps) = connect_and_auth(target, tty, 0, Some(extras)).await?;
     let handle = Arc::new(handle);
     *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(handle.clone());
+    crate::session::set_link(link, crate::session::LINK_UP);
     forwards.start_all(&handle);
     for f in forwards.specs() {
         tty.info(&format!("Redirección: {}", f.describe()));

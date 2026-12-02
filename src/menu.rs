@@ -1,6 +1,7 @@
 //! Popup context menus and a one-field text prompt dialog.
 
-use std::rc::Rc;
+use std::cell::RefCell;
+use std::rc::{Rc, Weak};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -58,10 +59,117 @@ impl Entry {
     }
 }
 
+// ---- keyboard navigation -------------------------------------------------------
+//
+// Menus are plain elements drawn by whichever view owns them, so they never
+// hold the focus. Instead, the open menu registers itself here while it is
+// on screen and a keystroke interceptor (installed once at startup) steers it
+// with ↑ ↓ Intro Esc. `alive` dies with the frame that last drew the menu, so
+// a menu that simply stops being drawn never keeps eating keys.
+
+struct Nav {
+    alive: Weak<()>,
+    /// Enabled items, in order: (index among entries, action).
+    items: Vec<(usize, Callback)>,
+    on_close: Callback,
+    highlighted: Option<usize>,
+    /// Where the menu opened: a menu at another spot is a new menu.
+    position: Point<Pixels>,
+}
+
+thread_local! {
+    static NAV: RefCell<Option<Nav>> = const { RefCell::new(None) };
+}
+
+/// Entry index under keyboard focus in the menu being drawn now.
+fn highlighted_entry() -> Option<usize> {
+    NAV.with(|n| {
+        let n = n.borrow();
+        let n = n.as_ref()?;
+        n.alive.upgrade()?;
+        n.items.get(n.highlighted?).map(|(i, _)| *i)
+    })
+}
+
+/// Install once: routes arrow keys, Intro and Esc to the open menu.
+pub fn install_keyboard(cx: &mut App) {
+    cx.intercept_keystrokes(|ev, window, cx| {
+        let key = ev.keystroke.key.as_str();
+        if !matches!(key, "up" | "down" | "enter" | "escape") || ev.keystroke.modifiers.modified() {
+            return;
+        }
+        let choice = NAV.with(|n| {
+            let mut n = n.borrow_mut();
+            let nav = n.as_mut()?;
+            nav.alive.upgrade()?;
+            let len = nav.items.len();
+            match key {
+                "down" | "up" if len > 0 => {
+                    let next = match (nav.highlighted, key) {
+                        (None, "down") => 0,
+                        (None, _) => len - 1,
+                        (Some(i), "down") => (i + 1) % len,
+                        (Some(i), _) => (i + len - 1) % len,
+                    };
+                    nav.highlighted = Some(next);
+                    Some(None)
+                }
+                "enter" => {
+                    let action = nav.highlighted.and_then(|i| nav.items.get(i)).map(|(_, a)| a.clone());
+                    Some(Some((nav.on_close.clone(), action)))
+                }
+                "escape" => Some(Some((nav.on_close.clone(), None))),
+                _ => Some(None),
+            }
+        });
+        let Some(choice) = choice else { return };
+        cx.stop_propagation();
+        match choice {
+            None => window.refresh(),
+            Some((close, action)) => {
+                NAV.with(|n| n.borrow_mut().take());
+                close(window, cx);
+                if let Some(action) = action {
+                    action(window, cx);
+                }
+                window.refresh();
+            }
+        }
+    })
+    .detach();
+}
+
 /// A menu at `position` (window coordinates). `on_close` runs after any
 /// choice and on a click outside.
 pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Callback) -> impl IntoElement {
     let t = theme();
+    // Keep the keyboard highlight while the same menu is redrawn.
+    let alive = Rc::new(());
+    let highlighted = NAV.with(|n| {
+        n.borrow()
+            .as_ref()
+            .filter(|n| n.alive.upgrade().is_some() && n.position == position)
+            .and_then(|n| n.highlighted)
+    });
+    let nav_items: Vec<(usize, Callback)> = entries
+        .iter()
+        .enumerate()
+        .filter_map(|(i, e)| match e {
+            Entry::Item { enabled: true, action, .. } => Some((i, action.clone())),
+            _ => None,
+        })
+        .collect();
+    let highlighted = highlighted.filter(|h| *h < nav_items.len());
+    NAV.with(|n| {
+        *n.borrow_mut() = Some(Nav {
+            alive: Rc::downgrade(&alive),
+            items: nav_items,
+            on_close: on_close.clone(),
+            highlighted,
+            position,
+        })
+    });
+    let current = highlighted_entry();
     let mut menu = div()
         .id("context-menu")
         .min_w(px(200.))
@@ -79,7 +187,11 @@ pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Call
         .occlude()
         .on_mouse_down_out({
             let close = on_close.clone();
-            move |_, window, cx| close(window, cx)
+            move |_, window, cx| {
+                // Holding `alive` here ties the keyboard routing to this frame.
+                let _ = &alive;
+                close(window, cx)
+            }
         });
     for (i, e) in entries.into_iter().enumerate() {
         match e {
@@ -92,9 +204,14 @@ pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Call
                 action,
             } => {
                 let close = on_close.clone();
+                let group = SharedString::from(format!("menu-item-{i}"));
+                let hot_bg = if danger { to_hsla(t.ansi[1]) } else { to_hsla(t.accent) };
+                let hot_fg = if danger { white() } else { crate::theme::on_accent(t) };
+                let lit = enabled && current == Some(i);
                 menu = menu.child(
                     div()
                         .id(("menu-item", i))
+                        .group(group.clone())
                         .mx(px(4.))
                         .px(px(10.))
                         .h(px(26.))
@@ -105,9 +222,17 @@ pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Call
                         .rounded(px(5.))
                         .when(danger, |d| d.text_color(to_hsla(t.ansi[1])))
                         .when(!enabled, |d| d.text_color(to_hsla(t.muted)).opacity(0.6))
-                        .when(enabled, |d| d.hover(|d| d.bg(to_hsla(t.accent).opacity(0.25))))
+                        .when(lit, |d| d.bg(hot_bg).text_color(hot_fg))
+                        .when(enabled, |d| d.hover(move |d| d.bg(hot_bg).text_color(hot_fg)))
                         .child(label)
-                        .when_some(shortcut, |d, s| d.child(div().text_color(to_hsla(t.muted)).child(s)))
+                        .when_some(shortcut, |d, s| {
+                            d.child(
+                                div()
+                                    .text_color(if lit { hot_fg.opacity(0.8) } else { to_hsla(t.muted) })
+                                    .when(enabled, |d| d.group_hover(group, move |d| d.text_color(hot_fg.opacity(0.8))))
+                                    .child(s),
+                            )
+                        })
                         .when(enabled, |d| {
                             d.on_click(move |_, window, cx| {
                                 cx.stop_propagation();
@@ -244,7 +369,7 @@ pub fn prompt_text(
 impl Render for PromptDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
-        crate::profile_editor::dialog_frame(380.)
+        crate::ui::sheet_frame(380.)
             .id("prompt-dialog")
             .child(
                 div()
@@ -276,11 +401,11 @@ impl Render for PromptDialog {
                     .border_color(to_hsla(t.border))
                     .child(div().flex_1())
                     .child(
-                        crate::profile_editor::button("p-cancel", "Cancelar", false)
+                        crate::ui::btn("p-cancel", "Cancelar", crate::ui::ButtonKind::Secondary)
                             .on_click(|_, window, cx| close_modal(window, cx)),
                     )
                     .child(
-                        crate::profile_editor::button("p-ok", self.confirm.clone(), true)
+                        crate::ui::btn("p-ok", self.confirm.clone(), crate::ui::ButtonKind::Primary)
                             .on_click(cx.listener(|d, _, window, cx| d.submit(window, cx))),
                     ),
             )

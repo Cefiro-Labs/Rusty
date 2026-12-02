@@ -26,6 +26,21 @@ const PADDING_X: f32 = 16.0;
 const PADDING_Y: f32 = 12.0;
 /// Highlight at most this many matches on screen.
 const MAX_VISIBLE_MATCHES: usize = 1000;
+/// Count at most this many matches in the whole scrollback.
+const MAX_COUNTED_MATCHES: usize = 9999;
+
+actions!(terminal, [Copy, Paste, SelectAll, Find, ClearBuffer]);
+
+/// Shortcuts that only apply while a terminal (not a remote desktop) has focus.
+pub fn bind_keys(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("cmd-c", Copy, Some("Terminal")),
+        KeyBinding::new("cmd-v", Paste, Some("Terminal")),
+        KeyBinding::new("cmd-a", SelectAll, Some("Terminal")),
+        KeyBinding::new("cmd-f", Find, Some("Terminal")),
+        KeyBinding::new("cmd-k", ClearBuffer, Some("Terminal")),
+    ]);
+}
 
 pub enum TerminalEvent {
     TitleChanged,
@@ -71,6 +86,9 @@ struct Search {
     current: Option<Match>,
     /// Matches in the visible area (filled while painting).
     visible: Vec<Match>,
+    /// Matches in the whole scrollback (capped) and which one is current.
+    total: usize,
+    index: Option<usize>,
     not_found: bool,
     _sub: Subscription,
 }
@@ -431,6 +449,8 @@ impl TerminalView {
             regex: None,
             current: None,
             visible: Vec::new(),
+            total: 0,
+            index: None,
             not_found: false,
             _sub: sub,
         });
@@ -448,6 +468,8 @@ impl TerminalView {
         let Some(s) = self.search.as_mut() else { return };
         s.current = None;
         s.not_found = false;
+        s.total = 0;
+        s.index = None;
         s.regex = if text.is_empty() {
             None
         } else {
@@ -485,6 +507,17 @@ impl TerminalView {
             }
             None => s.not_found = true,
         }
+        // Count over the whole scrollback so the bar can say "i/N".
+        let top = GridPoint::new(term.topmost_line(), Column(0));
+        let bottom = GridPoint::new(term.bottommost_line(), term.last_column());
+        let all: Vec<Match> = RegexIter::new(top, bottom, Direction::Right, &term, regex)
+            .take(MAX_COUNTED_MATCHES)
+            .collect();
+        s.total = all.len();
+        s.index = s
+            .current
+            .as_ref()
+            .and_then(|c| all.iter().position(|m| m.start() == c.start()));
     }
 
     // ---- links ---------------------------------------------------------------
@@ -598,6 +631,16 @@ impl TerminalView {
         context_menu(pos, entries, on_close).into_any_element()
     }
 
+    /// Edit actions act on the terminal only when it has the focus; in the
+    /// search box they fall through to the text field.
+    fn terminal_focused(&self, window: &Window, cx: &mut Context<Self>) -> bool {
+        let yes = self.focus.is_focused(window);
+        if !yes {
+            cx.propagate();
+        }
+        yes
+    }
+
     fn select_all(&mut self, cx: &mut Context<Self>) {
         let mut t = self.session.term.lock();
         let top = t.grid().topmost_line();
@@ -665,7 +708,7 @@ impl TerminalView {
             // Let the platform IME handle navigation/commit/cancel during composition.
             return;
         }
-        if let Some(bytes) = keys::to_bytes(k, self.mode()) {
+        if let Some(bytes) = keys::to_bytes(k, self.mode(), crate::settings::get().option_as_meta) {
             self.input(bytes);
             cx.stop_propagation();
         }
@@ -1334,18 +1377,14 @@ impl Render for TerminalView {
         let search_bar = self.search.as_ref().map(|s| {
             let status = if s.regex.is_none() {
                 String::new()
-            } else if s.not_found {
-                "0".into()
+            } else if s.not_found && s.total == 0 {
+                "Sin resultados".into()
             } else {
-                format!(
-                    "{}{}",
-                    s.visible.len().min(MAX_VISIBLE_MATCHES),
-                    if s.visible.len() >= MAX_VISIBLE_MATCHES {
-                        "+"
-                    } else {
-                        ""
-                    }
-                )
+                let more = if s.total >= MAX_COUNTED_MATCHES { "+" } else { "" };
+                match s.index {
+                    Some(i) => format!("{}/{}{more}", i + 1, s.total),
+                    None => format!("{}{more}", s.total),
+                }
             };
             div()
                 .id("search-bar")
@@ -1375,7 +1414,7 @@ impl Render for TerminalView {
                             .bg(to_hsla(th.surface_hover))
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(to_hsla(if s.not_found { th.ansi[1] } else { th.muted }))
+                            .text_color(to_hsla(if s.total == 0 { th.ansi[1] } else { th.muted }))
                             .child(status),
                     )
                 })
@@ -1431,6 +1470,28 @@ impl Render for TerminalView {
             .id("terminal")
             .relative()
             .track_focus(&self.focus)
+            .key_context("Terminal")
+            .on_action(cx.listener(|v, _: &Copy, window, cx| {
+                if v.terminal_focused(window, cx) {
+                    v.copy(cx);
+                }
+            }))
+            .on_action(cx.listener(|v, _: &Paste, window, cx| {
+                if v.terminal_focused(window, cx) {
+                    v.paste(cx);
+                }
+            }))
+            .on_action(cx.listener(|v, _: &SelectAll, window, cx| {
+                if v.terminal_focused(window, cx) {
+                    v.select_all(cx);
+                }
+            }))
+            .on_action(cx.listener(|v, _: &Find, window, cx| v.open_search(window, cx)))
+            .on_action(cx.listener(|v, _: &ClearBuffer, window, cx| {
+                if v.terminal_focused(window, cx) {
+                    v.clear();
+                }
+            }))
             .on_key_down(cx.listener(Self::on_key))
             .on_scroll_wheel(cx.listener(Self::on_scroll))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))

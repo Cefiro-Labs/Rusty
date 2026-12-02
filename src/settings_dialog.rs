@@ -276,7 +276,7 @@ impl SettingsDialog {
                     )
                 });
 
-            let active_meta = format!("{:02}/20 · {} · {} ({})", g.index, g.name, g.effect_label, g.param_label);
+            let active_meta = format!("{:02}/{} · {} · {}", g.index, crate::gradients::GRADIENTS.len(), g.name, g.effect_label);
 
             div()
                 .w_full()
@@ -469,12 +469,12 @@ impl SettingsDialog {
                             .child(
                                 div()
                                     .font_family(crate::theme::mono_font())
-                                    .text_size(px(10.))
-                                    .text_color(to_hsla(t.muted).opacity(0.82))
+                                    .text_size(px(11.))
+                                    .text_color(to_hsla(t.muted))
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .child(format!("{} · {}", g.effect_label, g.param_label)),
+                                    .child(g.effect_label),
                             ),
                     )
                     .on_click(move |_, _, cx| change(|s| s.theme = name.to_string(), cx));
@@ -611,7 +611,7 @@ impl SettingsDialog {
                     div()
                         .w_full()
                         .min_w_0()
-                        .child(ui::section_heading("TEMAS CON GRADIENTE · 20"))
+                        .child(ui::section_heading(format!("TEMAS CON GRADIENTE · {}", crate::gradients::GRADIENTS.len())))
                         .child(grad_grid),
                 )
             })
@@ -636,11 +636,26 @@ impl SettingsDialog {
                     .w_full()
                     .min_w_0()
                     .child(ui::section_heading("VENTANA"))
-                    .child(ui::card().child(setting_row_stacked(
-                        "Opacidad",
-                        Some("Por debajo del 100% activa el desenfoque nativo de macOS"),
-                        opacity,
-                    ))),
+                    .child(
+                        ui::card()
+                            .child(setting_row_stacked(
+                                "Opacidad",
+                                Some("Por debajo del 100% activa el desenfoque nativo de macOS"),
+                                opacity,
+                            ))
+                            .child(ui::divider())
+                            .child(
+                                div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
+                                    ui::switch_row(
+                                        "dim-panes",
+                                        st.dim_inactive_panes,
+                                        "Atenuar paneles sin foco",
+                                        Some("Con la pestaña dividida, resalta el panel en el que escribes"),
+                                    )
+                                    .on_click(|_, _, cx| change(|s| s.dim_inactive_panes = !s.dim_inactive_panes, cx)),
+                                ),
+                            ),
+                    ),
             )
     }
 
@@ -911,11 +926,38 @@ impl SettingsDialog {
                             ),
                         )
                         .child(ui::divider())
+                        .child(
+                            div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
+                                ui::switch_row(
+                                    "confirm-close",
+                                    st.confirm_close,
+                                    "Confirmar antes de cerrar",
+                                    Some("Pregunta al cerrar una pestaña, ventana o Rusty con conexiones o programas en marcha"),
+                                )
+                                .on_click(|_, _, cx| change(|s| s.confirm_close = !s.confirm_close, cx)),
+                            ),
+                        )
+                        .child(ui::divider())
                         .child(setting_row_stacked(
                             "Líneas de historial",
                             Some("Memoria de desplazamiento hacia atrás por panel"),
                             scrollback,
                         )),
+                ),
+            )
+            .child(
+                div().w_full().min_w_0().child(ui::section_heading("TECLADO")).child(
+                    ui::card().child(
+                        div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
+                            ui::switch_row(
+                                "option-meta",
+                                st.option_as_meta,
+                                "Option como tecla Meta",
+                                Some("⌥B, ⌥F, ⌥. en bash, zsh, emacs o tmux. Desactívalo para escribir @ # | con Option"),
+                            )
+                            .on_click(|_, _, cx| change(|s| s.option_as_meta = !s.option_as_meta, cx)),
+                        ),
+                    ),
                 ),
             )
     }
@@ -1038,7 +1080,7 @@ impl Render for SettingsDialog {
                                     .child(
                                         div()
                                             .font_family(crate::theme::mono_font())
-                                            .text_size(px(10.5))
+                                            .text_size(px(11.))
                                             .text_color(to_hsla(t.muted))
                                             .child(format!("Rusty {}", env!("CARGO_PKG_VERSION"))),
                                     ),

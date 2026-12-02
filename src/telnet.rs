@@ -175,124 +175,147 @@ pub fn connect_session(host: String, port: u16) -> Session {
         port,
     });
 
+    let link = session.link.clone();
     std::thread::spawn(move || {
+        use crate::session::{LINK_CONNECTING, LINK_DOWN, set_link};
         let say = |s: String| {
             let _ = screen_tx.send(s.replace('\n', "\r\n").into_bytes());
         };
-        say(format!("\x1b[2mConectando a {host}:{port} (telnet)…\x1b[0m\n"));
-        if !matches!(host.trim().to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1") {
-            say("\x1b[33mAviso: Telnet transmite todo el tráfico (incluidas contraseñas) sin cifrar.\x1b[0m\n".into());
-        }
-        let stream = (host.as_str(), port)
-            .to_socket_addrs()
-            .map_err(|e| e.to_string())
-            .and_then(|addrs| {
-                let mut last_err = "dirección no encontrada".to_string();
-                for addr in addrs {
-                    match TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
-                        Ok(s) => return Ok(s),
-                        Err(e) => last_err = e.to_string(),
-                    }
-                }
-                Err(last_err)
-            });
-        let stream = match stream {
-            Ok(s) => s,
-            Err(e) => {
-                say(format!(
-                    "\x1b[31m{e}\x1b[0m\n\x1b[2mPulsa una tecla para cerrar.\x1b[0m\n"
-                ));
-                let _ = keys_rx.recv();
-                return;
-            }
-        };
-        let _ = stream.set_nodelay(true);
-        let size = Arc::new(Mutex::new(GridSize { cols: 80, rows: 24 }));
-        let naws_on = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (Ok(w_stream), Ok(s_stream)) = (stream.try_clone(), stream.try_clone()) else {
-            say("\x1b[31mNo se pudo duplicar el socket TCP.\x1b[0m\n".into());
-            return;
-        };
-        let writer = Arc::new(Mutex::new(w_stream));
-        let (stop_tx, stop_rx) = flume::bounded::<()>(1);
-
-        // Keys and resizes -> server.
-        let keys_after = keys_rx.clone();
-        {
-            let (writer, size, naws_on) = (writer.clone(), size.clone(), naws_on.clone());
-            std::thread::spawn(move || {
-                loop {
-                    let alive = flume::Selector::new()
-                        .recv(&stop_rx, |_| false)
-                        .recv(&keys_rx, |k| match k {
-                            Ok(bytes) => writer
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .write_all(&encode(&bytes))
-                                .is_ok(),
-                            Err(_) => false,
-                        })
-                        .recv(&resize_rx, |r| match r {
-                            Ok(s) => {
-                                *size.lock().unwrap_or_else(|e| e.into_inner()) = s;
-                                if naws_on.load(std::sync::atomic::Ordering::Relaxed) {
-                                    let _ = writer
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .write_all(&naws(s));
-                                }
-                                true
-                            }
-                            Err(_) => false,
-                        })
-                        .wait();
-                    if !alive {
-                        // Tab closed or reader ended: unblock the reader too.
-                        let _ = s_stream.shutdown(std::net::Shutdown::Both);
-                        break;
-                    }
-                }
-            });
-        }
-
-        // Server -> screen.
-        let mut reader = stream;
-        let mut dec = Decoder::default();
-        let mut buf = vec![0u8; 32 * 1024];
-        let mut failure = None;
         loop {
-            match reader.read(&mut buf) {
-                Ok(0) => break,
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => {
-                    failure = Some(e);
-                    break;
-                }
-                Ok(n) => {
-                    let cur_size = *size.lock().unwrap_or_else(|e| e.into_inner());
-                    let (out, reply) = dec.feed(&buf[..n], cur_size);
-                    naws_on.store(dec.naws, std::sync::atomic::Ordering::Relaxed);
-                    if !reply.is_empty() {
-                        let _ = writer.lock().unwrap_or_else(|e| e.into_inner()).write_all(&reply);
-                    }
-                    if !out.is_empty() && screen_tx.send(out).is_err() {
-                        break;
-                    }
-                }
+            set_link(&link, LINK_CONNECTING);
+            let failure = run_once(&host, port, &screen_tx, &keys_rx, &resize_rx, &link, &say);
+            // A clean close ends the tab like a shell exit. A failure stays on
+            // screen and offers to reconnect, or nobody would see why.
+            let Some(e) = failure else { break };
+            if keys_rx.is_disconnected() {
+                break;
             }
-        }
-        let _ = stop_tx.try_send(());
-        // A clean close ends the tab like a shell exit. A broken connection
-        // stays on screen until a key is pressed, or nobody would see why.
-        if let Some(e) = failure.filter(|_| !keys_after.is_disconnected()) {
+            set_link(&link, LINK_DOWN);
             say(format!(
-                "\n\x1b[31mConexión perdida: {e}\x1b[0m\n\x1b[2mPulsa una tecla para cerrar.\x1b[0m\n"
+                "\n\x1b[31m{e}\x1b[0m\n\x1b[2m{}\x1b[0m\n",
+                crate::session::RECONNECT_HINT
             ));
-            let _ = keys_after.recv();
+            if !crate::session::wait_reconnect_choice(&keys_rx) {
+                break;
+            }
+            say("\n".into());
         }
         // Dropping screen_tx closes the tab.
     });
     session
+}
+
+/// One telnet connection, until it ends. `None` = closed cleanly (or the tab
+/// was closed); `Some(reason)` = it could not connect or the connection broke.
+fn run_once(
+    host: &str,
+    port: u16,
+    screen_tx: &flume::Sender<Vec<u8>>,
+    keys_rx: &flume::Receiver<Vec<u8>>,
+    resize_rx: &flume::Receiver<GridSize>,
+    link: &crate::session::Link,
+    say: &dyn Fn(String),
+) -> Option<String> {
+    say(format!("\x1b[2mConectando a {host}:{port} (telnet)…\x1b[0m\n"));
+    if !matches!(host.trim().to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1") {
+        say("\x1b[33mAviso: Telnet transmite todo el tráfico (incluidas contraseñas) sin cifrar.\x1b[0m\n".into());
+    }
+    let stream = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| e.to_string())
+        .and_then(|addrs| {
+            let mut last_err = "dirección no encontrada".to_string();
+            for addr in addrs {
+                match TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
+                    Ok(s) => return Ok(s),
+                    Err(e) => last_err = e.to_string(),
+                }
+            }
+            Err(last_err)
+        });
+    let stream = match stream {
+        Ok(s) => s,
+        Err(e) => return Some(e),
+    };
+    crate::session::set_link(link, crate::session::LINK_UP);
+    let _ = stream.set_nodelay(true);
+    let size = Arc::new(Mutex::new(GridSize { cols: 80, rows: 24 }));
+    let naws_on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (Ok(w_stream), Ok(s_stream)) = (stream.try_clone(), stream.try_clone()) else {
+        return Some("No se pudo duplicar el socket TCP.".into());
+    };
+    let writer = Arc::new(Mutex::new(w_stream));
+    let (stop_tx, stop_rx) = flume::bounded::<()>(1);
+
+    // Keys and resizes -> server.
+    let keys_thread = {
+        let (writer, size, naws_on) = (writer.clone(), size.clone(), naws_on.clone());
+        let (keys_rx, resize_rx) = (keys_rx.clone(), resize_rx.clone());
+        std::thread::spawn(move || {
+            loop {
+                let alive = flume::Selector::new()
+                    .recv(&stop_rx, |_| false)
+                    .recv(&keys_rx, |k| match k {
+                        Ok(bytes) => writer
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .write_all(&encode(&bytes))
+                            .is_ok(),
+                        Err(_) => false,
+                    })
+                    .recv(&resize_rx, |r| match r {
+                        Ok(s) => {
+                            *size.lock().unwrap_or_else(|e| e.into_inner()) = s;
+                            if naws_on.load(std::sync::atomic::Ordering::Relaxed) {
+                                let _ = writer
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .write_all(&naws(s));
+                            }
+                            true
+                        }
+                        Err(_) => false,
+                    })
+                    .wait();
+                if !alive {
+                    // Tab closed or reader ended: unblock the reader too.
+                    let _ = s_stream.shutdown(std::net::Shutdown::Both);
+                    break;
+                }
+            }
+        })
+    };
+
+    // Server -> screen.
+    let mut reader = stream;
+    let mut dec = Decoder::default();
+    let mut buf = vec![0u8; 32 * 1024];
+    let mut failure = None;
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                failure = Some(format!("Conexión perdida: {e}"));
+                break;
+            }
+            Ok(n) => {
+                let cur_size = *size.lock().unwrap_or_else(|e| e.into_inner());
+                let (out, reply) = dec.feed(&buf[..n], cur_size);
+                naws_on.store(dec.naws, std::sync::atomic::Ordering::Relaxed);
+                if !reply.is_empty() {
+                    let _ = writer.lock().unwrap_or_else(|e| e.into_inner()).write_all(&reply);
+                }
+                if !out.is_empty() && screen_tx.send(out).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    let _ = stop_tx.try_send(());
+    // The key thread must be gone before the reconnect prompt reads keys.
+    let _ = keys_thread.join();
+    failure
 }
 
 #[cfg(test)]

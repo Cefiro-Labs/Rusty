@@ -29,22 +29,6 @@ const BAUDS: [u32; 8] = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 9216
 
 // ---- small building blocks ---------------------------------------------------
 
-pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool) -> Stateful<Div> {
-    crate::ui::btn(
-        id,
-        label,
-        if primary {
-            crate::ui::ButtonKind::Primary
-        } else {
-            crate::ui::ButtonKind::Secondary
-        },
-    )
-}
-
-fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
-    crate::ui::chip(id, label, on)
-}
-
 fn field(label: &'static str, child: impl IntoElement) -> Div {
     div()
         .flex()
@@ -58,10 +42,6 @@ fn field(label: &'static str, child: impl IntoElement) -> Div {
                 .child(label),
         )
         .child(child)
-}
-
-pub fn dialog_frame(width: f32) -> Div {
-    crate::ui::sheet_frame(width)
 }
 
 fn close_modal(ws: &WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
@@ -417,7 +397,7 @@ fn render_folder_picker<V: 'static>(
         );
     }
 
-    let sheet = dialog_frame(420.)
+    let sheet = crate::ui::sheet_frame(420.)
         .id("folder-picker-dialog")
         .child(
             div()
@@ -459,7 +439,7 @@ fn render_folder_picker<V: 'static>(
                         },
                     )),
                 )
-                .child(button("fp-ok", "Seleccionar", true).on_click(cx.listener(move |v, _, _, cx| {
+                .child(crate::ui::btn("fp-ok", "Seleccionar", crate::ui::ButtonKind::Primary).on_click(cx.listener(move |v, _, _, cx| {
                     if let Some(p) = get_picker(v).take() {
                         apply(v, p.selected);
                     }
@@ -526,6 +506,8 @@ pub struct ProfileEditor {
     script: Vec<(Entity<TextInput>, Entity<TextInput>)>,
     show_advanced: bool,
     folder_picker: Option<FolderPicker>,
+    /// Snapshot of the form when it opened, to warn about unsaved edits.
+    initial: String,
     _subs: Vec<Subscription>,
 }
 
@@ -734,9 +716,11 @@ impl ProfileEditor {
                 .collect(),
             show_advanced: false,
             folder_picker: None,
+            initial: String::new(),
             _subs: Vec::new(),
         };
         let mut this = this;
+        this.initial = this.fingerprint(cx);
         for input in this.inputs() {
             this.watch(&input, window, cx);
         }
@@ -760,7 +744,7 @@ impl ProfileEditor {
                 if ed.folder_picker.take().is_some() {
                     cx.notify();
                 } else {
-                    close_modal(&ed.workspace, window, cx);
+                    ed.request_close(window, cx);
                 }
             }
             InputEvent::Changed
@@ -815,6 +799,50 @@ impl ProfileEditor {
             v.push(s.clone());
         }
         v
+    }
+
+    /// Everything the form holds, as text, to tell whether it was edited.
+    fn fingerprint(&self, cx: &App) -> String {
+        let mut out = format!(
+            "{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}|",
+            self.kind,
+            self.group,
+            self.color,
+            self.auth,
+            self.save_password,
+            self.agent_forward,
+            self.x11,
+            self.proxy_kind,
+        );
+        for (k, _) in &self.forwards {
+            out.push_str(&format!("{k:?},"));
+        }
+        for input in self.inputs() {
+            out.push('\u{1f}');
+            out.push_str(input.read(cx).text());
+        }
+        out
+    }
+
+    /// Cancelar / Esc: asks before throwing away unsaved edits.
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.fingerprint(cx) == self.initial {
+            close_modal(&self.workspace, window, cx);
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "¿Descartar los cambios?",
+            Some("Has modificado este perfil y no lo has guardado."),
+            &["Descartar", "Seguir editando"],
+            cx,
+        );
+        cx.spawn_in(window, async move |ed, cx| {
+            if answer.await == Ok(0) {
+                let _ = ed.update_in(cx, |ed, window, cx| close_modal(&ed.workspace, window, cx));
+            }
+        })
+        .detach();
     }
 
     fn update_port_placeholder(&mut self, cx: &mut Context<Self>) {
@@ -1085,8 +1113,8 @@ impl ProfileEditor {
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("¿Borrar el perfil «{name}»?"),
-            Some("No se puede deshacer."),
-            &["Borrar", "Cancelar"],
+            Some("Esta acción no se puede deshacer."),
+            &["Borrar perfil", "Cancelar"],
             cx,
         );
         let id = self.id.clone();
@@ -1172,7 +1200,7 @@ impl ProfileEditor {
                 .into_iter()
                 .fold(div().flex().flex_none().gap(px(4.)), |d, k| {
                     d.child(
-                        chip(
+                        crate::ui::chip(
                             SharedString::from(format!("fk-{i}-{}", k.label())),
                             k.label(),
                             *kind == k,
@@ -1209,7 +1237,7 @@ impl ProfileEditor {
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .child(button("fwd-add", "+ Añadir", false).on_click(cx.listener(|ed, _, w, cx| ed.add_forward(w, cx))))
+                .child(crate::ui::btn("fwd-add", "+ Añadir", crate::ui::ButtonKind::Secondary).on_click(cx.listener(|ed, _, w, cx| ed.add_forward(w, cx))))
                 .child(
                     div()
                         .text_size(px(11.))
@@ -1222,7 +1250,7 @@ impl ProfileEditor {
     fn render_proxy(&self, cx: &mut Context<Self>) -> Div {
         let chips = ProxyKind::ALL.into_iter().fold(div().flex().gap(px(6.)), |d, k| {
             d.child(
-                chip(
+                crate::ui::chip(
                     SharedString::from(format!("px-{}", k.label())),
                     k.label(),
                     self.proxy_kind == k,
@@ -1284,7 +1312,7 @@ impl ProfileEditor {
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .child(button("step-add", "+ Paso", false).on_click(cx.listener(|ed, _, w, cx| ed.add_step(w, cx))))
+                .child(crate::ui::btn("step-add", "+ Paso", crate::ui::ButtonKind::Secondary).on_click(cx.listener(|ed, _, w, cx| ed.add_step(w, cx))))
                 .child(
                     div()
                         .flex_1()
@@ -1303,7 +1331,7 @@ impl ProfileEditor {
             KindTag::Local => {
                 let cur_shell = self.shell.read(cx).text().trim().to_string();
                 let mut shell_chips = div().flex().flex_wrap().gap(px(6.)).child(
-                    chip("shell-default", "Por defecto", cur_shell.is_empty()).on_click(cx.listener(
+                    crate::ui::chip("shell-default", "Por defecto", cur_shell.is_empty()).on_click(cx.listener(
                         |ed, _, _, cx| {
                             ed.shell.update(cx, |i, cx| {
                                 i.set_text("");
@@ -1318,7 +1346,7 @@ impl ProfileEditor {
                     let short = shell_short_name(path);
                     let path_c = path.clone();
                     shell_chips = shell_chips.child(
-                        chip(("shell-opt", i), label, cur_shell == *path).on_click(cx.listener(
+                        crate::ui::chip(("shell-opt", i), label, cur_shell == *path).on_click(cx.listener(
                             move |ed, _, _, cx| {
                                 ed.shell.update(cx, |inp, cx| {
                                     inp.set_text(path_c.clone());
@@ -1355,7 +1383,7 @@ impl ProfileEditor {
                         .gap(px(6.))
                         .child(div().flex_1().child(self.cwd.clone()))
                         .child(
-                            button("pick-cwd", "Elegir…", false)
+                            crate::ui::btn("pick-cwd", "Elegir…", crate::ui::ButtonKind::Secondary)
                                 .on_click(cx.listener(|ed, _, _, cx| ed.pick_cwd(cx))),
                         ),
                 ))
@@ -1367,7 +1395,7 @@ impl ProfileEditor {
                     .iter()
                     .fold(div().flex().flex_wrap().gap(px(6.)), |d, &m| {
                         d.child(
-                            chip(
+                            crate::ui::chip(
                                 SharedString::from(format!("auth-{}", m.label())),
                                 m.label(),
                                 self.auth == m,
@@ -1411,7 +1439,7 @@ impl ProfileEditor {
                 } else {
                     let cur_ssh_shell = self.ssh_shell.read(cx).text().trim().to_string();
                     let mut ssh_shell_chips = div().flex().flex_wrap().gap(px(6.)).child(
-                        chip("ssh-sh-default", "Por defecto", cur_ssh_shell.is_empty()).on_click(cx.listener(
+                        crate::ui::chip("ssh-sh-default", "Por defecto", cur_ssh_shell.is_empty()).on_click(cx.listener(
                             |ed, _, _, cx| {
                                 ed.ssh_shell.update(cx, |i, cx| {
                                     i.set_text("");
@@ -1423,7 +1451,7 @@ impl ProfileEditor {
                     );
                     for sh in ["zsh", "bash", "sh", "fish"] {
                         ssh_shell_chips = ssh_shell_chips.child(
-                            chip(
+                            crate::ui::chip(
                                 SharedString::from(format!("ssh-sh-{sh}")),
                                 sh,
                                 cur_ssh_shell == sh,
@@ -1463,7 +1491,7 @@ impl ProfileEditor {
                                     .gap(px(6.))
                                     .child(div().flex_1().child(self.identity.clone()))
                                     .child(
-                                        button("pick-key", "Elegir…", false)
+                                        crate::ui::btn("pick-key", "Elegir…", crate::ui::ButtonKind::Secondary)
                                             .on_click(cx.listener(|ed, _, _, cx| ed.pick_key(cx))),
                                     ),
                             ))
@@ -1528,7 +1556,7 @@ impl ProfileEditor {
                         let dev = dev.clone();
                         let input = self.device.clone();
                         d.child(
-                            chip(("dev", i), dev.trim_start_matches("/dev/").to_string(), false).on_click(cx.listener(
+                            crate::ui::chip(("dev", i), dev.trim_start_matches("/dev/").to_string(), false).on_click(cx.listener(
                                 move |_, _, _, cx| {
                                     input.update(cx, |i, cx| {
                                         i.set_text(dev.clone());
@@ -1542,7 +1570,7 @@ impl ProfileEditor {
                     let input = self.baud.clone();
                     let current = self.baud.read(cx).text() == b.to_string()
                         || (self.baud.read(cx).text().is_empty() && b == 115_200);
-                    d.child(chip(("baud", b as usize), b.to_string(), current).on_click(cx.listener(
+                    d.child(crate::ui::chip(("baud", b as usize), b.to_string(), current).on_click(cx.listener(
                         move |_, _, _, cx| {
                             input.update(cx, |i, cx| {
                                 i.set_text(b.to_string());
@@ -1581,7 +1609,7 @@ impl Render for ProfileEditor {
             .iter()
             .fold(div().flex().flex_wrap().gap(px(6.)), |d, &k| {
                 d.child(
-                    chip(
+                    crate::ui::chip(
                         SharedString::from(format!("kind-{}", k.label())),
                         k.label(),
                         self.kind == k,
@@ -1690,16 +1718,16 @@ impl Render for ProfileEditor {
             .child(div().flex_1())
             .child(
                 crate::ui::btn("cancel", "Cancelar", crate::ui::ButtonKind::Ghost)
-                    .on_click(cx.listener(|ed, _, window, cx| close_modal(&ed.workspace, window, cx))),
+                    .on_click(cx.listener(|ed, _, window, cx| ed.request_close(window, cx))),
             )
             .child(
-                button("save", "Guardar", false).on_click(cx.listener(|ed, _, window, cx| ed.save(false, window, cx))),
+                crate::ui::btn("save", "Guardar", crate::ui::ButtonKind::Secondary).on_click(cx.listener(|ed, _, window, cx| ed.save(false, window, cx))),
             )
             .child(
-                button(
+                crate::ui::btn(
                     "save-connect",
                     if self.kind == KindTag::Local { "Abrir" } else { "Conectar" },
-                    true,
+                    crate::ui::ButtonKind::Primary,
                 )
                 .on_click(cx.listener(|ed, _, window, cx| ed.save(true, window, cx))),
             );
@@ -1716,7 +1744,7 @@ impl Render for ProfileEditor {
             )
         });
 
-        let main_dialog = dialog_frame(560.)
+        let main_dialog = crate::ui::sheet_frame(560.)
             .id("profile-editor")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|ed, ev: &KeyDownEvent, window, cx| {
@@ -1735,7 +1763,7 @@ impl Render for ProfileEditor {
                     return;
                 }
                 if ev.keystroke.key == "escape" {
-                    close_modal(&ed.workspace, window, cx);
+                    ed.request_close(window, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -1766,7 +1794,7 @@ impl Render for ProfileEditor {
                                 .border_1()
                                 .border_color(crate::theme::hairline(t))
                                 .child(
-                                    chip("ssh-tab-conn", "Conexión", !self.show_advanced).h(px(24.)).on_click(
+                                    crate::ui::chip("ssh-tab-conn", "Conexión", !self.show_advanced).h(px(24.)).on_click(
                                         cx.listener(|ed, _, _, cx| {
                                             ed.show_advanced = false;
                                             cx.notify();
@@ -1774,7 +1802,7 @@ impl Render for ProfileEditor {
                                     ),
                                 )
                                 .child(
-                                    chip("ssh-tab-adv", adv_label, self.show_advanced).h(px(24.)).on_click(
+                                    crate::ui::chip("ssh-tab-adv", adv_label, self.show_advanced).h(px(24.)).on_click(
                                         cx.listener(|ed, _, _, cx| {
                                             ed.show_advanced = true;
                                             cx.notify();
@@ -1977,7 +2005,7 @@ impl Render for GroupDialog {
             )
         });
 
-        let main_dialog = dialog_frame(440.)
+        let main_dialog = crate::ui::sheet_frame(440.)
             .id("group-dialog")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|d, ev: &KeyDownEvent, window, cx| {
@@ -2037,7 +2065,7 @@ impl Render for GroupDialog {
                             .on_click(cx.listener(|d, _, window, cx| close_modal(&d.workspace, window, cx))),
                     )
                     .child(
-                        button("g-save", "Guardar", true).on_click(cx.listener(|d, _, window, cx| d.save(window, cx))),
+                        crate::ui::btn("g-save", "Guardar", crate::ui::ButtonKind::Primary).on_click(cx.listener(|d, _, window, cx| d.save(window, cx))),
                     ),
             );
 
