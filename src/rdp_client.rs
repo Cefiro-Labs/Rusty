@@ -240,7 +240,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     } else {
         target.user.clone()
     };
-    let saved = target.keychain_id.as_deref().and_then(crate::keychain::get);
+    let saved = crate::keychain::get_async(target.keychain_id.clone()).await;
     let password = match saved.clone() {
         Some(p) => p,
         None => {
@@ -258,22 +258,29 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
         target.host, target.port, size.0, size.1
     ));
 
+    // Every network step of the handshake is bounded, and the whole of it is
+    // abandoned if the tab closes meanwhile.
+    let step = Duration::from_secs(20);
+    let late = || anyhow!("tiempo de espera agotado");
+    let handshake = async {
     let stream = tokio::time::timeout(
         Duration::from_secs(15),
         tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
     )
     .await
-    .map_err(|_| anyhow!("tiempo de espera agotado"))??;
+    .map_err(|_| late())??;
     let client_addr = stream.local_addr()?;
     let mut framed = TokioFramed::new(stream);
     let mut connector = ClientConnector::new(config(user, password.clone(), domain, size), client_addr);
 
-    let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector)
+    let should_upgrade = tokio::time::timeout(step, ironrdp_tokio::connect_begin(&mut framed, &mut connector))
         .await
+        .map_err(|_| late())?
         .map_err(|e| anyhow!("{e}"))?;
     let (stream, leftover) = framed.into_inner();
-    let (tls, cert) = ironrdp_tls::upgrade(stream, &target.host)
+    let (tls, cert) = tokio::time::timeout(step, ironrdp_tls::upgrade(stream, &target.host))
         .await
+        .map_err(|_| late())?
         .map_err(|e| anyhow!("TLS: {e}"))?;
     let key = ironrdp_tls::extract_tls_server_public_key(&cert)
         .ok_or_else(|| anyhow!("el servidor no presentó una clave pública"))?
@@ -281,22 +288,45 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     check_server_key(tty, &target.host, target.port, &key).await?;
     let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
     let mut framed = TokioFramed::new_with_leftover(tls, leftover);
-    let outcome = ironrdp_tokio::connect_finalize(
-        upgraded,
-        connector,
-        &mut framed,
-        &mut NoNetwork,
-        ServerName::new(target.host.clone()),
-        key,
-        None,
+    let mut no_network = NoNetwork;
+    let outcome = tokio::time::timeout(
+        Duration::from_secs(30),
+        ironrdp_tokio::connect_finalize(
+            upgraded,
+            connector,
+            &mut framed,
+            &mut no_network,
+            ServerName::new(target.host.clone()),
+            key,
+            None,
+        ),
     )
     .await
+    .map_err(|_| late())?
     .map_err(|e| {
-        let msg = format!("{e}");
-        // Only forget saved password on authentication/CredSSP rejection, not transient network errors.
-        let is_auth_err = matches!(e.kind(), ironrdp_connector::ConnectorErrorKind::Credssp(_))
-            || msg.to_ascii_lowercase().contains("logon")
-            || msg.to_ascii_lowercase().contains("cred");
+        // Forget the saved password only when the server rejected the
+        // credentials, judged by error kind: other CredSSP failures (clock
+        // skew, no domain controller, protocol trouble) say nothing about it.
+        use ironrdp_connector::sspi::ErrorKind as Sspi;
+        use ironrdp_connector::sspi::credssp::NStatusCode as Nt;
+        let is_auth_err = match e.kind() {
+            ironrdp_connector::ConnectorErrorKind::AccessDenied => true,
+            ironrdp_connector::ConnectorErrorKind::Credssp(c) => match c.nstatus {
+                // The server's own verdict, when it sends one.
+                Some(status) => [
+                    Nt::WRONG_PASSWORD,
+                    Nt::LOGON_FAILURE,
+                    Nt::PASSWORD_EXPIRED,
+                    Nt::INVALID_ACCOUNT_NAME,
+                ]
+                .contains(&status),
+                None => matches!(
+                    c.error_type,
+                    Sspi::LogonDenied | Sspi::UnknownCredentials | Sspi::NoCredentials
+                ),
+            },
+            _ => false,
+        };
         if is_auth_err
             && saved.is_some()
             && let Some(id) = &target.keychain_id
@@ -306,6 +336,12 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
         anyhow!("RDP: {e}")
     })?;
     let result = outcome.into_connected().map_err(|e| anyhow!("RDP: {e}"))?;
+    Ok::<_, anyhow::Error>((framed, result))
+    };
+    let (framed, result) = tokio::select! {
+        r = handshake => r?,
+        _ = crate::remote::until_closed(input) => return Ok(()),
+    };
     if saved.is_none()
         && let Some(id) = &target.keychain_id
     {
@@ -361,7 +397,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
         for out in outputs {
             match out {
                 ActiveStageOutput::ResponseFrame(frame) => {
-                    tokio::time::timeout(Duration::from_secs(2), writer.write_all(&frame))
+                    tokio::time::timeout(Duration::from_secs(10), writer.write_all(&frame))
                         .await
                         .map_err(|_| anyhow!("tiempo de espera agotado enviando trama RDP"))?
                         .map_err(|e| anyhow!("conexión: {e}"))?;

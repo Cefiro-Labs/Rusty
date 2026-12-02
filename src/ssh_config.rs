@@ -26,6 +26,7 @@ pub struct Resolved {
     pub proxy_command: Option<String>,
     pub forward_agent: Option<bool>,
     pub forward_x11: Option<bool>,
+    pub identities_only: Option<bool>,
     /// LocalForward / RemoteForward / DynamicForward, all accumulated.
     pub forwards: Vec<crate::forward::Forward>,
 }
@@ -226,6 +227,9 @@ impl SshConfig {
                     }
                     "forwardagent" if r.forward_agent.is_none() => {
                         r.forward_agent = Some(v.eq_ignore_ascii_case("yes"))
+                    }
+                    "identitiesonly" if r.identities_only.is_none() => {
+                        r.identities_only = Some(v.eq_ignore_ascii_case("yes"))
                     }
                     "forwardx11" if r.forward_x11.is_none() => r.forward_x11 = Some(v.eq_ignore_ascii_case("yes")),
                     "localforward" | "remoteforward" | "dynamicforward" => {

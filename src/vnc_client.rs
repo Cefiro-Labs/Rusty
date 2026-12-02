@@ -116,16 +116,22 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     .await
     .map_err(|_| anyhow!("tiempo de espera agotado"))??;
 
-    let saved = target.keychain_id.as_deref().and_then(crate::keychain::get);
+    let saved = crate::keychain::get_async(target.keychain_id.clone()).await;
     let typed: Arc<Mutex<Option<String>>> = Arc::default();
+    // Set once the server has actually been handed the password.
+    let password_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let user_wait = Arc::new(crate::ssh::UserWait::default());
     let mut connector = VncConnector::new(tcp);
     if target.user.is_empty() {
         // Asked only if the server wants a VNC password.
         let (t, saved, typed) = (tty.clone(), saved.clone(), typed.clone());
+        let (sent, waiting) = (password_sent.clone(), user_wait.clone());
         connector = connector.set_auth_method(async move {
+            sent.store(true, std::sync::atomic::Ordering::SeqCst);
             if let Some(p) = saved {
                 return Ok(p);
             }
+            let _waiting = crate::ssh::UserWaitGuard::new(&waiting);
             let p = t
                 .read_line("Contraseña VNC: ", false)
                 .await
@@ -146,7 +152,7 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
         };
         connector = connector.set_ard_credentials(target.user.clone(), pass);
     }
-    let vnc = connector
+    let starting = connector
         .add_encoding(VncEncoding::Tight)
         .add_encoding(VncEncoding::Zrle)
         .add_encoding(VncEncoding::Trle)
@@ -156,11 +162,23 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
         .allow_shared(true)
         .set_pixel_format(PixelFormat::bgra())
         .build()?
-        .try_start()
-        .await
+        .try_start();
+    // The handshake has no timeout of its own, and must stop if the tab closes.
+    let started = tokio::select! {
+        r = crate::ssh::timeout_excluding_prompts(Duration::from_secs(20), &user_wait, starting) => {
+            r.ok_or_else(|| anyhow!("tiempo de espera agotado en el saludo VNC"))?
+        }
+        _ = crate::remote::until_closed(input) => return Ok(()),
+    };
+    let vnc = started
         .map_err(|e| {
-            let msg = format!("{e}").to_ascii_lowercase();
-            let is_auth_err = msg.contains("auth") || msg.contains("password") || msg.contains("wrong");
+            // By error type, not message text: a rejection right after the
+            // password went out, or an explicit auth failure.
+            let is_auth_err = match &e {
+                vnc::VncError::WrongPassword | vnc::VncError::ArdAuthFailed(_) => true,
+                vnc::VncError::General(_) => password_sent.load(std::sync::atomic::Ordering::SeqCst),
+                _ => false,
+            };
             if is_auth_err
                 && saved.is_some()
                 && let Some(id) = &target.keychain_id

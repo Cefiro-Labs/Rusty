@@ -253,15 +253,15 @@ pub struct Client {
 /// Tracks whether the handshake is blocked on the user (host-key question),
 /// so that time is not charged against the connect timeout.
 #[derive(Default)]
-struct UserWait {
+pub(crate) struct UserWait {
     active: std::sync::atomic::AtomicBool,
     touched: std::sync::atomic::AtomicBool,
 }
 
-struct UserWaitGuard(Arc<UserWait>);
+pub(crate) struct UserWaitGuard(Arc<UserWait>);
 
 impl UserWaitGuard {
-    fn new(w: &Arc<UserWait>) -> Self {
+    pub(crate) fn new(w: &Arc<UserWait>) -> Self {
         use std::sync::atomic::Ordering::SeqCst;
         w.active.store(true, SeqCst);
         w.touched.store(true, SeqCst);
@@ -279,7 +279,7 @@ impl Drop for UserWaitGuard {
 
 /// `tokio::time::timeout`, except the clock restarts whenever the user was
 /// being asked something during the window. `None` means it timed out.
-async fn timeout_excluding_prompts<F: std::future::Future>(
+pub(crate) async fn timeout_excluding_prompts<F: std::future::Future>(
     limit: std::time::Duration,
     wait: &UserWait,
     fut: F,
@@ -687,31 +687,60 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
     let use_agent = matches!(m, AuthMethod::Auto | AuthMethod::Agent);
     let use_keys = matches!(m, AuthMethod::Auto | AuthMethod::Key);
     let use_password = matches!(m, AuthMethod::Auto | AuthMethod::Password);
-    // A saved password is tried once, silently, before asking.
-    let mut saved = target
-        .keychain_id
-        .as_deref()
-        .filter(|_| use_password)
-        .and_then(crate::keychain::get);
+    // A saved password is tried once, silently, before asking. The Keychain
+    // can block (it may show a dialog), so it is read off the async threads.
+    let mut saved = crate::keychain::get_async(target.keychain_id.clone().filter(|_| use_password)).await;
     let remember = |pass: &str| {
         if let Some(id) = &target.keychain_id {
             crate::keychain::set(id, pass);
         }
     };
 
+    // Servers count every rejected key against MaxAuthTries (6 by default),
+    // so the keys configured for this host go first and the rest of the agent
+    // is capped, leaving room for the key files and the password.
+    const MAX_AGENT_TRIES: usize = 5;
+    let config_name = target.alias.clone().unwrap_or_else(|| target.host.clone());
+    let identities_only = tokio::task::spawn_blocking(move || {
+        SshConfig::load_default().resolve(&config_name).identities_only
+    })
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false);
+    let configured: Vec<russh::keys::PublicKey> = if use_keys {
+        target.identity_files.iter().filter_map(|p| public_half(p)).collect()
+    } else {
+        Vec::new()
+    };
+    let is_configured =
+        |k: &russh::keys::PublicKey| configured.iter().any(|c| c.key_data() == k.key_data());
+    // Keys the server already turned down through the agent.
+    let mut rejected: Vec<russh::keys::PublicKey> = Vec::new();
+
     // 1. ssh-agent
     if use_agent && let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_env().await
         && let Ok(ids) = agent.request_identities().await {
-            for id in ids {
-                let russh::keys::agent::AgentIdentity::PublicKey { key, .. } = id else {
-                    continue;
-                };
+            let mut keys: Vec<russh::keys::PublicKey> = ids
+                .into_iter()
+                .filter_map(|id| match id {
+                    russh::keys::agent::AgentIdentity::PublicKey { key, .. } => Some(key),
+                    _ => None,
+                })
+                .collect();
+            if identities_only {
+                keys.retain(|k| is_configured(k));
+            }
+            keys.sort_by_key(|k| !is_configured(k));
+            let limit = if m == AuthMethod::Agent { keys.len() } else { MAX_AGENT_TRIES };
+            for key in keys.into_iter().take(limit) {
                 if let Ok(AuthResult::Success) = handle
-                    .authenticate_publickey_with(&user, key, rsa_hash, &mut agent)
+                    .authenticate_publickey_with(&user, key.clone(), rsa_hash, &mut agent)
                     .await
                 {
                     return Ok(());
                 }
+                rejected.push(key);
             }
         }
 
@@ -727,6 +756,12 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
         }
     }
     for path in files.iter().filter(|p| p.exists()) {
+        // Same key the agent already offered: no point asking for its passphrase.
+        if let Some(public) = public_half(path)
+            && rejected.iter().any(|r| r.key_data() == public.key_data())
+        {
+            continue;
+        }
         let key = match russh::keys::load_secret_key(path, None) {
             Ok(k) => k,
             Err(russh::keys::Error::KeyIsEncrypted) => {
@@ -770,6 +805,10 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
         // The answer to a lone hidden prompt is the password: keep it to save it.
         let mut typed: Option<String> = None;
         let mut used_saved = false;
+        // Whether the server has already shown what it thought of the saved
+        // password: a later failure (say, a wrong 2FA code) says nothing about it.
+        let mut saved_judged = false;
+        let mut password_prompt = String::new();
         loop {
             match resp {
                 KeyboardInteractiveAuthResponse::Success => {
@@ -779,7 +818,7 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
                     return Ok(());
                 }
                 KeyboardInteractiveAuthResponse::Failure { .. } => {
-                    if used_saved {
+                    if used_saved && !saved_judged {
                         // The saved password is stale.
                         if let Some(id) = &target.keychain_id {
                             crate::keychain::forget(id);
@@ -807,11 +846,24 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
                         && !prompts[0].echo
                         && (prompts[0].prompt.is_empty()
                             || prompts[0].prompt.to_ascii_lowercase().contains("pass"));
+                    let mut retyping = false;
+                    if used_saved && !saved_judged {
+                        saved_judged = true;
+                        if looks_like_password && prompts[0].prompt == password_prompt {
+                            // Asked for the password again: the saved one was wrong.
+                            if let Some(id) = &target.keychain_id {
+                                crate::keychain::forget(id);
+                            }
+                            tty.error("La contraseña guardada ya no es válida.");
+                            retyping = true;
+                        }
+                    }
                     let mut answers = Vec::new();
                     if looks_like_password && rounds == 1
                         && let Some(p) = saved.take()
                     {
                         used_saved = true;
+                        password_prompt = prompts[0].prompt.clone();
                         answers.push(p);
                     }
                     if answers.is_empty() {
@@ -823,7 +875,7 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
                             };
                             answers.push(tty.read_line(&label, p.echo).await?);
                         }
-                        if rounds == 1 && looks_like_password {
+                        if (rounds == 1 || retyping) && looks_like_password {
                             typed = Some(answers[0].clone());
                         }
                     }
@@ -854,6 +906,13 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
         tty.error("Permiso denegado, inténtalo de nuevo.");
     }
     bail!("autenticación fallida para {user}@{}", target.host)
+}
+
+/// Public key of an identity file, from its `.pub` sibling (no passphrase needed).
+fn public_half(private: &std::path::Path) -> Option<russh::keys::PublicKey> {
+    let mut name = private.as_os_str().to_owned();
+    name.push(".pub");
+    russh::keys::load_public_key(PathBuf::from(name)).ok()
 }
 
 // ---- glue between the async SSH channel and the blocking Session I/O ----------
