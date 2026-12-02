@@ -505,6 +505,13 @@ pub struct ProfileEditor {
     /// Login script rows: (expect, send).
     script: Vec<(Entity<TextInput>, Entity<TextInput>)>,
     show_advanced: bool,
+    /// RDP display, devices and experience options.
+    rdp: crate::rdp_client::RdpOptions,
+    /// Typing a custom desktop size (instead of a preset).
+    rdp_custom: bool,
+    rdp_w: Entity<TextInput>,
+    rdp_h: Entity<TextInput>,
+    rdp_folder: Entity<TextInput>,
     folder_picker: Option<FolderPicker>,
     /// Snapshot of the form when it opened, to warn about unsaved edits.
     initial: String,
@@ -586,6 +593,7 @@ impl ProfileEditor {
         let (mut device, mut baud, mut domain) = (String::new(), String::new(), String::new());
         let (mut auth, mut save_password) = (AuthMethod::Auto, false);
         let (mut fwds, mut agent_forward, mut x11, mut proxy) = (Vec::new(), false, false, Proxy::default());
+        let mut rdp = crate::rdp_client::RdpOptions::default();
         match &profile.kind {
             ProfileKind::Local {
                 shell: s,
@@ -659,12 +667,14 @@ impl ProfileEditor {
                 user: u,
                 domain: d,
                 save_password: sp,
+                options,
             } => {
                 host = h.clone();
                 port = if *p == 3389 { String::new() } else { p.to_string() };
                 user = u.clone();
                 domain = d.clone();
                 save_password = *sp;
+                rdp = options.clone();
             }
         }
 
@@ -715,6 +725,11 @@ impl ProfileEditor {
                 })
                 .collect(),
             show_advanced: false,
+            rdp_custom: !rdp.fits_pane() && !crate::rdp_client::RESOLUTIONS.contains(&(rdp.width, rdp.height)),
+            rdp_w: mk("1920", if rdp.fits_pane() { String::new() } else { rdp.width.to_string() }, cx),
+            rdp_h: mk("1080", if rdp.fits_pane() { String::new() } else { rdp.height.to_string() }, cx),
+            rdp_folder: mk("Ninguna (ej. ~/Compartido)", rdp.shared_folder.clone(), cx),
+            rdp,
             folder_picker: None,
             initial: String::new(),
             _subs: Vec::new(),
@@ -792,6 +807,9 @@ impl ProfileEditor {
             self.device.clone(),
             self.baud.clone(),
             self.domain.clone(),
+            self.rdp_w.clone(),
+            self.rdp_h.clone(),
+            self.rdp_folder.clone(),
         ];
         v.extend(self.forwards.iter().map(|(_, i)| i.clone()));
         for (e, s) in &self.script {
@@ -817,6 +835,7 @@ impl ProfileEditor {
         for (k, _) in &self.forwards {
             out.push_str(&format!("{k:?},"));
         }
+        out.push_str(&format!("{:?}|{}|", self.rdp, self.rdp_custom));
         for input in self.inputs() {
             out.push('\u{1f}');
             out.push_str(input.read(cx).text());
@@ -972,12 +991,26 @@ impl ProfileEditor {
                 if host.is_empty() {
                     return Err("Falta el host.".into());
                 }
+                let mut options = self.rdp.clone();
+                options.shared_folder = self.text(&self.rdp_folder, cx);
+                if self.rdp_custom {
+                    let dim = |e: &Entity<TextInput>, what: &str| -> Result<u16, String> {
+                        let t = self.text(e, cx);
+                        match t.parse::<u16>() {
+                            Ok(v) if (200..=8192).contains(&v) => Ok(v),
+                            _ => Err(format!("{what} no válido: «{t}» (entre 200 y 8192 píxeles)")),
+                        }
+                    };
+                    options.width = dim(&self.rdp_w, "Ancho")?;
+                    options.height = dim(&self.rdp_h, "Alto")?;
+                }
                 ProfileKind::Rdp {
                     host,
                     port: parse_port(self.text(&self.port, cx), 3389)?,
                     user: self.text(&self.user, cx),
                     domain: self.text(&self.domain, cx),
                     save_password: self.save_password,
+                    options,
                 }
             }
         };
@@ -1140,13 +1173,19 @@ impl ProfileEditor {
     }
 
     fn pick_cwd(&mut self, cx: &mut Context<Self>) {
+        let input = self.cwd.clone();
+        self.pick_folder_into(input, "Elegir carpeta inicial", cx);
+    }
+
+    /// Folder chooser that writes the path (with ~) into `input`.
+    fn pick_folder_into(&mut self, input: Entity<TextInput>, title: &'static str, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Elegir carpeta inicial".into()),
+            prompt: Some(title.into()),
         });
-        let cwd = self.cwd.clone();
+        let cwd = input;
         cx.spawn(async move |_, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
                 && let Some(p) = paths.first()
@@ -1322,6 +1361,216 @@ impl ProfileEditor {
                         .child("Pulsa Intro automáticamente tras cada paso (se guarda en texto plano)."),
                 ),
         )
+    }
+
+    /// RDP options, grouped like the macOS RDP app: display, devices and
+    /// sound, experience, keyboard and mouse, session.
+    fn render_rdp_options(&self, col: Div, cx: &mut Context<Self>) -> Div {
+        use crate::rdp_client::{COLOR_DEPTHS, ClipboardMode, KEYBOARD_LAYOUTS, LinkSpeed, RESOLUTIONS, SCALES};
+        let t = theme();
+        let o = &self.rdp;
+        let row = || div().flex().flex_wrap().gap(px(6.));
+        let hint = |text: &'static str| div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(text);
+        // A chip that edits the options when clicked.
+        fn pick(
+            id: impl Into<ElementId>,
+            label: impl Into<SharedString>,
+            on: bool,
+            cx: &mut Context<ProfileEditor>,
+            f: impl Fn(&mut ProfileEditor) + 'static,
+        ) -> Stateful<Div> {
+            crate::ui::chip(id, label, on).on_click(cx.listener(move |ed, _, _, cx| {
+                f(ed);
+                cx.notify();
+            }))
+        }
+        fn check(
+            id: &'static str,
+            on: bool,
+            label: &'static str,
+            cx: &mut Context<ProfileEditor>,
+            f: impl Fn(&mut crate::rdp_client::RdpOptions) + 'static,
+        ) -> Stateful<Div> {
+            checkbox(id, on, label).on_click(cx.listener(move |ed, _, _, cx| {
+                f(&mut ed.rdp);
+                cx.notify();
+            }))
+        }
+
+        // ---- display
+        let fit = o.fits_pane() && !self.rdp_custom;
+        let mut res = row().child(pick("rdp-res-fit", "Ajustar a la ventana", fit, cx, |ed| {
+            ed.rdp_custom = false;
+            ed.rdp.width = 0;
+            ed.rdp.height = 0;
+        }));
+        for (i, (w, h)) in RESOLUTIONS.iter().copied().enumerate() {
+            let on = !self.rdp_custom && o.width == w && o.height == h;
+            res = res.child(pick(("rdp-res", i), format!("{w} × {h}"), on, cx, move |ed| {
+                ed.rdp_custom = false;
+                ed.rdp.width = w;
+                ed.rdp.height = h;
+            }));
+        }
+        res = res.child(pick("rdp-res-custom", "Personalizada…", self.rdp_custom, cx, |ed| {
+            ed.rdp_custom = true;
+        }));
+        let custom = self.rdp_custom.then(|| {
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(div().w(px(90.)).child(self.rdp_w.clone()))
+                .child("×")
+                .child(div().w(px(90.)).child(self.rdp_h.clone()))
+                .child(hint("píxeles"))
+        });
+        let mut scales = row();
+        for (i, sc) in SCALES.iter().copied().enumerate() {
+            let label = if sc == 0 { "Automática".to_string() } else { format!("{sc} %") };
+            scales = scales.child(pick(("rdp-scale", i), label, o.scale == sc, cx, move |ed| ed.rdp.scale = sc));
+        }
+        let mut colors = row();
+        for (i, (bits, label)) in COLOR_DEPTHS.iter().copied().enumerate() {
+            colors = colors.child(pick(("rdp-color", i), label, o.color_depth == bits, cx, move |ed| {
+                ed.rdp.color_depth = bits
+            }));
+        }
+
+        // ---- devices
+        let mut clip = row();
+        for (i, m) in ClipboardMode::ALL.iter().copied().enumerate() {
+            clip = clip.child(pick(("rdp-clip", i), m.label(), o.clipboard == m, cx, move |ed| {
+                ed.rdp.clipboard = m
+            }));
+        }
+        let sound = row()
+            .child(pick("rdp-audio-on", "En este Mac", o.audio, cx, |ed| ed.rdp.audio = true))
+            .child(pick("rdp-audio-off", "No reproducir", !o.audio, cx, |ed| ed.rdp.audio = false));
+
+        // ---- experience
+        let mut speeds = row();
+        for (i, sp) in LinkSpeed::ALL.iter().copied().enumerate() {
+            speeds = speeds.child(pick(("rdp-speed", i), sp.label(), o.speed == sp, cx, move |ed| {
+                ed.rdp.apply_speed(sp)
+            }));
+        }
+        let experience = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(check("rdp-wall", o.wallpaper, "Fondo de escritorio", cx, |o| o.wallpaper = !o.wallpaper))
+            .child(check("rdp-font", o.font_smoothing, "Suavizado de fuentes", cx, |o| {
+                o.font_smoothing = !o.font_smoothing
+            }))
+            .child(check("rdp-comp", o.composition, "Composición de escritorio (transparencias)", cx, |o| {
+                o.composition = !o.composition
+            }))
+            .child(check("rdp-drag", o.window_drag, "Mostrar el contenido al arrastrar ventanas", cx, |o| {
+                o.window_drag = !o.window_drag
+            }))
+            .child(check("rdp-anim", o.menu_animations, "Animaciones de menús y ventanas", cx, |o| {
+                o.menu_animations = !o.menu_animations
+            }))
+            .child(check("rdp-themes", o.themes, "Estilos visuales", cx, |o| o.themes = !o.themes))
+            .child(check("rdp-shadow", o.cursor_shadow, "Sombra del puntero", cx, |o| {
+                o.cursor_shadow = !o.cursor_shadow
+            }))
+            .child(check("rdp-compress", o.compression, "Comprimir los datos de la sesión", cx, |o| {
+                o.compression = !o.compression
+            }));
+
+        // ---- keyboard
+        let mut layouts = row();
+        for (i, (id, label)) in KEYBOARD_LAYOUTS.iter().copied().enumerate() {
+            layouts = layouts.child(pick(("rdp-kbd", i), label, o.keyboard_layout == id, cx, move |ed| {
+                ed.rdp.keyboard_layout = id
+            }));
+        }
+
+        col.child(crate::ui::section_heading("PANTALLA"))
+            .child(field("Resolución", div().flex().flex_col().gap(px(8.)).child(res).children(custom)))
+            .when(fit, |d| {
+                d.child(check(
+                    "rdp-follow",
+                    o.follow_resize,
+                    "Ajustar la resolución al redimensionar la ventana",
+                    cx,
+                    |o| o.follow_resize = !o.follow_resize,
+                ))
+            })
+            .child(check("rdp-retina", o.retina, "Optimizar para pantallas Retina", cx, |o| {
+                o.retina = !o.retina
+            }))
+            .child(hint(
+                "Con Retina se piden píxeles reales (más nítido); sin ella, el escritorio es más pequeño y se amplía.",
+            ))
+            .child(field("Escala de Windows", scales))
+            .child(field("Calidad del color", colors))
+            .child(crate::ui::divider())
+            .child(crate::ui::section_heading("DISPOSITIVOS Y SONIDO"))
+            .child(field("Portapapeles", clip))
+            .child(hint("Texto. Para pegar en el remoto, ⌘V o Ctrl+V dentro del escritorio."))
+            .child(field("Sonido", sound))
+            .child(check("rdp-mic", o.microphone, "Usar el micrófono de este Mac", cx, |o| {
+                o.microphone = !o.microphone
+            }))
+            .child(field(
+                "Carpeta compartida",
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(div().flex_1().child(self.rdp_folder.clone()))
+                    .child(
+                        crate::ui::btn("rdp-folder-pick", "Elegir…", crate::ui::ButtonKind::Secondary).on_click(
+                            cx.listener(|ed, _, _, cx| {
+                                let input = ed.rdp_folder.clone();
+                                ed.pick_folder_into(input, "Carpeta que verá el equipo remoto", cx);
+                            }),
+                        ),
+                    ),
+            ))
+            .child(hint("Aparece en el Explorador de Windows como una unidad más."))
+            .child(check(
+                "rdp-printer",
+                o.printer,
+                "Imprimir en la impresora predeterminada del Mac",
+                cx,
+                |o| o.printer = !o.printer,
+            ))
+            .child(crate::ui::divider())
+            .child(crate::ui::section_heading("EXPERIENCIA"))
+            .child(field("Velocidad de la conexión", speeds))
+            .child(hint("Elegir una velocidad ajusta las casillas de abajo; luego puedes cambiarlas."))
+            .child(experience)
+            .child(crate::ui::divider())
+            .child(crate::ui::section_heading("TECLADO Y RATÓN"))
+            .child(field("Distribución del teclado", layouts))
+            .child(check(
+                "rdp-swap",
+                o.swap_mouse_buttons,
+                "Intercambiar los botones del ratón",
+                cx,
+                |o| o.swap_mouse_buttons = !o.swap_mouse_buttons,
+            ))
+            .child(crate::ui::divider())
+            .child(crate::ui::section_heading("SESIÓN"))
+            .child(check(
+                "rdp-reconnect",
+                o.auto_reconnect,
+                "Reconectar solo si se corta la conexión",
+                cx,
+                |o| o.auto_reconnect = !o.auto_reconnect,
+            ))
+            .child(
+                crate::ui::btn("rdp-defaults", "Restablecer opciones", crate::ui::ButtonKind::Ghost).on_click(
+                    cx.listener(|ed, _, _, cx| {
+                        ed.rdp = crate::rdp_client::RdpOptions::default();
+                        ed.rdp_custom = false;
+                        cx.notify();
+                    }),
+                ),
+            )
     }
 
     fn render_kind_fields(&self, cx: &mut Context<Self>) -> Div {
@@ -1511,6 +1760,7 @@ impl ProfileEditor {
                         })
                 }
             }
+            KindTag::Rdp if self.show_advanced => self.render_rdp_options(col, cx),
             KindTag::Vnc | KindTag::Rdp => {
                 let rdp = self.kind == KindTag::Rdp;
                 let user_label = if rdp {
@@ -1539,7 +1789,7 @@ impl ProfileEditor {
                         })),
                     )
                     .child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(if rdp {
-                        "El escritorio se ajusta al tamaño del panel al conectar (nítido en pantallas Retina)."
+                        "Resolución, color, portapapeles, sonido y más en «Opciones»."
                     } else {
                         "Para otro Mac: activa «Compartir pantalla» y pon tu usuario de macOS."
                     }))
@@ -1691,7 +1941,9 @@ impl Render for ProfileEditor {
             + usize::from(self.agent_forward)
             + usize::from(self.x11)
             + usize::from(!self.script.is_empty());
-        let adv_label = if adv_count > 0 {
+        let adv_label = if self.kind == KindTag::Rdp {
+            "Opciones".to_string()
+        } else if adv_count > 0 {
             format!("Avanzado ({adv_count})")
         } else {
             "Avanzado".to_string()
@@ -1783,7 +2035,7 @@ impl Render for ProfileEditor {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(if self.existing { "Editar perfil" } else { "Nuevo perfil" }),
                     )
-                    .when(self.kind == KindTag::Ssh, |d| {
+                    .when(matches!(self.kind, KindTag::Ssh | KindTag::Rdp), |d| {
                         d.child(
                             div()
                                 .flex()
@@ -1822,7 +2074,7 @@ impl Render for ProfileEditor {
                     .gap(px(14.))
                     .p(px(18.))
                     .overflow_y_scroll()
-                    .when(!(self.kind == KindTag::Ssh && self.show_advanced), |d| {
+                    .when(!(matches!(self.kind, KindTag::Ssh | KindTag::Rdp) && self.show_advanced), |d| {
                         d.child(field("Protocolo", kinds))
                             .child(field("Nombre", self.name.clone()))
                             .child(field("Carpeta", folder_field))
@@ -1830,7 +2082,7 @@ impl Render for ProfileEditor {
                             .child(crate::ui::divider())
                     })
                     .child(self.render_kind_fields(cx))
-                    .when(self.kind != KindTag::Ssh, |d| {
+                    .when(self.kind != KindTag::Ssh && !self.show_advanced, |d| {
                         d.child(crate::ui::divider())
                             .child(field("Script de inicio de sesión", self.render_script(cx)))
                     })

@@ -329,8 +329,25 @@ impl TerminalView {
             // ⌘ shortcuts stay with Rusty; ⌘V pastes into the remote desktop.
             if k.key == "v" {
                 if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
-                    let t: String = t.chars().take(10_000).collect();
-                    let _ = r.input.send(RemoteInput::Text(t));
+                    if r.clipboard_sync.load(std::sync::atomic::Ordering::Relaxed) {
+                        // Shared clipboard: hand the text over and press Ctrl+V
+                        // there, so the remote app pastes it as it would its own.
+                        let _ = r.input.send(RemoteInput::Clipboard(t.to_string()));
+                        let _ = r.input.send(RemoteInput::Modifier {
+                            which: Mod::Control,
+                            down: true,
+                        });
+                        for down in [true, false] {
+                            let _ = r.input.send(RemoteInput::Key { key: "v".into(), down });
+                        }
+                        let _ = r.input.send(RemoteInput::Modifier {
+                            which: Mod::Control,
+                            down: false,
+                        });
+                    } else {
+                        let t: String = t.chars().take(10_000).collect();
+                        let _ = r.input.send(RemoteInput::Text(t));
+                    }
                 }
                 cx.stop_propagation();
             }
@@ -801,6 +818,12 @@ impl TerminalView {
     fn on_mouse_down(&mut self, ev: &MouseDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&self.focus);
         if let Some(r) = self.active_remote() {
+            // Offer what was copied on the Mac meanwhile, so Ctrl+V works there.
+            if r.clipboard_sync.load(std::sync::atomic::Ordering::Relaxed)
+                && let Some(t) = cx.read_from_clipboard().and_then(|c| c.text())
+            {
+                let _ = r.input.send(RemoteInput::Clipboard(t.to_string()));
+            }
             self.remote_buttons |= Self::button_bit(ev.button);
             self.remote_mouse(&r, ev.position);
             return;

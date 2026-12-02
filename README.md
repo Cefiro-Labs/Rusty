@@ -124,9 +124,20 @@ consola de conexión (contraseña, huella del servidor) y, al conectar, se convi
 escritorio remoto, ajustado al panel. Las pestañas, divisiones y la restauración de sesión
 funcionan igual que con un terminal.
 
-- **RDP**: TLS + NLA (CredSSP/NTLM). El escritorio pide el tamaño del panel en píxeles
-  reales y escala de Windows acorde (nítido en Retina). La primera vez muestra la huella
-  SHA-256 de la clave del servidor y la recuerda en `~/.config/rusty/rdp_known_hosts`.
+- **RDP**: TLS + NLA (CredSSP/NTLM). La primera vez muestra la huella SHA-256 de la clave
+  del servidor y la recuerda en `~/.config/rusty/rdp_known_hosts`. En la pestaña
+  **Opciones** del perfil:
+  - **Pantalla**: resolución ajustada a la ventana (y que la sigue al redimensionar) o fija
+    (1280×720 … 3840×2160, o personalizada), optimizar para Retina, escala de Windows
+    (automática o 100–300 %) y calidad del color (32, 24, 16 o 15 bits).
+  - **Dispositivos y sonido**: portapapeles de texto bidireccional, solo de ida, solo de
+    vuelta o desactivado; sonido en este Mac o sin sonido; micrófono del Mac; una carpeta
+    del Mac como unidad en Windows; imprimir en la impresora predeterminada del Mac.
+  - **Experiencia**: velocidad de la conexión (ajusta las casillas), fondo de escritorio,
+    suavizado de fuentes, composición, arrastre con contenido, animaciones, estilos
+    visuales, sombra del puntero y compresión.
+  - **Teclado y ratón**: distribución del teclado de Windows e intercambiar botones.
+  - **Sesión**: reconectar solo si se corta (Esc lo cancela).
 - **VNC**: contraseña VNC, o usuario y contraseña de macOS para la «Compartición de pantalla»
   de otro Mac (autenticación ARD). Codificaciones Tight (JPEG), ZRLE, TRLE, CopyRect y Raw.
   El portapapeles remoto se copia al del Mac.

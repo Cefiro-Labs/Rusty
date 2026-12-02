@@ -5,7 +5,16 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Result, anyhow, bail};
+use ironrdp_cliprdr::CliprdrClient;
+use ironrdp_cliprdr::backend::CliprdrBackend;
+use ironrdp_cliprdr::pdu::{
+    ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsRequest, FileContentsResponse,
+    FormatDataRequest, FormatDataResponse, LockDataId, OwnedFormatDataResponse,
+};
 use ironrdp_connector::{ClientConnector, Credentials, DesktopSize, ServerName};
+use ironrdp_displaycontrol::client::DisplayControlClient;
+use ironrdp_dvc::DrdynvcClient;
+use ironrdp_svc::SvcMessage;
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp_pdu::gcc::KeyboardType;
@@ -34,6 +43,230 @@ pub struct RdpTarget {
     pub keychain_id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub options: RdpOptions,
+}
+
+/// Where the clipboard may flow.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ClipboardMode {
+    Off,
+    /// Mac → remote only.
+    ToRemote,
+    /// Remote → Mac only.
+    ToLocal,
+    #[default]
+    Both,
+}
+
+impl ClipboardMode {
+    pub const ALL: [ClipboardMode; 4] = [Self::Both, Self::ToRemote, Self::ToLocal, Self::Off];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Both => "Bidireccional",
+            Self::ToRemote => "Del Mac al remoto",
+            Self::ToLocal => "Del remoto al Mac",
+            Self::Off => "Desactivado",
+        }
+    }
+    pub fn to_remote(self) -> bool {
+        matches!(self, Self::Both | Self::ToRemote)
+    }
+    pub fn to_local(self) -> bool {
+        matches!(self, Self::Both | Self::ToLocal)
+    }
+}
+
+/// Link quality hint sent to the server (it tunes its encoding to it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum LinkSpeed {
+    #[default]
+    Auto,
+    Lan,
+    Broadband,
+    Slow,
+}
+
+impl LinkSpeed {
+    pub const ALL: [LinkSpeed; 4] = [Self::Auto, Self::Lan, Self::Broadband, Self::Slow];
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Detectar",
+            Self::Lan => "Red local",
+            Self::Broadband => "Banda ancha",
+            Self::Slow => "Lenta o móvil",
+        }
+    }
+}
+
+/// Everything the macOS RDP app lets you tune per connection, or near it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RdpOptions {
+    /// Fixed desktop size in pixels; 0 × 0 = fit the pane.
+    pub width: u16,
+    pub height: u16,
+    /// While fitting the pane, follow it when the window is resized.
+    pub follow_resize: bool,
+    /// Ask for the pane in device pixels (sharp on Retina) rather than points.
+    pub retina: bool,
+    /// Windows scale factor in percent; 0 = from the display.
+    pub scale: u32,
+    /// 32, 24, 16 or 15 bits per pixel.
+    pub color_depth: u32,
+    pub clipboard: ClipboardMode,
+    /// Play the remote sound on this Mac (otherwise no sound).
+    pub audio: bool,
+    /// Send this Mac's microphone to the remote.
+    pub microphone: bool,
+    /// A Mac folder shown on the remote as a drive; empty = none.
+    pub shared_folder: String,
+    /// Remote print jobs go to the Mac's default printer.
+    pub printer: bool,
+    pub speed: LinkSpeed,
+    pub wallpaper: bool,
+    pub font_smoothing: bool,
+    pub composition: bool,
+    pub menu_animations: bool,
+    pub window_drag: bool,
+    pub themes: bool,
+    pub cursor_shadow: bool,
+    /// Bulk compression of the session data.
+    pub compression: bool,
+    /// Windows keyboard layout id (e.g. 0x040A); 0 = the server's own.
+    pub keyboard_layout: u32,
+    pub swap_mouse_buttons: bool,
+    /// Reconnect on its own when an established session drops.
+    pub auto_reconnect: bool,
+}
+
+impl Default for RdpOptions {
+    fn default() -> Self {
+        RdpOptions {
+            width: 0,
+            height: 0,
+            follow_resize: true,
+            retina: true,
+            scale: 0,
+            color_depth: 32,
+            clipboard: ClipboardMode::Both,
+            audio: true,
+            microphone: false,
+            shared_folder: String::new(),
+            printer: false,
+            speed: LinkSpeed::Auto,
+            wallpaper: true,
+            font_smoothing: true,
+            composition: true,
+            menu_animations: false,
+            window_drag: true,
+            themes: true,
+            cursor_shadow: true,
+            compression: true,
+            keyboard_layout: 0,
+            swap_mouse_buttons: false,
+            auto_reconnect: true,
+        }
+    }
+}
+
+/// Fixed sizes offered in the editor.
+pub const RESOLUTIONS: [(u16, u16); 7] = [
+    (1280, 720),
+    (1366, 768),
+    (1440, 900),
+    (1600, 900),
+    (1920, 1080),
+    (2560, 1440),
+    (3840, 2160),
+];
+
+pub const SCALES: [u32; 8] = [0, 100, 125, 150, 175, 200, 250, 300];
+
+pub const COLOR_DEPTHS: [(u32, &str); 4] = [
+    (32, "Millones (32 bits)"),
+    (24, "Color verdadero (24 bits)"),
+    (16, "Miles (16 bits)"),
+    (15, "15 bits"),
+];
+
+/// Windows keyboard layouts (KLID) offered in the editor.
+pub const KEYBOARD_LAYOUTS: [(u32, &str); 10] = [
+    (0, "La del servidor"),
+    (0x040A, "Español"),
+    (0x0403, "Catalán"),
+    (0x0409, "Inglés (EE. UU.)"),
+    (0x0809, "Inglés (Reino Unido)"),
+    (0x080A, "Español (Latinoamérica)"),
+    (0x040C, "Francés"),
+    (0x0407, "Alemán"),
+    (0x0410, "Italiano"),
+    (0x0816, "Portugués"),
+];
+
+impl RdpOptions {
+    /// Experience settings that suit a link speed, like mstsc's presets.
+    pub fn apply_speed(&mut self, speed: LinkSpeed) {
+        self.speed = speed;
+        let (rich, mid) = match speed {
+            LinkSpeed::Auto | LinkSpeed::Lan => (true, true),
+            LinkSpeed::Broadband => (false, true),
+            LinkSpeed::Slow => (false, false),
+        };
+        self.wallpaper = rich;
+        self.composition = rich;
+        self.menu_animations = false;
+        self.window_drag = rich;
+        self.themes = mid;
+        self.font_smoothing = mid;
+        self.cursor_shadow = mid;
+        self.compression = speed != LinkSpeed::Lan;
+    }
+
+    fn performance_flags(&self) -> PerformanceFlags {
+        let mut f = PerformanceFlags::empty();
+        f.set(PerformanceFlags::DISABLE_WALLPAPER, !self.wallpaper);
+        f.set(PerformanceFlags::DISABLE_FULLWINDOWDRAG, !self.window_drag);
+        f.set(PerformanceFlags::DISABLE_MENUANIMATIONS, !self.menu_animations);
+        f.set(PerformanceFlags::DISABLE_THEMING, !self.themes);
+        f.set(PerformanceFlags::DISABLE_CURSOR_SHADOW, !self.cursor_shadow);
+        f.set(PerformanceFlags::ENABLE_FONT_SMOOTHING, self.font_smoothing);
+        f.set(PerformanceFlags::ENABLE_DESKTOP_COMPOSITION, self.composition);
+        f
+    }
+
+    fn connection_type(&self) -> ironrdp_pdu::gcc::ConnectionType {
+        use ironrdp_pdu::gcc::ConnectionType as C;
+        match self.speed {
+            LinkSpeed::Auto => C::Autodetect,
+            LinkSpeed::Lan => C::Lan,
+            LinkSpeed::Broadband => C::BroadbandHigh,
+            LinkSpeed::Slow => C::BroadbandLow,
+        }
+    }
+
+    /// Desktop size and scale to ask for, from the pane (w, h in points, s = backing scale).
+    pub fn desktop_size(&self, pane: (f32, f32, f32)) -> (u16, u16, u32) {
+        let (w, h, s) = pane;
+        let s = s.clamp(1.0, 3.0);
+        let auto_scale = if self.retina { (s * 100.0) as u32 } else { 100 };
+        let scale = if self.scale == 0 { auto_scale } else { self.scale.clamp(100, 500) };
+        if self.width >= 200 && self.height >= 200 {
+            return ((self.width & !1).min(8192), self.height.min(8192), scale);
+        }
+        if w < 64.0 || h < 64.0 {
+            return (1280, 800, scale);
+        }
+        let px = if self.retina { s } else { 1.0 };
+        let even = |v: f32| ((v * px) as u32 & !1).clamp(200, 8192) as u16;
+        (even(w), even(h), scale)
+    }
+
+    pub fn fits_pane(&self) -> bool {
+        !(self.width >= 200 && self.height >= 200)
+    }
 }
 
 impl RdpTarget {
@@ -58,6 +291,85 @@ impl NetworkClient for NoNetwork {
             "Kerberos no está soportado; se usa NTLM"
         ))
     }
+}
+
+// ---- shared clipboard ----------------------------------------------------------------
+
+/// What the CLIPRDR channel tells the session loop. The backend is called from
+/// inside `ActiveStage::process`, so it only queues work for the loop.
+#[derive(Debug)]
+enum ClipEvent {
+    /// The channel is up (or the server asks for our formats again).
+    Ready,
+    /// Something was copied on the remote, in these formats.
+    RemoteCopy(Vec<ClipboardFormatId>),
+    /// The remote wants our clipboard data, in this format.
+    DataRequest(ClipboardFormatId),
+    /// The remote's clipboard text arrived (None = it failed).
+    Data(Option<String>),
+}
+
+#[derive(Debug)]
+struct ClipBackend {
+    tx: flume::Sender<ClipEvent>,
+    /// Format asked for in the paste now in flight.
+    asked: Option<ClipboardFormatId>,
+}
+
+ironrdp_pdu::ironrdp_core::impl_as_any!(ClipBackend);
+
+impl CliprdrBackend for ClipBackend {
+    fn temporary_directory(&self) -> &str {
+        ".cliprdr"
+    }
+
+    fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+        ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
+    }
+
+    fn on_ready(&mut self) {
+        let _ = self.tx.send(ClipEvent::Ready);
+    }
+
+    fn on_request_format_list(&mut self) {
+        let _ = self.tx.send(ClipEvent::Ready);
+    }
+
+    fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
+
+    fn on_remote_copy(&mut self, formats: &[ClipboardFormat]) {
+        let _ = self.tx.send(ClipEvent::RemoteCopy(formats.iter().map(|f| f.id()).collect()));
+    }
+
+    fn on_format_data_request(&mut self, request: FormatDataRequest) {
+        let _ = self.tx.send(ClipEvent::DataRequest(request.format));
+    }
+
+    fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        let text = if response.is_error() {
+            None
+        } else if self.asked == Some(ClipboardFormatId::CF_TEXT) {
+            response.to_string().ok()
+        } else {
+            response.to_unicode_string().ok()
+        };
+        let _ = self.tx.send(ClipEvent::Data(text));
+    }
+
+    fn on_file_contents_request(&mut self, _: FileContentsRequest) {}
+    fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {}
+    fn on_lock(&mut self, _: LockDataId) {}
+    fn on_unlock(&mut self, _: LockDataId) {}
+}
+
+/// Largest clipboard text passed either way.
+const MAX_CLIP: usize = 4 * 1024 * 1024;
+
+/// Text formats we read from the remote, best first.
+fn pick_text_format(formats: &[ClipboardFormatId]) -> Option<ClipboardFormatId> {
+    [ClipboardFormatId::CF_UNICODETEXT, ClipboardFormatId::CF_TEXT]
+        .into_iter()
+        .find(|f| formats.contains(f))
 }
 
 pub fn connect_session(target: RdpTarget) -> Session {
@@ -88,6 +400,7 @@ pub fn connect_session(target: RdpTarget) -> Session {
                 Err(e) => Err(anyhow!("error interno de la conexión RDP: {e}")),
             };
             remote.set_active(false);
+            let was_up = remote.link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
             let why = match r {
                 Ok(()) => {
                     crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
@@ -97,6 +410,25 @@ pub fn connect_session(target: RdpTarget) -> Session {
             };
             crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
             tty.error(&format!("\n{why}"));
+            // A session that was working and dropped comes back on its own,
+            // unless the user says no.
+            if was_up && target.options.auto_reconnect {
+                tty.info("Reconectando en 3 s… · Esc para no hacerlo.");
+                while tty.keys.try_recv().is_ok() {}
+                let wait = tokio::time::timeout(Duration::from_secs(3), async {
+                    loop {
+                        match tty.keys.recv_async().await {
+                            Ok(k) if crate::session::reconnect_choice(&k) == Some(false) => return,
+                            Ok(_) => {}
+                            Err(_) => return,
+                        }
+                    }
+                })
+                .await;
+                if wait.is_err() {
+                    continue;
+                }
+            }
             tty.info(crate::session::RECONNECT_HINT);
             if !crate::session::wait_reconnect_choice_async(&tty.keys).await {
                 break;
@@ -175,7 +507,13 @@ async fn check_server_key(tty: &Tty, host: &str, port: u16, key: &[u8]) -> Resul
     }
 }
 
-fn config(user: String, password: String, domain: Option<String>, size: (u16, u16, u32)) -> ironrdp_connector::Config {
+fn config(
+    user: String,
+    password: String,
+    domain: Option<String>,
+    size: (u16, u16, u32),
+    o: &RdpOptions,
+) -> ironrdp_connector::Config {
     ironrdp_connector::Config {
         desktop_size: DesktopSize {
             width: size.0,
@@ -201,10 +539,14 @@ fn config(user: String, password: String, domain: Option<String>, size: (u16, u1
         keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
         keyboard_functional_keys_count: 12,
-        keyboard_layout: 0,
-        connection_type: ironrdp_pdu::gcc::ConnectionType::NotUsed,
+        keyboard_layout: o.keyboard_layout,
+        connection_type: o.connection_type(),
         ime_file_name: String::new(),
-        bitmap: None,
+        bitmap: (o.color_depth != 32).then(|| ironrdp_connector::BitmapConfig {
+            lossy_compression: true,
+            color_depth: o.color_depth,
+            codecs: ironrdp_pdu::rdp::capability_sets::client_codecs_capabilities(&[]).unwrap_or_default(),
+        }),
         dig_product_id: String::new(),
         client_dir: "C:\\Windows\\System32\\mstscax.dll".into(),
         alternate_shell: String::new(),
@@ -215,12 +557,12 @@ fn config(user: String, password: String, domain: Option<String>, size: (u16, u1
         hardware_id: None,
         request_data: None,
         autologon: false,
-        enable_audio_playback: false,
-        enable_audio_capture: false,
-        performance_flags: PerformanceFlags::default(),
+        enable_audio_playback: o.audio,
+        enable_audio_capture: o.microphone,
+        performance_flags: o.performance_flags(),
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
-        compression_type: None,
+        compression_type: o.compression.then_some(ironrdp_pdu::rdp::client_info::CompressionType::Rdp61),
         enable_server_pointer: true,
         // The pointer is drawn into the image: one cursor, at the right place.
         pointer_software_rendering: true,
@@ -253,10 +595,17 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
         }
     };
     let domain = (!target.domain.is_empty()).then(|| target.domain.clone());
+    let o = &target.options;
+    // Channel traffic that starts outside `ActiveStage::process`.
+    let (clip_tx, clip_rx) = flume::unbounded::<ClipEvent>();
+    let (dvc_tx, dvc_rx) = flume::unbounded::<Vec<SvcMessage>>();
+    remote
+        .clipboard_sync
+        .store(o.clipboard.to_remote(), std::sync::atomic::Ordering::Relaxed);
 
     // Give the pane a moment to report its size.
     tokio::time::sleep(Duration::from_millis(100)).await;
-    let size = remote.wanted_size();
+    let size = target.options.desktop_size(remote.pane());
     tty.info(&format!(
         "Conectando a {}:{} (RDP, {}×{})…",
         target.host, target.port, size.0, size.1
@@ -275,7 +624,8 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     .map_err(|_| late())??;
     let client_addr = stream.local_addr()?;
     let mut framed = TokioFramed::new(stream);
-    let mut connector = ClientConnector::new(config(user, password.clone(), domain, size), client_addr);
+    let mut connector = ClientConnector::new(config(user, password.clone(), domain, size, &target.options), client_addr);
+    attach_channels(&mut connector, &target.options, &clip_tx, &dvc_tx);
 
     let should_upgrade = tokio::time::timeout(step, ironrdp_tokio::connect_begin(&mut framed, &mut connector))
         .await
@@ -374,10 +724,44 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     .build();
     let (mut reader, mut writer) = split_tokio_framed(framed);
     let mut db = Database::new();
+    let mut clip = ClipState::default();
+    // Follow the pane: ask for a new size once it has held still for a tick.
+    let follow = o.fits_pane() && o.follow_resize;
+    let mut tick = tokio::time::interval(Duration::from_millis(400));
+    let mut asked = (ds.width, ds.height);
+    let mut pending: Option<(u16, u16, u32)> = None;
 
     loop {
         let mut closing = false;
         let outputs = tokio::select! {
+            ev = clip_rx.recv_async() => {
+                let Ok(ev) = ev else { continue };
+                clip.on_event(ev, o.clipboard, &mut stage)?
+            }
+            msgs = dvc_rx.recv_async() => {
+                let Ok(msgs) = msgs else { continue };
+                frame_output(stage.encode_dvc_messages(msgs).map_err(|e| anyhow!("RDP: {e}"))?)
+            }
+            _ = tick.tick(), if follow => {
+                let want = o.desktop_size(remote.pane());
+                if (want.0, want.1) == asked {
+                    pending = None;
+                    Vec::new()
+                } else if pending != Some(want) {
+                    pending = Some(want);
+                    Vec::new()
+                } else {
+                    match stage.encode_resize(u32::from(want.0), u32::from(want.1), Some(want.2), None) {
+                        Some(frame) => {
+                            asked = (want.0, want.1);
+                            pending = None;
+                            frame_output(frame.map_err(|e| anyhow!("RDP: {e}"))?)
+                        }
+                        // The display channel is not up yet: try again later.
+                        None => Vec::new(),
+                    }
+                }
+            }
             frame = reader.read_pdu() => {
                 let (action, payload) = frame.map_err(|e| anyhow!("conexión: {e}"))?;
                 stage.process(&mut image, action, &payload, None).map_err(|e| anyhow!("RDP: {e}"))?
@@ -387,8 +771,10 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                 if i == Input::Close {
                     closing = true;
                     stage.graceful_shutdown().map_err(|e| anyhow!("{e}"))?
+                } else if let Input::Clipboard(text) = i {
+                    clip.offer_local(text, o.clipboard, &mut stage)?
                 } else {
-                    let ops = operations(&i, &db);
+                    let ops = operations(&i, &db, o.swap_mouse_buttons);
                     let events = db.apply(ops);
                     if events.is_empty() {
                         Vec::new()
@@ -520,13 +906,204 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     Ok(())
 }
 
+fn frame_output(frame: Vec<u8>) -> Vec<ActiveStageOutput> {
+    if frame.is_empty() {
+        Vec::new()
+    } else {
+        vec![ActiveStageOutput::ResponseFrame(frame)]
+    }
+}
+
+/// Clipboard, sound, microphone, display control, shared folder and printer.
+fn attach_channels(
+    connector: &mut ClientConnector,
+    o: &RdpOptions,
+    clip_tx: &flume::Sender<ClipEvent>,
+    dvc_tx: &flume::Sender<Vec<SvcMessage>>,
+) {
+    let mut dvc = DrdynvcClient::new();
+    if o.fits_pane() && o.follow_resize {
+        dvc = dvc.with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new())));
+    }
+    if o.microphone {
+        let tx = dvc_tx.clone();
+        let uplink: ironrdp_rdpeai::client::DvcUplink = Box::new(move |_, messages| {
+            let _ = tx.send(messages);
+            Ok(())
+        });
+        dvc = dvc.with_dynamic_channel(ironrdp_rdpeai::client::RdpeaiClient::new(
+            Box::new(ironrdp_rdpsnd_native::capture::RdpeaiCaptureBackend::new()),
+            uplink,
+        ));
+    }
+    connector.attach_static_channel(dvc);
+    if o.clipboard != ClipboardMode::Off {
+        connector.attach_static_channel(CliprdrClient::new(Box::new(ClipBackend {
+            tx: clip_tx.clone(),
+            asked: None,
+        })));
+    }
+    if o.audio {
+        connector.attach_static_channel(ironrdp_rdpsnd::client::Rdpsnd::new(Box::new(
+            ironrdp_rdpsnd_native::cpal::RdpsndBackend::new(),
+        )));
+    }
+    // Windows only redirects sound when the device channel is there too.
+    let folder = shared_folder(o);
+    let mut backend = ironrdp_rdpdr_native::backend::NixRdpdrBackend::new(
+        folder.as_ref().map(|(path, _)| path.clone()).unwrap_or_default(),
+    );
+    if o.printer {
+        backend = backend.with_printer(PRINTER_ID, ironrdp_rdpdr_native::printer::PrintTarget::DefaultPrinter);
+    }
+    let mut rdpdr = ironrdp_rdpdr::Rdpdr::new(Box::new(backend), "Rusty".into());
+    if let Some((_, name)) = folder {
+        rdpdr = rdpdr.with_drives(Some(vec![(DRIVE_ID, name)]));
+    }
+    if o.printer {
+        rdpdr = rdpdr.with_printer(PRINTER_ID, "Impresora del Mac".into());
+    }
+    connector.attach_static_channel(rdpdr);
+}
+
+const DRIVE_ID: u32 = 1;
+const PRINTER_ID: u32 = u32::MAX - 1;
+
+/// The shared folder (absolute path, drive name), if set and present.
+fn shared_folder(o: &RdpOptions) -> Option<(String, String)> {
+    let raw = o.shared_folder.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let path = crate::ssh_config::expand_tilde(raw);
+    if !path.is_dir() {
+        return None;
+    }
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().replace('\0', ""))
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "Mac".into());
+    Some((path.to_string_lossy().into_owned(), name))
+}
+
+/// Text on each side, to avoid bouncing the same copy back and forth.
+#[derive(Default)]
+struct ClipState {
+    /// Mac text currently offered to the remote.
+    local: Option<String>,
+    /// Last text the remote put on the Mac.
+    from_remote: Option<String>,
+}
+
+impl ClipState {
+    fn send(
+        stage: &mut ActiveStage,
+        f: impl FnOnce(
+            &mut CliprdrClient,
+        ) -> ironrdp_pdu::PduResult<ironrdp_cliprdr::CliprdrSvcMessages<ironrdp_cliprdr::Client>>,
+    ) -> Result<Vec<ActiveStageOutput>> {
+        let Some(c) = stage.get_svc_processor_mut::<CliprdrClient>() else {
+            return Ok(Vec::new());
+        };
+        let messages = f(c).map_err(|e| anyhow!("portapapeles: {e}"))?;
+        let frame = stage
+            .process_svc_processor_messages(messages)
+            .map_err(|e| anyhow!("portapapeles: {e}"))?;
+        Ok(frame_output(frame))
+    }
+
+    fn formats(&self, mode: ClipboardMode) -> Vec<ClipboardFormat> {
+        if mode.to_remote() && self.local.is_some() {
+            vec![ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)]
+        } else {
+            Vec::new()
+        }
+    }
+
+    /// The Mac clipboard as the view saw it (on a click or ⌘V).
+    fn offer_local(
+        &mut self,
+        text: String,
+        mode: ClipboardMode,
+        stage: &mut ActiveStage,
+    ) -> Result<Vec<ActiveStageOutput>> {
+        if !mode.to_remote()
+            || text.len() > MAX_CLIP
+            || self.local.as_deref() == Some(text.as_str())
+            || self.from_remote.as_deref() == Some(text.as_str())
+        {
+            return Ok(Vec::new());
+        }
+        self.local = Some(text);
+        let formats = self.formats(mode);
+        Self::send(stage, |c| {
+            if c.is_ready() {
+                c.initiate_copy(&formats)
+            } else {
+                Ok(Vec::new().into())
+            }
+        })
+    }
+
+    fn on_event(&mut self, ev: ClipEvent, mode: ClipboardMode, stage: &mut ActiveStage) -> Result<Vec<ActiveStageOutput>> {
+        match ev {
+            ClipEvent::Ready => {
+                let formats = self.formats(mode);
+                Self::send(stage, |c| c.initiate_copy(&formats))
+            }
+            ClipEvent::RemoteCopy(formats) => {
+                let Some(format) = pick_text_format(&formats).filter(|_| mode.to_local()) else {
+                    return Ok(Vec::new());
+                };
+                Self::send(stage, |c| {
+                    if let Some(b) = c.downcast_backend_mut::<ClipBackend>() {
+                        b.asked = Some(format);
+                    }
+                    c.initiate_paste(format)
+                })
+            }
+            ClipEvent::DataRequest(format) => {
+                let reply = match (&self.local, format) {
+                    (Some(t), ClipboardFormatId::CF_UNICODETEXT) if mode.to_remote() => {
+                        OwnedFormatDataResponse::new_unicode_string(t)
+                    }
+                    (Some(t), ClipboardFormatId::CF_TEXT) if mode.to_remote() => OwnedFormatDataResponse::new_string(t),
+                    _ => OwnedFormatDataResponse::new_error(),
+                };
+                Self::send(stage, |c| c.submit_format_data(reply))
+            }
+            ClipEvent::Data(Some(text)) => {
+                let text = text.trim_end_matches('\0').to_string();
+                if !text.is_empty() && text.len() <= MAX_CLIP {
+                    set_mac_clipboard(&text);
+                    self.from_remote = Some(text.clone());
+                    self.local = Some(text);
+                }
+                Ok(Vec::new())
+            }
+            ClipEvent::Data(None) => Ok(Vec::new()),
+        }
+    }
+}
+
+fn set_mac_clipboard(text: &str) {
+    crate::vnc_client::set_clipboard(text);
+}
+
 /// Translate one input event into IronRDP operations.
-fn operations(i: &Input, db: &Database) -> Vec<Operation> {
+fn operations(i: &Input, db: &Database, swap_buttons: bool) -> Vec<Operation> {
     let _ = db;
     let sc = |code: u16| Scancode::from_u16(code);
     match i {
         Input::Mouse { x, y, buttons } => {
             let mut ops = vec![Operation::MouseMove(MousePosition { x: *x, y: *y })];
+            // Left-handed: the Mac's left button is the remote's right one.
+            let buttons = if swap_buttons {
+                (buttons & !0b101) | ((buttons & 1) << 2) | ((buttons & 4) >> 2)
+            } else {
+                *buttons
+            };
             for (bit, b) in [
                 (1u8, MouseButton::Left),
                 (2, MouseButton::Middle),
@@ -581,7 +1158,7 @@ fn operations(i: &Input, db: &Database) -> Vec<Operation> {
                 }
             })
             .collect(),
-        Input::Close => Vec::new(),
+        Input::Clipboard(_) | Input::Close => Vec::new(),
     }
 }
 
@@ -592,7 +1169,7 @@ mod tests {
     #[test]
     fn input_to_operations() {
         let db = Database::new();
-        let ops = operations(&Input::Text("ñA\n".into()), &db);
+        let ops = operations(&Input::Text("ñA\n".into()), &db, false);
         assert_eq!(ops.len(), 6);
         assert!(matches!(ops[0], Operation::UnicodeKeyPressed('ñ')));
         assert!(matches!(ops[4], Operation::KeyPressed(_)));
@@ -602,9 +1179,57 @@ mod tests {
                 down: true,
             },
             &db,
+            false,
         );
         assert!(matches!(ops.as_slice(), [Operation::KeyPressed(sc)] if *sc == Scancode::from_u16(0xe04b)));
         assert_eq!(fingerprint(b"x").len(), 32 * 3 - 1);
+    }
+
+    /// Left-handed mouse: the left button reaches the remote as the right one.
+    #[test]
+    fn swapped_buttons() {
+        let db = Database::new();
+        let ops = operations(&Input::Mouse { x: 1, y: 1, buttons: 1 }, &db, true);
+        assert!(ops.iter().any(|o| matches!(o, Operation::MouseButtonPressed(MouseButton::Right))));
+        assert!(ops.iter().any(|o| matches!(o, Operation::MouseButtonReleased(MouseButton::Left))));
+    }
+
+    #[test]
+    fn desktop_size_options() {
+        let mut o = RdpOptions::default();
+        // Fit the pane, Retina: device pixels and the display's scale.
+        assert_eq!(o.desktop_size((800.0, 600.0, 2.0)), (1600, 1200, 200));
+        // Without Retina: points, 100 %.
+        o.retina = false;
+        assert_eq!(o.desktop_size((800.0, 600.0, 2.0)), (800, 600, 100));
+        // A fixed size wins over the pane; width is kept even.
+        o.width = 1921;
+        o.height = 1080;
+        o.scale = 150;
+        assert_eq!(o.desktop_size((800.0, 600.0, 2.0)), (1920, 1080, 150));
+        assert!(!o.fits_pane());
+    }
+
+    /// Old profiles without options get the defaults.
+    #[test]
+    fn options_default_from_old_profiles() {
+        let t: RdpTarget = toml::from_str("host = \"w\"\nport = 3389\n").unwrap();
+        assert_eq!(t.options, RdpOptions::default());
+        let o: RdpOptions = toml::from_str("clipboard = \"to-local\"\n").unwrap();
+        assert_eq!(o.clipboard, ClipboardMode::ToLocal);
+        assert!(o.audio);
+    }
+
+    #[test]
+    fn speed_presets() {
+        let mut o = RdpOptions::default();
+        o.apply_speed(LinkSpeed::Slow);
+        assert!(!o.wallpaper && !o.font_smoothing && o.compression);
+        o.apply_speed(LinkSpeed::Lan);
+        assert!(o.wallpaper && o.font_smoothing && !o.compression);
+        let f = o.performance_flags();
+        assert!(f.contains(PerformanceFlags::ENABLE_FONT_SMOOTHING));
+        assert!(!f.contains(PerformanceFlags::DISABLE_WALLPAPER));
     }
 }
 
