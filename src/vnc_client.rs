@@ -251,6 +251,7 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                             [X11Event::KeyEvent((k, true).into()), X11Event::KeyEvent((k, false).into())]
                         })
                         .collect(),
+                    Input::Clipboard(_) => Vec::new(),
                     Input::Close => {
                         let _ = vnc.close().await;
                         return Ok(());

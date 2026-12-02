@@ -133,6 +133,8 @@ pub enum ProfileKind {
         domain: String,
         #[serde(default)]
         save_password: bool,
+        #[serde(default)]
+        options: crate::rdp_client::RdpOptions,
     },
 }
 
@@ -449,6 +451,7 @@ impl Profile {
                 user,
                 domain,
                 save_password,
+                options,
             } => Launch::Rdp(crate::rdp_client::RdpTarget {
                 host: host.clone(),
                 port: *port,
@@ -456,6 +459,7 @@ impl Profile {
                 domain: domain.clone(),
                 keychain_id: save_password.then(|| self.id.clone()),
                 name: Some(self.name.clone()),
+                options: options.clone(),
             }),
         }
     }
