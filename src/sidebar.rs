@@ -59,7 +59,6 @@ struct Item {
 
 #[derive(Clone, PartialEq, Eq)]
 enum SelectedNode {
-    Local,
     Folder(String),
     Profile(String),
     SshHost(String),
@@ -584,6 +583,7 @@ impl Sidebar {
         };
         div()
             .id(id)
+            .flex_none()
             .mx(px(8.))
             .pl(px(9. + indent_px))
             .pr(px(10.))
@@ -593,11 +593,7 @@ impl Sidebar {
             .items_center()
             .gap(px(9.))
             .cursor_pointer()
-            .when(selected, |d| {
-                d.bg(to_hsla(t.accent).opacity(0.15))
-                    .border_1()
-                    .border_color(to_hsla(t.accent).opacity(0.35))
-            })
+            .when(selected, |d| d.bg(to_hsla(t.accent).opacity(0.16)))
             .when(!selected, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
             .child(kind_badge(item.kind, item.color))
             .child(
@@ -714,24 +710,22 @@ impl Sidebar {
 
             let folder_row = div()
                 .id(SharedString::from(format!("folder-{}", g.id)))
+                .flex_none()
                 .mx(px(8.))
                 .pl(px(8. + indent))
                 .pr(px(10.))
                 .h(px(30.))
                 .rounded(px(7.))
+                .border_1()
+                .border_color(gpui::transparent_black())
                 .flex()
                 .items_center()
                 .gap(px(6.))
                 .cursor_pointer()
-                .when(is_selected, |d| {
-                    d.bg(to_hsla(t.accent).opacity(0.15))
-                        .border_1()
-                        .border_color(to_hsla(t.accent).opacity(0.35))
-                })
+                .when(is_selected, |d| d.bg(to_hsla(t.accent).opacity(0.16)))
                 .when(!is_selected, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
                 .drag_over::<DraggedNode>(move |s, _, _, _| {
                     s.bg(to_hsla(t.accent).opacity(0.18))
-                        .border_1()
                         .border_color(to_hsla(t.accent).opacity(0.55))
                 })
                 .on_drop(cx.listener(move |sb, d: &DraggedNode, _, cx| {
@@ -909,7 +903,6 @@ impl Render for Sidebar {
                     .get_or_init(|| std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()))
                     .clone()
             };
-            let local_sel = self.selected_node == Some(SelectedNode::Local);
             list = list.child(
                 self.row(
                     "local",
@@ -923,25 +916,23 @@ impl Render for Sidebar {
                         profile: None,
                         launch: Launch::local(),
                     },
-                    local_sel,
+                    false,
                     0.0,
                     false,
                 )
-                .on_click(cx.listener(|sb, ev: &ClickEvent, window, cx| {
+                .active(|d| d.bg(to_hsla(t.accent).opacity(0.16)))
+                .on_click(cx.listener(|sb, _, window, cx| {
                     cx.stop_propagation();
-                    sb.selected_node = Some(SelectedNode::Local);
+                    sb.selected_node = None;
                     sb.menu = None;
-                    if ev.click_count() >= 2 {
-                        sb.with_ws(cx, |ws, cx| ws.open_tab(Launch::local(), window, cx));
-                    } else {
-                        cx.notify();
-                    }
+                    sb.with_ws(cx, |ws, cx| ws.open_tab(Launch::local(), window, cx));
+                    cx.notify();
                 }))
                 .on_mouse_down(
                     MouseButton::Right,
                     cx.listener(|sb, ev: &MouseDownEvent, _, cx| {
                         cx.stop_propagation();
-                        sb.selected_node = Some(SelectedNode::Local);
+                        sb.selected_node = None;
                         sb.menu = Some((ContextTarget::Local, ev.position));
                         cx.notify();
                     }),
@@ -961,16 +952,18 @@ impl Render for Sidebar {
                 list = list.child(
                     div()
                         .id("connections-root-header")
+                        .flex_none()
                         .mx(px(8.))
                         .mt(px(10.))
                         .px(px(8.))
                         .h(px(26.))
                         .rounded(px(6.))
+                        .border_1()
+                        .border_color(gpui::transparent_black())
                         .flex()
                         .items_center()
                         .drag_over::<DraggedNode>(move |s, _, _, _| {
                             s.bg(to_hsla(t.accent).opacity(0.18))
-                                .border_1()
                                 .border_color(to_hsla(t.accent).opacity(0.55))
                         })
                         .on_drop(cx.listener(|sb, d: &DraggedNode, _, cx| {
@@ -1018,6 +1011,7 @@ impl Render for Sidebar {
                 list = list.child(
                     div()
                         .id("ssh-config-header")
+                        .flex_none()
                         .mx(px(8.))
                         .mt(px(12.))
                         .px(px(8.))
