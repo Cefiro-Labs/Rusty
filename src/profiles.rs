@@ -173,6 +173,18 @@ impl KindTag {
             KindTag::Rdp => "RDP",
         }
     }
+
+    /// Icon name (see `src/icons.rs`).
+    pub fn icon(self) -> &'static str {
+        match self {
+            KindTag::Local => "terminal",
+            KindTag::Ssh => "server",
+            KindTag::Telnet => "radio",
+            KindTag::Serial => "cpu",
+            KindTag::Vnc => "monitor",
+            KindTag::Rdp => "remote-desktop",
+        }
+    }
 }
 
 impl ProfileKind {
@@ -247,6 +259,64 @@ impl Launch {
 }
 
 impl Profile {
+    /// A blank SSH profile in `group`, ready for the editor.
+    pub fn new_ssh(group: Option<String>, host: impl Into<String>) -> Self {
+        let host = host.into();
+        Profile {
+            id: new_id("p"),
+            name: host.clone(),
+            group,
+            color: None,
+            login_script: Vec::new(),
+            kind: ProfileKind::Ssh {
+                host,
+                port: 22,
+                port_explicit: false,
+                user: String::new(),
+                auth: crate::ssh::AuthMethod::Auto,
+                identity_file: String::new(),
+                proxy_jump: String::new(),
+                save_password: false,
+                forwards: Vec::new(),
+                agent_forward: false,
+                x11: false,
+                proxy: Default::default(),
+                shell: String::new(),
+            },
+        }
+    }
+
+    /// A blank local-shell profile in `group`.
+    pub fn new_local(group: Option<String>) -> Self {
+        Profile {
+            id: new_id("p"),
+            name: String::new(),
+            group,
+            color: None,
+            login_script: Vec::new(),
+            kind: ProfileKind::Local {
+                shell: String::new(),
+                args: Vec::new(),
+                cwd: String::new(),
+                env: Default::default(),
+            },
+        }
+    }
+
+    /// A local profile that just opens the default shell (no args, no
+    /// directory): with one of these, the generic "Terminal local" entry is
+    /// redundant.
+    pub fn is_plain_default_shell(&self, default_shell: &str) -> bool {
+        let ProfileKind::Local { shell, args, cwd, .. } = &self.kind else {
+            return false;
+        };
+        if !cwd.trim().is_empty() || !args.is_empty() {
+            return false;
+        }
+        let s = shell.trim();
+        s.is_empty() || crate::ssh_config::expand_tilde(s).to_string_lossy() == default_shell
+    }
+
     pub fn subtitle(&self) -> String {
         match &self.kind {
             ProfileKind::Local { shell, cwd, .. } => {

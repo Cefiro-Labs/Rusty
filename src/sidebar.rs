@@ -2,6 +2,7 @@
 //! nested folders, left-click to select/expand, double-click to connect,
 //! right-click context menus, drag-and-drop organization, and fuzzy search.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -12,14 +13,13 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::menu::{Entry as MenuEntry, context_menu};
-use crate::profiles::{Group, KindTag, Launch, Profile, ProfileKind, Store, new_id};
-use crate::ssh::{AuthMethod, SshTarget};
+use crate::profiles::{Group, KindTag, Launch, Profile, Store};
+use crate::ssh::SshTarget;
 use crate::ssh_config::SshConfig;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{color_by_name, hairline, kind_color, mono_font, surface_elevated, theme, to_hsla};
 use crate::workspace::Workspace;
 
-pub const SIDEBAR_W: f32 = 248.0;
 
 const UNGROUPED: &str = "_none";
 const SSH_CONFIG: &str = "_ssh_config";
@@ -120,7 +120,15 @@ pub struct Sidebar {
     /// Selected node in file-explorer mode.
     selected_node: Option<SelectedNode>,
     collapsed: HashSet<String>,
+    /// Profiles per folder, subfolders included (computed on reload).
+    totals: std::collections::HashMap<String, usize>,
     menu: Option<(ContextTarget, Point<Pixels>)>,
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    /// Children added to the list in the last render, and where each
+    /// selectable node landed: for ↑ ↓ and scrolling it into view.
+    child_count: Cell<usize>,
+    rows: RefCell<Vec<(SelectedNode, usize)>>,
     watch_paths: Vec<PathBuf>,
     watch_sig: WatchStamp,
     _sub: Subscription,
@@ -161,11 +169,13 @@ impl Sidebar {
                 InputEvent::Up => {
                     if !sb.query.is_empty() {
                         sb.selected = sb.selected.saturating_sub(1);
+                        sb.scroll.scroll_to_item(sb.selected);
                     }
                 }
                 InputEvent::Down => {
                     if !sb.query.is_empty() {
                         sb.selected = (sb.selected + 1).min(sb.visible().len().saturating_sub(1));
+                        sb.scroll.scroll_to_item(sb.selected);
                     }
                 }
                 InputEvent::Submit => sb.submit(window, cx),
@@ -211,8 +221,13 @@ impl Sidebar {
             query: String::new(),
             selected: 0,
             selected_node: None,
-            collapsed: HashSet::new(),
+            collapsed: crate::settings::get().collapsed_folders.into_iter().collect(),
+            totals: Default::default(),
             menu: None,
+            focus: cx.focus_handle(),
+            scroll: ScrollHandle::new(),
+            child_count: Cell::new(0),
+            rows: RefCell::new(Vec::new()),
             watch_paths: Vec::new(),
             watch_sig: Vec::new(),
             _sub: sub,
@@ -220,6 +235,106 @@ impl Sidebar {
         };
         s.reload();
         s
+    }
+
+    fn counted(&self, list: Stateful<Div>) -> Stateful<Div> {
+        self.child_count.set(self.child_count.get() + 1);
+        list
+    }
+
+    fn toggle_folder(&mut self, id: &str) {
+        if !self.collapsed.remove(id) {
+            self.collapsed.insert(id.to_string());
+        }
+        self.save_collapsed();
+    }
+
+    /// Folded folders survive restarts.
+    fn save_collapsed(&self) {
+        let mut v: Vec<String> = self.collapsed.iter().cloned().collect();
+        v.sort();
+        crate::settings::update(|s| s.collapsed_folders = v);
+    }
+
+    fn select_node(&mut self, node: SelectedNode) {
+        if let Some((_, ix)) = self.rows.borrow().iter().find(|(n, _)| *n == node) {
+            self.scroll.scroll_to_item(*ix);
+        }
+        self.selected_node = Some(node);
+    }
+
+    fn item_for(&self, node: &SelectedNode) -> Option<Item> {
+        self.items
+            .iter()
+            .find(|i| match (node, &i.profile) {
+                (SelectedNode::Profile(id), Some(p)) => &p.id == id,
+                (SelectedNode::SshHost(name), None) => &i.name == name && i.group == SSH_CONFIG,
+                _ => false,
+            })
+            .cloned()
+    }
+
+    /// Arrow keys walk the tree like Finder's list view: ← folds or goes to
+    /// the parent folder, → unfolds, Intro opens a connection or toggles a folder.
+    fn on_tree_key(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.query.is_empty() || ev.keystroke.modifiers.modified() {
+            return;
+        }
+        let order: Vec<SelectedNode> = self.rows.borrow().iter().map(|(n, _)| n.clone()).collect();
+        if order.is_empty() {
+            return;
+        }
+        let pos = self.selected_node.as_ref().and_then(|s| order.iter().position(|n| n == s));
+        let folder_of = |sb: &Self, n: &SelectedNode| -> Option<String> {
+            match n {
+                SelectedNode::Folder(id) => sb.groups.iter().find(|g| &g.id == id)?.parent.clone(),
+                SelectedNode::Profile(_) => sb
+                    .item_for(n)
+                    .map(|i| i.group)
+                    .filter(|g| sb.groups.iter().any(|x| &x.id == g)),
+                SelectedNode::SshHost(_) => None,
+            }
+        };
+        match ev.keystroke.key.as_str() {
+            "down" => {
+                let next = pos.map_or(0, |p| (p + 1).min(order.len() - 1));
+                self.select_node(order[next].clone());
+            }
+            "up" => {
+                let next = pos.map_or(order.len() - 1, |p| p.saturating_sub(1));
+                self.select_node(order[next].clone());
+            }
+            "left" => match self.selected_node.clone() {
+                Some(SelectedNode::Folder(id)) if !self.collapsed.contains(&id) => self.toggle_folder(&id),
+                Some(n) => {
+                    if let Some(parent) = folder_of(self, &n) {
+                        self.select_node(SelectedNode::Folder(parent));
+                    }
+                }
+                None => return,
+            },
+            "right" => match self.selected_node.clone() {
+                Some(SelectedNode::Folder(id)) if self.collapsed.contains(&id) => self.toggle_folder(&id),
+                Some(_) => {
+                    if let Some(p) = pos.filter(|p| p + 1 < order.len()) {
+                        self.select_node(order[p + 1].clone());
+                    }
+                }
+                None => return,
+            },
+            "enter" => match self.selected_node.clone() {
+                Some(SelectedNode::Folder(id)) => self.toggle_folder(&id),
+                Some(n) => {
+                    if let Some(item) = self.item_for(&n) {
+                        self.open(&item, window, cx);
+                    }
+                }
+                None => return,
+            },
+            _ => return,
+        }
+        cx.stop_propagation();
+        cx.notify();
     }
 
     /// Show an error from an operation started elsewhere (e.g. the workspace).
@@ -285,6 +400,11 @@ impl Sidebar {
             });
         }
         self.items = items;
+        self.totals = self
+            .groups
+            .iter()
+            .map(|g| (g.id.clone(), self.folder_total(&g.id, &mut HashSet::new())))
+            .collect();
     }
 
     pub fn focus_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -386,8 +506,10 @@ impl Sidebar {
         });
         match res {
             Ok(true) => {
-                if let Some(fid) = &target_folder {
-                    self.collapsed.remove(fid);
+                if let Some(fid) = &target_folder
+                    && self.collapsed.remove(fid)
+                {
+                    self.save_collapsed();
                 }
                 self.error = None;
                 self.with_ws(cx, |ws, cx| ws.profiles_changed(cx));
@@ -401,72 +523,18 @@ impl Sidebar {
     }
 
     fn new_profile(&self, group: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let p = Profile {
-            id: new_id("p"),
-            name: String::new(),
-            group,
-            color: None,
-            login_script: Vec::new(),
-            kind: ProfileKind::Ssh {
-                host: String::new(),
-                port: 22,
-                port_explicit: false,
-                user: String::new(),
-                auth: AuthMethod::Auto,
-                identity_file: String::new(),
-                proxy_jump: String::new(),
-                save_password: false,
-                forwards: Vec::new(),
-                agent_forward: false,
-                x11: false,
-                proxy: Default::default(),
-                shell: String::new(),
-            },
-        };
+        let p = Profile::new_ssh(group, "");
         self.with_ws(cx, |ws, cx| ws.edit_profile(p, false, window, cx));
     }
 
     fn new_local_profile(&self, group: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
-        let p = Profile {
-            id: new_id("p"),
-            name: String::new(),
-            group,
-            color: None,
-            login_script: Vec::new(),
-            kind: ProfileKind::Local {
-                shell: String::new(),
-                args: Vec::new(),
-                cwd: String::new(),
-                env: Default::default(),
-            },
-        };
+        let p = Profile::new_local(group);
         self.with_ws(cx, |ws, cx| ws.edit_profile(p, false, window, cx));
     }
 
     /// A ~/.ssh/config host copied into a new, editable profile.
     fn save_as_profile(&self, item: &Item, window: &mut Window, cx: &mut Context<Self>) {
-        let p = Profile {
-            id: new_id("p"),
-            name: item.name.clone(),
-            group: None,
-            color: None,
-            login_script: Vec::new(),
-            kind: ProfileKind::Ssh {
-                host: item.name.clone(),
-                port: 22,
-                port_explicit: false,
-                user: String::new(),
-                auth: AuthMethod::Auto,
-                identity_file: String::new(),
-                proxy_jump: String::new(),
-                save_password: false,
-                forwards: Vec::new(),
-                agent_forward: false,
-                x11: false,
-                proxy: Default::default(),
-                shell: String::new(),
-            },
-        };
+        let p = Profile::new_ssh(None, item.name.clone());
         self.with_ws(cx, |ws, cx| ws.edit_profile(p, false, window, cx));
     }
 
@@ -703,8 +771,12 @@ impl Sidebar {
         } else {
             item.subtitle.clone()
         };
+        // Long names and addresses get cut with "…": show them whole on hover.
+        let long = subtitle.chars().count() > 28 || item.name.chars().count() > 24;
+        let full = format!("{}\n{}", item.name, subtitle);
         div()
             .id(id)
+            .when(long, |d| d.tooltip(crate::ui::tooltip(full)))
             .relative()
             .flex_none()
             .mx(px(8.))
@@ -752,7 +824,7 @@ impl Sidebar {
                     .child(
                         div()
                             .font_family(mono_font())
-                            .text_size(px(10.5))
+                            .text_size(px(11.))
                             .text_color(to_hsla(t.muted))
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -768,6 +840,7 @@ impl Sidebar {
             None => SelectedNode::SshHost(item.name.clone()),
         };
         let is_selected = self.selected_node.as_ref() == Some(&node_id);
+        self.rows.borrow_mut().push((node_id.clone(), self.child_count.get()));
         let open_item = item.clone();
         let ctx_target = match &item.profile {
             Some(p) => ContextTarget::Profile(Box::new(p.clone())),
@@ -835,7 +908,7 @@ impl Sidebar {
             }
             let collapsed = self.collapsed.contains(&g.id);
             let is_selected = self.selected_node.as_ref() == Some(&SelectedNode::Folder(g.id.clone()));
-            let total = self.folder_total(&g.id, &mut HashSet::new());
+            let total = self.totals.get(&g.id).copied().unwrap_or(0);
             let indent = (depth as f32) * 14.0;
             let gid_toggle = g.id.clone();
             let gid_drop = g.id.clone();
@@ -913,7 +986,7 @@ impl Sidebar {
                     div()
                         .flex_none()
                         .font_family(mono_font())
-                        .text_size(px(10.5))
+                        .text_size(px(11.))
                         .text_color(to_hsla(t.muted))
                         .child(total.to_string()),
                 )
@@ -921,9 +994,7 @@ impl Sidebar {
                     cx.stop_propagation();
                     sb.selected_node = Some(SelectedNode::Folder(gid_toggle.clone()));
                     sb.menu = None;
-                    if !sb.collapsed.remove(&gid_toggle) {
-                        sb.collapsed.insert(gid_toggle.clone());
-                    }
+                    sb.toggle_folder(&gid_toggle);
                     cx.notify();
                 }))
                 .on_mouse_down(
@@ -936,7 +1007,10 @@ impl Sidebar {
                     }),
                 );
 
-            *list = std::mem::replace(list, div().id("tmp")).child(folder_row);
+            self.rows
+                .borrow_mut()
+                .push((SelectedNode::Folder(g.id.clone()), self.child_count.get()));
+            *list = self.counted(std::mem::replace(list, div().id("tmp"))).child(folder_row);
 
             if collapsed {
                 continue;
@@ -955,7 +1029,7 @@ impl Sidebar {
 
             let child_indent = ((depth + 1) as f32) * 14.0;
             if members.is_empty() && !has_subfolders {
-                *list = std::mem::replace(list, div().id("tmp")).child(
+                *list = self.counted(std::mem::replace(list, div().id("tmp"))).child(
                     div()
                         .pl(px(22. + child_indent))
                         .py(px(4.))
@@ -966,7 +1040,7 @@ impl Sidebar {
             } else {
                 for (i, item) in members {
                     let row = self.profile_row(i, &item, child_indent, cx);
-                    *list = std::mem::replace(list, div().id("tmp")).child(row);
+                    *list = self.counted(std::mem::replace(list, div().id("tmp"))).child(row);
                 }
             }
         }
@@ -975,22 +1049,21 @@ impl Sidebar {
 
 /// Direct monochrome protocol icon without decorative box clutter.
 fn kind_icon(kind: KindTag, color: Rgb) -> Svg {
-    let icon_name = match kind {
-        KindTag::Local => "terminal",
-        KindTag::Ssh => "server",
-        KindTag::Telnet => "radio",
-        KindTag::Serial => "cpu",
-        KindTag::Vnc | KindTag::Rdp => "monitor",
-    };
-    crate::ui::icon(icon_name, 14.5, to_hsla(color))
+    crate::ui::icon(kind.icon(), 14.5, to_hsla(color))
 }
 
 impl Render for Sidebar {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
         let filtering = !self.query.is_empty();
+        self.child_count.set(0);
+        self.rows.borrow_mut().clear();
         let mut list = div()
             .id("hostlist")
+            .track_focus(&self.focus)
+            .track_scroll(&self.scroll)
+            .on_key_down(cx.listener(Self::on_tree_key))
+            .capture_any_mouse_down(cx.listener(|sb, _, window, _| window.focus(&sb.focus)))
             .flex()
             .flex_col()
             .flex_1()
@@ -1015,7 +1088,7 @@ impl Render for Sidebar {
             let vis = self.visible();
             for (i, item) in vis.iter().enumerate() {
                 let it = item.clone();
-                list = list.child(
+                list = self.counted(list).child(
                     self.row(("hit", i), item, i == self.selected, 0.0, true)
                         .on_click(cx.listener(move |sb, _, window, cx| {
                             cx.stop_propagation();
@@ -1024,7 +1097,7 @@ impl Render for Sidebar {
                 );
             }
             if vis.is_empty() {
-                list = list.child(
+                list = self.counted(list).child(
                     div()
                         .px(px(14.))
                         .py(px(10.))
@@ -1042,20 +1115,12 @@ impl Render for Sidebar {
                 .filter(|(_, i)| i.group == UNGROUPED && i.kind == KindTag::Local)
                 .map(|(i, x)| (i, x.clone()))
                 .collect();
-            let covers_default = root_locals.iter().any(|(_, item)| {
-                let Some(p) = &item.profile else { return false };
-                let ProfileKind::Local { shell, args, cwd, .. } = &p.kind else {
-                    return false;
-                };
-                if !cwd.trim().is_empty() || !args.is_empty() {
-                    return false;
-                }
-                let s = shell.trim();
-                s.is_empty() || crate::ssh_config::expand_tilde(s).to_string_lossy() == default_shell
-            });
+            let covers_default = root_locals
+                .iter()
+                .any(|(_, item)| item.profile.as_ref().is_some_and(|p| p.is_plain_default_shell(&default_shell)));
 
             if !root_locals.is_empty() {
-                list = list.child(
+                list = self.counted(list).child(
                     div()
                         .id("local-section-header")
                         .flex_none()
@@ -1077,7 +1142,7 @@ impl Render for Sidebar {
                         .child(
                             div()
                                 .font_family(mono_font())
-                                .text_size(px(10.))
+                                .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(to_hsla(t.muted))
                                 .child("LOCAL"),
@@ -1086,7 +1151,7 @@ impl Render for Sidebar {
             }
 
             if root_locals.is_empty() || !covers_default {
-                list = list.child(
+                list = self.counted(list).child(
                     self.row(
                         "local",
                         &Item {
@@ -1152,7 +1217,7 @@ impl Render for Sidebar {
                         )
                         .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()));
                 }
-                list = list.child(row);
+                list = self.counted(list).child(row);
             }
 
             // Root "CONEXIONES" header — drop zone for moving folders/profiles back to root.
@@ -1165,7 +1230,7 @@ impl Render for Sidebar {
                 .collect();
 
             if !self.groups.is_empty() || !root_profiles.is_empty() {
-                list = list.child(
+                list = self.counted(list).child(
                     div()
                         .id("connections-root-header")
                         .flex_none()
@@ -1196,7 +1261,7 @@ impl Render for Sidebar {
                         .child(
                             div()
                                 .font_family(mono_font())
-                                .text_size(px(10.))
+                                .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(to_hsla(t.muted))
                                 .child("CONEXIONES"),
@@ -1212,7 +1277,7 @@ impl Render for Sidebar {
             // Root (unfiled) profiles
             for (i, item) in root_profiles {
                 let row = self.profile_row(i, &item, 0.0, cx);
-                list = list.child(row);
+                list = self.counted(list).child(row);
             }
 
             // ~/.ssh/config section
@@ -1225,7 +1290,7 @@ impl Render for Sidebar {
                 .collect();
             if !ssh_items.is_empty() {
                 let collapsed = self.collapsed.contains(SSH_CONFIG);
-                list = list.child(
+                list = self.counted(list).child(
                     div()
                         .id("ssh-config-header")
                         .flex_none()
@@ -1248,7 +1313,7 @@ impl Render for Sidebar {
                             div()
                                 .flex_1()
                                 .font_family(mono_font())
-                                .text_size(px(10.))
+                                .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(to_hsla(t.muted))
                                 .child("~/.SSH/CONFIG"),
@@ -1257,22 +1322,20 @@ impl Render for Sidebar {
                             div()
                                 .flex_none()
                                 .font_family(mono_font())
-                                .text_size(px(10.5))
+                                .text_size(px(11.))
                                 .text_color(to_hsla(t.muted))
                                 .child(ssh_items.len().to_string()),
                         )
                         .on_click(cx.listener(|sb, _, _, cx| {
                             cx.stop_propagation();
-                            if !sb.collapsed.remove(SSH_CONFIG) {
-                                sb.collapsed.insert(SSH_CONFIG.into());
-                            }
+                            sb.toggle_folder(SSH_CONFIG);
                             cx.notify();
                         })),
                 );
                 if !collapsed {
                     for (i, item) in ssh_items {
                         let row = self.profile_row(i, &item, 0.0, cx);
-                        list = list.child(row);
+                        list = self.counted(list).child(row);
                     }
                 }
             }
@@ -1313,10 +1376,11 @@ impl Render for Sidebar {
             .border_color(hairline(t))
             .child(
                 footer_btn("new-profile", "plus", "Perfil")
+                    .tooltip(crate::ui::tooltip("Nuevo perfil en la carpeta seleccionada"))
                     .on_click(cx.listener(move |sb, _, window, cx| sb.new_profile(sel_f1.clone(), window, cx))),
             )
             .child(div().flex_none().w(px(1.)).h(px(14.)).bg(hairline(t)))
-            .child(footer_btn("new-folder", "folder-plus", "Carpeta").on_click(cx.listener(
+            .child(footer_btn("new-folder", "folder-plus", "Carpeta").tooltip(crate::ui::tooltip("Nueva carpeta")).on_click(cx.listener(
                 move |sb, _, window, cx| {
                     let parent = sel_f2.clone();
                     sb.with_ws(cx, |ws, cx| ws.group_dialog(None, parent, window, cx));
@@ -1361,7 +1425,7 @@ impl Render for Sidebar {
             .map(|(target, pos)| self.render_context_menu(target, pos, cx));
 
         div()
-            .w(px(SIDEBAR_W))
+            .w(px(crate::settings::get().sidebar_width))
             .flex_none()
             .h_full()
             .flex()

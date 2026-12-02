@@ -7,7 +7,6 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::forward::{Forward, ForwardKind, Forwards, Status};
-use crate::profile_editor::{button, dialog_frame};
 use crate::ssh::HandleSlot;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{theme, to_hsla};
@@ -184,7 +183,7 @@ impl Render for ForwardsDialog {
                 )
             });
 
-        dialog_frame(560.)
+        crate::ui::sheet_frame(560.)
             .id("forwards-dialog")
             .child(
                 div()
@@ -213,7 +212,7 @@ impl Render for ForwardsDialog {
                     .gap(px(6.))
                     .child(kinds)
                     .child(div().flex_1().min_w_0().child(self.input.clone()))
-                    .child(button("fw-add", "Añadir", true).on_click(cx.listener(|d, _, _, cx| d.add(cx)))),
+                    .child(crate::ui::btn("fw-add", "Añadir", crate::ui::ButtonKind::Primary).on_click(cx.listener(|d, _, _, cx| d.add(cx)))),
             )
             .when_some(self.error.clone(), |d, e| {
                 d.child(
@@ -233,7 +232,7 @@ impl Render for ForwardsDialog {
                     .border_t_1()
                     .border_color(crate::theme::hairline(t))
                     .child(div().flex_1())
-                    .child(button("fw-close", "Cerrar", false).on_click(|_, window, cx| close(window, cx))),
+                    .child(crate::ui::btn("fw-close", "Cerrar", crate::ui::ButtonKind::Secondary).on_click(|_, window, cx| close(window, cx))),
             )
     }
 }

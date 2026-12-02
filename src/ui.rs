@@ -27,7 +27,7 @@ pub fn kbd(label: impl Into<SharedString>) -> Div {
         .border_1()
         .border_color(hairline_strong(t))
         .font_family(mono_font())
-        .text_size(px(10.5))
+        .text_size(px(11.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(to_hsla(t.muted))
         .child(label.into())
@@ -214,14 +214,14 @@ pub fn divider() -> Div {
 }
 
 /// Section heading above a settings card.
-pub fn section_heading(title: &'static str) -> Div {
+pub fn section_heading(title: impl Into<SharedString>) -> Div {
     div()
         .font_family(mono_font())
-        .text_size(px(10.5))
+        .text_size(px(11.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(to_hsla(theme().muted))
         .pb(px(6.))
-        .child(title)
+        .child(title.into())
 }
 
 /// Elevated macOS modal sheet container.
@@ -247,4 +247,32 @@ pub fn close_active_modal(window: &mut Window, cx: &mut App) {
     if let Some(Some(ws)) = window.root::<Workspace>() {
         ws.update(cx, |ws, cx| ws.close_modal(window, cx));
     }
+}
+
+/// Small native-looking tooltip with one line of text.
+pub struct TooltipView(SharedString);
+
+impl Render for TooltipView {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme();
+        div()
+            .max_w(px(360.))
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(surface_elevated(t))
+            .border_1()
+            .border_color(hairline_strong(t))
+            .shadow_md()
+            .font_family(".SystemUIFont")
+            .text_size(px(11.5))
+            .text_color(to_hsla(t.foreground))
+            .child(self.0.clone())
+    }
+}
+
+/// Builder for `.tooltip(...)` showing `text`.
+pub fn tooltip(text: impl Into<SharedString>) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
+    let text = text.into();
+    move |_, cx| cx.new(|_| TooltipView(text.clone())).into()
 }

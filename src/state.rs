@@ -19,6 +19,17 @@ pub struct SavedWindow {
     pub active: usize,
     #[serde(default)]
     pub tabs: Vec<SavedTab>,
+    /// Where the window was: x, y, width, height (points).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bounds: Option<[f32; 4]>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub maximized: bool,
+    #[serde(default = "yes")]
+    pub show_sidebar: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -91,6 +102,13 @@ mod tests {
     use crate::ssh::{AuthMethod, SshTarget};
 
     #[test]
+    fn old_sessions_keep_the_sidebar() {
+        let s: SavedState = codec::from_str("[state]\n[[state.windows]]\nactive = 0\n").unwrap();
+        assert!(s.windows[0].show_sidebar);
+        assert_eq!(s.windows[0].bounds, None);
+    }
+
+    #[test]
     fn roundtrip() {
         let leaf = |launch| SavedPane::Leaf {
             script: vec![crate::script::Step {
@@ -103,6 +121,9 @@ mod tests {
         };
         let s = SavedState {
             windows: vec![SavedWindow {
+                bounds: Some([10.0, 20.0, 900.0, 600.0]),
+                maximized: false,
+                show_sidebar: false,
                 active: 1,
                 tabs: vec![
                     SavedTab {

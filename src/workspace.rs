@@ -40,7 +40,13 @@ actions!(
         ToggleSidebar,
         ToggleSftp,
         QuickConnect,
-        OpenSettings
+        OpenSettings,
+        Minimize,
+        Zoom,
+        About,
+        Hide,
+        HideOthers,
+        ShowAll
     ]
 );
 
@@ -62,7 +68,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-shift-f", ToggleSftp, None),
         KeyBinding::new("cmd-p", QuickConnect, None),
         KeyBinding::new("cmd-,", OpenSettings, None),
+        KeyBinding::new("cmd-m", Minimize, None),
+        KeyBinding::new("cmd-h", Hide, None),
+        KeyBinding::new("alt-cmd-h", HideOthers, None),
     ]);
+    crate::terminal_view::bind_keys(cx);
 }
 
 // ---- windows -------------------------------------------------------------------
@@ -85,10 +95,28 @@ pub enum Initial {
     Tabs(Vec<Tab>, HashMap<EntityId, Rgb>),
 }
 
+/// Saved window frame, if it still lands on a connected display.
+fn saved_bounds(initial: &Initial, cx: &App) -> Option<WindowBounds> {
+    let Initial::Saved(w) = initial else { return None };
+    let [x, y, width, height] = w.bounds?;
+    if !(width >= 480.0 && height >= 300.0 && x.is_finite() && y.is_finite()) {
+        return None;
+    }
+    let b = Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
+    // Enough of the title bar must be visible to grab it.
+    let grab = Bounds::new(b.origin, size(b.size.width.min(px(200.)), px(30.)));
+    cx.displays().iter().any(|d| d.bounds().intersects(&grab)).then_some(if w.maximized {
+        WindowBounds::Maximized(b)
+    } else {
+        WindowBounds::Windowed(b)
+    })
+}
+
 pub fn open_window(initial: Initial, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1220.), px(760.)), cx);
+    let bounds = saved_bounds(&initial, cx)
+        .unwrap_or_else(|| WindowBounds::Windowed(Bounds::centered(None, size(px(1220.), px(760.)), cx)));
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_bounds: Some(bounds),
         titlebar: Some(TitlebarOptions {
             title: Some("Rusty".into()),
             appears_transparent: true,
@@ -109,9 +137,34 @@ pub fn open_window(initial: Initial, cx: &mut App) {
         cx.default_global::<Windows>().0.push(weak.clone());
         // Closing the last window keeps its tabs for next time; closing one of
         // several drops them.
-        window.on_window_should_close(cx, move |_, cx| {
-            forget_window(weak.entity_id(), cx);
-            true
+        window.on_window_should_close(cx, move |window, cx| {
+            let id = weak.entity_id();
+            let reasons = weak
+                .upgrade()
+                .map(|ws| ws.read(cx).busy_in_window(cx))
+                .unwrap_or_default();
+            if reasons.is_empty() || !crate::settings::get().confirm_close {
+                forget_window(id, cx);
+                return true;
+            }
+            let answer = window.prompt(
+                PromptLevel::Warning,
+                "¿Cerrar la ventana?",
+                Some(&close_detail(&reasons)),
+                &["Cerrar", "Cancelar"],
+                cx,
+            );
+            let handle = window.window_handle();
+            cx.spawn(async move |cx| {
+                if answer.await == Ok(0) {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        forget_window(id, cx);
+                        window.remove_window();
+                    });
+                }
+            })
+            .detach();
+            false
         });
         ws
     });
@@ -152,6 +205,46 @@ fn forget_window(id: EntityId, cx: &mut App) {
     if !last {
         save_session(cx);
     }
+}
+
+/// Body of the close confirmation: what would be interrupted.
+fn close_detail(reasons: &[String]) -> String {
+    let mut lines: Vec<String> = reasons.iter().take(4).map(|r| format!("• {r}")).collect();
+    if reasons.len() > 4 {
+        lines.push(format!("• y {} más", reasons.len() - 4));
+    }
+    format!("Se interrumpirá:\n{}", lines.join("\n"))
+}
+
+/// Everything open in every window that quitting would interrupt.
+fn busy_everywhere(cx: &App) -> Vec<String> {
+    workspaces(cx).iter().flat_map(|ws| ws.read(cx).busy_in_window(cx)).collect()
+}
+
+/// Quit, asking first if connections or programs are still running.
+pub fn quit_confirmed(window: &mut Window, cx: &mut App) {
+    let reasons = busy_everywhere(cx);
+    if reasons.is_empty() || !crate::settings::get().confirm_close {
+        save_session(cx);
+        cx.quit();
+        return;
+    }
+    let answer = window.prompt(
+        PromptLevel::Warning,
+        "¿Salir de Rusty?",
+        Some(&close_detail(&reasons)),
+        &["Salir", "Cancelar"],
+        cx,
+    );
+    cx.spawn(async move |cx| {
+        if answer.await == Ok(0) {
+            let _ = cx.update(|cx| {
+                save_session(cx);
+                cx.quit();
+            });
+        }
+    })
+    .detach();
 }
 
 pub fn save_session_later(cx: &mut App) {
@@ -286,7 +379,9 @@ impl Pane {
         match self {
             Pane::Leaf(term) => {
                 let is_active = multi && active == Some(term.entity_id());
+                let dim = multi && !is_active && crate::settings::get().dim_inactive_panes;
                 div()
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
@@ -299,6 +394,11 @@ impl Pane {
                         })
                     })
                     .child(term.clone())
+                    // A veil over panes without focus (no listeners: clicks
+                    // go through to the terminal below).
+                    .when(dim, |d| {
+                        d.child(div().absolute().inset_0().bg(to_hsla(t.background).opacity(0.32)))
+                    })
                     .into_any_element()
             }
             Pane::Split { id, axis, ratio, a, b } => {
@@ -396,6 +496,38 @@ impl Tab {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PanelEdge {
+    Sidebar,
+    Sftp,
+}
+
+/// Invisible strip on a side panel's inner edge that resizes it.
+fn panel_handle(edge: PanelEdge, cx: &mut Context<Workspace>) -> Div {
+    let t = theme();
+    div().relative().w(px(0.)).h_full().flex_none().child(
+        div()
+            .id(match edge {
+                PanelEdge::Sidebar => "sidebar-resize",
+                PanelEdge::Sftp => "sftp-resize",
+            })
+            .absolute()
+            .top_0()
+            .bottom_0()
+            .left(px(-5.))
+            .w(px(6.))
+            .cursor(CursorStyle::ResizeLeftRight)
+            .hover(|d| d.bg(to_hsla(t.accent).opacity(0.28)))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |ws, _, _, cx| {
+                    ws.dragging_panel = Some(edge);
+                    cx.stop_propagation();
+                }),
+            ),
+    )
+}
+
 /// Payload while dragging a tab.
 #[derive(Clone)]
 struct DraggedTab {
@@ -443,11 +575,18 @@ pub struct Workspace {
     modal: Option<AnyView>,
     tab_menu: Option<(TabMenu, Point<Pixels>)>,
     dragging_split: Option<u64>,
+    /// Side panel whose edge is being dragged.
+    dragging_panel: Option<PanelEdge>,
     split_bounds: SplitBounds,
     applied_opacity: f32,
     shells: Vec<String>,
     window_handle: Option<AnyWindowHandle>,
     focus: FocusHandle,
+    /// Horizontal scroll of the tab strip, so every tab stays reachable.
+    tab_scroll: ScrollHandle,
+    /// Last known window frame, saved with the session.
+    bounds: WindowBounds,
+    _bounds_sub: Option<Subscription>,
 }
 
 impl Workspace {
@@ -464,17 +603,25 @@ impl Workspace {
             modal: None,
             tab_menu: None,
             dragging_split: None,
+            dragging_panel: None,
             split_bounds: Rc::default(),
             applied_opacity: crate::settings::get().opacity,
             shells: crate::profiles::available_shells(),
             window_handle: Some(window.window_handle()),
             focus: cx.focus_handle(),
+            tab_scroll: ScrollHandle::new(),
+            bounds: window.window_bounds(),
+            _bounds_sub: None,
         };
+        ws._bounds_sub = Some(cx.observe_window_bounds(window, |ws, window, _| {
+            ws.bounds = window.window_bounds();
+        }));
         let this = cx.entity();
         ws.sidebar = Some(cx.new(|cx| crate::sidebar::Sidebar::new(this.downgrade(), window, cx)));
         match initial {
             Initial::Default => ws.open_tab(Launch::local(), window, cx),
             Initial::Saved(saved) => {
+                ws.show_sidebar = saved.show_sidebar;
                 for tab in saved.tabs {
                     let root = ws.restore_pane(tab.root, window, cx);
                     let first = {
@@ -556,7 +703,19 @@ impl Workspace {
                 },
             }
         }
+        let (b, maximized) = match self.bounds {
+            WindowBounds::Windowed(b) => (b, false),
+            WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
+        };
         SavedWindow {
+            bounds: Some([
+                f32::from(b.origin.x),
+                f32::from(b.origin.y),
+                f32::from(b.size.width),
+                f32::from(b.size.height),
+            ]),
+            maximized,
+            show_sidebar: self.show_sidebar,
             active: self.active,
             tabs: self
                 .tabs
@@ -697,6 +856,7 @@ impl Workspace {
 
     /// Layout changed: repaint and remember it.
     fn changed(&mut self, cx: &mut Context<Self>) {
+        self.tab_scroll.scroll_to_item(self.active);
         cx.notify();
         save_session_later(cx);
     }
@@ -775,45 +935,12 @@ impl Workspace {
     }
 
     pub fn new_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let p = Profile {
-            id: crate::profiles::new_id("p"),
-            name: String::new(),
-            group: None,
-            color: None,
-            login_script: Vec::new(),
-            kind: crate::profiles::ProfileKind::Ssh {
-                host: String::new(),
-                port: 22,
-                port_explicit: false,
-                user: String::new(),
-                auth: crate::ssh::AuthMethod::Auto,
-                identity_file: String::new(),
-                proxy_jump: String::new(),
-                save_password: false,
-                forwards: Vec::new(),
-                agent_forward: false,
-                x11: false,
-                proxy: Default::default(),
-                shell: String::new(),
-            },
-        };
+        let p = Profile::new_ssh(None, "");
         self.edit_profile(p, false, window, cx);
     }
 
     pub fn new_local_profile(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let p = Profile {
-            id: crate::profiles::new_id("p"),
-            name: String::new(),
-            group: None,
-            color: None,
-            login_script: Vec::new(),
-            kind: crate::profiles::ProfileKind::Local {
-                shell: String::new(),
-                args: Vec::new(),
-                cwd: String::new(),
-                env: Default::default(),
-            },
-        };
+        let p = Profile::new_local(None);
         self.edit_profile(p, false, window, cx);
     }
 
@@ -921,6 +1048,111 @@ impl Workspace {
         self.sftp_panels.remove(&id);
         self.colors.remove(&id);
         self.subs.remove(&id);
+    }
+
+    /// Why closing this pane would lose something (a live connection, or a
+    /// program running in a local shell), for the close confirmation.
+    fn busy_reason(term: &Entity<TerminalView>, cx: &App) -> Option<String> {
+        use crate::session::{LINK_CONNECTING, LINK_UP};
+        let v = term.read(cx);
+        if v.exited {
+            return None;
+        }
+        let s = v.session();
+        let name = v.title.to_string();
+        match &s.launch {
+            Some(Launch::Local(_)) | None => s.busy_program().map(|p| format!("«{p}» sigue en marcha en «{name}»")),
+            Some(Launch::Vnc(_) | Launch::Rdp(_)) => Some(format!("escritorio remoto «{name}»")),
+            Some(_) => matches!(
+                s.link.load(std::sync::atomic::Ordering::Relaxed),
+                LINK_UP | LINK_CONNECTING
+            )
+            .then(|| format!("conexión «{name}»")),
+        }
+    }
+
+    fn busy_reasons<'a>(terms: impl IntoIterator<Item = &'a Entity<TerminalView>>, cx: &App) -> Vec<String> {
+        terms.into_iter().filter_map(|t| Self::busy_reason(t, cx)).collect()
+    }
+
+    /// Everything in this window that closing it would interrupt.
+    pub fn busy_in_window(&self, cx: &App) -> Vec<String> {
+        let leaves: Vec<_> = self.tabs.iter().flat_map(|t| t.leaves()).collect();
+        Self::busy_reasons(&leaves, cx)
+    }
+
+    /// Run `action` now, or after the user confirms when `reasons` is not
+    /// empty (and confirmation is on in Ajustes).
+    fn confirm_then(
+        &mut self,
+        what: &str,
+        reasons: Vec<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        action: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+    ) {
+        if reasons.is_empty() || !crate::settings::get().confirm_close {
+            action(self, window, cx);
+            return;
+        }
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("¿{what}?"),
+            Some(&close_detail(&reasons)),
+            &["Cerrar", "Cancelar"],
+            cx,
+        );
+        cx.spawn_in(window, async move |ws, cx| {
+            if answer.await == Ok(0) {
+                let _ = ws.update_in(cx, |ws, window, cx| action(ws, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    /// ⌘W / «Cerrar panel»: asks first if something is still running there.
+    pub fn request_close_pane(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
+        let term = self.tabs.iter().flat_map(|t| t.leaves()).find(|l| l.entity_id() == id);
+        let reasons = term.map(|t| Self::busy_reasons([&t], cx)).unwrap_or_default();
+        self.confirm_then("Cerrar el panel", reasons, window, cx, move |ws, window, cx| {
+            ws.close_pane(id, window, cx)
+        });
+    }
+
+    fn request_close_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(i) else { return };
+        let reasons = Self::busy_reasons(&tab.leaves(), cx);
+        // By identity: the index can change while the prompt is open.
+        let key = tab.leaves().first().map(|l| l.entity_id());
+        self.confirm_then("Cerrar la pestaña", reasons, window, cx, move |ws, window, cx| {
+            if let Some(i) = ws.tab_index_of(key) {
+                ws.close_tab(i, window, cx);
+            }
+        });
+    }
+
+    fn request_close_other_tabs(&mut self, keep: usize, right_only: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let leaves: Vec<_> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != keep && (!right_only || *i > keep))
+            .flat_map(|(_, t)| t.leaves())
+            .collect();
+        let reasons = Self::busy_reasons(&leaves, cx);
+        let key = self.tabs.get(keep).and_then(|t| t.leaves().first().map(|l| l.entity_id()));
+        let what = if right_only { "Cerrar las pestañas de la derecha" } else { "Cerrar las demás pestañas" };
+        self.confirm_then(what, reasons, window, cx, move |ws, window, cx| {
+            if let Some(keep) = ws.tab_index_of(key) {
+                ws.close_other_tabs(keep, right_only, window, cx);
+            }
+        });
+    }
+
+    /// Index of the tab holding pane `id`.
+    fn tab_index_of(&self, id: Option<EntityId>) -> Option<usize> {
+        let id = id?;
+        self.tabs.iter().position(|t| t.leaves().iter().any(|l| l.entity_id() == id))
     }
 
     pub fn close_pane(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
@@ -1272,15 +1504,15 @@ impl Workspace {
         }
         entries.extend([
             Entry::Separator,
-            Entry::item("Cerrar pestaña", act(Rc::new(move |ws, w, cx| ws.close_tab(i, w, cx)))).danger(),
+            Entry::item("Cerrar pestaña", act(Rc::new(move |ws, w, cx| ws.request_close_tab(i, w, cx)))).danger(),
             Entry::item(
                 "Cerrar las demás",
-                act(Rc::new(move |ws, w, cx| ws.close_other_tabs(i, false, w, cx))),
+                act(Rc::new(move |ws, w, cx| ws.request_close_other_tabs(i, false, w, cx))),
             )
             .enabled(self.tabs.len() > 1),
             Entry::item(
                 "Cerrar las de la derecha",
-                act(Rc::new(move |ws, w, cx| ws.close_other_tabs(i, true, w, cx))),
+                act(Rc::new(move |ws, w, cx| ws.request_close_other_tabs(i, true, w, cx))),
             )
             .enabled(i + 1 < self.tabs.len()),
         ]);
@@ -1298,27 +1530,16 @@ impl Workspace {
         });
 
         let mut entries = Vec::new();
-        let locals: Vec<Profile> = Store::load()
-            .map(|s| {
-                s.profiles
-                    .into_iter()
-                    .filter(|p| p.kind.tag() == crate::profiles::KindTag::Local)
-                    .collect()
-            })
+        // The sidebar already holds the profiles: no need to read the disk.
+        let locals: Vec<Profile> = self
+            .sidebar
+            .as_ref()
+            .map(|sb| sb.read(cx).local_profiles())
             .unwrap_or_default();
 
         if !locals.is_empty() {
             let def_shell = crate::settings::effective_default_shell();
-            let covers_default = locals.iter().any(|p| {
-                let crate::profiles::ProfileKind::Local { shell, args, cwd, .. } = &p.kind else {
-                    return false;
-                };
-                if !cwd.trim().is_empty() || !args.is_empty() {
-                    return false;
-                }
-                let s = shell.trim();
-                s.is_empty() || crate::ssh_config::expand_tilde(s).to_string_lossy() == def_shell
-            });
+            let covers_default = locals.iter().any(|p| p.is_plain_default_shell(&def_shell));
             if !covers_default {
                 let w = weak.clone();
                 let label = format!("Terminal local ({})", crate::profiles::shell_short_name(&def_shell));
@@ -1385,23 +1606,18 @@ impl Workspace {
 
     fn render_tab_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
-        let tab_icon = |kind: crate::profiles::KindTag| -> &'static str {
-            match kind {
-                crate::profiles::KindTag::Local => "terminal",
-                crate::profiles::KindTag::Ssh => "server",
-                crate::profiles::KindTag::Telnet => "radio",
-                crate::profiles::KindTag::Serial => "cpu",
-                crate::profiles::KindTag::Vnc | crate::profiles::KindTag::Rdp => "monitor",
-            }
-        };
 
+        // Tabs shrink down to `min_w`, then the strip scrolls sideways (the
+        // active tab is scrolled into view on every switch).
         let mut strip = div()
+            .id("tab-strip")
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
             .items_end()
-            .overflow_hidden();
+            .overflow_x_scroll()
+            .track_scroll(&self.tab_scroll);
 
         for (i, tab) in self.tabs.iter().enumerate() {
             let active = i == self.active;
@@ -1430,6 +1646,13 @@ impl Workspace {
                 .unwrap_or(if active { t.foreground } else { t.muted });
             let pane_count = leaves.len();
             let drag_title = title.clone();
+            let link_dot = shown.as_ref().and_then(|tv| {
+                match tv.read(cx).session().link.load(std::sync::atomic::Ordering::Relaxed) {
+                    crate::session::LINK_CONNECTING => Some(t.ansi[3]),
+                    crate::session::LINK_DOWN => Some(t.ansi[1]),
+                    _ => None,
+                }
+            });
 
             let tab_el = div()
                 .id(("tab", i))
@@ -1441,7 +1664,8 @@ impl Workspace {
                 .h(px(31.))
                 .pl(px(11.))
                 .pr(px(7.))
-                .min_w(px(84.))
+                .flex_shrink()
+                .min_w(px(76.))
                 .max_w(px(224.))
                 .rounded_t(px(7.))
                 .cursor_pointer()
@@ -1486,15 +1710,35 @@ impl Workspace {
                             )
                         })
                 })
-                .child(crate::ui::icon(
-                    tab_icon(kind),
-                    12.5,
-                    if active {
-                        to_hsla(icon_tint)
-                    } else {
-                        to_hsla(icon_tint).opacity(0.75)
-                    },
-                ))
+                .child(
+                    div()
+                        .relative()
+                        .flex_none()
+                        .child(crate::ui::icon(
+                            kind.icon(),
+                            12.5,
+                            if active {
+                                to_hsla(icon_tint)
+                            } else {
+                                to_hsla(icon_tint).opacity(0.75)
+                            },
+                        ))
+                        // Connection state of a remote tab: amber while
+                        // connecting, red once it has dropped.
+                        .when_some(link_dot, |d, c| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .right(px(-3.))
+                                    .bottom(px(-2.))
+                                    .size(px(7.))
+                                    .rounded_full()
+                                    .border_1()
+                                    .border_color(to_hsla(if active { t.background } else { t.surface }))
+                                    .bg(to_hsla(c)),
+                            )
+                        }),
+                )
                 .child(
                     div()
                         .flex_1()
@@ -1509,7 +1753,7 @@ impl Workspace {
                         div()
                             .flex_none()
                             .font_family(mono_font())
-                            .text_size(px(10.))
+                            .text_size(px(11.))
                             .text_color(to_hsla(t.muted))
                             .child(format!("{pane_count}×")),
                     )
@@ -1530,7 +1774,7 @@ impl Workspace {
                         .child(crate::ui::icon("close", 10.5, to_hsla(t.muted)))
                         .on_click(cx.listener(move |ws, _, window, cx| {
                             cx.stop_propagation();
-                            ws.close_tab(i, window, cx);
+                            ws.request_close_tab(i, window, cx);
                         })),
                 )
                 .on_click(cx.listener(move |ws, ev: &ClickEvent, window, cx| {
@@ -1557,34 +1801,34 @@ impl Workspace {
                 .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(to_hsla(t.accent).opacity(0.18)))
                 .on_drop(cx.listener(move |ws, d: &DraggedTab, _, cx| ws.move_tab(d.index, i, cx)));
 
-            strip = strip.child(tab_el);
-            // Quiet native macOS hairline between two adjacent inactive tabs.
-            if !active && !next_active && !is_last {
-                strip = strip.child(
+            // Quiet native macOS hairline between two adjacent inactive tabs,
+            // drawn inside the tab so child index == tab index (for scrolling).
+            let tab_el = tab_el.when(!active && !next_active && !is_last, |d| {
+                d.child(
                     div()
-                        .flex_none()
+                        .absolute()
+                        .right(px(-1.))
+                        .top(px(8.))
                         .w(px(1.))
                         .h(px(14.))
-                        .mb(px(10.))
                         .bg(crate::theme::hairline(t)),
-                );
-            }
+                )
+            });
+            strip = strip.child(tab_el);
         }
-        strip = strip.child(
-            div().pl(px(4.)).pb(px(5.)).child(
-                crate::ui::icon_btn("newtab", "plus", 26., false)
-                    .on_click(cx.listener(|ws, _, window, cx| {
-                        let launch = ws.local_here(window, cx);
-                        ws.open_tab(launch, window, cx)
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
-                            ws.tab_menu = Some((TabMenu::NewTab, ev.position));
-                            cx.notify();
-                        }),
-                    ),
-            ),
+        let new_tab_btn = div().flex_none().pl(px(4.)).child(
+            crate::ui::icon_btn("newtab", "plus", 26., false)
+                .on_click(cx.listener(|ws, _, window, cx| {
+                    let launch = ws.local_here(window, cx);
+                    ws.open_tab(launch, window, cx)
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                        ws.tab_menu = Some((TabMenu::NewTab, ev.position));
+                        cx.notify();
+                    }),
+                ),
         );
 
         let vsep = || div().flex_none().w(px(1.)).h(px(14.)).mx(px(3.)).bg(crate::theme::hairline(t));
@@ -1599,7 +1843,7 @@ impl Workspace {
         let sidebar_header = self.show_sidebar.then(|| {
             div()
                 .flex_none()
-                .w(px(crate::sidebar::SIDEBAR_W))
+                .w(px(crate::settings::get().sidebar_width))
                 .h_full()
                 .pr(px(8.))
                 .border_r_1()
@@ -1634,6 +1878,7 @@ impl Workspace {
             )
             .when_some(collapsed_btn, |d, btn| d.child(btn).child(vsep()))
             .child(strip)
+            .child(new_tab_btn)
             .child(vsep())
             .when(is_ssh, |d| {
                 d.child(
@@ -1687,6 +1932,33 @@ impl Workspace {
     }
 
     fn render_welcome(&self, cx: &mut Context<Self>) -> AnyElement {
+        /// Small outlined button for a shell on the welcome screen.
+        fn shell_chip(id: impl Into<ElementId>, label: impl Into<SharedString>, profile: bool) -> Stateful<Div> {
+            let t = theme();
+            div()
+                .id(id)
+                .h(px(26.))
+                .px(px(9.))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(crate::theme::hairline(t))
+                .bg(to_hsla(t.surface))
+                .hover(|d| {
+                    d.bg(to_hsla(t.surface_hover))
+                        .border_color(to_hsla(t.accent).opacity(0.55))
+                        .text_color(to_hsla(t.foreground))
+                })
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .font_family(mono_font())
+                .text_size(px(11.5))
+                .text_color(to_hsla(t.muted))
+                .child(crate::ui::icon("terminal", 12., to_hsla(if profile { t.accent } else { t.muted })))
+                .child(label.into())
+        }
+
         let t = theme();
         let default_shell = crate::settings::effective_default_shell();
         let default_shell_short = crate::profiles::shell_short_name(&default_shell);
@@ -1748,28 +2020,7 @@ impl Workspace {
                 let p = p.clone();
                 let label = p.name.clone();
                 shell_strip = shell_strip.child(
-                    div()
-                        .id(("welcome-loc", i))
-                        .h(px(26.))
-                        .px(px(9.))
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(crate::theme::hairline(t))
-                        .bg(to_hsla(t.surface))
-                        .hover(|d| {
-                            d.bg(to_hsla(t.surface_hover))
-                                .border_color(to_hsla(t.accent).opacity(0.55))
-                                .text_color(to_hsla(t.foreground))
-                        })
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .font_family(mono_font())
-                        .text_size(px(11.5))
-                        .text_color(to_hsla(t.muted))
-                        .child(crate::ui::icon("terminal", 12., to_hsla(t.accent)))
-                        .child(label)
+                    shell_chip(("welcome-loc", i), label, true)
                         .on_click(cx.listener(move |ws, _, window, cx| ws.open_profile(&p, window, cx))),
                 );
             }
@@ -1778,28 +2029,7 @@ impl Workspace {
                 let label = crate::profiles::shell_chip_label(path, &self.shells);
                 let shell = path.clone();
                 shell_strip = shell_strip.child(
-                    div()
-                        .id(("welcome-sh", i))
-                        .h(px(26.))
-                        .px(px(9.))
-                        .rounded(px(5.))
-                        .border_1()
-                        .border_color(crate::theme::hairline(t))
-                        .bg(to_hsla(t.surface))
-                        .hover(|d| {
-                            d.bg(to_hsla(t.surface_hover))
-                                .border_color(to_hsla(t.accent).opacity(0.55))
-                                .text_color(to_hsla(t.foreground))
-                        })
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .font_family(mono_font())
-                        .text_size(px(11.5))
-                        .text_color(to_hsla(t.muted))
-                        .child(crate::ui::icon("terminal", 12., to_hsla(t.muted)))
-                        .child(label)
+                    shell_chip(("welcome-sh", i), label, false)
                         .on_click(cx.listener(move |ws, _, window, cx| {
                             ws.open_tab(
                                 Launch::Local(LocalOpts {
@@ -1817,13 +2047,7 @@ impl Workspace {
         let mut remote_list = div().flex().flex_col().gap(px(1.));
         let has_remotes = !remotes.is_empty();
         for (i, p) in remotes.into_iter().take(4).enumerate() {
-            let icon_name = match p.kind.tag() {
-                crate::profiles::KindTag::Local => "terminal",
-                crate::profiles::KindTag::Ssh => "server",
-                crate::profiles::KindTag::Telnet => "radio",
-                crate::profiles::KindTag::Serial => "cpu",
-                crate::profiles::KindTag::Vnc | crate::profiles::KindTag::Rdp => "monitor",
-            };
+            let icon_name = p.kind.tag().icon();
             let tint = p
                 .color
                 .as_deref()
@@ -2012,7 +2236,7 @@ impl Workspace {
                                 .child(
                                     div()
                                         .font_family(mono_font())
-                                        .text_size(px(10.))
+                                        .text_size(px(11.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(to_hsla(t.muted))
                                         .child("CONEXIONES"),
@@ -2031,7 +2255,7 @@ impl Workspace {
                             .child(
                                 div()
                                     .font_family(mono_font())
-                                    .text_size(px(10.))
+                                    .text_size(px(11.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(to_hsla(t.muted))
                                     .child(if locals.is_empty() { "SHELLS" } else { "TERMINALES LOCALES" }),
@@ -2058,10 +2282,10 @@ impl Workspace {
                         .items_center()
                         .gap(px(6.))
                         .font_family(mono_font())
-                        .text_size(px(10.5))
+                        .text_size(px(11.))
                         .text_color(to_hsla(t.muted))
                         .child(crate::ui::icon("layers", 11.5, to_hsla(t.accent)))
-                        .child(format!("{:02}/20 · {} · {}", g.index, g.name, g.effect_label))
+                        .child(format!("{:02}/{} · {} · {}", g.index, crate::gradients::GRADIENTS.len(), g.name, g.effect_label))
                         .on_click(cx.listener(|ws, _, window, cx| {
                             ws.open_settings(window, cx);
                         })),
@@ -2157,11 +2381,22 @@ impl Render for Workspace {
                 ws.open_tab(launch, window, cx)
             }))
             .on_action(cx.listener(|_, _: &NewWindow, _, cx| cx.defer(|cx| open_window(Initial::Default, cx))))
+            .on_action(|_: &Minimize, window, _| window.minimize_window())
+            .on_action(|_: &Zoom, window, _| window.zoom_window())
+            .on_action(|_: &About, window, cx| {
+                let _ = window.prompt(
+                    PromptLevel::Info,
+                    &format!("Rusty {}", env!("CARGO_PKG_VERSION")),
+                    Some("Terminal y cliente SSH, Telnet, serie, VNC y RDP para macOS."),
+                    &["Aceptar"],
+                    cx,
+                );
+            })
             .on_action(cx.listener(|ws, _: &CloseActive, window, cx| {
                 if ws.modal.is_some() {
                     ws.close_modal(window, cx);
                 } else if let Some(t) = ws.focused_terminal(window, cx) {
-                    ws.close_pane(t.entity_id(), window, cx);
+                    ws.request_close_pane(t.entity_id(), window, cx);
                 } else if ws.tabs.is_empty() {
                     // Nothing left to close but the window itself. Deferred:
                     // saving the session reads this workspace.
@@ -2207,11 +2442,9 @@ impl Render for Workspace {
                     ws.cycle_pane(-1, window, cx);
                 }
             }))
-            .on_action(cx.listener(|_, _: &Quit, _, cx| {
-                cx.defer(|cx| {
-                    save_session(cx);
-                    cx.quit();
-                })
+            .on_action(cx.listener(|_, _: &Quit, window, cx| {
+                // Deferred: it reads every workspace, this one included.
+                window.defer(cx, quit_confirmed);
             }))
             .on_action(cx.listener(|ws, _: &ToggleSidebar, _, cx| {
                 if ws.modal.is_some() {
@@ -2260,7 +2493,22 @@ impl Render for Workspace {
                     cx.stop_propagation();
                 }
             }))
-            .on_mouse_move(cx.listener(|ws, ev: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|ws, ev: &MouseMoveEvent, window, cx| {
+                if let Some(edge) = ws.dragging_panel {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        let x = f32::from(ev.position.x);
+                        let w = f32::from(window.viewport_size().width);
+                        crate::settings::set_transient(|s| match edge {
+                            PanelEdge::Sidebar => s.sidebar_width = x,
+                            PanelEdge::Sftp => s.sftp_width = w - x,
+                        });
+                        cx.notify();
+                    } else {
+                        ws.dragging_panel = None;
+                        crate::settings::update(|_| {});
+                    }
+                    return;
+                }
                 if ws.dragging_split.is_some() {
                     if ev.pressed_button == Some(MouseButton::Left) {
                         ws.drag_split(ev.position, cx);
@@ -2273,6 +2521,11 @@ impl Render for Workspace {
             .on_mouse_up(
                 MouseButton::Left,
                 cx.listener(|ws, _, _, cx| {
+                    if ws.dragging_panel.take().is_some() {
+                        // Save the width the drag left in memory.
+                        crate::settings::update(|_| {});
+                        cx.notify();
+                    }
                     if ws.dragging_split.take().is_some() {
                         ws.changed(cx);
                     }
@@ -2285,7 +2538,9 @@ impl Render for Workspace {
                     .flex_row()
                     .flex_1()
                     .min_h_0()
-                    .when_some(self.sidebar.clone().filter(|_| self.show_sidebar), |d, sb| d.child(sb))
+                    .when_some(self.sidebar.clone().filter(|_| self.show_sidebar), |d, sb| {
+                        d.child(sb).child(panel_handle(PanelEdge::Sidebar, cx))
+                    })
                     .child(
                         div()
                             .relative()
@@ -2296,7 +2551,7 @@ impl Render for Workspace {
                             .children(gradient_layer)
                             .child(div().relative().flex().flex_1().min_w_0().min_h_0().child(body)),
                     )
-                    .when_some(sftp, |d, p| d.child(p)),
+                    .when_some(sftp, |d, p| d.child(panel_handle(PanelEdge::Sftp, cx)).child(p)),
             )
             .children(tab_menu)
             .when_some(modal, |d, m| {

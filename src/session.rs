@@ -95,9 +95,74 @@ impl EventListener for Listener {
     }
 }
 
+/// Connection state of a remote session, shared with its backend thread.
+pub type Link = Arc<std::sync::atomic::AtomicU8>;
+/// Local shell, or a backend that does not report its state.
+#[allow(dead_code)]
+pub const LINK_NONE: u8 = 0;
+pub const LINK_CONNECTING: u8 = 1;
+pub const LINK_UP: u8 = 2;
+/// Connection failed or dropped; waiting for the user to reconnect or close.
+pub const LINK_DOWN: u8 = 3;
+
+pub fn set_link(link: &Link, state: u8) {
+    link.store(state, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Shown when a connection fails or drops.
+pub const RECONNECT_HINT: &str = "Pulsa R o Intro para reconectar · Esc para cerrar la pestaña.";
+
+/// What a key typed at the reconnect prompt means: `Some(true)` reconnect,
+/// `Some(false)` close the tab, `None` ignore it (so a stray key typed
+/// without noticing the drop does not throw the tab and its history away).
+pub fn reconnect_choice(key: &[u8]) -> Option<bool> {
+    match key {
+        [b'r' | b'R' | b'\r'] => Some(true),
+        // Esc, or Ctrl+D as in a shell.
+        [0x1b] | [0x04] => Some(false),
+        _ => None,
+    }
+}
+
+/// Block until the user picks reconnect (true) or close (false). A closed
+/// tab (disconnected key channel) counts as close.
+pub fn wait_reconnect_choice(keys: &flume::Receiver<Vec<u8>>) -> bool {
+    // Ignore anything typed before the prompt.
+    while keys.try_recv().is_ok() {}
+    loop {
+        match keys.recv() {
+            Ok(k) => {
+                if let Some(c) = reconnect_choice(&k) {
+                    return c;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Async version of [`wait_reconnect_choice`].
+pub async fn wait_reconnect_choice_async(keys: &flume::Receiver<Vec<u8>>) -> bool {
+    while keys.try_recv().is_ok() {}
+    loop {
+        match keys.recv_async().await {
+            Ok(k) => {
+                if let Some(c) = reconnect_choice(&k) {
+                    return c;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Something that can be resized (the PTY, or later the SSH channel).
 pub trait Resizer: Send {
     fn resize(&self, size: GridSize, cell_w: u16, cell_h: u16);
+    /// Process group in the foreground of a local PTY.
+    fn foreground_pid(&self) -> Option<i32> {
+        None
+    }
 }
 
 pub struct Session {
@@ -114,6 +179,8 @@ pub struct Session {
     pub forwards: Option<Arc<crate::forward::Forwards>>,
     /// Remote desktop (VNC / RDP) shown instead of the text grid once connected.
     pub remote: Option<Arc<crate::remote::Remote>>,
+    /// Connection state of a remote backend (`LINK_*`), shown on the tab.
+    pub link: Link,
     ui: flume::Sender<SessionEvent>,
     /// Login script of the profile (kept for splits and restore).
     pub script: Vec<crate::script::Step>,
@@ -286,6 +353,7 @@ impl Session {
             pid: None,
             forwards: None,
             remote: None,
+            link: Link::default(),
             ui: ui_tx.clone(),
             reported_cwd,
             script: Vec::new(),
@@ -418,6 +486,17 @@ impl Session {
     }
 
     /// Show text on screen directly (not sent to the backend).
+    /// Name of a program running in the foreground of a local shell (not the
+    /// shell itself), e.g. `vim` or `npm`: closing the tab would kill it.
+    pub fn busy_program(&self) -> Option<String> {
+        let shell = self.pid? as i32;
+        let fg = self.resizer.foreground_pid()?;
+        if fg <= 0 || fg == shell {
+            return None;
+        }
+        Some(process_name(fg).unwrap_or_else(|| "un programa".into()))
+    }
+
     pub fn write_to_screen(&self, text: impl AsRef<[u8]>) {
         let mut parser: Processor = Processor::new();
         parser.advance(&mut *self.term.lock(), text.as_ref());
@@ -576,6 +655,10 @@ impl Resizer for LocalPty {
             });
         }
     }
+
+    fn foreground_pid(&self) -> Option<i32> {
+        self.master.as_ref()?.process_group_leader()
+    }
 }
 
 impl Drop for LocalPty {
@@ -712,6 +795,21 @@ fn term_config() -> Config {
 }
 
 /// e.g. "es_ES.UTF-8" from the macOS locale (cached once).
+#[cfg(target_os = "macos")]
+fn process_name(pid: i32) -> Option<String> {
+    let mut buf = [0u8; 256];
+    // SAFETY: the buffer is valid for its whole length.
+    let n = unsafe { libc::proc_name(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+    (n > 0).then(|| String::from_utf8_lossy(&buf[..n as usize]).into_owned())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn process_name(pid: i32) -> Option<String> {
+    std::fs::read_to_string(format!("/proc/{pid}/comm"))
+        .ok()
+        .map(|s| s.trim().to_string())
+}
+
 pub fn default_lang() -> String {
     static CACHED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     CACHED
@@ -822,6 +920,32 @@ fn percent_decode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Only deliberate keys decide; anything else is ignored, not "close".
+    #[test]
+    fn reconnect_keys() {
+        assert_eq!(reconnect_choice(b"r"), Some(true));
+        assert_eq!(reconnect_choice(b"R"), Some(true));
+        assert_eq!(reconnect_choice(b"\r"), Some(true));
+        assert_eq!(reconnect_choice(b"\x1b"), Some(false));
+        assert_eq!(reconnect_choice(b"\x04"), Some(false));
+        assert_eq!(reconnect_choice(b"x"), None);
+        assert_eq!(reconnect_choice(b" "), None);
+        // An arrow key arrives as one escape sequence: not a bare Esc.
+        assert_eq!(reconnect_choice(b"\x1b[A"), None);
+    }
+
+    #[test]
+    fn wait_choice_skips_noise_and_closes_on_disconnect() {
+        let (tx, rx) = flume::unbounded();
+        tx.send(b"x".to_vec()).unwrap();
+        // Typed before the prompt: drained, so this does not count.
+        let t = std::thread::spawn(move || wait_reconnect_choice(&rx));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        tx.send(b"q".to_vec()).unwrap();
+        drop(tx);
+        assert!(!t.join().unwrap());
+    }
 
     #[test]
     fn osc7() {

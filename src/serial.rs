@@ -86,87 +86,140 @@ pub fn connect_session(device: String, baud: u32) -> Session {
         baud,
     });
 
+    let link = session.link.clone();
     std::thread::spawn(move || {
+        use crate::session::{LINK_CONNECTING, LINK_DOWN, set_link};
         let say = |s: String| {
             let _ = screen_tx.send(s.replace('\n', "\r\n").into_bytes());
         };
-        let port = match open_port(&device, baud) {
-            Ok(p) => p,
-            Err(e) => {
-                say(format!(
-                    "\x1b[31mNo se pudo abrir {device}: {e}\x1b[0m\n\x1b[2mPulsa una tecla para cerrar.\x1b[0m\n"
-                ));
-                let _ = keys_rx.recv();
-                return;
-            }
-        };
-        say(format!("\x1b[2mConectado a {device} a {baud} baudios.\x1b[0m\n"));
-        let Ok(mut writer) = port.try_clone() else {
-            say("\x1b[31mNo se pudo duplicar el descriptor serie.\x1b[0m\n".into());
-            return;
-        };
-        // Set when the tab is closed (the key channel disconnects).
-        let closed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let closed_w = closed.clone();
-        let keys_after = keys_rx.clone();
-        std::thread::spawn(move || {
-            while let Ok(bytes) = keys_rx.recv() {
-                if writer.write_all(&bytes).is_err() {
-                    break;
-                }
-            }
-            closed_w.store(true, std::sync::atomic::Ordering::Relaxed);
-        });
-        // Poll so a closed tab ends the loop.
-        let mut reader = port;
-        let fd = reader.as_raw_fd();
-        let mut buf = vec![0u8; 8192];
         loop {
-            let mut pfd = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
+            set_link(&link, LINK_CONNECTING);
+            let Some(e) = run_once(&device, baud, &screen_tx, &keys_rx, &link, &say) else {
+                break;
             };
-            // SAFETY: one valid pollfd.
-            let r = unsafe { libc::poll(&mut pfd, 1, 200) };
-            if closed.load(std::sync::atomic::Ordering::Relaxed) {
+            if keys_rx.is_disconnected() {
                 break;
             }
-            if r == 0 {
-                continue;
-            }
-            if r < 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
+            // Stay on screen: closing at once would hide the reason. A drop
+            // mid-session starts on a fresh line; a failed open is line one.
+            let was_up = link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
+            set_link(&link, LINK_DOWN);
+            say(format!(
+                "{}\x1b[31m{e}\x1b[0m\n\x1b[2m{}\x1b[0m\n",
+                if was_up { "\n" } else { "" },
+                crate::session::RECONNECT_HINT
+            ));
+            if !crate::session::wait_reconnect_choice(&keys_rx) {
                 break;
             }
-            if pfd.revents & libc::POLLIN != 0 {
-                match reader.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => {
-                        if screen_tx.send(buf[..n].to_vec()).is_err() {
-                            break;
-                        }
-                    }
-                    Err(e)
-                        if matches!(
-                            e.kind(),
-                            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                        ) => {}
-                    Err(_) => break,
-                }
-            }
-            if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-                // Stay on screen until a key is pressed: closing at once
-                // would hide the reason.
-                say("\n\x1b[31mEl dispositivo se ha desconectado.\x1b[0m\n\x1b[2mPulsa una tecla para cerrar.\x1b[0m\n".into());
-                let _ = keys_after.recv();
-                break;
-            }
+            say("\n".into());
         }
     });
     session
+}
+
+/// One session on the port. `None` = the tab was closed; `Some(reason)` = the
+/// port could not be opened or went away.
+fn run_once(
+    device: &str,
+    baud: u32,
+    screen_tx: &flume::Sender<Vec<u8>>,
+    keys_rx: &flume::Receiver<Vec<u8>>,
+    link: &crate::session::Link,
+    say: &dyn Fn(String),
+) -> Option<String> {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let port = match open_port(device, baud) {
+        Ok(p) => p,
+        Err(e) => return Some(format!("No se pudo abrir {device}: {e}")),
+    };
+    crate::session::set_link(link, crate::session::LINK_UP);
+    say(format!("\x1b[2mConectado a {device} a {baud} baudios.\x1b[0m\n"));
+    let Ok(mut writer) = port.try_clone() else {
+        return Some("No se pudo duplicar el descriptor serie.".into());
+    };
+    // Set when the tab is closed (the key channel disconnects).
+    let closed = Arc::new(AtomicBool::new(false));
+    // Set when this session ends, so the key thread stops taking keys that
+    // belong to the reconnect prompt.
+    let done = Arc::new(AtomicBool::new(false));
+    let writer_thread = {
+        let (closed, done, keys_rx) = (closed.clone(), done.clone(), keys_rx.clone());
+        std::thread::spawn(move || {
+            loop {
+                if done.load(Ordering::Relaxed) {
+                    return;
+                }
+                match keys_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                    Ok(bytes) => {
+                        if writer.write_all(&bytes).is_err() {
+                            return;
+                        }
+                    }
+                    Err(flume::RecvTimeoutError::Timeout) => {}
+                    Err(flume::RecvTimeoutError::Disconnected) => break,
+                }
+            }
+            closed.store(true, Ordering::Relaxed);
+        })
+    };
+    // Poll so a closed tab ends the loop.
+    let mut reader = port;
+    let fd = reader.as_raw_fd();
+    let mut buf = vec![0u8; 8192];
+    let mut failure = None;
+    loop {
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid pollfd.
+        let r = unsafe { libc::poll(&mut pfd, 1, 200) };
+        if closed.load(Ordering::Relaxed) {
+            break;
+        }
+        if r == 0 {
+            continue;
+        }
+        if r < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            failure = Some("Error leyendo el puerto serie.".to_string());
+            break;
+        }
+        if pfd.revents & libc::POLLIN != 0 {
+            match reader.read(&mut buf) {
+                Ok(0) => {
+                    failure = Some("El dispositivo se ha desconectado.".to_string());
+                    break;
+                }
+                Ok(n) => {
+                    if screen_tx.send(buf[..n].to_vec()).is_err() {
+                        break;
+                    }
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) => {}
+                Err(e) => {
+                    failure = Some(format!("El dispositivo se ha desconectado: {e}"));
+                    break;
+                }
+            }
+        }
+        if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
+            failure = Some("El dispositivo se ha desconectado.".to_string());
+            break;
+        }
+    }
+    done.store(true, Ordering::Relaxed);
+    let _ = writer_thread.join();
+    failure
 }
 
 #[cfg(test)]

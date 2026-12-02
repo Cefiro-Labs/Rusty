@@ -72,7 +72,6 @@ pub struct GradientPreset {
     pub name: &'static str,
     pub effect: Effect,
     pub effect_label: &'static str,
-    pub param_label: &'static str,
     /// Five color stops at 0%, 25%, 50%, 75%, 100%.
     pub stops: [Rgb; 5],
 }
@@ -91,8 +90,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 1,
         name: "Indigo hour",
         effect: Effect::Hatching,
-        effect_label: "hatching",
-        param_label: "11 px",
+        effect_label: "Sombreado",
         stops: [hex(0x23284E), hex(0x403C6E), hex(0x826897), hex(0xDCA39E), hex(0xF4C99E)],
     },
     GradientPreset {
@@ -100,8 +98,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 2,
         name: "Cedar smoke",
         effect: Effect::FlowLines,
-        effect_label: "flow lines",
-        param_label: "12 px",
+        effect_label: "Líneas de flujo",
         stops: [hex(0x1E1A17), hex(0x3A312A), hex(0x685C50), hex(0xA09486), hex(0xCEC6B9)],
     },
     GradientPreset {
@@ -109,8 +106,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 3,
         name: "Moon haze",
         effect: Effect::FilmGrain,
-        effect_label: "film grain",
-        param_label: "5% lightness",
+        effect_label: "Grano de película",
         stops: [hex(0x3A404E), hex(0xA19E99), hex(0xE1D8C7), hex(0x747883), hex(0x222836)],
     },
     GradientPreset {
@@ -118,8 +114,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 4,
         name: "Kyoto dusk",
         effect: Effect::Digits,
-        effect_label: "digits",
-        param_label: "16 px",
+        effect_label: "Dígitos",
         stops: [hex(0x0B1634), hex(0x1E3C6E), hex(0x8294A8), hex(0xEBAF7F), hex(0xE76C27)],
     },
     GradientPreset {
@@ -127,8 +122,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 5,
         name: "Harbor dawn",
         effect: Effect::RingHalftone,
-        effect_label: "ring halftone",
-        param_label: "13 px",
+        effect_label: "Semitono en anillos",
         stops: [hex(0x0F1A30), hex(0x253952), hex(0x61687C), hex(0xB18886), hex(0xD9AB9E)],
     },
     GradientPreset {
@@ -136,8 +130,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 6,
         name: "Moss light",
         effect: Effect::Engraving,
-        effect_label: "engraving",
-        param_label: "3 × 9 px",
+        effect_label: "Grabado",
         stops: [hex(0xDFE3D4), hex(0xA7B79B), hex(0x5E765E), hex(0x223225), hex(0x080D09)],
     },
     GradientPreset {
@@ -145,8 +138,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 7,
         name: "Yuzu grove",
         effect: Effect::TriangleDots,
-        effect_label: "triangle dots",
-        param_label: "18 px",
+        effect_label: "Puntos triangulares",
         stops: [hex(0xF3EFD2), hex(0xE8DEA1), hex(0xCEC76F), hex(0x99A455), hex(0x5C6E3C)],
     },
     GradientPreset {
@@ -154,8 +146,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 8,
         name: "Aurora field",
         effect: Effect::LedMatrix,
-        effect_label: "LED matrix",
-        param_label: "13 px",
+        effect_label: "Matriz LED",
         stops: [hex(0x89AEDB), hex(0x9AC79E), hex(0x487F48), hex(0x0F271A), hex(0x060807)],
     },
     GradientPreset {
@@ -163,8 +154,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 9,
         name: "Sage horizon",
         effect: Effect::HexDots,
-        effect_label: "hex dots",
-        param_label: "13 px",
+        effect_label: "Puntos hexagonales",
         stops: [hex(0x0E1A32), hex(0x2B4872), hex(0x7CA0C4), hex(0x9DBB87), hex(0x6F9558)],
     },
     GradientPreset {
@@ -172,8 +162,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 10,
         name: "Kelp forest",
         effect: Effect::FlutedGlass,
-        effect_label: "fluted glass",
-        param_label: "14 px",
+        effect_label: "Cristal acanalado",
         stops: [hex(0x08130F), hex(0x15342F), hex(0x52664D), hex(0xA5A46E), hex(0xE3D8A3)],
     },
     GradientPreset {
@@ -181,8 +170,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 11,
         name: "Low tide",
         effect: Effect::WaveLines,
-        effect_label: "wave lines",
-        param_label: "14 px",
+        effect_label: "Ondas",
         stops: [hex(0xC9D5C7), hex(0x87B1AD), hex(0x3D767D), hex(0x173D4A), hex(0x091A24)],
     },
     GradientPreset {
@@ -190,8 +178,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 12,
         name: "Fuji morning",
         effect: Effect::ContourBands,
-        effect_label: "contour bands",
-        param_label: "5.5% lightness",
+        effect_label: "Curvas de nivel",
         stops: [hex(0xF4EAE1), hex(0xECC8B8), hex(0xC0B6BE), hex(0x7A89A8), hex(0x3E4F7A)],
     },
     GradientPreset {
@@ -199,8 +186,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 13,
         name: "Snow country",
         effect: Effect::Ascii,
-        effect_label: "ascii",
-        param_label: ".:-=+*#%@",
+        effect_label: "ASCII",
         stops: [hex(0xD6D9DE), hex(0xC6CDD5), hex(0x9BA2AC), hex(0x595F6B), hex(0x252932)],
     },
     GradientPreset {
@@ -208,8 +194,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 14,
         name: "Lantern dusk",
         effect: Effect::Braille,
-        effect_label: "braille",
-        param_label: "7 px",
+        effect_label: "Braille",
         stops: [hex(0x28334F), hex(0x65637A), hex(0xC1AC99), hex(0xBEA6A4), hex(0x8F939E)],
     },
     GradientPreset {
@@ -217,8 +202,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 15,
         name: "Tottori dunes",
         effect: Effect::Mezzotint,
-        effect_label: "mezzotint",
-        param_label: "4 px",
+        effect_label: "Mezzotinta",
         stops: [hex(0x1A2B49), hex(0x486285), hex(0xB2B4AF), hex(0xCDA371), hex(0xA8733F)],
     },
     GradientPreset {
@@ -226,8 +210,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 16,
         name: "Autumn ridge",
         effect: Effect::DiamondDots,
-        effect_label: "diamond dots",
-        param_label: "13 px",
+        effect_label: "Rombos",
         stops: [hex(0x24150E), hex(0x5D2E1C), hex(0xA45630), hex(0xD38D5C), hex(0xEAC18C)],
     },
     GradientPreset {
@@ -235,8 +218,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 17,
         name: "Persimmon haze",
         effect: Effect::BayerDither,
-        effect_label: "Bayer dither",
-        param_label: "8×8 · 5 px",
+        effect_label: "Tramado Bayer",
         stops: [hex(0xC3CCD3), hex(0xD3BFB8), hex(0xE0A690), hex(0xE28157), hex(0xD55530)],
     },
     GradientPreset {
@@ -244,8 +226,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 18,
         name: "Plum ember",
         effect: Effect::PixelDither,
-        effect_label: "pixel dither",
-        param_label: "10 px",
+        effect_label: "Tramado de píxeles",
         stops: [hex(0x290E15), hex(0x8F302A), hex(0xBC866C), hex(0x8CBBC3), hex(0xD9D3DD)],
     },
     GradientPreset {
@@ -253,8 +234,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 19,
         name: "Shrine gate",
         effect: Effect::CrtScanlines,
-        effect_label: "CRT scanlines",
-        param_label: "18 px triad",
+        effect_label: "Líneas de CRT",
         stops: [hex(0x10121E), hex(0x2D1827), hex(0x7C2D31), hex(0xC57B72), hex(0xE2D3CE)],
     },
     GradientPreset {
@@ -262,8 +242,7 @@ pub const GRADIENTS: &[GradientPreset] = &[
         index: 20,
         name: "Red horizon",
         effect: Effect::Halftone,
-        effect_label: "halftone",
-        param_label: "14 px · 45°",
+        effect_label: "Semitono",
         stops: [hex(0x0B0B0B), hex(0x7A2721), hex(0xD7585F), hex(0xEEB0BD), hex(0xC2C7CD)],
     },
 ];

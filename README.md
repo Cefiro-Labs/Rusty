@@ -1,7 +1,7 @@
 # Rusty
 
 Terminal nativa para macOS escrita en Rust (gpui + alacritty_terminal + russh), con perfiles
-Local, SSH, Telnet, Serie, RDP y VNC, grupos y SFTP.
+Local, SSH, Telnet, Serie, RDP y VNC, carpetas y SFTP.
 
 ## Instalar
 
@@ -18,7 +18,7 @@ Crea `dist/Rusty.app` (con icono). Arrástrala a Aplicaciones. Para desarrollo:
 |---|---|
 | ⌘T | Nueva pestaña local (en la carpeta de la actual) |
 | ⌘N | Nueva ventana |
-| ⌘W | Cerrar panel / pestaña |
+| ⌘W | Cerrar panel / pestaña (pregunta si hay algo en marcha) |
 | ⌘D / ⇧⌘D | Dividir a la derecha / abajo |
 | ⌘[ / ⌘] | Panel anterior / siguiente |
 | ⇧⌘[ / ⇧⌘], ⌃Tab | Pestaña anterior / siguiente |
@@ -28,40 +28,54 @@ Crea `dist/Rusty.app` (con icono). Arrástrala a Aplicaciones. Para desarrollo:
 | ⇧⌘F | Panel SFTP de la pestaña SSH activa |
 | ⌘F | Buscar en el terminal (↑/Intro = más antiguo, ↓ = más reciente, Esc cierra) |
 | ⌘, | Ajustes |
+| ⌘M / ⌘H / ⌥⌘H | Minimizar / ocultar Rusty / ocultar las demás apps |
 | ⌘C / ⌘V / ⌘A / ⌘K | Copiar / pegar / seleccionar todo / limpiar |
 | ⌘ + clic | Abrir enlace (URLs y enlaces OSC 8) |
 | ⇧ + ratón | Seleccionar aunque la app capture el ratón (vim, htop) |
 | ⌥ + arrastrar | Selección en bloque |
+| ↑ ↓ ← → Intro | En la barra lateral: moverse, plegar/desplegar carpetas, conectar |
+| ↑ ↓ Intro Esc | En un menú contextual: elegir opción |
 
 ## Pestañas, paneles y ventanas
 
 - Arrastra una pestaña para reordenarla; doble clic para renombrarla; **×** para cerrarla.
 - Clic derecho en una pestaña: renombrar, color, duplicar, mover a otra ventana o a una
   nueva, cerrar las demás / las de la derecha.
-- Arrastra el separador entre paneles para cambiar su tamaño.
+- Si hay muchas pestañas, la barra se desplaza; la activa siempre queda a la vista. Un punto
+  ámbar en el icono indica que la conexión se está estableciendo y uno rojo que se ha caído.
+- Arrastra el separador entre paneles para cambiar su tamaño. Los paneles sin foco se
+  atenúan un poco (se desactiva en Ajustes → Apariencia).
+- La barra lateral y el panel SFTP se redimensionan arrastrando su borde.
 - Clic derecho en el terminal: copiar, pegar, buscar, dividir, SFTP, limpiar, cerrar
   (o pegar directamente, según Ajustes).
-- Al reabrir Rusty vuelven las ventanas, pestañas y divisiones (los shells locales en su
-  carpeta; las SSH se reconectan). Se desactiva en Ajustes.
-- Si una conexión SSH se cae, la pestaña no se cierra: **R** o **Intro** reconecta.
+- Al reabrir Rusty vuelven las ventanas (con su posición y tamaño), pestañas y divisiones
+  (los shells locales en su carpeta; las SSH se reconectan). Se desactiva en Ajustes.
+- Si una conexión SSH, Telnet o serie se cae, la pestaña no se cierra: **R** o **Intro**
+  reconecta y **Esc** cierra la pestaña. Las demás teclas se ignoran.
+- Antes de cerrar un panel, pestaña o ventana, o de salir, Rusty pregunta si hay un programa
+  en marcha en un shell local o una conexión abierta. Se desactiva en Ajustes → Comportamiento.
 
 ## Ajustes (⌘,)
 
-Tema (Catppuccin Mocha/Latte, Dracula, Nord, Gruvbox, Solarized, One Dark, Tokyo Night),
+34 temas: 14 de color fijo (Rusty, Obsidian, Catppuccin Mocha/Latte, Dracula, Nord,
+Gruvbox, Solarized, One Dark, Tokyo Night…) y 20 con fondo de gradiente animado. Además:
 fuente, tamaño, interlineado, cursor, opacidad con desenfoque, copiar al seleccionar,
-clic derecho, reabrir sesión e historial. Se aplican al momento y se guardan en
-`~/.config/rusty/settings.toml`.
+clic derecho, reabrir sesión, historial, confirmar antes de cerrar y **Option como tecla
+Meta** (⌥B, ⌥F… envían Esc + tecla, útil en bash, zsh y emacs). Se aplican al momento y se
+guardan en `~/.config/rusty/settings.toml`.
 
-## Perfiles y grupos
+## Perfiles y carpetas
 
-La barra lateral muestra tus perfiles agrupados y, aparte, los `Host` de `~/.ssh/config`.
+La barra lateral muestra tus perfiles en carpetas (que pueden anidarse) y, aparte, los
+`Host` de `~/.ssh/config`.
 
-- **+ Perfil** / **+ Grupo** abajo; al pasar el ratón por un grupo: **+** (perfil en ese
-  grupo), **✎** renombrar, **✕** borrar (sus perfiles pasan a «Sin grupo»).
-- **✎** en un perfil abre el editor: tipo, nombre, grupo, color, y los campos del tipo.
-  Desde ahí también se puede **Duplicar** o **Borrar**.
-- **+** en un host de `~/.ssh/config` lo copia como perfil editable.
-- Clic en un perfil abre una pestaña. ⌘P busca entre todos.
+- **+ Perfil** / **+ Carpeta** abajo (en la carpeta seleccionada). Arrastra perfiles y
+  carpetas para moverlos. Las carpetas plegadas se recuerdan.
+- Clic derecho en un perfil: conectar, editar, duplicar, color, borrar. En una carpeta:
+  nuevo perfil o subcarpeta, renombrar, borrar (su contenido pasa a la carpeta superior).
+  En un host de `~/.ssh/config`: **Guardar como perfil…**.
+- El editor avisa si cierras con cambios sin guardar.
+- Clic selecciona, doble clic (o Intro) abre una pestaña. ⌘P busca entre todos.
 
 | Tipo | Campos |
 |---|---|
@@ -133,10 +147,14 @@ autenticada (también tras reconectar); si la pestaña aún está conectando, es
 
 - Abre en la carpeta del terminal si se conoce; **⌖** vuelve a ella, **⌂** a la de inicio.
   La ruta se puede escribir. **.\*** muestra ocultos.
-- Doble clic descarga a Descargas. Clic derecho o **⋯**: editar en local, descargar
+- Clic selecciona; doble clic entra en la carpeta o descarga el archivo a Descargas
+  («Mostrar» lo enseña en Finder). Clic derecho o **⋯**: editar en local, descargar
   (también carpetas), renombrar/mover, permisos, copiar ruta, borrar (carpetas incluidas).
 - **Editar en local** abre el archivo con tu editor y lo sube cada vez que guardas.
-- **↑ Archivos**, **↑ Carpeta** o arrastrar desde Finder (archivos y carpetas); **+ Carpeta**.
+- Botones de la cabecera: subir archivos, subir una carpeta, nueva carpeta y actualizar
+  (pasa el ratón por encima para ver qué hace cada uno). También puedes arrastrar desde
+  Finder.
+- Las transferencias muestran velocidad y tiempo restante; **Limpiar** quita las terminadas.
 
 Para que Rusty sepa la carpeta del shell remoto, el título debe ser «user@host: ruta»
 (lo normal en Debian/Ubuntu) o el shell debe enviar OSC 7. En bash, por ejemplo:
