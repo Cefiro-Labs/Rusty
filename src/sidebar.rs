@@ -14,7 +14,7 @@ use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{color_by_name, kind_color, theme, to_hsla};
 use crate::workspace::Workspace;
 
-pub const SIDEBAR_W: f32 = 250.0;
+pub const SIDEBAR_W: f32 = 264.0;
 
 const UNGROUPED: &str = "_none";
 const SSH_CONFIG: &str = "_ssh_config";
@@ -65,22 +65,13 @@ fn fuzzy(query: &str, text: &str) -> Option<usize> {
     Some(score)
 }
 
-fn icon_button(id: impl Into<ElementId>, label: &'static str) -> Stateful<Div> {
-    let t = theme();
-    div()
-        .id(id)
-        .flex_none()
-        .px(px(5.))
-        .rounded(px(4.))
-        .text_size(px(11.5))
-        .text_color(to_hsla(t.muted))
-        .hover(|d| d.bg(to_hsla(t.background)).text_color(to_hsla(t.foreground)))
-        .child(label)
+fn icon_button(id: impl Into<ElementId>, icon_name: &'static str) -> Stateful<Div> {
+    crate::ui::icon_btn(id, icon_name, 22., false)
 }
 
 impl Sidebar {
     pub fn new(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| TextInput::new("Buscar o user@host  ⌘P", cx));
+        let search = cx.new(|cx| TextInput::new("Buscar o user@host…", cx));
         let sub = cx.subscribe_in(&search, window, |sb, input, ev: &InputEvent, window, cx| {
             match ev {
                 InputEvent::Changed => {
@@ -301,25 +292,33 @@ impl Sidebar {
         div()
             .id(id)
             .group("row")
-            .mx(px(6.))
-            .px(px(8.))
-            .py(px(5.))
-            .rounded(px(6.))
+            .mx(px(8.))
+            .px(px(9.))
+            .py(px(7.))
+            .rounded(px(8.))
             .flex()
             .items_center()
-            .gap(px(8.))
-            .when(selected, |d| d.bg(to_hsla(t.surface_hover)))
-            .hover(|d| d.bg(to_hsla(t.surface_hover)))
+            .gap(px(10.))
+            .cursor_pointer()
+            .when(selected, |d| {
+                d.bg(to_hsla(t.accent).opacity(0.14))
+                    .border_1()
+                    .border_color(to_hsla(t.accent).opacity(0.32))
+            })
+            .when(!selected, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
             .child(kind_badge(item.kind, item.color))
             .child(
                 div()
                     .flex()
                     .flex_col()
+                    .gap(px(1.))
                     .flex_1()
                     .min_w_0()
                     .child(
                         div()
-                            .text_size(px(12.5))
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(to_hsla(t.foreground))
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -327,7 +326,7 @@ impl Sidebar {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(px(11.5))
                             .text_color(to_hsla(t.muted))
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -338,28 +337,26 @@ impl Sidebar {
     }
 }
 
-/// Small colored badge with the profile kind's initial.
+/// Refined monochrome protocol icon in a soft tinted badge.
 fn kind_badge(kind: KindTag, color: Rgb) -> Div {
-    let letter = match kind {
-        KindTag::Local => "›",
-        KindTag::Ssh => "S",
-        KindTag::Telnet => "T",
-        KindTag::Serial => "~",
-        KindTag::Vnc => "V",
-        KindTag::Rdp => "R",
+    let icon_name = match kind {
+        KindTag::Local => "terminal",
+        KindTag::Ssh => "server",
+        KindTag::Telnet => "radio",
+        KindTag::Serial => "cpu",
+        KindTag::Vnc | KindTag::Rdp => "monitor",
     };
     div()
         .flex_none()
-        .size(px(20.))
-        .rounded(px(5.))
+        .size(px(26.))
+        .rounded(px(7.))
         .flex()
         .items_center()
         .justify_center()
-        .bg(to_hsla(color).opacity(0.18))
-        .text_color(to_hsla(color))
-        .text_size(px(10.5))
-        .font_weight(FontWeight::BOLD)
-        .child(letter)
+        .bg(to_hsla(color).opacity(0.14))
+        .border_1()
+        .border_color(to_hsla(color).opacity(0.2))
+        .child(crate::ui::icon(icon_name, 14., to_hsla(color)))
 }
 
 impl Render for Sidebar {
@@ -438,16 +435,15 @@ impl Render for Sidebar {
                     .items_center()
                     .gap(px(5.))
                     .pl(px(12.))
-                    .pr(px(8.))
-                    .pt(px(12.))
-                    .pb(px(4.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(10.))
-                            .text_color(to_hsla(t.muted).opacity(0.8))
-                            .child(if collapsed { "▸" } else { "▾" }),
-                    )
+                    .pr(px(10.))
+                    .pt(px(14.))
+                    .pb(px(5.))
+                    .cursor_pointer()
+                    .child(crate::ui::icon(
+                        if collapsed { "chevron-right" } else { "chevron-down" },
+                        12.,
+                        to_hsla(t.muted),
+                    ))
                     .child(
                         div()
                             .flex_1()
@@ -455,7 +451,7 @@ impl Render for Sidebar {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .text_size(px(10.5))
+                            .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(to_hsla(t.muted))
                             .child(title.to_uppercase()),
@@ -463,11 +459,12 @@ impl Render for Sidebar {
                     .child(
                         div()
                             .flex_none()
-                            .px(px(5.))
+                            .px(px(6.))
                             .py(px(1.))
-                            .rounded(px(4.))
+                            .rounded(px(5.))
                             .bg(to_hsla(t.surface_hover))
-                            .text_size(px(10.))
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(to_hsla(t.muted))
                             .child(members.len().to_string()),
                     )
@@ -481,10 +478,11 @@ impl Render for Sidebar {
                     let g_new = real_group.as_ref().map(|g| g.id.clone());
                     let actions = div()
                         .flex()
+                        .gap(px(2.))
                         .invisible()
                         .group_hover("ghead", |s| s.visible())
                         .child(
-                            icon_button(("g-add", gi), "+").on_click(cx.listener(move |sb, _, window, cx| {
+                            icon_button(("g-add", gi), "plus").on_click(cx.listener(move |sb, _, window, cx| {
                                 cx.stop_propagation();
                                 sb.new_profile(g_new.clone(), window, cx)
                             })),
@@ -492,14 +490,14 @@ impl Render for Sidebar {
                         .when_some(real_group, |d, g| {
                             let g2 = g.clone();
                             d.child(
-                                icon_button(("g-ren", gi), "✎").on_click(cx.listener(move |sb, _, window, cx| {
+                                icon_button(("g-ren", gi), "edit").on_click(cx.listener(move |sb, _, window, cx| {
                                     cx.stop_propagation();
                                     let g = g.clone();
                                     sb.with_ws(cx, |ws, cx| ws.group_dialog(Some(g), window, cx));
                                 })),
                             )
                             .child(
-                                icon_button(("g-del", gi), "✕").on_click(cx.listener(move |sb, _, window, cx| {
+                                icon_button(("g-del", gi), "trash").on_click(cx.listener(move |sb, _, window, cx| {
                                     cx.stop_propagation();
                                     let g = g2.clone();
                                     sb.with_ws(cx, |ws, cx| ws.delete_group(g, window, cx));
@@ -515,11 +513,11 @@ impl Render for Sidebar {
                 if members.is_empty() {
                     list = list.child(
                         div()
-                            .px(px(16.))
-                            .py(px(4.))
-                            .text_size(px(11.))
+                            .px(px(18.))
+                            .py(px(5.))
+                            .text_size(px(11.5))
                             .text_color(to_hsla(t.muted))
-                            .child("Vacío · + para añadir"),
+                            .child("Sin conexiones · pulsa + para añadir"),
                     );
                 }
                 for (i, item) in members {
@@ -529,7 +527,7 @@ impl Render for Sidebar {
                     list = list.child(
                         self.row(("item", i), &item, false)
                             .child(
-                                icon_button(("edit", i), if is_profile { "✎" } else { "+" })
+                                icon_button(("edit", i), if is_profile { "edit" } else { "plus" })
                                     .invisible()
                                     .group_hover("row", |s| s.visible())
                                     .on_click(cx.listener(move |sb, _, window, cx| {
@@ -546,36 +544,87 @@ impl Render for Sidebar {
             }
         }
 
-        let footer_btn = |id: &'static str, label: &'static str| {
+        let footer_btn = |id: &'static str, icon_name: &'static str, label: &'static str| {
             div()
                 .id(id)
-                .px(px(8.))
-                .py(px(4.))
-                .rounded(px(5.))
+                .px(px(9.))
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .rounded(px(7.))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(to_hsla(t.muted))
                 .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
+                .child(crate::ui::icon(icon_name, 13., to_hsla(t.muted)))
                 .child(label)
         };
-        let footer =
-            div()
-                .flex()
-                .gap(px(4.))
-                .p(px(8.))
-                .border_t_1()
-                .border_color(to_hsla(t.border))
-                .text_size(px(11.5))
-                .text_color(to_hsla(t.muted))
-                .child(
-                    footer_btn("new-profile", "+ Perfil")
-                        .on_click(cx.listener(|sb, _, window, cx| sb.new_profile(None, window, cx))),
+        let footer = div()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .px(px(10.))
+            .py(px(8.))
+            .border_t_1()
+            .border_color(crate::theme::hairline(t))
+            .child(
+                footer_btn("new-profile", "plus", "Perfil")
+                    .on_click(cx.listener(|sb, _, window, cx| sb.new_profile(None, window, cx))),
+            )
+            .child(footer_btn("new-group", "folder-plus", "Grupo").on_click(
+                cx.listener(|sb, _, window, cx| sb.with_ws(cx, |ws, cx| ws.group_dialog(None, window, cx))),
+            ))
+            .child(div().flex_1())
+            .child(crate::ui::icon_btn("reload", "refresh", 28., false).on_click(cx.listener(|sb, _, _, cx| {
+                sb.reload();
+                cx.notify();
+            })));
+
+        let search_bar = div()
+            .relative()
+            .flex()
+            .items_center()
+            .p(px(10.))
+            .child(div().flex_1().min_w_0().child(self.search.clone()))
+            .when(self.query.is_empty(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .right(px(17.))
+                        .px(px(5.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(to_hsla(t.surface_hover))
+                        .border_1()
+                        .border_color(crate::theme::hairline(t))
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_hsla(t.muted))
+                        .child("⌘P"),
                 )
-                .child(footer_btn("new-group", "+ Grupo").on_click(
-                    cx.listener(|sb, _, window, cx| sb.with_ws(cx, |ws, cx| ws.group_dialog(None, window, cx))),
-                ))
-                .child(div().flex_1())
-                .child(footer_btn("reload", "↻").on_click(cx.listener(|sb, _, _, cx| {
-                    sb.reload();
-                    cx.notify();
-                })));
+            })
+            .when(!self.query.is_empty(), |d| {
+                d.child(
+                    div()
+                        .id("clear-search")
+                        .absolute()
+                        .right(px(15.))
+                        .size(px(20.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                        .child(crate::ui::icon("close", 11., to_hsla(t.muted)))
+                        .on_click(cx.listener(|sb, _, _, cx| {
+                            sb.clear_search(cx);
+                            cx.notify();
+                        })),
+                )
+            });
 
         div()
             .w(px(SIDEBAR_W))
@@ -586,7 +635,7 @@ impl Render for Sidebar {
             .bg(crate::theme::chrome_bg(t))
             .border_r_1()
             .border_color(crate::theme::hairline(t))
-            .child(div().p(px(8.)).child(self.search.clone()))
+            .child(search_bar)
             .when_some(self.error.clone(), |d, e| {
                 d.child(
                     div()

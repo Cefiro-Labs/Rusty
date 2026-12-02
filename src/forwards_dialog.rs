@@ -144,19 +144,13 @@ impl Render for ForwardsDialog {
                             .child(label),
                     )
                     .child(
-                        div()
-                            .id(("fw-del", id as usize))
-                            .flex_none()
-                            .px(px(6.))
-                            .rounded(px(4.))
-                            .text_color(to_hsla(t.muted))
-                            .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.ansi[1])))
-                            .child("✕")
-                            .on_click(cx.listener(move |d, _, _, cx| {
-                                let handle = d.slot.lock().unwrap().clone();
+                        crate::ui::icon_btn(("fw-del", id as usize), "trash", 24., false).on_click(cx.listener(
+                            move |d, _, _, cx| {
+                                let handle = d.slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
                                 d.forwards.remove(id, handle);
                                 cx.notify();
-                            })),
+                            },
+                        )),
                     ),
             );
         }
@@ -234,9 +228,10 @@ impl Render for ForwardsDialog {
             .child(
                 div()
                     .flex()
-                    .p(px(14.))
+                    .px(px(18.))
+                    .py(px(12.))
                     .border_t_1()
-                    .border_color(to_hsla(t.border))
+                    .border_color(crate::theme::hairline(t))
                     .child(div().flex_1())
                     .child(button("fw-close", "Cerrar", false).on_click(|_, window, cx| close(window, cx))),
             )

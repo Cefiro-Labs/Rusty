@@ -1,4 +1,4 @@
-//! Colors and built-in themes (default: Catppuccin Mocha).
+//! Colors and built-in themes (default: Obsidian — minimalist enterprise dark).
 
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
@@ -29,8 +29,68 @@ const fn hex(v: u32) -> Rgb {
 
 pub const THEMES: &[Theme] = &[
     Theme {
+        name: "Obsidian",
+        foreground: hex(0xedf0f5),
+        background: hex(0x0f1115),
+        cursor: hex(0x5b9bff),
+        selection: hex(0x26344d),
+        ansi: [
+            hex(0x2b303b),
+            hex(0xf2777a),
+            hex(0x6fd08c),
+            hex(0xebb96c),
+            hex(0x6ba6ff),
+            hex(0xc394f5),
+            hex(0x63cfd4),
+            hex(0xd6dce6),
+            hex(0x636c7e),
+            hex(0xff8e91),
+            hex(0x88dfa2),
+            hex(0xf5cd89),
+            hex(0x8bbaff),
+            hex(0xd5b0ff),
+            hex(0x84dfe3),
+            hex(0xf8fafc),
+        ],
+        surface: hex(0x151820),
+        surface_hover: hex(0x222733),
+        border: hex(0x232834),
+        muted: hex(0x919bad),
+        accent: hex(0x4f8ff7),
+    },
+    Theme {
+        name: "Alabaster",
+        foreground: hex(0x14171c),
+        background: hex(0xffffff),
+        cursor: hex(0x2563eb),
+        selection: hex(0xdbeafe),
+        ansi: [
+            hex(0x1f2328),
+            hex(0xcf222e),
+            hex(0x1a7f37),
+            hex(0x9a6700),
+            hex(0x0969da),
+            hex(0x8250df),
+            hex(0x1b7c83),
+            hex(0x6e7781),
+            hex(0x57606a),
+            hex(0xa40e26),
+            hex(0x2da44e),
+            hex(0xbf8700),
+            hex(0x218bff),
+            hex(0xa475f9),
+            hex(0x3192aa),
+            hex(0x8c959f),
+        ],
+        surface: hex(0xf4f5f8),
+        surface_hover: hex(0xe6e9f0),
+        border: hex(0xdde1ea),
+        muted: hex(0x596373),
+        accent: hex(0x2563eb),
+    },
+    Theme {
         name: "Catppuccin Mocha",
-        foreground: hex(0xcdd6f4),
+        foreground: hex(0xdbe2fa),
         background: hex(0x1e1e2e),
         cursor: hex(0xf5e0dc),
         selection: hex(0x45475a),
@@ -43,7 +103,7 @@ pub const THEMES: &[Theme] = &[
             hex(0xf5c2e7),
             hex(0x94e2d5),
             hex(0xbac2de),
-            hex(0x585b70),
+            hex(0x6c7086),
             hex(0xf38ba8),
             hex(0xa6e3a1),
             hex(0xf9e2af),
@@ -54,16 +114,16 @@ pub const THEMES: &[Theme] = &[
         ],
         surface: hex(0x181825),
         surface_hover: hex(0x313244),
-        border: hex(0x11111b),
-        muted: hex(0x7f849c),
+        border: hex(0x28293a),
+        muted: hex(0x9399b2),
         accent: hex(0xcba6f7),
     },
     Theme {
         name: "Catppuccin Latte",
-        foreground: hex(0x4c4f69),
+        foreground: hex(0x3c3f58),
         background: hex(0xeff1f5),
         cursor: hex(0xdc8a78),
-        selection: hex(0xacb0be),
+        selection: hex(0xccd0da),
         ansi: [
             hex(0x5c5f77),
             hex(0xd20f39),
@@ -72,7 +132,7 @@ pub const THEMES: &[Theme] = &[
             hex(0x1e66f5),
             hex(0xea76cb),
             hex(0x179299),
-            hex(0xacb0be),
+            hex(0x7c7f93),
             hex(0x6c6f85),
             hex(0xd20f39),
             hex(0x40a02b),
@@ -80,12 +140,12 @@ pub const THEMES: &[Theme] = &[
             hex(0x1e66f5),
             hex(0xea76cb),
             hex(0x179299),
-            hex(0xbcc0cc),
+            hex(0x9ca0b0),
         ],
         surface: hex(0xe6e9ef),
-        surface_hover: hex(0xccd0da),
-        border: hex(0xdce0e8),
-        muted: hex(0x8c8fa1),
+        surface_hover: hex(0xd4d8e2),
+        border: hex(0xd0d4de),
+        muted: hex(0x63677d),
         accent: hex(0x8839ef),
     },
     Theme {
@@ -334,6 +394,42 @@ pub fn hairline(t: &Theme) -> Hsla {
         Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.09 }.into()
     } else {
         Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }.into()
+    }
+}
+
+/// Slightly stronger 1px border for elevated cards, sheets, and active tabs.
+pub fn hairline_strong(t: &Theme) -> Hsla {
+    if is_light(t) {
+        Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.14 }.into()
+    } else {
+        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.14 }.into()
+    }
+}
+
+fn shift_rgb(c: Rgb, delta: i16) -> Rgb {
+    let ch = |v: u8| (v as i16 + delta).clamp(0, 255) as u8;
+    Rgb {
+        r: ch(c.r),
+        g: ch(c.g),
+        b: ch(c.b),
+    }
+}
+
+/// Slightly elevated surface for cards, active tabs, and sheets.
+pub fn surface_elevated(t: &Theme) -> Hsla {
+    if is_light(t) {
+        to_hsla(t.background)
+    } else {
+        to_hsla(shift_rgb(t.surface, 10))
+    }
+}
+
+/// Recessed surface for text inputs inside chrome panels and dialogs.
+pub fn surface_input(t: &Theme) -> Hsla {
+    if is_light(t) {
+        to_hsla(t.background)
+    } else {
+        to_hsla(shift_rgb(t.background, 4))
     }
 }
 

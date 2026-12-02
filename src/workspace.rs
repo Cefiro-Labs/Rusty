@@ -19,9 +19,9 @@ use crate::state::{SavedPane, SavedState, SavedTab, SavedWindow};
 use crate::terminal_view::{TerminalEvent, TerminalView};
 use crate::theme::{color_by_name, kind_color, theme, to_hsla};
 
-pub const TITLEBAR_H: f32 = 36.0;
+pub const TITLEBAR_H: f32 = 42.0;
 /// Room for the macOS traffic lights.
-const TRAFFIC_LIGHTS_W: f32 = 78.0;
+const TRAFFIC_LIGHTS_W: f32 = 80.0;
 const GUTTER: f32 = 5.0;
 
 actions!(
@@ -86,13 +86,13 @@ pub enum Initial {
 }
 
 pub fn open_window(initial: Initial, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1180.), px(720.)), cx);
+    let bounds = Bounds::centered(None, size(px(1220.), px(760.)), cx);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(bounds)),
         titlebar: Some(TitlebarOptions {
             title: Some("Rusty".into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(12.), px(12.))),
+            traffic_light_position: Some(point(px(14.), px(15.))),
         }),
         window_min_size: Some(size(px(480.), px(300.))),
         window_background: if crate::settings::get().opacity < 1.0 {
@@ -1141,11 +1141,7 @@ impl Workspace {
                 .color
                 .or_else(|| shown.as_ref().and_then(|t| self.colors.get(&t.entity_id()).copied()))
                 .unwrap_or(t.muted);
-            let count = if leaves.len() > 1 {
-                format!(" ·{}", leaves.len())
-            } else {
-                String::new()
-            };
+            let pane_count = leaves.len();
             let drag_title = title.clone();
             strip = strip.child(
                 div()
@@ -1153,22 +1149,27 @@ impl Workspace {
                     .group("tab")
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .h(px(26.))
+                    .gap(px(7.))
+                    .h(px(28.))
                     .pl(px(10.))
                     .pr(px(6.))
-                    .min_w(px(64.))
-                    .max_w(px(210.))
-                    .rounded(px(6.))
+                    .min_w(px(72.))
+                    .max_w(px(220.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_size(px(12.5))
                     .text_color(to_hsla(if active { t.foreground } else { t.muted }))
                     .when(active, |d| {
-                        d.bg(to_hsla(t.background))
+                        d.font_weight(FontWeight::MEDIUM)
+                            .bg(crate::theme::surface_elevated(t))
                             .border_1()
-                            .border_color(crate::theme::hairline(t))
+                            .border_color(crate::theme::hairline_strong(t))
                     })
-                    .when(!active, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
+                    .when(!active, |d| {
+                        d.hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
+                    })
                     .when_some(tab.color, |d, c| d.border_b_2().border_color(to_hsla(c)))
-                    .child(div().flex_none().size(px(6.)).rounded_full().bg(to_hsla(dot)))
+                    .child(div().flex_none().size(px(6.5)).rounded_full().bg(to_hsla(dot)))
                     .child(
                         div()
                             .flex_1()
@@ -1176,23 +1177,36 @@ impl Workspace {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(format!("{title}{count}")),
+                            .child(title),
                     )
+                    .when(pane_count > 1, |d| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .px(px(5.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(to_hsla(t.surface_hover))
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(to_hsla(t.muted))
+                                .child(pane_count.to_string()),
+                        )
+                    })
                     .child(
                         div()
                             .id(("tab-close", i))
                             .flex_none()
-                            .size(px(16.))
+                            .size(px(18.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(4.))
-                            .text_size(px(11.))
+                            .rounded(px(5.))
                             .invisible()
                             .group_hover("tab", |s| s.visible())
                             .when(active, |d| d.visible())
-                            .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
-                            .child("×")
+                            .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                            .child(crate::ui::icon("close", 11., to_hsla(t.muted)))
                             .on_click(cx.listener(move |ws, _, window, cx| {
                                 cx.stop_propagation();
                                 ws.close_tab(i, window, cx);
@@ -1219,27 +1233,18 @@ impl Workspace {
                         },
                         |d, _, _, cx| cx.new(|_| d.clone()),
                     )
-                    .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(to_hsla(t.accent).opacity(0.25)))
+                    .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(to_hsla(t.accent).opacity(0.22)))
                     .on_drop(cx.listener(move |ws, d: &DraggedTab, _, cx| ws.move_tab(d.index, i, cx))),
             );
         }
         strip = strip.child(
-            div()
-                .id("newtab")
-                .flex_none()
-                .flex()
-                .items_center()
-                .justify_center()
-                .size(px(26.))
-                .rounded(px(6.))
-                .text_color(to_hsla(t.muted))
-                .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
-                .child("+")
-                .on_click(cx.listener(|ws, _, window, cx| {
-                    let launch = ws.local_here(window, cx);
-                    ws.open_tab(launch, window, cx)
-                })),
+            crate::ui::icon_btn("newtab", "plus", 28., false).on_click(cx.listener(|ws, _, window, cx| {
+                let launch = ws.local_here(window, cx);
+                ws.open_tab(launch, window, cx)
+            })),
         );
+
+        let vsep = || div().flex_none().w(px(1.)).h(px(16.)).mx(px(3.)).bg(crate::theme::hairline(t));
 
         div()
             .id("tabbar")
@@ -1249,60 +1254,55 @@ impl Workspace {
             .items_center()
             .gap(px(4.))
             .pl(px(TRAFFIC_LIGHTS_W))
-            .pr(px(8.))
+            .pr(px(10.))
             .bg(crate::theme::chrome_bg(t))
             .border_b_1()
             .border_color(crate::theme::hairline(t))
-            .text_size(px(12.))
             .child(
-                div()
-                    .id("sidebar-toggle")
-                    .flex_none()
-                    .size(px(26.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.))
-                    .text_size(px(13.))
-                    .text_color(to_hsla(if self.show_sidebar { t.foreground } else { t.muted }))
-                    .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
-                    .child("◧")
-                    .on_click(cx.listener(|ws, _, _, cx| {
+                crate::ui::icon_btn("sidebar-toggle", "sidebar", 28., self.show_sidebar).on_click(cx.listener(
+                    |ws, _, _, cx| {
                         ws.show_sidebar = !ws.show_sidebar;
                         cx.notify();
-                    })),
+                    },
+                )),
             )
+            .child(vsep())
             .child(strip)
+            .child(vsep())
             .child(
                 div()
                     .id("sftp-toggle")
                     .flex_none()
                     .px(px(9.))
-                    .h(px(24.))
+                    .h(px(28.))
                     .flex()
                     .items_center()
-                    .rounded(px(6.))
-                    .text_size(px(11.5))
+                    .gap(px(5.))
+                    .rounded(px(7.))
+                    .cursor_pointer()
+                    .text_size(px(12.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(to_hsla(if self.sftp_open { t.accent } else { t.muted }))
-                    .when(self.sftp_open, |d| d.bg(to_hsla(t.accent).opacity(0.14)))
-                    .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                    .when(self.sftp_open, |d| {
+                        d.bg(to_hsla(t.accent).opacity(0.14))
+                            .border_1()
+                            .border_color(to_hsla(t.accent).opacity(0.3))
+                    })
+                    .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
+                    .child(crate::ui::icon(
+                        "folder",
+                        14.,
+                        if self.sftp_open {
+                            to_hsla(t.accent)
+                        } else {
+                            to_hsla(t.muted)
+                        },
+                    ))
                     .child("SFTP")
                     .on_click(cx.listener(|ws, _, window, cx| ws.toggle_sftp(window, cx))),
             )
             .child(
-                div()
-                    .id("settings")
-                    .flex_none()
-                    .size(px(26.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .rounded(px(6.))
-                    .text_size(px(13.5))
-                    .text_color(to_hsla(t.muted))
-                    .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
-                    .child("⚙")
+                crate::ui::icon_btn("settings", "settings", 28., false)
                     .on_click(cx.listener(|ws, _, window, cx| ws.open_settings(window, cx))),
             )
     }

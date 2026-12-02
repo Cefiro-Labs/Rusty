@@ -1,15 +1,22 @@
-//! Settings window (⌘,). Changes apply immediately and are saved.
+//! Settings sheet (⌘,) with macOS-native left navigation rail, grouped cards,
+//! live ANSI typography preview, and instant apply.
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
-use crate::profile_editor::{button, dialog_frame};
-use crate::settings::{self, CursorKind, RightClick, Settings};
+use crate::settings::{self, CursorKind, FontWeightChoice, RightClick, Settings};
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{THEMES, theme, to_hsla};
-use crate::workspace::Workspace;
+use crate::theme::{THEMES, hairline, hairline_strong, is_light, surface_elevated, theme, to_hsla};
+use crate::ui::{self, ButtonKind};
 
-/// Installed fonts whose glyphs all have the same width (cached once).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Tab {
+    Appearance,
+    Typography,
+    Behavior,
+}
+
+/// Installed monospace fonts (cached once, with Apple's SF Mono surfaced first).
 pub fn monospace_fonts(window: &Window) -> Vec<String> {
     static CACHED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
     CACHED
@@ -20,7 +27,6 @@ pub fn monospace_fonts(window: &Window) -> Vec<String> {
                 .all_font_names()
                 .into_iter()
                 .filter(|n| !n.starts_with('.'))
-                // Symbol fonts have equal widths too.
                 .filter(|n| {
                     !["Wingdings", "Webdings", "Dingbats", "Symbol"]
                         .iter()
@@ -37,12 +43,17 @@ pub fn monospace_fonts(window: &Window) -> Vec<String> {
                 .collect();
             v.sort_by_key(|n| n.to_lowercase());
             v.dedup();
+            // Surface Apple's native SF Mono first when present on macOS.
+            if settings::has_sf_mono() && !v.iter().any(|n| n.eq_ignore_ascii_case("SF Mono")) {
+                v.insert(0, "SF Mono".into());
+            }
             v
         })
         .clone()
 }
 
 pub struct SettingsDialog {
+    tab: Tab,
     font: Entity<TextInput>,
     fonts: Vec<String>,
     font_error: Option<String>,
@@ -55,68 +66,33 @@ fn change(f: impl FnOnce(&mut Settings), cx: &mut App) {
     cx.refresh_windows();
 }
 
-fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
+fn setting_row(title: &'static str, subtitle: Option<&'static str>, control: impl IntoElement) -> Div {
     let t = theme();
     div()
-        .id(id)
-        .px(px(10.))
-        .h(px(24.))
+        .w_full()
+        .px(px(14.))
+        .py(px(11.))
         .flex()
         .items_center()
-        .rounded(px(6.))
-        .text_size(px(12.))
-        .border_1()
-        .border_color(to_hsla(if on { t.accent } else { t.border }))
-        .when(on, |d| {
-            d.bg(to_hsla(t.accent).opacity(0.15)).text_color(to_hsla(t.foreground))
-        })
-        .when(!on, |d| {
-            d.text_color(to_hsla(t.muted)).hover(|d| d.bg(to_hsla(t.surface_hover)))
-        })
-        .child(label.into())
-}
-
-fn row(label: &'static str, child: impl IntoElement) -> Div {
-    div()
-        .flex()
-        .items_start()
-        .gap(px(14.))
+        .justify_between()
+        .gap(px(16.))
         .child(
             div()
-                .w(px(130.))
-                .flex_none()
-                .pt(px(4.))
-                .text_size(px(12.5))
-                .text_color(to_hsla(theme().muted))
-                .child(label),
-        )
-        .child(div().flex_1().min_w_0().child(child))
-}
-
-fn toggle(id: &'static str, on: bool, label: &'static str) -> Stateful<Div> {
-    let t = theme();
-    div()
-        .id(id)
-        .flex()
-        .items_center()
-        .gap(px(8.))
-        .text_size(px(12.5))
-        .child(
-            div()
-                .w(px(32.))
-                .h(px(18.))
-                .rounded_full()
-                .p(px(2.))
                 .flex()
-                .when(on, |d| d.justify_end().bg(to_hsla(t.accent)))
-                .when(!on, |d| {
-                    d.bg(to_hsla(t.surface_hover))
-                        .border_1()
-                        .border_color(crate::theme::hairline(t))
-                })
-                .child(div().size(px(14.)).rounded_full().bg(white())),
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_hsla(t.foreground))
+                        .child(title),
+                )
+                .when_some(subtitle, |d, sub| {
+                    d.child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(sub))
+                }),
         )
-        .child(label)
+        .child(div().flex_none().child(control))
 }
 
 fn stepper(
@@ -126,46 +102,52 @@ fn stepper(
     plus: impl Fn(&mut App) + 'static,
 ) -> Div {
     let t = theme();
-    let b = |id: SharedString, l: &'static str| {
+    let step_btn = |bid: SharedString, icon_name: &'static str| {
         div()
-            .id(id)
-            .size(px(24.))
+            .id(bid)
+            .size(px(28.))
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(5.))
-            .border_1()
-            .border_color(to_hsla(t.border))
+            .cursor_pointer()
             .hover(|d| d.bg(to_hsla(t.surface_hover)))
-            .child(l)
+            .child(ui::icon(icon_name, 13., to_hsla(t.foreground)))
     };
     div()
         .flex()
         .items_center()
-        .gap(px(8.))
-        .child(b(format!("{id}-minus").into(), "−").on_click(move |_, _, cx| minus(cx)))
+        .rounded(px(7.))
+        .overflow_hidden()
+        .bg(to_hsla(t.surface))
+        .border_1()
+        .border_color(hairline_strong(t))
+        .child(step_btn(format!("{id}-minus").into(), "minus").on_click(move |_, _, cx| minus(cx)))
+        .child(div().w(px(1.)).h(px(16.)).bg(hairline(t)))
         .child(
             div()
-                .min_w(px(40.))
+                .min_w(px(48.))
+                .px(px(8.))
                 .flex()
                 .justify_center()
                 .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(to_hsla(t.foreground))
                 .child(value),
         )
-        .child(b(format!("{id}-plus").into(), "+").on_click(move |_, _, cx| plus(cx)))
+        .child(div().w(px(1.)).h(px(16.)).bg(hairline(t)))
+        .child(step_btn(format!("{id}-plus").into(), "plus").on_click(move |_, _, cx| plus(cx)))
 }
 
 impl SettingsDialog {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let st = settings::get();
-        let font = cx.new(|cx| TextInput::new("Menlo", cx).with_text(st.font_family.clone()));
+        let font = cx.new(|cx| TextInput::new("SF Mono", cx).with_text(st.font_family.clone()));
         let sub = cx.subscribe_in(
             &font,
             window,
             |d: &mut SettingsDialog, input, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Changed | InputEvent::Submit => {
                     let typed = input.read(cx).text().trim().to_string();
-                    // Only installed fonts: anything else would silently fall back.
                     match d.fonts.iter().find(|f| f.eq_ignore_ascii_case(&typed)).cloned() {
                         Some(name) => {
                             d.font_error = None;
@@ -178,7 +160,7 @@ impl SettingsDialog {
                     }
                     cx.notify();
                 }
-                InputEvent::Cancel => close(window, cx),
+                InputEvent::Cancel => ui::close_active_modal(window, cx),
                 _ => {}
             },
         );
@@ -186,6 +168,7 @@ impl SettingsDialog {
         let focus = cx.focus_handle();
         window.focus(&focus);
         Self {
+            tab: Tab::Appearance,
             font,
             fonts,
             font_error: None,
@@ -193,11 +176,362 @@ impl SettingsDialog {
             _sub: sub,
         }
     }
-}
 
-fn close(window: &mut Window, cx: &mut App) {
-    if let Some(Some(ws)) = window.root::<Workspace>() {
-        ws.update(cx, |ws, cx| ws.close_modal(window, cx));
+    fn render_appearance(&self, st: &Settings) -> Div {
+        let t = theme();
+        let mut dark_grid = div().flex().flex_wrap().gap(px(10.));
+        let mut light_grid = div().flex().flex_wrap().gap(px(10.));
+
+        for (i, th) in THEMES.iter().enumerate() {
+            let on = th.name == t.name;
+            let name = th.name;
+            let card = div()
+                .id(("theme", i))
+                .w(px(154.))
+                .flex()
+                .flex_col()
+                .overflow_hidden()
+                .rounded(px(10.))
+                .cursor_pointer()
+                .border_1()
+                .border_color(if on { to_hsla(t.accent) } else { hairline_strong(t) })
+                .bg(surface_elevated(t))
+                .hover(|d| d.border_color(to_hsla(t.accent).opacity(0.65)))
+                // Mini terminal preview
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(54.))
+                        .px(px(10.))
+                        .py(px(8.))
+                        .bg(to_hsla(th.background))
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(4.))
+                                        .child(div().size(px(6.)).rounded_full().bg(to_hsla(th.ansi[1])))
+                                        .child(div().size(px(6.)).rounded_full().bg(to_hsla(th.ansi[3])))
+                                        .child(div().size(px(6.)).rounded_full().bg(to_hsla(th.ansi[2]))),
+                                )
+                                .when(on, |d| {
+                                    d.child(
+                                        div()
+                                            .size(px(16.))
+                                            .rounded_full()
+                                            .bg(to_hsla(t.accent))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .child(ui::icon("check", 10., crate::theme::on_accent(t))),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(4.))
+                                        .child(div().w(px(26.)).h(px(4.)).rounded_full().bg(to_hsla(th.ansi[2])))
+                                        .child(div().w(px(46.)).h(px(4.)).rounded_full().bg(to_hsla(th.foreground))),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(4.))
+                                        .child(div().w(px(18.)).h(px(4.)).rounded_full().bg(to_hsla(th.ansi[4])))
+                                        .child(div().w(px(34.)).h(px(4.)).rounded_full().bg(to_hsla(th.ansi[5])))
+                                        .child(div().w(px(22.)).h(px(4.)).rounded_full().bg(to_hsla(th.muted))),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .px(px(10.))
+                        .py(px(7.))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .border_t_1()
+                        .border_color(hairline(t))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(if on { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                                .text_color(to_hsla(if on { t.foreground } else { t.muted }))
+                                .child(name),
+                        ),
+                )
+                .on_click(move |_, _, cx| change(|s| s.theme = name.to_string(), cx));
+
+            if is_light(th) {
+                light_grid = light_grid.child(card);
+            } else {
+                dark_grid = dark_grid.child(card);
+            }
+        }
+
+        let opacity = [1.0f32, 0.95, 0.9, 0.85, 0.8, 0.7]
+            .into_iter()
+            .fold(div().flex().flex_wrap().gap(px(6.)), |d, o| {
+                let label = format!("{}%", (o * 100.0).round());
+                d.child(
+                    ui::chip(
+                        SharedString::from(format!("op-{label}")),
+                        label,
+                        (st.opacity - o).abs() < 0.01,
+                    )
+                    .on_click(move |_, _, cx| change(|s| s.opacity = o, cx)),
+                )
+            });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(div().child(ui::section_heading("TEMAS OSCUROS")).child(dark_grid))
+            .child(div().child(ui::section_heading("TEMAS CLAROS")).child(light_grid))
+            .child(
+                div().child(ui::section_heading("VENTANA")).child(ui::card().child(setting_row(
+                    "Opacidad",
+                    Some("Por debajo del 100% activa el desenfoque nativo de macOS"),
+                    opacity,
+                ))),
+            )
+    }
+
+    fn render_typography(&self, st: &Settings, cx: &mut Context<Self>) -> Div {
+        let t = theme();
+        let resolved_family = settings::resolved_font_family(&st.font_family);
+        let cursor_el = match st.cursor {
+            CursorKind::Block => div().w(px(8.)).h(px(st.font_size)).bg(to_hsla(t.cursor)),
+            CursorKind::Beam => div().w(px(2.)).h(px(st.font_size)).bg(to_hsla(t.cursor)),
+            CursorKind::Underline => div()
+                .w(px(8.))
+                .h(px(st.font_size))
+                .flex()
+                .items_end()
+                .child(div().w_full().h(px(2.)).bg(to_hsla(t.cursor))),
+        };
+
+        let preview = div()
+            .w_full()
+            .px(px(16.))
+            .py(px(14.))
+            .rounded(px(10.))
+            .bg(to_hsla(t.background))
+            .border_1()
+            .border_color(hairline_strong(t))
+            .font_family(SharedString::from(resolved_family))
+            .font_weight(st.font_weight.to_gpui())
+            .text_size(px(st.font_size))
+            .line_height(px((st.font_size * st.line_height).round()))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(div().text_color(to_hsla(t.ansi[2])).child("ruben@prod-eu"))
+                    .child(div().text_color(to_hsla(t.ansi[4])).child("~/rusty"))
+                    .child(div().text_color(to_hsla(t.ansi[5])).child("main"))
+                    .child(div().text_color(to_hsla(t.foreground)).child("git status")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .text_color(to_hsla(t.foreground))
+                            .child("0O 1lI {} [] () → ñ áéíóú  42 passed"),
+                    )
+                    .child(cursor_el),
+            );
+
+        let font_chips = self
+            .fonts
+            .iter()
+            .enumerate()
+            .fold(div().flex().flex_wrap().gap(px(6.)), |d, (i, f)| {
+                let f = f.clone();
+                let input = self.font.clone();
+                let on = st.font_family.eq_ignore_ascii_case(&f);
+                let display_fam = settings::resolved_font_family(&f);
+                d.child(
+                    ui::chip(("font", i), f.clone(), on)
+                        .font_family(SharedString::from(display_fam))
+                        .on_click(cx.listener(move |d, _, _, cx| {
+                            input.update(cx, |i, cx| {
+                                i.set_text(f.clone());
+                                cx.notify();
+                            });
+                            d.font_error = None;
+                            let name = f.clone();
+                            change(|s| s.font_family = name, cx);
+                        })),
+                )
+            });
+
+        let weight = [
+            (FontWeightChoice::Regular, "Normal"),
+            (FontWeightChoice::Medium, "Medio (más nítido)"),
+        ]
+        .into_iter()
+        .fold(div().flex().gap(px(6.)), |d, (w, l)| {
+            d.child(ui::chip(l, l, st.font_weight == w).on_click(move |_, _, cx| change(|s| s.font_weight = w, cx)))
+        });
+
+        let cursor = [
+            (CursorKind::Block, "Bloque"),
+            (CursorKind::Beam, "Barra"),
+            (CursorKind::Underline, "Subrayado"),
+        ]
+        .into_iter()
+        .fold(div().flex().gap(px(6.)), |d, (k, l)| {
+            d.child(ui::chip(l, l, st.cursor == k).on_click(move |_, _, cx| change(|s| s.cursor = k, cx)))
+        });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .child(div().child(ui::section_heading("VISTA PREVIA")).child(preview))
+            .child(
+                div().child(ui::section_heading("FUENTE")).child(
+                    ui::card()
+                        .p(px(14.))
+                        .gap(px(10.))
+                        .child(self.font.clone())
+                        .when_some(self.font_error.clone(), |d, e| {
+                            d.child(div().text_size(px(12.)).text_color(to_hsla(t.ansi[1])).child(e))
+                        })
+                        .child(
+                            div()
+                                .id("font-list")
+                                .max_h(px(104.))
+                                .overflow_y_scroll()
+                                .child(font_chips),
+                        ),
+                ),
+            )
+            .child(
+                div().child(ui::section_heading("MÉTRICAS Y CURSOR")).child(
+                    ui::card()
+                        .child(setting_row(
+                            "Tamaño de fuente",
+                            None,
+                            stepper(
+                                "size",
+                                format!("{:.1} pt", st.font_size),
+                                |cx| change(|s| s.font_size = ((s.font_size - 0.5) * 2.0).round() / 2.0, cx),
+                                |cx| change(|s| s.font_size = ((s.font_size + 0.5) * 2.0).round() / 2.0, cx),
+                            ),
+                        ))
+                        .child(ui::divider())
+                        .child(setting_row(
+                            "Interlineado",
+                            None,
+                            stepper(
+                                "lh",
+                                format!("{:.2}", st.line_height),
+                                |cx| change(|s| s.line_height = ((s.line_height - 0.05) * 100.0).round() / 100.0, cx),
+                                |cx| change(|s| s.line_height = ((s.line_height + 0.05) * 100.0).round() / 100.0, cx),
+                            ),
+                        ))
+                        .child(ui::divider())
+                        .child(setting_row(
+                            "Grosor del trazo",
+                            Some("Recomendado «Medio» para máximo contraste en pantallas oscuras"),
+                            weight,
+                        ))
+                        .child(ui::divider())
+                        .child(setting_row("Cursor", None, cursor)),
+                ),
+            )
+    }
+
+    fn render_behavior(&self, st: &Settings) -> Div {
+        let right_click = [(RightClick::Menu, "Menú contextual"), (RightClick::Paste, "Pegar")]
+            .into_iter()
+            .fold(div().flex().gap(px(6.)), |d, (k, l)| {
+                d.child(
+                    ui::chip(l, l, st.right_click == k).on_click(move |_, _, cx| change(|s| s.right_click = k, cx)),
+                )
+            });
+
+        let scrollback = [1_000usize, 5_000, 10_000, 50_000, 100_000]
+            .into_iter()
+            .fold(div().flex().flex_wrap().gap(px(6.)), |d, n| {
+                let label = if n >= 1000 {
+                    format!("{}k", n / 1000)
+                } else {
+                    n.to_string()
+                };
+                d.child(
+                    ui::chip(SharedString::from(format!("sb-{n}")), label, st.scrollback == n)
+                        .on_click(move |_, _, cx| change(|s| s.scrollback = n, cx)),
+                )
+            });
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(
+                div().child(ui::section_heading("RATÓN Y PORTAPAPELES")).child(
+                    ui::card()
+                        .child(
+                            div().px(px(14.)).py(px(11.)).child(
+                                ui::switch_row(
+                                    "copy-sel",
+                                    st.copy_on_select,
+                                    "Copiar al seleccionar",
+                                    Some("Copia automáticamente cualquier texto seleccionado en el terminal"),
+                                )
+                                .on_click(|_, _, cx| change(|s| s.copy_on_select = !s.copy_on_select, cx)),
+                            ),
+                        )
+                        .child(ui::divider())
+                        .child(setting_row("Clic derecho", None, right_click)),
+                ),
+            )
+            .child(
+                div().child(ui::section_heading("SESIÓN E HISTORIAL")).child(
+                    ui::card()
+                        .child(
+                            div().px(px(14.)).py(px(11.)).child(
+                                ui::switch_row(
+                                    "restore",
+                                    st.restore_session,
+                                    "Restaurar sesión anterior",
+                                    Some("Reabre ventanas, pestañas, divisiones y directorios al iniciar"),
+                                )
+                                .on_click(|_, _, cx| change(|s| s.restore_session = !s.restore_session, cx)),
+                            ),
+                        )
+                        .child(ui::divider())
+                        .child(setting_row(
+                            "Líneas de historial",
+                            Some("Memoria de desplazamiento hacia atrás por panel"),
+                            scrollback,
+                        )),
+                ),
+            )
     }
 }
 
@@ -212,227 +546,138 @@ impl Render for SettingsDialog {
         let t = theme();
         let st = settings::get();
 
-        let mut themes = div().flex().flex_wrap().gap(px(8.));
-        for (i, th) in THEMES.iter().enumerate() {
-            let on = th.name == t.name;
-            let name = th.name;
-            let swatch = (1..7).fold(div().flex().gap(px(3.)), |d, k| {
-                d.child(div().size(px(8.)).rounded_full().bg(to_hsla(th.ansi[k])))
-            });
-            themes = themes.child(
-                div()
-                    .id(("theme", i))
-                    .w(px(150.))
-                    .p(px(8.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .rounded(px(7.))
-                    .bg(to_hsla(th.background))
-                    .border_2()
-                    .border_color(to_hsla(if on { t.accent } else { th.border }))
-                    .child(div().text_size(px(11.5)).text_color(to_hsla(th.foreground)).child(name))
-                    .child(swatch)
-                    .on_click(move |_, _, cx| change(|s| s.theme = name.to_string(), cx)),
-            );
-        }
+        let body = match self.tab {
+            Tab::Appearance => self.render_appearance(&st),
+            Tab::Typography => self.render_typography(&st, cx),
+            Tab::Behavior => self.render_behavior(&st),
+        };
 
-        let preview = div()
-            .px(px(10.))
-            .py(px(8.))
-            .rounded(px(6.))
-            .bg(to_hsla(t.background))
-            .text_color(to_hsla(t.foreground))
-            .font_family(SharedString::from(st.font_family.clone()))
-            .text_size(px(st.font_size))
-            .line_height(px((st.font_size * st.line_height).round()))
-            .child(format!("{} · ana@web1:~$ ls -la  0O 1lI {{}} [] → ñ á", st.font_family));
-        let font_chips = self
-            .fonts
-            .iter()
-            .enumerate()
-            .fold(div().flex().flex_wrap().gap(px(6.)), |d, (i, f)| {
-                let f = f.clone();
-                let input = self.font.clone();
-                let on = st.font_family == f;
-                d.child(
-                    chip(("font", i), f.clone(), on)
-                        .font_family(SharedString::from(f.clone()))
-                        .on_click(cx.listener(move |d, _, _, cx| {
-                            input.update(cx, |i, cx| {
-                                i.set_text(f.clone());
-                                cx.notify();
-                            });
-                            d.font_error = None;
-                            let name = f.clone();
-                            change(|s| s.font_family = name, cx);
-                        })),
-                )
-            });
-        let font_chips = div()
-            .id("font-list")
-            .max_h(px(110.))
-            .overflow_y_scroll()
-            .child(font_chips);
+        let nav_item = |id: &'static str, tab: Tab, icon_name: &'static str, label: &'static str| {
+            let on = self.tab == tab;
+            div()
+                .id(id)
+                .w_full()
+                .px(px(10.))
+                .h(px(34.))
+                .flex()
+                .items_center()
+                .gap(px(9.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .text_size(px(13.))
+                .when(on, |d| {
+                    d.bg(to_hsla(t.accent).opacity(0.15))
+                        .text_color(to_hsla(t.foreground))
+                        .font_weight(FontWeight::SEMIBOLD)
+                })
+                .when(!on, |d| {
+                    d.text_color(to_hsla(t.muted))
+                        .font_weight(FontWeight::MEDIUM)
+                        .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
+                })
+                .child(ui::icon(
+                    icon_name,
+                    15.,
+                    if on { to_hsla(t.accent) } else { to_hsla(t.muted) },
+                ))
+                .child(label)
+                .on_click(cx.listener(move |d, _, _, cx| {
+                    d.tab = tab;
+                    cx.notify();
+                }))
+        };
 
-        let cursor = [
-            (CursorKind::Block, "Bloque █"),
-            (CursorKind::Beam, "Barra ▏"),
-            (CursorKind::Underline, "Subrayado _"),
-        ]
-        .into_iter()
-        .fold(div().flex().gap(px(6.)), |d, (k, l)| {
-            d.child(chip(l, l, st.cursor == k).on_click(move |_, _, cx| change(|s| s.cursor = k, cx)))
-        });
-
-        let opacity = [1.0f32, 0.95, 0.9, 0.85, 0.8, 0.7]
-            .into_iter()
-            .fold(div().flex().gap(px(6.)), |d, o| {
-                let label = format!("{}%", (o * 100.0).round());
-                d.child(
-                    chip(
-                        SharedString::from(format!("op-{label}")),
-                        label,
-                        (st.opacity - o).abs() < 0.01,
-                    )
-                    .on_click(move |_, _, cx| change(|s| s.opacity = o, cx)),
-                )
-            });
-
-        let scrollback =
-            [1_000usize, 5_000, 10_000, 50_000, 100_000]
-                .into_iter()
-                .fold(div().flex().gap(px(6.)), |d, n| {
-                    d.child(
-                        chip(
-                            SharedString::from(format!("sb-{n}")),
-                            format!("{n}"),
-                            st.scrollback == n,
-                        )
-                        .on_click(move |_, _, cx| change(|s| s.scrollback = n, cx)),
-                    )
-                });
-
-        let right_click = [(RightClick::Menu, "Menú"), (RightClick::Paste, "Pegar")]
-            .into_iter()
-            .fold(div().flex().gap(px(6.)), |d, (k, l)| {
-                d.child(chip(l, l, st.right_click == k).on_click(move |_, _, cx| change(|s| s.right_click = k, cx)))
-            });
-
-        let (fs, lh) = (st.font_size, st.line_height);
-        dialog_frame(640.)
+        ui::sheet_frame(740.)
             .id("settings-dialog")
+            .h(px(550.))
             .track_focus(&self.focus)
             .on_key_down(|ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
-                    close(window, cx);
+                    ui::close_active_modal(window, cx);
                     cx.stop_propagation();
                 }
             })
             .child(
                 div()
-                    .px(px(18.))
-                    .pt(px(16.))
-                    .pb(px(10.))
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Ajustes"),
-            )
-            .child(
-                div()
-                    .id("settings-body")
                     .flex_1()
                     .min_h_0()
                     .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .px(px(18.))
-                    .pb(px(16.))
-                    .overflow_y_scroll()
-                    .child(row("Tema", themes))
-                    .child(row(
-                        "Fuente",
+                    .flex_row()
+                    // Left navigation rail
+                    .child(
                         div()
+                            .w(px(192.))
+                            .flex_none()
+                            .h_full()
                             .flex()
                             .flex_col()
-                            .gap(px(8.))
-                            .child(self.font.clone())
-                            .when_some(self.font_error.clone(), |d, e| {
-                                d.child(div().text_size(px(11.5)).text_color(to_hsla(t.ansi[1])).child(e))
-                            })
-                            .child(font_chips)
-                            .child(preview),
-                    ))
-                    .child(row(
-                        "Tamaño",
-                        stepper(
-                            "size",
-                            format!("{fs:.0}"),
-                            |cx| change(|s| s.font_size = (s.font_size - 1.0).round(), cx),
-                            |cx| change(|s| s.font_size = (s.font_size + 1.0).round(), cx),
-                        ),
-                    ))
-                    .child(row(
-                        "Interlineado",
-                        stepper(
-                            "lh",
-                            format!("{lh:.2}"),
-                            |cx| change(|s| s.line_height = ((s.line_height - 0.05) * 100.0).round() / 100.0, cx),
-                            |cx| change(|s| s.line_height = ((s.line_height + 0.05) * 100.0).round() / 100.0, cx),
-                        ),
-                    ))
-                    .child(row("Cursor", cursor))
-                    .child(row("Opacidad", opacity))
-                    .child(div().h(px(1.)).bg(to_hsla(t.border)))
-                    .child(row(
-                        "Ratón",
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.))
-                            .child(
-                                toggle("copy-sel", st.copy_on_select, "Copiar al seleccionar")
-                                    .on_click(|_, _, cx| change(|s| s.copy_on_select = !s.copy_on_select, cx)),
-                            )
+                            .p(px(12.))
+                            .gap(px(4.))
+                            .bg(to_hsla(t.background).opacity(0.35))
+                            .border_r_1()
+                            .border_color(hairline(t))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(div().text_size(px(12.5)).child("Clic derecho:"))
-                                    .child(right_click),
+                                    .px(px(10.))
+                                    .pt(px(4.))
+                                    .pb(px(12.))
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_hsla(t.foreground))
+                                    .child("Ajustes"),
+                            )
+                            .child(nav_item("nav-app", Tab::Appearance, "palette", "Apariencia"))
+                            .child(nav_item("nav-typ", Tab::Typography, "type", "Tipografía"))
+                            .child(nav_item("nav-beh", Tab::Behavior, "sliders", "Comportamiento"))
+                            .child(div().flex_1())
+                            .child(
+                                div()
+                                    .px(px(10.))
+                                    .py(px(6.))
+                                    .text_size(px(11.))
+                                    .text_color(to_hsla(t.muted))
+                                    .child(format!("Rusty {}", env!("CARGO_PKG_VERSION"))),
                             ),
-                    ))
-                    .child(row(
-                        "Sesión",
-                        toggle(
-                            "restore",
-                            st.restore_session,
-                            "Reabrir pestañas y divisiones al iniciar",
-                        )
-                        .on_click(|_, _, cx| change(|s| s.restore_session = !s.restore_session, cx)),
-                    ))
-                    .child(row("Historial (líneas)", scrollback)),
+                    )
+                    // Right content pane
+                    .child(
+                        div()
+                            .id("settings-body")
+                            .flex_1()
+                            .min_w_0()
+                            .min_h_0()
+                            .p(px(22.))
+                            .overflow_y_scroll()
+                            .child(body),
+                    ),
             )
             .child(
                 div()
                     .flex()
+                    .items_center()
                     .gap(px(8.))
-                    .p(px(14.))
+                    .px(px(18.))
+                    .py(px(12.))
                     .border_t_1()
-                    .border_color(to_hsla(t.border))
+                    .border_color(hairline(t))
                     .child(
-                        button("reset", "Restablecer", false).on_click(cx.listener(|d, _, _, cx| {
-                            d.font_error = None;
-                            change(|s| *s = Settings::default(), cx);
-                            d.font.update(cx, |i, cx| {
-                                i.set_text(Settings::default().font_family);
-                                cx.notify();
-                            });
-                        })),
+                        ui::btn("reset", "Restablecer valores", ButtonKind::Ghost).on_click(cx.listener(
+                            |d, _, _, cx| {
+                                d.font_error = None;
+                                let def = Settings::default();
+                                change(|s| *s = Settings::default(), cx);
+                                d.font.update(cx, |i, cx| {
+                                    i.set_text(def.font_family);
+                                    cx.notify();
+                                });
+                            },
+                        )),
                     )
                     .child(div().flex_1())
-                    .child(button("close", "Cerrar", true).on_click(|_, window, cx| close(window, cx))),
+                    .child(
+                        ui::btn("close", "Listo", ButtonKind::Primary)
+                            .on_click(|_, window, cx| ui::close_active_modal(window, cx)),
+                    ),
             )
     }
 }

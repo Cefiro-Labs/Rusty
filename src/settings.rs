@@ -22,6 +22,41 @@ pub enum RightClick {
     Paste,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum FontWeightChoice {
+    #[default]
+    Regular,
+    Medium,
+}
+
+impl FontWeightChoice {
+    pub fn to_gpui(self) -> gpui::FontWeight {
+        match self {
+            FontWeightChoice::Regular => gpui::FontWeight::NORMAL,
+            FontWeightChoice::Medium => gpui::FontWeight::MEDIUM,
+        }
+    }
+}
+
+/// True if Apple's system SF Mono font file exists on this Mac.
+pub fn has_sf_mono() -> bool {
+    std::path::Path::new("/System/Library/Fonts/SFNSMono.ttf").exists()
+}
+
+/// Map friendly display font names (like `"SF Mono"`) to their CoreText family name.
+pub fn resolved_font_family(name: &str) -> String {
+    if name.eq_ignore_ascii_case("SF Mono") {
+        if has_sf_mono() {
+            ".SF NS Mono".into()
+        } else {
+            "Menlo".into()
+        }
+    } else {
+        name.to_string()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -29,6 +64,7 @@ pub struct Settings {
     pub font_family: String,
     pub font_size: f32,
     pub line_height: f32,
+    pub font_weight: FontWeightChoice,
     pub cursor: CursorKind,
     /// Window opacity, 0.5..=1.0 (below 1 the window background is blurred).
     pub opacity: f32,
@@ -41,10 +77,11 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: "Catppuccin Mocha".into(),
-            font_family: "Menlo".into(),
-            font_size: 13.0,
-            line_height: 1.35,
+            theme: "Obsidian".into(),
+            font_family: if has_sf_mono() { "SF Mono".into() } else { "Menlo".into() },
+            font_size: 13.5,
+            line_height: 1.4,
+            font_weight: FontWeightChoice::Regular,
             cursor: CursorKind::Block,
             opacity: 1.0,
             copy_on_select: false,
@@ -136,7 +173,7 @@ mod tests {
         let s: Settings = toml::from_str("font_size = 15.0\ncursor = \"beam\"").unwrap();
         assert_eq!(s.font_size, 15.0);
         assert_eq!(s.cursor, CursorKind::Beam);
-        assert_eq!(s.font_family, "Menlo");
+        assert_eq!(s.font_family, Settings::default().font_family);
         assert!(s.restore_session);
     }
 }

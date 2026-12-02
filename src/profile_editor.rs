@@ -27,59 +27,30 @@ const BAUDS: [u32; 8] = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 9216
 // ---- small building blocks ---------------------------------------------------
 
 pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, primary: bool) -> Stateful<Div> {
-    let t = theme();
-    div()
-        .id(id)
-        .px(px(12.))
-        .h(px(28.))
-        .flex()
-        .items_center()
-        .rounded(px(7.))
-        .text_size(px(12.5))
-        .when(primary, |d| {
-            d.bg(to_hsla(t.accent))
-                .text_color(crate::theme::on_accent(t))
-                .font_weight(FontWeight::SEMIBOLD)
-                .hover(|d| d.bg(to_hsla(t.accent).opacity(0.88)))
-        })
-        .when(!primary, |d| {
-            d.border_1()
-                .border_color(crate::theme::hairline(t))
-                .text_color(to_hsla(t.foreground))
-                .hover(|d| d.bg(to_hsla(t.surface_hover)))
-        })
-        .child(label.into())
+    crate::ui::btn(
+        id,
+        label,
+        if primary {
+            crate::ui::ButtonKind::Primary
+        } else {
+            crate::ui::ButtonKind::Secondary
+        },
+    )
 }
 
 fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) -> Stateful<Div> {
-    let t = theme();
-    div()
-        .id(id)
-        .px(px(10.))
-        .h(px(24.))
-        .flex()
-        .items_center()
-        .rounded(px(6.))
-        .text_size(px(12.))
-        .border_1()
-        .border_color(to_hsla(if on { t.accent } else { t.border }))
-        .when(on, |d| {
-            d.bg(to_hsla(t.accent).opacity(0.15)).text_color(to_hsla(t.foreground))
-        })
-        .when(!on, |d| {
-            d.text_color(to_hsla(t.muted)).hover(|d| d.bg(to_hsla(t.surface_hover)))
-        })
-        .child(label.into())
+    crate::ui::chip(id, label, on)
 }
 
 fn field(label: &'static str, child: impl IntoElement) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(5.))
+        .gap(px(6.))
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(to_hsla(theme().muted))
                 .child(label),
         )
@@ -87,20 +58,7 @@ fn field(label: &'static str, child: impl IntoElement) -> Div {
 }
 
 pub fn dialog_frame(width: f32) -> Div {
-    let t = theme();
-    div()
-        .w(px(width))
-        .max_w(relative(0.92))
-        .max_h(relative(0.88))
-        .flex()
-        .flex_col()
-        .rounded(px(12.))
-        .bg(to_hsla(t.surface))
-        .border_1()
-        .border_color(crate::theme::hairline(t))
-        .shadow_lg()
-        .text_color(to_hsla(t.foreground))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+    crate::ui::sheet_frame(width)
 }
 
 fn close_modal(ws: &WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
@@ -144,6 +102,7 @@ pub struct ProfileEditor {
     proxy: Entity<TextInput>,
     /// Login script rows: (expect, send).
     script: Vec<(Entity<TextInput>, Entity<TextInput>)>,
+    show_advanced: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -153,38 +112,33 @@ fn checkbox(id: &'static str, on: bool, label: &'static str) -> Stateful<Div> {
         .id(id)
         .flex()
         .items_center()
-        .gap(px(8.))
+        .gap(px(9.))
+        .cursor_pointer()
         .text_size(px(12.5))
         .child(
             div()
                 .flex_none()
-                .size(px(16.))
+                .size(px(17.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(4.))
+                .rounded(px(5.))
                 .border_1()
-                .border_color(to_hsla(if on { t.accent } else { t.border }))
-                .when(on, |d| d.bg(to_hsla(t.accent)).text_color(to_hsla(t.background)))
-                .text_size(px(11.))
-                .child(if on { "✓" } else { "" }),
+                .border_color(if on {
+                    to_hsla(t.accent)
+                } else {
+                    crate::theme::hairline_strong(t)
+                })
+                .when(on, |d| {
+                    d.bg(to_hsla(t.accent))
+                        .child(crate::ui::icon("check", 11., crate::theme::on_accent(t)))
+                }),
         )
         .child(label)
 }
 
 fn small_x(id: impl Into<ElementId>) -> Stateful<Div> {
-    let t = theme();
-    div()
-        .id(id)
-        .flex_none()
-        .size(px(24.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(5.))
-        .text_color(to_hsla(t.muted))
-        .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.ansi[1])))
-        .child("✕")
+    crate::ui::icon_btn(id, "trash", 26., false)
 }
 
 fn proxy_placeholder(k: ProxyKind) -> &'static str {
@@ -336,6 +290,7 @@ impl ProfileEditor {
                     )
                 })
                 .collect(),
+            show_advanced: false,
             _subs: Vec::new(),
         };
         let mut this = this;
@@ -866,66 +821,71 @@ impl ProfileEditor {
                     });
                 let show_key = matches!(self.auth, AuthMethod::Auto | AuthMethod::Key);
                 let show_pw = matches!(self.auth, AuthMethod::Auto | AuthMethod::Password);
-                col.child(field("Host", self.host.clone()))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(10.))
-                            .child(div().w(px(90.)).child(field("Puerto", self.port.clone())))
-                            .child(div().flex_1().child(field("Usuario", self.user.clone()))),
-                    )
-                    .child(field("Autenticación", auth_row))
-                    .when(show_key, |d| {
-                        d.child(field(
-                            "Clave privada",
+                if self.show_advanced {
+                    col.child(field("Saltar por (ProxyJump)", self.jump.clone()))
+                        .child(field("Conectar a través de", self.render_proxy(cx)))
+                        .child(crate::ui::divider())
+                        .child(field("Redirecciones de puertos", self.render_forwards(cx)))
+                        .child(
                             div()
                                 .flex()
-                                .gap(px(6.))
-                                .child(div().flex_1().child(self.identity.clone()))
+                                .gap(px(18.))
                                 .child(
-                                    button("pick-key", "Elegir…", false)
-                                        .on_click(cx.listener(|ed, _, _, cx| ed.pick_key(cx))),
+                                    checkbox("agent", self.agent_forward, "Reenviar el agente SSH").on_click(
+                                        cx.listener(|ed, _, _, cx| {
+                                            ed.agent_forward = !ed.agent_forward;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    checkbox("x11", self.x11, "Reenviar X11 (XQuartz)").on_click(cx.listener(
+                                        |ed, _, _, cx| {
+                                            ed.x11 = !ed.x11;
+                                            cx.notify();
+                                        },
+                                    )),
                                 ),
-                        ))
-                    })
-                    .child(field("Saltar por (ProxyJump)", self.jump.clone()))
-                    .when(show_pw, |d| {
-                        d.child(
-                            checkbox(
-                                "save-pw",
-                                self.save_password,
-                                "Guardar la contraseña en el Llavero de macOS",
-                            )
-                            .on_click(cx.listener(|ed, _, _, cx| {
-                                ed.save_password = !ed.save_password;
-                                cx.notify();
-                            })),
                         )
-                    })
-                    .child(div().h(px(1.)).bg(to_hsla(t.border)))
-                    .child(field("Redirecciones de puertos", self.render_forwards(cx)))
-                    .child(
-                        div()
-                            .flex()
-                            .gap(px(18.))
-                            .child(
-                                checkbox("agent", self.agent_forward, "Reenviar el agente SSH").on_click(cx.listener(
-                                    |ed, _, _, cx| {
-                                        ed.agent_forward = !ed.agent_forward;
-                                        cx.notify();
-                                    },
-                                )),
+                        .child(crate::ui::divider())
+                        .child(field("Script de inicio de sesión", self.render_script(cx)))
+                } else {
+                    col.child(field("Host", self.host.clone()))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(10.))
+                                .child(div().w(px(96.)).child(field("Puerto", self.port.clone())))
+                                .child(div().flex_1().child(field("Usuario", self.user.clone()))),
+                        )
+                        .child(field("Autenticación", auth_row))
+                        .when(show_key, |d| {
+                            d.child(field(
+                                "Clave privada",
+                                div()
+                                    .flex()
+                                    .gap(px(6.))
+                                    .child(div().flex_1().child(self.identity.clone()))
+                                    .child(
+                                        button("pick-key", "Elegir…", false)
+                                            .on_click(cx.listener(|ed, _, _, cx| ed.pick_key(cx))),
+                                    ),
+                            ))
+                        })
+                        .when(show_pw, |d| {
+                            d.child(
+                                checkbox(
+                                    "save-pw",
+                                    self.save_password,
+                                    "Guardar la contraseña en el Llavero de macOS",
+                                )
+                                .on_click(cx.listener(|ed, _, _, cx| {
+                                    ed.save_password = !ed.save_password;
+                                    cx.notify();
+                                })),
                             )
-                            .child(
-                                checkbox("x11", self.x11, "Reenviar X11 (XQuartz)").on_click(cx.listener(
-                                    |ed, _, _, cx| {
-                                        ed.x11 = !ed.x11;
-                                        cx.notify();
-                                    },
-                                )),
-                            ),
-                    )
-                    .child(field("Conectar a través de", self.render_proxy(cx)))
+                        })
+                }
             }
             KindTag::Vnc | KindTag::Rdp => {
                 let rdp = self.kind == KindTag::Rdp;
@@ -1063,16 +1023,19 @@ impl Render for ProfileEditor {
         let mut colors = div().flex().items_center().gap(px(8.)).child(
             div()
                 .id("color-none")
-                .size(px(18.))
+                .size(px(22.))
                 .rounded_full()
+                .cursor_pointer()
                 .border_1()
-                .border_color(to_hsla(if self.color.is_none() { t.foreground } else { t.border }))
+                .border_color(if self.color.is_none() {
+                    to_hsla(t.foreground)
+                } else {
+                    crate::theme::hairline_strong(t)
+                })
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(10.))
-                .text_color(to_hsla(t.muted))
-                .child("∅")
+                .child(crate::ui::icon("close", 11., to_hsla(t.muted)))
                 .on_click(cx.listener(|ed, _, _, cx| {
                     ed.color = None;
                     cx.notify();
@@ -1083,11 +1046,18 @@ impl Render for ProfileEditor {
             colors = colors.child(
                 div()
                     .id(SharedString::from(format!("color-{c}")))
-                    .size(px(18.))
+                    .size(px(22.))
                     .rounded_full()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .bg(to_hsla(color_by_name(c)))
-                    .border_2()
-                    .border_color(if on { to_hsla(t.foreground) } else { transparent_black() })
+                    .when(on, |d| {
+                        d.border_2()
+                            .border_color(to_hsla(t.foreground))
+                            .child(crate::ui::icon("check", 11., to_hsla(t.background)))
+                    })
                     .on_click(cx.listener(move |ed, _, _, cx| {
                         ed.color = Some(c.to_string());
                         cx.notify();
@@ -1095,38 +1065,50 @@ impl Render for ProfileEditor {
             );
         }
 
+        let adv_count = usize::from(!self.jump.read(cx).text().trim().is_empty())
+            + usize::from(self.proxy_kind != ProxyKind::None)
+            + usize::from(!self.forwards.is_empty())
+            + usize::from(self.agent_forward)
+            + usize::from(self.x11)
+            + usize::from(!self.script.is_empty());
+        let adv_label = if adv_count > 0 {
+            format!("Avanzado ({adv_count})")
+        } else {
+            "Avanzado".to_string()
+        };
+
         let footer = div()
             .flex()
             .items_center()
             .gap(px(8.))
-            .p(px(14.))
+            .px(px(18.))
+            .py(px(12.))
             .border_t_1()
-            .border_color(to_hsla(t.border))
+            .border_color(crate::theme::hairline(t))
             .when(self.existing, |d| {
                 d.child(
-                    button("delete", "Borrar", false)
-                        .text_color(to_hsla(t.ansi[1]))
+                    crate::ui::btn("delete", "Borrar", crate::ui::ButtonKind::Danger)
                         .on_click(cx.listener(|ed, _, window, cx| ed.delete(window, cx))),
                 )
                 .child(
-                    button("duplicate", "Duplicar", false)
+                    crate::ui::btn("duplicate", "Duplicar", crate::ui::ButtonKind::Ghost)
                         .on_click(cx.listener(|ed, _, window, cx| ed.duplicate(window, cx))),
                 )
             })
             .child(div().flex_1())
             .child(
-                button("cancel", "Cancelar", false)
+                crate::ui::btn("cancel", "Cancelar", crate::ui::ButtonKind::Ghost)
                     .on_click(cx.listener(|ed, _, window, cx| close_modal(&ed.workspace, window, cx))),
             )
             .child(
                 button("save", "Guardar", false).on_click(cx.listener(|ed, _, window, cx| ed.save(false, window, cx))),
             )
             .child(
-                button("save-connect", "Guardar y abrir", true)
+                button("save-connect", "Conectar", true)
                     .on_click(cx.listener(|ed, _, window, cx| ed.save(true, window, cx))),
             );
 
-        dialog_frame(500.)
+        dialog_frame(560.)
             .id("profile-editor")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|ed, ev: &KeyDownEvent, window, cx| {
@@ -1137,32 +1119,73 @@ impl Render for ProfileEditor {
             }))
             .child(
                 div()
-                    .px(px(16.))
-                    .pt(px(14.))
-                    .pb(px(10.))
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(if self.existing { "Editar perfil" } else { "Nuevo perfil" }),
+                    .px(px(18.))
+                    .pt(px(16.))
+                    .pb(px(12.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .border_b_1()
+                    .border_color(crate::theme::hairline(t))
+                    .child(
+                        div()
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(if self.existing { "Editar perfil" } else { "Nuevo perfil" }),
+                    )
+                    .when(self.kind == KindTag::Ssh, |d| {
+                        d.child(
+                            div()
+                                .flex()
+                                .gap(px(4.))
+                                .p(px(3.))
+                                .rounded(px(8.))
+                                .bg(to_hsla(t.background))
+                                .border_1()
+                                .border_color(crate::theme::hairline(t))
+                                .child(
+                                    chip("ssh-tab-conn", "Conexión", !self.show_advanced).h(px(24.)).on_click(
+                                        cx.listener(|ed, _, _, cx| {
+                                            ed.show_advanced = false;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                )
+                                .child(
+                                    chip("ssh-tab-adv", adv_label, self.show_advanced).h(px(24.)).on_click(
+                                        cx.listener(|ed, _, _, cx| {
+                                            ed.show_advanced = true;
+                                            cx.notify();
+                                        }),
+                                    ),
+                                ),
+                        )
+                    }),
             )
             .child(
                 div()
                     .id("editor-body")
+                    .flex_1()
+                    .min_h_0()
                     .flex()
                     .flex_col()
-                    .gap(px(12.))
-                    .px(px(16.))
-                    .pb(px(14.))
+                    .gap(px(14.))
+                    .p(px(18.))
                     .overflow_y_scroll()
-                    .child(field("Tipo", kinds))
-                    .child(field("Nombre", self.name.clone()))
-                    .child(field("Grupo", groups))
-                    .child(field("Color", colors))
-                    .child(div().h(px(1.)).bg(to_hsla(t.border)))
+                    .when(!(self.kind == KindTag::Ssh && self.show_advanced), |d| {
+                        d.child(field("Protocolo", kinds))
+                            .child(field("Nombre", self.name.clone()))
+                            .child(field("Grupo", groups))
+                            .child(field("Color", colors))
+                            .child(crate::ui::divider())
+                    })
                     .child(self.render_kind_fields(cx))
-                    .child(div().h(px(1.)).bg(to_hsla(t.border)))
-                    .child(field("Script de inicio de sesión", self.render_script(cx)))
+                    .when(self.kind != KindTag::Ssh, |d| {
+                        d.child(crate::ui::divider())
+                            .child(field("Script de inicio de sesión", self.render_script(cx)))
+                    })
                     .when_some(self.error.clone(), |d, e| {
-                        d.child(div().text_size(px(12.)).text_color(to_hsla(t.ansi[1])).child(e))
+                        d.child(div().text_size(px(12.5)).text_color(to_hsla(t.ansi[1])).child(e))
                     }),
             )
             .child(footer)

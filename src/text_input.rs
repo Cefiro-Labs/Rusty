@@ -406,14 +406,18 @@ impl Render for TextInput {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
-            .h(px(28.))
+            .h(px(32.))
             .w_full()
-            .px(px(9.))
-            .rounded(px(6.))
-            .bg(to_hsla(t.background))
+            .px(px(10.))
+            .rounded(px(8.))
+            .bg(crate::theme::surface_input(t))
             .border_1()
-            .border_color(to_hsla(if focused { t.accent } else { t.border }))
-            .text_size(px(12.5))
+            .border_color(if focused {
+                to_hsla(t.accent)
+            } else {
+                crate::theme::hairline_strong(t)
+            })
+            .text_size(px(13.))
             .cursor(CursorStyle::IBeam)
             .overflow_hidden()
             .child(
@@ -422,8 +426,8 @@ impl Render for TextInput {
                     move |bounds, _, window, cx| {
                         window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
                         let style = window.text_style();
-                        let font_size = px(12.5);
-                        let line_h = px(17.);
+                        let font_size = px(13.);
+                        let line_h = px(18.);
                         let run = |len: usize, color: Hsla, underline: bool| TextRun {
                             len,
                             font: style.font(),

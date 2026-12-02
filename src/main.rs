@@ -1,6 +1,7 @@
 mod config;
 mod forward;
 mod forwards_dialog;
+mod icons;
 mod keychain;
 mod keys;
 mod menu;
@@ -25,6 +26,7 @@ mod telnet;
 mod terminal_view;
 mod text_input;
 mod theme;
+mod ui;
 mod vnc_client;
 mod workspace;
 mod x11;
@@ -35,9 +37,25 @@ use workspace::{
     CloseActive, NewTab, NewWindow, OpenSettings, QuickConnect, Quit, SplitDown, SplitRight, ToggleSftp, ToggleSidebar,
 };
 
+fn load_system_mono_fonts(cx: &App) {
+    let mut fonts = Vec::new();
+    for path in [
+        "/System/Library/Fonts/SFNSMono.ttf",
+        "/System/Library/Fonts/SFNSMonoItalic.ttf",
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts.push(std::borrow::Cow::Owned(bytes));
+        }
+    }
+    if !fonts.is_empty() {
+        let _ = cx.text_system().add_fonts(fonts);
+    }
+}
+
 fn main() {
     settings::load();
-    Application::new().run(|cx: &mut App| {
+    Application::new().with_assets(icons::Assets).run(|cx: &mut App| {
+        load_system_mono_fonts(cx);
         workspace::bind_keys(cx);
         cx.set_menus(vec![
             Menu {

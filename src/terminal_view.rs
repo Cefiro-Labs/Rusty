@@ -10,6 +10,7 @@ use alacritty_terminal::term::TermMode;
 use alacritty_terminal::term::cell::Flags;
 use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::vte::ansi::{CursorShape, Rgb};
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::keys;
@@ -21,7 +22,8 @@ use crate::settings::RightClick;
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{Theme, resolve, theme, to_hsla};
 
-const PADDING: f32 = 10.0;
+const PADDING_X: f32 = 16.0;
+const PADDING_Y: f32 = 12.0;
 /// Highlight at most this many matches on screen.
 const MAX_VISIBLE_MATCHES: usize = 1000;
 
@@ -89,7 +91,9 @@ pub struct Metrics {
 pub fn metrics(window: &Window) -> Metrics {
     let st = crate::settings::get();
     let ts = window.text_system();
-    let font_id = ts.resolve_font(&font(st.font_family.clone()));
+    let mut f = font(crate::settings::resolved_font_family(&st.font_family));
+    f.weight = st.font_weight.to_gpui();
+    let font_id = ts.resolve_font(&f);
     let size = px(st.font_size);
     let cell_w = ts
         .advance(font_id, size, 'm')
@@ -1144,7 +1148,8 @@ fn paint_frame(
     cx: &mut App,
 ) {
     let st = crate::settings::get();
-    let base = font(st.font_family.clone());
+    let mut base = font(crate::settings::resolved_font_family(&st.font_family));
+    base.weight = st.font_weight.to_gpui();
     let fsize = px(st.font_size);
 
     for (r, row) in frame.rows.iter().enumerate() {
@@ -1172,40 +1177,58 @@ fn paint_frame(
         // Cursor goes under the glyph.
         let mut cursor_fg = None;
         if let Some((cr, cc, shape)) = frame.cursor
-            && cr == r && frame.marked.is_none() {
-                let cb = Bounds::new(point(origin.x + m.cell_w * cc as f32, y), size(m.cell_w, m.line_h));
-                let color = to_hsla(theme.cursor);
-                match (shape, focused) {
-                    (CursorShape::Block, true) => {
-                        window.paint_quad(fill(cb, color));
-                        cursor_fg = Some(cc);
-                    }
-                    (CursorShape::Beam, true) => {
-                        window.paint_quad(fill(Bounds::new(cb.origin, size(px(2.), m.line_h)), color))
-                    }
-                    (CursorShape::Underline, true) => window.paint_quad(fill(
-                        Bounds::new(
-                            point(cb.origin.x, cb.origin.y + m.line_h - px(2.)),
-                            size(m.cell_w, px(2.)),
-                        ),
-                        color,
-                    )),
-                    _ => window.paint_quad(quad(cb, px(0.), transparent_black(), px(1.), color, BorderStyle::Solid)),
+            && cr == r
+            && frame.marked.is_none()
+        {
+            let cb = Bounds::new(point(origin.x + m.cell_w * cc as f32, y), size(m.cell_w, m.line_h));
+            let color = to_hsla(theme.cursor);
+            match (shape, focused) {
+                (CursorShape::Block, true) => {
+                    window.paint_quad(fill(cb, color));
+                    cursor_fg = Some(cc);
                 }
+                (CursorShape::Beam, true) => {
+                    window.paint_quad(fill(Bounds::new(cb.origin, size(px(2.), m.line_h)), color))
+                }
+                (CursorShape::Underline, true) => window.paint_quad(fill(
+                    Bounds::new(
+                        point(cb.origin.x, cb.origin.y + m.line_h - px(2.)),
+                        size(m.cell_w, px(2.)),
+                    ),
+                    color,
+                )),
+                _ => window.paint_quad(quad(cb, px(0.), transparent_black(), px(1.), color, BorderStyle::Solid)),
             }
-
-        // Text: one shaped line per row, runs grouped by style.
-        if row.iter().all(|c| c.ch == ' ' && !c.underline && !c.strike) {
-            continue;
         }
-        let mut text = String::with_capacity(row.len());
+
+        // Trim trailing blank cells to avoid shaping empty columns.
+        let Some(last_col) = row
+            .iter()
+            .enumerate()
+            .rposition(|(ci, cell)| cell.ch != ' ' || cell.underline || cell.strike || cursor_fg == Some(ci))
+        else {
+            continue;
+        };
+        let slice = &row[..=last_col];
+        let mut text = String::with_capacity(slice.len());
         let mut runs: Vec<TextRun> = Vec::new();
-        for (ci, cell) in row.iter().enumerate() {
+        let mut prev_style: Option<(bool, bool, Rgb, bool, bool)> = None;
+        for (ci, cell) in slice.iter().enumerate() {
             let fg = if cursor_fg == Some(ci) {
                 theme.background
             } else {
                 cell.fg
             };
+            let style_key = (cell.bold, cell.italic, fg, cell.underline, cell.strike);
+            let len = cell.ch.len_utf8();
+            text.push(cell.ch);
+            if prev_style == Some(style_key)
+                && let Some(last) = runs.last_mut()
+            {
+                last.len += len;
+                continue;
+            }
+            prev_style = Some(style_key);
             let mut f = base.clone();
             if cell.bold {
                 f.weight = FontWeight::BOLD;
@@ -1223,17 +1246,6 @@ fn paint_frame(
                 thickness: px(1.),
                 color: Some(color),
             });
-            let len = cell.ch.len_utf8();
-            text.push(cell.ch);
-            if let Some(last) = runs.last_mut()
-                && last.font == f
-                    && last.color == color
-                    && last.underline == underline
-                    && last.strikethrough == strikethrough
-                {
-                    last.len += len;
-                    continue;
-                }
             runs.push(TextRun {
                 len,
                 font: f,
@@ -1285,13 +1297,13 @@ impl Render for TerminalView {
         let entity = cx.entity();
         let focused = self.focus.is_focused(window);
         let focus = self.focus.clone();
-        let opacity = crate::settings::get().opacity;
         let link_cursor = self.hover_link.is_some();
+        let scrolled_up = self.session.term.lock().grid().display_offset() > 0;
         let search_bar = self.search.as_ref().map(|s| {
             let status = if s.regex.is_none() {
                 String::new()
             } else if s.not_found {
-                "Sin resultados".into()
+                "0".into()
             } else {
                 format!(
                     "{}{}",
@@ -1306,40 +1318,80 @@ impl Render for TerminalView {
             div()
                 .id("search-bar")
                 .absolute()
-                .top(px(8.))
-                .right(px(14.))
-                .w(px(330.))
+                .top(px(12.))
+                .right(px(16.))
+                .w(px(340.))
                 .flex()
                 .items_center()
                 .gap(px(4.))
-                .p(px(5.))
-                .rounded(px(8.))
-                .bg(to_hsla(th.surface))
+                .p(px(6.))
+                .rounded(px(10.))
+                .bg(crate::theme::surface_elevated(th))
                 .border_1()
-                .border_color(to_hsla(th.surface_hover))
-                .shadow_md()
+                .border_color(crate::theme::hairline_strong(th))
+                .shadow_lg()
                 .font_family(".SystemUIFont")
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(div().flex_1().child(s.input.clone()))
+                .child(div().flex_1().min_w_0().child(s.input.clone()))
+                .when(!status.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .bg(to_hsla(th.surface_hover))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(to_hsla(if s.not_found { th.ansi[1] } else { th.muted }))
+                            .child(status),
+                    )
+                })
                 .child(
-                    div()
-                        .min_w(px(28.))
-                        .text_size(px(11.))
-                        .text_color(to_hsla(if s.not_found { th.ansi[1] } else { th.muted }))
-                        .child(status),
+                    crate::ui::icon_btn("s-up", "arrow-up", 26., false).on_click(cx.listener(|v, _, _, cx| {
+                        v.search_step(Direction::Left);
+                        cx.notify();
+                    })),
                 )
-                .child(search_button("s-up", "↑").on_click(cx.listener(|v, _, _, cx| {
-                    v.search_step(Direction::Left);
-                    cx.notify();
-                })))
-                .child(search_button("s-down", "↓").on_click(cx.listener(|v, _, _, cx| {
-                    v.search_step(Direction::Right);
-                    cx.notify();
-                })))
                 .child(
-                    search_button("s-close", "✕").on_click(cx.listener(|v, _, window, cx| v.close_search(window, cx))),
+                    crate::ui::icon_btn("s-down", "arrow-down", 26., false).on_click(cx.listener(|v, _, _, cx| {
+                        v.search_step(Direction::Right);
+                        cx.notify();
+                    })),
                 )
+                .child(
+                    crate::ui::icon_btn("s-close", "close", 26., false)
+                        .on_click(cx.listener(|v, _, window, cx| v.close_search(window, cx))),
+                )
+        });
+        let scroll_bottom_pill = scrolled_up.then(|| {
+            div()
+                .id("scroll-bottom")
+                .absolute()
+                .bottom(px(14.))
+                .right(px(16.))
+                .px(px(10.))
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .rounded_full()
+                .bg(crate::theme::surface_elevated(th))
+                .border_1()
+                .border_color(crate::theme::hairline_strong(th))
+                .shadow_md()
+                .font_family(".SystemUIFont")
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(to_hsla(th.foreground))
+                .cursor_pointer()
+                .hover(|d| d.bg(to_hsla(th.surface_hover)))
+                .child(crate::ui::icon("arrow-down", 13., to_hsla(th.accent)))
+                .child("Ir al final")
+                .on_click(cx.listener(|v, _, _, cx| {
+                    v.session.term.lock().scroll_display(Scroll::Bottom);
+                    cx.notify();
+                }))
         });
         let menu = self.menu.map(|pos| self.render_menu(pos, cx));
 
@@ -1372,8 +1424,8 @@ impl Render for TerminalView {
                 CursorStyle::IBeam
             })
             .size_full()
-            .bg(to_hsla(th.background).opacity(opacity))
-            .p(px(PADDING))
+            .px(px(PADDING_X))
+            .py(px(PADDING_Y))
             .child(
                 canvas(
                     {
@@ -1433,6 +1485,7 @@ impl Render for TerminalView {
                 .size_full(),
             )
             .children(search_bar)
+            .children(scroll_bottom_pill)
             .children(menu)
             .into_any_element()
     }
@@ -1520,21 +1573,6 @@ impl TerminalView {
             )
             .into_any_element()
     }
-}
-
-fn search_button(id: &'static str, label: &'static str) -> Stateful<Div> {
-    let t = theme();
-    div()
-        .id(id)
-        .size(px(24.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(5.))
-        .text_size(px(12.))
-        .text_color(to_hsla(t.muted))
-        .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
-        .child(label)
 }
 
 #[cfg(test)]
