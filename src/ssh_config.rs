@@ -12,6 +12,8 @@ struct Block {
 #[derive(Debug, Clone, Default)]
 pub struct SshConfig {
     blocks: Vec<Block>,
+    /// Files and wildcard-include directories consulted when loading.
+    sources: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -94,9 +96,22 @@ impl SshConfig {
     pub fn load_default() -> Self {
         let mut cfg = SshConfig::default();
         if let Some(home) = dirs::home_dir() {
-            cfg.load_file(&home.join(".ssh/config"), 0);
+            let path = home.join(".ssh/config");
+            cfg.push_source(path.clone());
+            cfg.load_file(&path, 0);
         }
         cfg
+    }
+
+    /// Files and directories consulted while loading this config (for change detection).
+    pub fn watch_paths(&self) -> &[PathBuf] {
+        &self.sources
+    }
+
+    fn push_source(&mut self, path: PathBuf) {
+        if !self.sources.contains(&path) {
+            self.sources.push(path);
+        }
     }
 
     #[cfg(test)]
@@ -110,6 +125,7 @@ impl SshConfig {
         if depth > 8 {
             return;
         }
+        self.push_source(path.to_path_buf());
         if let Ok(text) = std::fs::read_to_string(path) {
             let base = path.parent().unwrap_or(Path::new(".")).to_path_buf();
             self.parse_into(&text, &base, depth);
@@ -138,6 +154,11 @@ impl SshConfig {
                     for inc in value.split_whitespace() {
                         let p = expand_tilde(inc);
                         let p = if p.is_relative() { base.join(p) } else { p };
+                        if p.to_string_lossy().contains(['*', '?'])
+                            && let Some(dir) = p.parent()
+                        {
+                            self.push_source(dir.to_path_buf());
+                        }
                         for file in expand_include(&p) {
                             self.load_file(&file, depth + 1);
                         }
@@ -282,5 +303,26 @@ Host *
         assert!(!glob_match("prod-*", "web"));
         assert!(glob_match("h?st", "host"));
         assert!(!block_matches(&["*".into(), "!web".into()], "web"));
+    }
+
+    #[test]
+    fn tracks_include_watch_paths() {
+        let base = std::env::temp_dir().join(format!("rusty-ssh-watch-{}", std::process::id()));
+        let conf_d = base.join("config.d");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&conf_d).unwrap();
+        let inc = conf_d.join("work");
+        std::fs::write(&inc, "Host office\n    HostName 10.0.0.2\n").unwrap();
+        let main = base.join("config");
+        std::fs::write(&main, "Include config.d/*\n").unwrap();
+
+        let mut cfg = SshConfig::default();
+        cfg.load_file(&main, 0);
+        assert_eq!(cfg.hosts(), vec!["office"]);
+        assert!(cfg.watch_paths().contains(&main));
+        assert!(cfg.watch_paths().contains(&conf_d));
+        assert!(cfg.watch_paths().contains(&inc));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

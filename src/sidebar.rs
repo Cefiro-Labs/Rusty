@@ -3,7 +3,9 @@
 //! right-click context menus, drag-and-drop organization, and fuzzy search.
 
 use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::time::{Duration, SystemTime};
 
 use alacritty_terminal::vte::ansi::Rgb;
 use gpui::prelude::FluentBuilder;
@@ -21,6 +23,26 @@ pub const SIDEBAR_W: f32 = 268.0;
 
 const UNGROUPED: &str = "_none";
 const SSH_CONFIG: &str = "_ssh_config";
+/// Interval between background checks for changes to profiles.toml and ~/.ssh/config.
+const AUTO_RELOAD_INTERVAL: Duration = Duration::from_secs(5);
+
+type WatchStamp = Vec<(PathBuf, Option<(SystemTime, u64, u64)>)>;
+
+fn watch_signature(paths: &[PathBuf]) -> WatchStamp {
+    paths
+        .iter()
+        .map(|p| {
+            let meta = std::fs::metadata(p).ok().map(|m| {
+                #[cfg(unix)]
+                let ino = std::os::unix::fs::MetadataExt::ino(&m);
+                #[cfg(not(unix))]
+                let ino = 0u64;
+                (m.modified().unwrap_or(SystemTime::UNIX_EPOCH), m.len(), ino)
+            });
+            (p.clone(), meta)
+        })
+        .collect()
+}
 
 #[derive(Clone)]
 struct Item {
@@ -98,7 +120,10 @@ pub struct Sidebar {
     selected_node: Option<SelectedNode>,
     collapsed: HashSet<String>,
     menu: Option<(ContextTarget, Point<Pixels>)>,
+    watch_paths: Vec<PathBuf>,
+    watch_sig: WatchStamp,
     _sub: Subscription,
+    _watch: Task<()>,
 }
 
 /// Subsequence match; lower score is better. None = no match.
@@ -152,6 +177,30 @@ impl Sidebar {
             }
             cx.notify();
         });
+        let watch = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(AUTO_RELOAD_INTERVAL).await;
+                let Ok((paths, prev_sig)) =
+                    this.update(cx, |sb, _| (sb.watch_paths.clone(), sb.watch_sig.clone()))
+                else {
+                    break;
+                };
+                let next_sig = cx
+                    .background_executor()
+                    .spawn(async move { watch_signature(&paths) })
+                    .await;
+                if next_sig != prev_sig
+                    && this
+                        .update(cx, |sb, cx| {
+                            sb.reload();
+                            cx.notify();
+                        })
+                        .is_err()
+                {
+                    break;
+                }
+            }
+        });
         let mut s = Self {
             workspace,
             groups: Vec::new(),
@@ -163,7 +212,10 @@ impl Sidebar {
             selected_node: None,
             collapsed: HashSet::new(),
             menu: None,
+            watch_paths: Vec::new(),
+            watch_sig: Vec::new(),
             _sub: sub,
+            _watch: watch,
         };
         s.reload();
         s
@@ -171,6 +223,14 @@ impl Sidebar {
 
     pub fn reload(&mut self) {
         let ssh = SshConfig::load_default();
+        let mut watch_paths = vec![crate::profiles::path()];
+        for p in ssh.watch_paths() {
+            if !watch_paths.contains(p) {
+                watch_paths.push(p.clone());
+            }
+        }
+        self.watch_sig = watch_signature(&watch_paths);
+        self.watch_paths = watch_paths;
         let mut items = Vec::new();
         match Store::load() {
             Ok(store) => {
@@ -501,7 +561,7 @@ impl Sidebar {
                 ]
             }
             ContextTarget::Root => {
-                let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
+                let (w1, w2) = (weak.clone(), weak.clone());
                 vec![
                     MenuEntry::item("Nueva conexión…", move |window, cx| {
                         let _ = w1.update(cx, |sb, cx| sb.new_profile(None, window, cx));
@@ -509,13 +569,6 @@ impl Sidebar {
                     MenuEntry::item("Nueva carpeta…", move |window, cx| {
                         let _ = w2.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.group_dialog(None, None, window, cx))
-                        });
-                    }),
-                    MenuEntry::Separator,
-                    MenuEntry::item("Recargar lista", move |_, cx| {
-                        let _ = w3.update(cx, |sb, cx| {
-                            sb.reload();
-                            cx.notify();
                         });
                     }),
                 ]
@@ -1029,10 +1082,12 @@ impl Render for Sidebar {
         let footer_btn = |id: &'static str, icon_name: &'static str, label: &'static str| {
             div()
                 .id(id)
+                .flex_1()
                 .px(px(9.))
                 .h(px(28.))
                 .flex()
                 .items_center()
+                .justify_center()
                 .gap(px(5.))
                 .rounded(px(7.))
                 .cursor_pointer()
@@ -1052,7 +1107,7 @@ impl Render for Sidebar {
         let footer = div()
             .flex()
             .items_center()
-            .gap(px(4.))
+            .gap(px(6.))
             .px(px(10.))
             .py(px(8.))
             .border_t_1()
@@ -1066,12 +1121,7 @@ impl Render for Sidebar {
                     let parent = sel_f2.clone();
                     sb.with_ws(cx, |ws, cx| ws.group_dialog(None, parent, window, cx));
                 },
-            )))
-            .child(div().flex_1())
-            .child(crate::ui::icon_btn("reload", "refresh", 28., false).on_click(cx.listener(|sb, _, _, cx| {
-                sb.reload();
-                cx.notify();
-            })));
+            )));
 
         let search_bar = div()
             .relative()
@@ -1156,12 +1206,28 @@ impl Render for Sidebar {
 
 #[cfg(test)]
 mod tests {
-    use super::fuzzy;
+    use super::{fuzzy, watch_signature};
 
     #[test]
     fn fuzzy_matching() {
         assert!(fuzzy("pdb", "prod-db").is_some());
         assert!(fuzzy("xyz", "prod-db").is_none());
         assert!(fuzzy("prod", "prod-db").unwrap() < fuzzy("pdb", "prod-db").unwrap());
+    }
+
+    #[test]
+    fn watch_signature_detects_changes() {
+        let p = std::env::temp_dir().join(format!("rusty-watch-sig-{}.toml", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let missing = watch_signature(std::slice::from_ref(&p));
+        std::fs::write(&p, "a = 1\n").unwrap();
+        let created = watch_signature(std::slice::from_ref(&p));
+        assert_ne!(missing, created);
+        std::fs::write(&p, "a = 1234\n").unwrap();
+        let edited = watch_signature(std::slice::from_ref(&p));
+        assert_ne!(created, edited);
+        let same = watch_signature(std::slice::from_ref(&p));
+        assert_eq!(edited, same);
+        let _ = std::fs::remove_file(&p);
     }
 }
