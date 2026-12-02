@@ -449,39 +449,29 @@ impl Sidebar {
 
         let entries: Vec<MenuEntry> = match target {
             ContextTarget::Folder(g) => {
-                let collapsed = self.collapsed.contains(&g.id);
-                let (w1, w2, w3, w4, w5) = (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak.clone());
-                let (id_toggle, id_prof, id_sub) = (g.id.clone(), g.id.clone(), g.id.clone());
+                let (w1, w2, w3, w4) = (weak.clone(), weak.clone(), weak.clone(), weak.clone());
+                let (id_prof, id_sub) = (g.id.clone(), g.id.clone());
                 let (g_edit, g_del) = (g.clone(), g);
                 vec![
-                    MenuEntry::item(if collapsed { "Abrir carpeta" } else { "Plegar carpeta" }, move |_, cx| {
-                        let _ = w1.update(cx, |sb, cx| {
-                            if !sb.collapsed.remove(&id_toggle) {
-                                sb.collapsed.insert(id_toggle.clone());
-                            }
-                            cx.notify();
-                        });
-                    }),
-                    MenuEntry::Separator,
                     MenuEntry::item("Nueva conexión aquí…", move |window, cx| {
-                        let _ = w2.update(cx, |sb, cx| sb.new_profile(Some(id_prof.clone()), window, cx));
+                        let _ = w1.update(cx, |sb, cx| sb.new_profile(Some(id_prof.clone()), window, cx));
                     }),
                     MenuEntry::item("Nueva subcarpeta…", move |window, cx| {
                         let p = id_sub.clone();
-                        let _ = w3.update(cx, |sb, cx| {
+                        let _ = w2.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.group_dialog(None, Some(p), window, cx))
                         });
                     }),
                     MenuEntry::Separator,
                     MenuEntry::item("Renombrar / mover…", move |window, cx| {
                         let f = g_edit.clone();
-                        let _ = w4.update(cx, |sb, cx| {
+                        let _ = w3.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.group_dialog(Some(f), None, window, cx))
                         });
                     }),
                     MenuEntry::item("Borrar carpeta…", move |window, cx| {
                         let f = g_del.clone();
-                        let _ = w5.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.delete_group(f, window, cx)));
+                        let _ = w4.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.delete_group(f, window, cx)));
                     })
                     .danger(),
                 ]
