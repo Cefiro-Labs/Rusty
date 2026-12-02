@@ -17,6 +17,8 @@ pub struct Theme {
     pub border: Rgb,
     pub muted: Rgb,
     pub accent: Rgb,
+    /// Optional procedural gradient preset id (`src/gradients.rs`); `None` for solid themes.
+    pub gradient: Option<&'static str>,
 }
 
 const fn hex(v: u32) -> Rgb {
@@ -24,6 +26,98 @@ const fn hex(v: u32) -> Rgb {
         r: (v >> 16) as u8,
         g: (v >> 8) as u8,
         b: v as u8,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn dark_grad_theme(
+    name: &'static str,
+    gradient_id: &'static str,
+    background: u32,
+    surface: u32,
+    surface_hover: u32,
+    border: u32,
+    foreground: u32,
+    muted: u32,
+    accent: u32,
+    selection: u32,
+) -> Theme {
+    Theme {
+        name,
+        foreground: hex(foreground),
+        background: hex(background),
+        cursor: hex(accent),
+        selection: hex(selection),
+        ansi: [
+            hex(border),
+            hex(0xef7b7f),
+            hex(0x82cf94),
+            hex(0xebbf76),
+            hex(0x78aaf2),
+            hex(0xc999eb),
+            hex(0x6fd0d4),
+            hex(foreground),
+            hex(muted),
+            hex(0xff9498),
+            hex(0x9ce0ab),
+            hex(0xf7d292),
+            hex(0x96c0ff),
+            hex(0xdcb4fa),
+            hex(0x8de2e6),
+            hex(0xffffff),
+        ],
+        surface: hex(surface),
+        surface_hover: hex(surface_hover),
+        border: hex(border),
+        muted: hex(muted),
+        accent: hex(accent),
+        gradient: Some(gradient_id),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn light_grad_theme(
+    name: &'static str,
+    gradient_id: &'static str,
+    background: u32,
+    surface: u32,
+    surface_hover: u32,
+    border: u32,
+    foreground: u32,
+    muted: u32,
+    accent: u32,
+    selection: u32,
+) -> Theme {
+    Theme {
+        name,
+        foreground: hex(foreground),
+        background: hex(background),
+        cursor: hex(accent),
+        selection: hex(selection),
+        ansi: [
+            hex(foreground),
+            hex(0xc02e2a),
+            hex(0x21703e),
+            hex(0x94600c),
+            hex(0x225a9e),
+            hex(0x7d3f9c),
+            hex(0x187078),
+            hex(muted),
+            hex(muted),
+            hex(0xd9423d),
+            hex(0x2e8c50),
+            hex(0xb37614),
+            hex(0x3273c4),
+            hex(0x9754b8),
+            hex(0x238b94),
+            hex(0x141414),
+        ],
+        surface: hex(surface),
+        surface_hover: hex(surface_hover),
+        border: hex(border),
+        muted: hex(muted),
+        accent: hex(accent),
+        gradient: Some(gradient_id),
     }
 }
 
@@ -57,6 +151,7 @@ pub const THEMES: &[Theme] = &[
         border: hex(0x282a30),
         muted: hex(0x92959e),
         accent: hex(0xdf6f42),
+        gradient: None,
     },
     Theme {
         name: "Paper",
@@ -87,6 +182,7 @@ pub const THEMES: &[Theme] = &[
         border: hex(0xdcd8ce),
         muted: hex(0x66625a),
         accent: hex(0xc45127),
+        gradient: None,
     },
     Theme {
         name: "Ghost",
@@ -117,6 +213,7 @@ pub const THEMES: &[Theme] = &[
         border: hex(0x2a2f3a),
         muted: hex(0x8b93a8),
         accent: hex(0x7aa2f7),
+        gradient: None,
     },
     Theme {
         name: "Obsidian",
@@ -147,6 +244,7 @@ pub const THEMES: &[Theme] = &[
         border: hex(0x232834),
         muted: hex(0x919bad),
         accent: hex(0x4f8ff7),
+        gradient: None,
     },
     Theme {
         name: "Alabaster",
@@ -177,6 +275,7 @@ pub const THEMES: &[Theme] = &[
         border: hex(0xdcdbd5),
         muted: hex(0x61605b),
         accent: hex(0xc45127),
+        gradient: None,
     },
     Theme {
         name: "Catppuccin Mocha",
@@ -207,6 +306,7 @@ pub const THEMES: &[Theme] = &[
         border: hex(0x28293a),
         muted: hex(0x9399b2),
         accent: hex(0xcba6f7),
+        gradient: None,
     },
     Theme {
         name: "Catppuccin Latte",
@@ -237,6 +337,7 @@ pub const THEMES: &[Theme] = &[
         border: hex(0xd0d4de),
         muted: hex(0x63677d),
         accent: hex(0x8839ef),
+        gradient: None,
     },
     Theme {
         name: "Dracula",
@@ -267,6 +368,7 @@ pub const THEMES: &[Theme] = &[
         border: hex(0x191a21),
         muted: hex(0x7c84ad),
         accent: hex(0xbd93f9),
+        gradient: None,
     },
     Theme {
         name: "Nord",
@@ -297,6 +399,7 @@ pub const THEMES: &[Theme] = &[
         border: hex(0x22262e),
         muted: hex(0x7b88a1),
         accent: hex(0x88c0d0),
+        gradient: None,
     },
     Theme {
         name: "Gruvbox Dark",
@@ -327,6 +430,7 @@ pub const THEMES: &[Theme] = &[
         border: hex(0x141617),
         muted: hex(0x928374),
         accent: hex(0xfe8019),
+        gradient: None,
     },
     Theme {
         name: "Solarized Dark",
@@ -357,6 +461,7 @@ pub const THEMES: &[Theme] = &[
         border: hex(0x001a21),
         muted: hex(0x658088),
         accent: hex(0x268bd2),
+        gradient: None,
     },
     Theme {
         name: "Solarized Light",
@@ -387,6 +492,7 @@ pub const THEMES: &[Theme] = &[
         border: hex(0xd9d2bf),
         muted: hex(0x93a1a1),
         accent: hex(0x268bd2),
+        gradient: None,
     },
     Theme {
         name: "One Dark",
@@ -417,6 +523,7 @@ pub const THEMES: &[Theme] = &[
         border: hex(0x181a1f),
         muted: hex(0x7f848e),
         accent: hex(0x61afef),
+        gradient: None,
     },
     Theme {
         name: "Tokyo Night",
@@ -447,8 +554,35 @@ pub const THEMES: &[Theme] = &[
         border: hex(0x101014),
         muted: hex(0x737aa2),
         accent: hex(0x7aa2f7),
+        gradient: None,
     },
+    // ---- 20 Harmonized Procedural Gradient Themes ----
+    dark_grad_theme("Indigo hour", "indigo-hour", 0x191c38, 0x202446, 0x30335c, 0x333761, 0xf2eef7, 0xa39fc2, 0xe3a79c, 0x3f3b6b),
+    dark_grad_theme("Cedar smoke", "cedar-smoke", 0x191613, 0x221e1a, 0x332c26, 0x38312a, 0xf2ede7, 0xa59a8e, 0xcabfae, 0x453b32),
+    dark_grad_theme("Moon haze", "moon-haze", 0x1d222e, 0x262c3a, 0x353c4d, 0x383f50, 0xf0f1f4, 0x9fa4b0, 0xdfd6c5, 0x3c4354),
+    dark_grad_theme("Kyoto dusk", "kyoto-dusk", 0x0b1530, 0x121f42, 0x1d315e, 0x223663, 0xf3efe9, 0x8ea0bc, 0xe76c27, 0x274073),
+    dark_grad_theme("Harbor dawn", "harbor-dawn", 0x0f1a30, 0x16243e, 0x243652, 0x283a56, 0xf2eef0, 0x919db3, 0xd9ab9e, 0x2e4260),
+    dark_grad_theme("Moss light", "moss-light", 0x0e1610, 0x152118, 0x233426, 0x27392b, 0xedf1e7, 0x8fa390, 0xa7b79b, 0x2c4230),
+    light_grad_theme("Yuzu grove", "yuzu-grove", 0xf4f0d8, 0xe9e3c4, 0xdbd3ad, 0xcfc69c, 0x232917, 0x626b4a, 0x6d7f3d, 0xe0d8a8),
+    dark_grad_theme("Aurora field", "aurora-field", 0x0a140e, 0x102017, 0x1b3324, 0x1f3a2a, 0xedf5ef, 0x89aa93, 0x92c89b, 0x22422d),
+    dark_grad_theme("Sage horizon", "sage-horizon", 0x0e192e, 0x152540, 0x22395d, 0x263e63, 0xeef3f7, 0x8ca2bc, 0x9dbb87, 0x2a466e),
+    dark_grad_theme("Kelp forest", "kelp-forest", 0x091410, 0x10221c, 0x1b362d, 0x203e34, 0xeff2ea, 0x87a193, 0xc9c27f, 0x224237),
+    dark_grad_theme("Low tide", "low-tide", 0x0b1c26, 0x122836, 0x1d3b4d, 0x224256, 0xebf3f4, 0x82a3ae, 0x87b1ad, 0x21485c),
+    light_grad_theme("Fuji morning", "fuji-morning", 0xf5ece4, 0xebe0d7, 0xded0c6, 0xd1c2b8, 0x1e2436, 0x63697b, 0x4b5f90, 0xe3d1c8),
+    light_grad_theme("Snow country", "snow-country", 0xe2e5ea, 0xd6dae1, 0xc7ccd5, 0xbac0ca, 0x1b1f27, 0x5c6270, 0x434b5c, 0xcdd2dc),
+    dark_grad_theme("Lantern dusk", "lantern-dusk", 0x1d253a, 0x262f49, 0x36405e, 0x3b4564, 0xf3f0ec, 0xa2a5b8, 0xd9bf9c, 0x404968),
+    dark_grad_theme("Tottori dunes", "tottori-dunes", 0x15233c, 0x1e3050, 0x2c436b, 0x314870, 0xf3f0ea, 0x94a4bd, 0xd4a46d, 0x324d78),
+    dark_grad_theme("Autumn ridge", "autumn-ridge", 0x1c110b, 0x291810, 0x3d2519, 0x442a1c, 0xf5efe8, 0xb09482, 0xe09c63, 0x52311f),
+    light_grad_theme("Persimmon haze", "persimmon-haze", 0xe8e4e1, 0xddd6d0, 0xd0c6be, 0xc4b8af, 0x241c19, 0x6b5d56, 0xc94d29, 0xe6c8ba),
+    dark_grad_theme("Plum ember", "plum-ember", 0x1f0c11, 0x2d131a, 0x421d26, 0x4a212b, 0xf5eef0, 0xb3949b, 0xd6896d, 0x57242e),
+    dark_grad_theme("Shrine gate", "shrine-gate", 0x11121d, 0x1c1926, 0x2e2230, 0x342636, 0xf4eeed, 0xa8979d, 0xcb6a63, 0x47252e),
+    dark_grad_theme("Red horizon", "red-horizon", 0x0e0d0e, 0x1a1516, 0x2d1f21, 0x342325, 0xf5efef, 0xab9799, 0xdf5c63, 0x4a2022),
 ];
+
+/// Procedural gradient preset attached to the active theme (if any).
+pub fn active_gradient() -> Option<&'static crate::gradients::GradientPreset> {
+    theme().gradient.and_then(crate::gradients::by_id)
+}
 
 static CURRENT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
@@ -630,5 +764,24 @@ pub fn kind_color(kind: crate::profiles::KindTag) -> Rgb {
         KindTag::Telnet => theme().ansi[3],
         KindTag::Serial => theme().ansi[5],
         KindTag::Vnc | KindTag::Rdp => theme().ansi[4],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn all_themes_unique_and_every_gradient_has_theme() {
+        let names: HashSet<&str> = THEMES.iter().map(|t| t.name).collect();
+        assert_eq!(names.len(), THEMES.len());
+        for g in crate::gradients::GRADIENTS {
+            assert!(
+                THEMES.iter().any(|t| t.gradient == Some(g.id)),
+                "missing theme for gradient {}",
+                g.id
+            );
+        }
     }
 }

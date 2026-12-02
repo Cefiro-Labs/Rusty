@@ -1388,8 +1388,7 @@ impl Workspace {
                 .as_ref()
                 .and_then(|tv| tv.read(cx).session().launch.as_ref().map(Launch::tag))
                 .unwrap_or(crate::profiles::KindTag::Local);
-            let grad_accent = crate::gradients::by_id(&crate::settings::get().gradient).map(|g| g.stops[2]);
-            let accent_bar = tab.color.or(grad_accent).unwrap_or(t.accent);
+            let accent_bar = tab.color.unwrap_or(t.accent);
             let icon_tint = tab
                 .color
                 .or_else(|| {
@@ -1838,10 +1837,10 @@ impl Workspace {
             );
         }
 
-        let active_grad = crate::gradients::by_id(&crate::settings::get().gradient);
-        let grad_meta = match active_grad {
-            Some(g) => format!("{:02}/20 · {} · {}", g.index, g.name, g.effect_label),
-            None => "20 texturas · fluted glass, CRT, dither…".into(),
+        let active_grad = crate::theme::active_gradient();
+        let theme_meta = match active_grad {
+            Some(g) => format!("{} · {}", t.name, g.effect_label),
+            None => format!("{} · color fijo", t.name),
         };
 
         div()
@@ -1958,18 +1957,11 @@ impl Workspace {
                                 })),
                             )
                             .child(
-                                cmd_row("welcome-gradients", "layers", "Gradientes…", grad_meta, None).on_click(
-                                    cx.listener(|ws, _, window, cx| {
-                                        ws.open_settings_tab(crate::settings_dialog::Tab::Gradients, window, cx);
-                                    }),
-                                ),
-                            )
-                            .child(
                                 cmd_row(
                                     "welcome-settings",
                                     "settings",
-                                    "Ajustes…",
-                                    "Tema · tipografía · shell".into(),
+                                    "Ajustes y temas…",
+                                    theme_meta,
                                     Some("⌘,"),
                                 )
                                 .on_click(cx.listener(|ws, _, window, cx| {
@@ -2040,7 +2032,7 @@ impl Workspace {
                         .child(crate::ui::icon("layers", 11.5, to_hsla(t.accent)))
                         .child(format!("{:02}/20 · {} · {}", g.index, g.name, g.effect_label))
                         .on_click(cx.listener(|ws, _, window, cx| {
-                            ws.open_settings_tab(crate::settings_dialog::Tab::Gradients, window, cx);
+                            ws.open_settings(window, cx);
                         })),
                 )
             })
@@ -2077,30 +2069,29 @@ impl Render for Workspace {
             .get(self.active)
             .map(|tab| tab.root.render(active_id, multi, &bounds, cx))
             .unwrap_or_else(|| self.render_welcome(cx));
-        let gradient_layer = crate::gradients::by_id(&st.gradient).map(|preset| {
+        let gradient_layer = crate::theme::active_gradient().map(|preset| {
             let intensity = if is_welcome {
                 st.gradient_intensity.max(0.88)
             } else {
                 st.gradient_intensity
             };
-            let dir = st.gradient_direction;
-            let with_effect = st.gradient_effect;
-            let base_bg = t.background;
+            let paint_cfg = crate::gradients::GradientPaint {
+                preset,
+                dir: st.gradient_direction,
+                with_effect: st.gradient_effect,
+                base_bg: t.background,
+                intensity,
+                scale: 1.0,
+            };
             div()
                 .absolute()
                 .inset_0()
                 .opacity(opacity)
                 .child(
                     canvas(
-                        move |bounds, _, _| {
-                            let bw = f32::from(bounds.size.width);
-                            let bh = f32::from(bounds.size.height);
-                            crate::gradients::canvas_image(preset, bw, bh, dir, with_effect, base_bg, intensity)
-                        },
-                        move |bounds, img, window, _| {
-                            if let Some(img) = img {
-                                let _ = window.paint_image(bounds, Corners::default(), img, 0, false);
-                            }
+                        |_, _, _| {},
+                        move |bounds, _, window, cx| {
+                            crate::gradients::paint_gradient(bounds, paint_cfg, window, cx);
                         },
                     )
                     .size_full(),

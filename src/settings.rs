@@ -74,13 +74,11 @@ pub struct Settings {
     pub scrollback: usize,
     /// Default local shell path (empty = system login shell from $SHELL).
     pub default_shell: String,
-    /// Optional textured gradient preset id (empty = solid theme background).
-    pub gradient: String,
-    /// Blend intensity of the gradient behind terminal text (0.05..=1.0).
+    /// Blend intensity when a gradient theme is active behind terminal text (0.05..=1.0).
     pub gradient_intensity: f32,
-    /// Whether to apply each gradient's procedural texture effect.
+    /// Whether to apply each gradient theme's procedural texture effect.
     pub gradient_effect: bool,
-    /// Gradient axis direction.
+    /// Gradient axis direction for gradient themes.
     pub gradient_direction: crate::gradients::Direction,
 }
 
@@ -99,7 +97,6 @@ impl Default for Settings {
             restore_session: true,
             scrollback: 10_000,
             default_shell: String::new(),
-            gradient: String::new(),
             gradient_intensity: 0.30,
             gradient_effect: true,
             gradient_direction: crate::gradients::Direction::Vertical,
