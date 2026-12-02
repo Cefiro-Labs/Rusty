@@ -349,6 +349,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     }
 
     let ds = result.desktop_size;
+    let activation_factory = result.activation_factory;
     let mut image = DecodedImage::new(PixelFormat::BgrA32, ds.width, ds.height);
     remote
         .screen
@@ -408,7 +409,64 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                     return Ok(());
                 }
                 ActiveStageOutput::DeactivateAll => {
-                    bail!("el servidor reinició la sesión (reactivación no soportada); vuelve a conectar")
+                    // Deactivation-Reactivation: the server renegotiates the
+                    // session (a resolution change, typically) on this same
+                    // connection, and then carries on.
+                    use ironrdp_connector::connection_activation::ConnectionActivationState as Activation;
+                    let mut sequence = activation_factory.create();
+                    let mut buf = ironrdp_pdu::ironrdp_core::WriteBuf::new();
+                    let negotiated = tokio::time::timeout(Duration::from_secs(20), async {
+                        loop {
+                            let written =
+                                ironrdp_tokio::single_sequence_step_read(&mut reader, &mut sequence, &mut buf)
+                                    .await
+                                    .map_err(|e| anyhow!("RDP: {e}"))?;
+                            if written.size().is_some() {
+                                writer
+                                    .write_all(buf.filled())
+                                    .await
+                                    .map_err(|e| anyhow!("conexión: {e}"))?;
+                            }
+                            if let Activation::Finalized {
+                                desktop_size,
+                                share_id,
+                                static_channel_chunk_size,
+                                enable_server_pointer,
+                                pointer_software_rendering,
+                                ..
+                            } = sequence.connection_activation_state()
+                            {
+                                break Ok::<_, anyhow::Error>((
+                                    desktop_size,
+                                    share_id,
+                                    static_channel_chunk_size,
+                                    enable_server_pointer,
+                                    pointer_software_rendering,
+                                ));
+                            }
+                        }
+                    })
+                    .await
+                    .map_err(|_| anyhow!("tiempo de espera agotado reactivando la sesión RDP"))??;
+                    let (size, share_id, chunk_size, server_pointer, software_pointer) = negotiated;
+                    if !stage.reactivate(
+                        sequence.io_channel_id(),
+                        sequence.user_channel_id(),
+                        share_id,
+                        server_pointer,
+                        software_pointer,
+                        chunk_size,
+                    ) {
+                        bail!("RDP: el servidor negoció un tamaño de canal no válido al reactivar");
+                    }
+                    image = DecodedImage::new(PixelFormat::BgrA32, size.width, size.height);
+                    remote
+                        .screen
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .resize(size.width as u32, size.height as u32);
+                    dirty_rects.clear();
+                    remote.changed();
                 }
                 _ => {}
             }
