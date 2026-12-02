@@ -21,6 +21,9 @@ pub struct Store {
 pub struct Group {
     pub id: String,
     pub name: String,
+    /// Parent folder id (None = root folder). Backwards-compatible with flat groups.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -474,17 +477,139 @@ impl Store {
         store
     }
 
-    /// Id of the group with this name, creating it if needed.
+    /// Id of the root folder with this name, creating it if needed.
     pub fn group_id_for(&mut self, name: &str) -> String {
-        if let Some(g) = self.groups.iter().find(|g| g.name == name) {
+        if let Some(g) = self.groups.iter().find(|g| g.parent.is_none() && g.name == name) {
             return g.id.clone();
         }
+        self.create_folder(name, None)
+    }
+
+    /// Create a new folder (root or subfolder).
+    pub fn create_folder(&mut self, name: &str, parent: Option<String>) -> String {
+        let valid_parent = parent.filter(|pid| self.groups.iter().any(|g| &g.id == pid));
         let id = new_id("g");
         self.groups.push(Group {
             id: id.clone(),
             name: name.to_string(),
+            parent: valid_parent,
         });
         id
+    }
+
+    /// True if `candidate` equals `ancestor` or sits somewhere inside `ancestor`.
+    pub fn is_descendant(&self, candidate: &str, ancestor: &str) -> bool {
+        let mut cur = Some(candidate);
+        let mut hops = 0usize;
+        while let Some(id) = cur {
+            if id == ancestor {
+                return true;
+            }
+            hops += 1;
+            if hops > self.groups.len() {
+                break;
+            }
+            cur = self
+                .groups
+                .iter()
+                .find(|g| g.id == id)
+                .and_then(|g| g.parent.as_deref());
+        }
+        false
+    }
+
+    /// Full path label for a folder, e.g. "Producción / Europa / Web".
+    pub fn folder_path(&self, id: &str) -> String {
+        let mut parts = Vec::new();
+        let mut cur = Some(id);
+        let mut hops = 0usize;
+        while let Some(cid) = cur {
+            let Some(g) = self.groups.iter().find(|g| g.id == cid) else {
+                break;
+            };
+            parts.push(g.name.as_str());
+            hops += 1;
+            if hops > self.groups.len() {
+                break;
+            }
+            cur = g.parent.as_deref();
+        }
+        parts.reverse();
+        parts.join(" / ")
+    }
+
+    /// Depth-first list of all folders as `(folder, depth)`. Orphaned folders attach to root.
+    pub fn ordered_folders(&self) -> Vec<(Group, usize)> {
+        let ids: std::collections::HashSet<&str> = self.groups.iter().map(|g| g.id.as_str()).collect();
+        let mut visited = std::collections::HashSet::new();
+        let mut out = Vec::with_capacity(self.groups.len());
+
+        fn walk(
+            groups: &[Group],
+            ids: &std::collections::HashSet<&str>,
+            parent: Option<&str>,
+            depth: usize,
+            visited: &mut std::collections::HashSet<String>,
+            out: &mut Vec<(Group, usize)>,
+        ) {
+            for g in groups {
+                let eff_parent = g.parent.as_deref().filter(|p| ids.contains(p));
+                if eff_parent == parent && visited.insert(g.id.clone()) {
+                    out.push((g.clone(), depth));
+                    walk(groups, ids, Some(g.id.as_str()), depth + 1, visited, out);
+                }
+            }
+        }
+
+        walk(&self.groups, &ids, None, 0, &mut visited, &mut out);
+        // Any cycle-trapped folders still show up at root instead of vanishing.
+        for g in &self.groups {
+            if visited.insert(g.id.clone()) {
+                out.push((g.clone(), 0));
+            }
+        }
+        out
+    }
+
+    /// Move a profile into `target_folder` (or root when `None`).
+    pub fn move_profile(&mut self, profile_id: &str, target_folder: Option<String>) -> bool {
+        let valid_target = target_folder.filter(|fid| self.groups.iter().any(|g| &g.id == fid));
+        if let Some(p) = self.profiles.iter_mut().find(|p| p.id == profile_id) {
+            if p.group == valid_target {
+                return false;
+            }
+            p.group = valid_target;
+            return true;
+        }
+        false
+    }
+
+    /// Move a folder under `target_parent` (or root when `None`), guarding against cycles.
+    pub fn move_folder(&mut self, folder_id: &str, target_parent: Option<String>) -> Result<bool, String> {
+        let valid_parent = target_parent.filter(|pid| self.groups.iter().any(|g| &g.id == pid));
+        if let Some(ref pid) = valid_parent
+            && self.is_descendant(pid, folder_id)
+        {
+            return Err("No puedes mover una carpeta dentro de sí misma.".into());
+        }
+        let Some(name) = self.groups.iter().find(|g| g.id == folder_id).map(|g| g.name.clone()) else {
+            return Ok(false);
+        };
+        if self
+            .groups
+            .iter()
+            .any(|g| g.id != folder_id && g.parent == valid_parent && g.name == name)
+        {
+            return Err(format!("Ya existe una carpeta «{name}» en ese destino."));
+        }
+        if let Some(g) = self.groups.iter_mut().find(|g| g.id == folder_id) {
+            if g.parent == valid_parent {
+                return Ok(false);
+            }
+            g.parent = valid_parent;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn upsert(&mut self, p: Profile) {
@@ -499,12 +624,22 @@ impl Store {
         crate::keychain::forget(id);
     }
 
-    /// Delete a group; its profiles become ungrouped.
+    /// Delete a folder; its direct profiles and subfolders move up to its parent folder.
     pub fn remove_group(&mut self, id: &str) {
+        let parent = self
+            .groups
+            .iter()
+            .find(|g| g.id == id)
+            .and_then(|g| g.parent.clone());
         self.groups.retain(|g| g.id != id);
+        for g in &mut self.groups {
+            if g.parent.as_deref() == Some(id) {
+                g.parent = parent.clone();
+            }
+        }
         for p in &mut self.profiles {
             if p.group.as_deref() == Some(id) {
-                p.group = None;
+                p.group = parent.clone();
             }
         }
     }
@@ -670,5 +805,38 @@ host = "h"
         assert_eq!(t.identity_files[0], PathBuf::from("/k"));
         assert_eq!(t.keychain_id.as_deref(), Some("pid"));
         assert_eq!(t.label(), "Web");
+    }
+
+    #[test]
+    fn nested_folders_tree_and_cycle_guard() {
+        let mut s = Store::default();
+        let prod = s.create_folder("Producción", None);
+        let eu = s.create_folder("Europa", Some(prod.clone()));
+        let web = s.create_folder("Web", Some(eu.clone()));
+        assert_eq!(s.folder_path(&web), "Producción / Europa / Web");
+
+        let ordered: Vec<(String, usize)> = s.ordered_folders().into_iter().map(|(g, d)| (g.name, d)).collect();
+        assert_eq!(
+            ordered,
+            vec![("Producción".into(), 0), ("Europa".into(), 1), ("Web".into(), 2)]
+        );
+        // Moving a folder into its own descendant must be rejected.
+        assert!(s.move_folder(&prod, Some(web.clone())).is_err());
+
+        // Deleting an intermediate folder promotes both its subfolders and profiles to its parent.
+        s.profiles.push(Profile {
+            id: "p1".into(),
+            name: "eu-1".into(),
+            group: Some(eu.clone()),
+            color: None,
+            login_script: Vec::new(),
+            kind: ProfileKind::Telnet {
+                host: "h".into(),
+                port: 23,
+            },
+        });
+        s.remove_group(&eu);
+        assert_eq!(s.folder_path(&web), "Producción / Web");
+        assert_eq!(s.profiles[0].group.as_deref(), Some(prod.as_str()));
     }
 }

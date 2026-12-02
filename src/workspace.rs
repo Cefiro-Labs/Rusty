@@ -691,9 +691,15 @@ impl Workspace {
         self.open_modal(ed.into(), cx);
     }
 
-    pub fn group_dialog(&mut self, group: Option<Group>, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn group_dialog(
+        &mut self,
+        group: Option<Group>,
+        default_parent: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let this = cx.entity().downgrade();
-        let d = cx.new(|cx| GroupDialog::new(this, group, window, cx));
+        let d = cx.new(|cx| GroupDialog::new(this, group, default_parent, window, cx));
         self.open_modal(d.into(), cx);
     }
 
@@ -705,9 +711,9 @@ impl Workspace {
     pub fn delete_group(&mut self, g: Group, window: &mut Window, cx: &mut Context<Self>) {
         let answer = window.prompt(
             PromptLevel::Warning,
-            &format!("¿Borrar el grupo «{}»?", g.name),
-            Some("Sus perfiles no se borran: pasan a «Sin grupo»."),
-            &["Borrar grupo", "Cancelar"],
+            &format!("¿Borrar la carpeta «{}»?", g.name),
+            Some("Sus perfiles y subcarpetas no se borran: pasan a la carpeta superior."),
+            &["Borrar carpeta", "Cancelar"],
             cx,
         );
         cx.spawn(async move |ws, cx| {

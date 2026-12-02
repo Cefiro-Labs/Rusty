@@ -997,21 +997,21 @@ impl Render for ProfileEditor {
             )
         });
 
-        let mut groups =
-            div()
-                .flex()
-                .flex_wrap()
-                .gap(px(6.))
-                .child(
-                    chip("grp-none", "Sin grupo", self.group.is_none()).on_click(cx.listener(|ed, _, _, cx| {
-                        ed.group = None;
-                        cx.notify();
-                    })),
-                );
-        for (i, g) in self.groups.iter().enumerate() {
+        let folder_store = Store {
+            groups: self.groups.clone(),
+            profiles: Vec::new(),
+        };
+        let mut groups = div().flex().flex_wrap().gap(px(6.)).child(
+            chip("grp-none", "Raíz", self.group.is_none()).on_click(cx.listener(|ed, _, _, cx| {
+                ed.group = None;
+                cx.notify();
+            })),
+        );
+        for (i, (g, _depth)) in folder_store.ordered_folders().into_iter().enumerate() {
             let id = g.id.clone();
+            let path_label = folder_store.folder_path(&g.id);
             groups = groups.child(
-                chip(("grp", i), g.name.clone(), self.group.as_ref() == Some(&g.id)).on_click(cx.listener(
+                chip(("grp", i), path_label, self.group.as_ref() == Some(&g.id)).on_click(cx.listener(
                     move |ed, _, _, cx| {
                         ed.group = Some(id.clone());
                         cx.notify();
@@ -1175,7 +1175,7 @@ impl Render for ProfileEditor {
                     .when(!(self.kind == KindTag::Ssh && self.show_advanced), |d| {
                         d.child(field("Protocolo", kinds))
                             .child(field("Nombre", self.name.clone()))
-                            .child(field("Grupo", groups))
+                            .child(field("Carpeta", groups))
                             .child(field("Color", colors))
                             .child(crate::ui::divider())
                     })
@@ -1192,14 +1192,18 @@ impl Render for ProfileEditor {
     }
 }
 
-// ---- group dialog -------------------------------------------------------------------
+// ---- folder dialog ------------------------------------------------------------------
 
 pub struct GroupDialog {
     workspace: WeakEntity<Workspace>,
-    /// Some(id) when renaming.
+    /// Some(id) when editing an existing folder.
     id: Option<String>,
+    parent: Option<String>,
+    /// Valid parent choices as (folder_id, full_path).
+    parent_choices: Vec<(String, String)>,
     name: Entity<TextInput>,
     error: Option<String>,
+    focus: FocusHandle,
     _sub: Subscription,
 }
 
@@ -1207,22 +1211,45 @@ impl GroupDialog {
     pub fn new(
         workspace: WeakEntity<Workspace>,
         existing: Option<Group>,
+        default_parent: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let store = Store::load().unwrap_or_default();
         let text = existing.as_ref().map(|g| g.name.clone()).unwrap_or_default();
-        let name = cx.new(|cx| TextInput::new("Producción, Clientes, Laboratorio…", cx).with_text(text));
+        let parent = existing
+            .as_ref()
+            .map(|g| g.parent.clone())
+            .unwrap_or(default_parent);
+        let id = existing.map(|g| g.id);
+        let parent_choices: Vec<(String, String)> = store
+            .ordered_folders()
+            .into_iter()
+            .filter(|(g, _)| {
+                id.as_deref()
+                    .is_none_or(|self_id| !store.is_descendant(&g.id, self_id))
+            })
+            .map(|(g, _)| {
+                let path = store.folder_path(&g.id);
+                (g.id, path)
+            })
+            .collect();
+        let name = cx.new(|cx| TextInput::new("Producción, Europa, Clientes…", cx).with_text(text));
         let sub = cx.subscribe_in(&name, window, |d, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Submit => d.save(window, cx),
             InputEvent::Cancel => close_modal(&d.workspace, window, cx),
+            InputEvent::Changed if d.error.take().is_some() => cx.notify(),
             _ => {}
         });
         name.read(cx).focus(window);
         Self {
             workspace,
-            id: existing.map(|g| g.id),
+            id,
+            parent,
+            parent_choices,
             name,
             error: None,
+            focus: cx.focus_handle(),
             _sub: sub,
         }
     }
@@ -1230,23 +1257,34 @@ impl GroupDialog {
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.name.read(cx).text().trim().to_string();
         if name.is_empty() {
-            self.error = Some("Escribe un nombre.".into());
+            self.error = Some("Escribe un nombre para la carpeta.".into());
             cx.notify();
             return;
         }
         let id = self.id.clone();
+        let parent = self.parent.clone();
         let res = Store::load().and_then(|mut s| {
-            if s.groups.iter().any(|g| g.name == name && Some(&g.id) != id.as_ref()) {
-                return Err(format!("Ya existe un grupo «{name}»."));
+            let valid_parent = parent.filter(|pid| s.groups.iter().any(|g| &g.id == pid));
+            if let (Some(self_id), Some(pid)) = (&id, &valid_parent)
+                && s.is_descendant(pid, self_id)
+            {
+                return Err("No puedes mover una carpeta dentro de sí misma.".into());
+            }
+            if s.groups
+                .iter()
+                .any(|g| g.name == name && g.parent == valid_parent && Some(&g.id) != id.as_ref())
+            {
+                return Err(format!("Ya existe una carpeta «{name}» en esta ubicación."));
             }
             match &id {
                 Some(id) => {
                     if let Some(g) = s.groups.iter_mut().find(|g| &g.id == id) {
                         g.name = name.clone();
+                        g.parent = valid_parent;
                     }
                 }
                 None => {
-                    s.group_id_for(&name);
+                    s.create_folder(&name, valid_parent);
                 }
             }
             s.save()
@@ -1271,29 +1309,64 @@ impl GroupDialog {
 impl Render for GroupDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
-        dialog_frame(360.)
+        let title = if self.id.is_some() {
+            "Editar carpeta"
+        } else if self.parent.is_some() {
+            "Nueva subcarpeta"
+        } else {
+            "Nueva carpeta"
+        };
+
+        let mut parents = div().flex().flex_wrap().gap(px(6.)).child(
+            chip("parent-root", "Raíz", self.parent.is_none()).on_click(cx.listener(|d, _, _, cx| {
+                d.parent = None;
+                cx.notify();
+            })),
+        );
+        for (i, (pid, path)) in self.parent_choices.iter().enumerate() {
+            let pid = pid.clone();
+            let on = self.parent.as_deref() == Some(pid.as_str());
+            parents = parents.child(
+                chip(("parent", i), path.clone(), on).on_click(cx.listener(move |d, _, _, cx| {
+                    d.parent = Some(pid.clone());
+                    cx.notify();
+                })),
+            );
+        }
+
+        dialog_frame(440.)
             .id("group-dialog")
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(|d, ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" {
+                    close_modal(&d.workspace, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(
                 div()
-                    .px(px(16.))
-                    .pt(px(14.))
-                    .pb(px(10.))
-                    .text_size(px(14.))
+                    .px(px(18.))
+                    .pt(px(16.))
+                    .pb(px(12.))
+                    .border_b_1()
+                    .border_color(crate::theme::hairline(t))
+                    .text_size(px(15.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(if self.id.is_some() {
-                        "Renombrar grupo"
-                    } else {
-                        "Nuevo grupo"
-                    }),
+                    .child(title),
             )
             .child(
                 div()
-                    .px(px(16.))
-                    .pb(px(14.))
+                    .p(px(18.))
                     .flex()
                     .flex_col()
-                    .gap(px(8.))
+                    .gap(px(14.))
                     .child(field("Nombre", self.name.clone()))
+                    .when(!self.parent_choices.is_empty(), |d| {
+                        d.child(field(
+                            "Ubicación",
+                            div().id("parent-list").max_h(px(140.)).overflow_y_scroll().child(parents),
+                        ))
+                    })
                     .when_some(self.error.clone(), |d, e| {
                         d.child(div().text_size(px(12.)).text_color(to_hsla(t.ansi[1])).child(e))
                     }),
@@ -1302,12 +1375,13 @@ impl Render for GroupDialog {
                 div()
                     .flex()
                     .gap(px(8.))
-                    .p(px(14.))
+                    .px(px(18.))
+                    .py(px(12.))
                     .border_t_1()
-                    .border_color(to_hsla(t.border))
+                    .border_color(crate::theme::hairline(t))
                     .child(div().flex_1())
                     .child(
-                        button("g-cancel", "Cancelar", false)
+                        crate::ui::btn("g-cancel", "Cancelar", crate::ui::ButtonKind::Ghost)
                             .on_click(cx.listener(|d, _, window, cx| close_modal(&d.workspace, window, cx))),
                     )
                     .child(
