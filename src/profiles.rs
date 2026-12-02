@@ -143,15 +143,6 @@ pub enum KindTag {
 }
 
 impl KindTag {
-    pub const ALL: [KindTag; 6] = [
-        KindTag::Local,
-        KindTag::Ssh,
-        KindTag::Telnet,
-        KindTag::Serial,
-        KindTag::Rdp,
-        KindTag::Vnc,
-    ];
-
     pub fn label(self) -> &'static str {
         match self {
             KindTag::Local => "Local",
@@ -534,6 +525,7 @@ impl Store {
     }
 
     /// Depth-first list of all folders as `(folder, depth)`. Orphaned folders attach to root.
+    #[cfg(test)]
     pub fn ordered_folders(&self) -> Vec<(Group, usize)> {
         let ids: std::collections::HashSet<&str> = self.groups.iter().map(|g| g.id.as_str()).collect();
         let mut visited = std::collections::HashSet::new();

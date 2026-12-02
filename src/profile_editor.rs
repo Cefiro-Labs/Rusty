@@ -1,6 +1,6 @@
 //! Modal dialogs: profile editor and group name dialog.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -70,6 +70,434 @@ fn close_modal(ws: &WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
     }
 }
 
+/// Primary shells surfaced right next to SSH in the connection type selector.
+fn quick_shells(installed: &[String]) -> Vec<(&'static str, String)> {
+    let mut out = Vec::new();
+    for short in ["zsh", "bash", "sh", "fish", "nu"] {
+        if let Some(path) = installed.iter().find(|p| shell_short_name(p) == short) {
+            out.push((short, path.clone()));
+        }
+    }
+    out
+}
+
+// ---- interactive folder tree picker --------------------------------------------
+
+struct FolderPicker {
+    selected: Option<String>,
+    collapsed: HashSet<String>,
+}
+
+impl FolderPicker {
+    fn new(selected: Option<String>) -> Self {
+        Self {
+            selected,
+            collapsed: HashSet::new(),
+        }
+    }
+}
+
+/// Compact selector field showing the chosen folder path (or Root) and opening the tree picker.
+fn folder_selector_control<V: 'static>(
+    id: &'static str,
+    selected: Option<&str>,
+    groups: &[Group],
+    on_open: impl Fn(&mut V, &mut Window, &mut Context<V>) + 'static,
+    on_clear: impl Fn(&mut V, &mut Context<V>) + 'static,
+    cx: &mut Context<V>,
+) -> Stateful<Div> {
+    let t = theme();
+    let store = Store {
+        groups: groups.to_vec(),
+        profiles: Vec::new(),
+    };
+    let path_label = selected
+        .filter(|id| groups.iter().any(|g| g.id == *id))
+        .map(|id| store.folder_path(id));
+    let has_folder = path_label.is_some();
+
+    div()
+        .id(id)
+        .w_full()
+        .h(px(34.))
+        .px(px(10.))
+        .rounded(px(8.))
+        .bg(crate::theme::surface_input(t))
+        .border_1()
+        .border_color(crate::theme::hairline_strong(t))
+        .hover(|d| d.border_color(to_hsla(t.accent).opacity(0.55)))
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .cursor_pointer()
+        .on_click(cx.listener(move |v, _, window, cx| on_open(v, window, cx)))
+        .child(crate::ui::icon(
+            "folder",
+            14.,
+            if has_folder { to_hsla(t.accent) } else { to_hsla(t.muted) },
+        ))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .overflow_hidden()
+                .whitespace_nowrap()
+                .text_ellipsis()
+                .text_size(px(13.))
+                .text_color(if has_folder {
+                    to_hsla(t.foreground)
+                } else {
+                    to_hsla(t.muted)
+                })
+                .child(path_label.unwrap_or_else(|| "Raíz (sin carpeta)".into())),
+        )
+        .when(has_folder, |d| {
+            d.child(
+                div()
+                    .id(SharedString::from(format!("{id}-clear")))
+                    .flex_none()
+                    .size(px(20.))
+                    .rounded(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                    .child(crate::ui::icon("close", 11., to_hsla(t.muted)))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        cx.stop_propagation();
+                        on_clear(v, cx);
+                    })),
+            )
+        })
+        .child(
+            div()
+                .flex_none()
+                .px(px(7.))
+                .py(px(2.))
+                .rounded(px(5.))
+                .bg(to_hsla(t.surface_hover))
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(to_hsla(t.foreground))
+                .child("Elegir…"),
+        )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_picker_branch<V: 'static>(
+    parent: Option<&str>,
+    depth: usize,
+    allowed: &[Group],
+    allowed_ids: &HashSet<&str>,
+    visited: &mut HashSet<String>,
+    picker: &FolderPicker,
+    get_picker: fn(&mut V) -> &mut Option<FolderPicker>,
+    apply: fn(&mut V, Option<String>),
+    tree: &mut Stateful<Div>,
+    cx: &mut Context<V>,
+) {
+    let t = theme();
+    let children: Vec<Group> = allowed
+        .iter()
+        .filter(|g| {
+            let eff_parent = g.parent.as_deref().filter(|p| allowed_ids.contains(p));
+            eff_parent == parent
+        })
+        .cloned()
+        .collect();
+
+    for g in children {
+        if !visited.insert(g.id.clone()) {
+            continue;
+        }
+        let has_children = allowed.iter().any(|c| c.parent.as_deref() == Some(g.id.as_str()));
+        let collapsed = picker.collapsed.contains(&g.id);
+        let selected = picker.selected.as_deref() == Some(g.id.as_str());
+        let indent = (depth as f32) * 18.0;
+        let id_toggle = g.id.clone();
+        let id_pick = g.id.clone();
+
+        let chevron: AnyElement = if has_children {
+            div()
+                .id(SharedString::from(format!("fp-chev-{}", g.id)))
+                .flex_none()
+                .size(px(18.))
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                .child(crate::ui::icon(
+                    if collapsed { "chevron-right" } else { "chevron-down" },
+                    12.,
+                    to_hsla(t.muted),
+                ))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(p) = get_picker(v)
+                        && !p.collapsed.remove(&id_toggle)
+                    {
+                        p.collapsed.insert(id_toggle.clone());
+                    }
+                    cx.notify();
+                }))
+                .into_any_element()
+        } else {
+            div().flex_none().size(px(18.)).into_any_element()
+        };
+
+        let row = div()
+            .id(SharedString::from(format!("fp-row-{}", g.id)))
+            .flex_none()
+            .mx(px(8.))
+            .pl(px(8. + indent))
+            .pr(px(10.))
+            .h(px(32.))
+            .rounded(px(7.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .when(selected, |d| d.bg(to_hsla(t.accent).opacity(0.16)))
+            .when(!selected, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
+            .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| {
+                cx.stop_propagation();
+                if ev.click_count() >= 2 {
+                    *get_picker(v) = None;
+                    apply(v, Some(id_pick.clone()));
+                } else if let Some(p) = get_picker(v) {
+                    p.selected = Some(id_pick.clone());
+                }
+                cx.notify();
+            }))
+            .child(chevron)
+            .child(crate::ui::icon(
+                "folder",
+                14.,
+                if selected || !collapsed {
+                    to_hsla(t.accent)
+                } else {
+                    to_hsla(t.muted)
+                },
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(13.))
+                    .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                    .text_color(to_hsla(t.foreground))
+                    .child(g.name.clone()),
+            )
+            .when(selected, |d| {
+                d.child(crate::ui::icon("check", 13., to_hsla(t.accent)))
+            });
+
+        *tree = std::mem::replace(tree, div().id("tmp")).child(row);
+
+        if !collapsed {
+            render_picker_branch(
+                Some(g.id.as_str()),
+                depth + 1,
+                allowed,
+                allowed_ids,
+                visited,
+                picker,
+                get_picker,
+                apply,
+                tree,
+                cx,
+            );
+        }
+    }
+}
+
+fn render_folder_picker<V: 'static>(
+    title: &'static str,
+    groups: &[Group],
+    excluded_root: Option<&str>,
+    picker: &FolderPicker,
+    get_picker: fn(&mut V) -> &mut Option<FolderPicker>,
+    apply: fn(&mut V, Option<String>),
+    cx: &mut Context<V>,
+) -> Stateful<Div> {
+    let t = theme();
+    let full_store = Store {
+        groups: groups.to_vec(),
+        profiles: Vec::new(),
+    };
+    let allowed: Vec<Group> = groups
+        .iter()
+        .filter(|g| excluded_root.is_none_or(|ex| !full_store.is_descendant(&g.id, ex)))
+        .cloned()
+        .collect();
+    let allowed_ids: HashSet<&str> = allowed.iter().map(|g| g.id.as_str()).collect();
+    let dest_label = picker
+        .selected
+        .as_deref()
+        .filter(|id| allowed_ids.contains(id))
+        .map(|id| full_store.folder_path(id))
+        .unwrap_or_else(|| "Raíz".into());
+
+    let root_selected = picker.selected.is_none();
+    let mut tree = div()
+        .id("folder-picker-tree")
+        .flex_1()
+        .min_h(px(140.))
+        .max_h(px(300.))
+        .overflow_y_scroll()
+        .py(px(8.))
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .id("fp-root")
+                .flex_none()
+                .mx(px(8.))
+                .px(px(10.))
+                .h(px(32.))
+                .rounded(px(7.))
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .cursor_pointer()
+                .when(root_selected, |d| d.bg(to_hsla(t.accent).opacity(0.16)))
+                .when(!root_selected, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
+                .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    if ev.click_count() >= 2 {
+                        *get_picker(v) = None;
+                        apply(v, None);
+                    } else if let Some(p) = get_picker(v) {
+                        p.selected = None;
+                    }
+                    cx.notify();
+                }))
+                .child(crate::ui::icon(
+                    "sidebar",
+                    14.,
+                    if root_selected { to_hsla(t.accent) } else { to_hsla(t.muted) },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_size(px(13.))
+                        .font_weight(if root_selected {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(to_hsla(t.foreground))
+                        .child("Raíz"),
+                )
+                .when(!root_selected, |d| {
+                    d.child(div().text_size(px(11.)).text_color(to_hsla(t.muted)).child("Sin carpeta"))
+                })
+                .when(root_selected, |d| {
+                    d.child(crate::ui::icon("check", 13., to_hsla(t.accent)))
+                }),
+        );
+
+    let mut visited = HashSet::new();
+    render_picker_branch(
+        None,
+        0,
+        &allowed,
+        &allowed_ids,
+        &mut visited,
+        picker,
+        get_picker,
+        apply,
+        &mut tree,
+        cx,
+    );
+
+    if allowed.is_empty() {
+        tree = tree.child(
+            div()
+                .px(px(18.))
+                .py(px(14.))
+                .text_size(px(12.))
+                .text_color(to_hsla(t.muted))
+                .child("Aún no hay carpetas creadas. Si confirmas, se guardará en la raíz."),
+        );
+    }
+
+    let sheet = dialog_frame(420.)
+        .id("folder-picker-dialog")
+        .child(
+            div()
+                .px(px(18.))
+                .pt(px(15.))
+                .pb(px(11.))
+                .border_b_1()
+                .border_color(crate::theme::hairline(t))
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(div().text_size(px(14.5)).font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(to_hsla(t.muted))
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(format!("Destino: {dest_label}")),
+                ),
+        )
+        .child(tree)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(18.))
+                .py(px(12.))
+                .border_t_1()
+                .border_color(crate::theme::hairline(t))
+                .child(div().flex_1())
+                .child(
+                    crate::ui::btn("fp-cancel", "Cancelar", crate::ui::ButtonKind::Ghost).on_click(cx.listener(
+                        move |v, _, _, cx| {
+                            *get_picker(v) = None;
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(button("fp-ok", "Seleccionar", true).on_click(cx.listener(move |v, _, _, cx| {
+                    if let Some(p) = get_picker(v).take() {
+                        apply(v, p.selected);
+                    }
+                    cx.notify();
+                }))),
+        );
+
+    div()
+        .id("folder-picker-backdrop")
+        .absolute()
+        .inset_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(black().opacity(0.45))
+        .occlude()
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |v, _, _, cx| {
+                cx.stop_propagation();
+                *get_picker(v) = None;
+                cx.notify();
+            }),
+        )
+        .child(sheet)
+}
+
 // ---- profile editor -------------------------------------------------------------
 
 pub struct ProfileEditor {
@@ -107,6 +535,7 @@ pub struct ProfileEditor {
     /// Login script rows: (expect, send).
     script: Vec<(Entity<TextInput>, Entity<TextInput>)>,
     show_advanced: bool,
+    folder_picker: Option<FolderPicker>,
     _subs: Vec<Subscription>,
 }
 
@@ -296,6 +725,7 @@ impl ProfileEditor {
                 })
                 .collect(),
             show_advanced: false,
+            folder_picker: None,
             _subs: Vec::new(),
         };
         let mut this = this;
@@ -310,8 +740,21 @@ impl ProfileEditor {
     /// Enter saves, Esc closes, typing clears the error.
     fn watch(&mut self, input: &Entity<TextInput>, window: &mut Window, cx: &mut Context<Self>) {
         let sub = cx.subscribe_in(input, window, |ed, _, ev: &InputEvent, window, cx| match ev {
-            InputEvent::Submit => ed.save(false, window, cx),
-            InputEvent::Cancel => close_modal(&ed.workspace, window, cx),
+            InputEvent::Submit => {
+                if let Some(p) = ed.folder_picker.take() {
+                    ed.group = p.selected;
+                    cx.notify();
+                } else {
+                    ed.save(false, window, cx);
+                }
+            }
+            InputEvent::Cancel => {
+                if ed.folder_picker.take().is_some() {
+                    cx.notify();
+                } else {
+                    close_modal(&ed.workspace, window, cx);
+                }
+            }
             InputEvent::Changed
                 if ed.error.take().is_some() => {
                     cx.notify();
@@ -319,6 +762,29 @@ impl ProfileEditor {
             _ => {}
         });
         self._subs.push(sub);
+    }
+
+    fn apply_shell_choice(&mut self, path: String, cx: &mut Context<Self>) {
+        self.kind = KindTag::Local;
+        self.error = None;
+        self.show_advanced = false;
+        self.shell.update(cx, |inp, cx| {
+            inp.set_text(path.clone());
+            cx.notify();
+        });
+        let cur_name = self.name.read(cx).text().trim().to_string();
+        let auto_name = cur_name.is_empty()
+            || cur_name == "Terminal local"
+            || self.shells.iter().any(|s| shell_short_name(s) == cur_name);
+        if auto_name && !path.is_empty() {
+            let short = shell_short_name(&path);
+            self.name.update(cx, |inp, cx| {
+                inp.set_text(short);
+                cx.notify();
+            });
+        }
+        self.update_port_placeholder(cx);
+        cx.notify();
     }
 
     fn add_forward(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1084,8 +1550,45 @@ impl Focusable for ProfileEditor {
 impl Render for ProfileEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
-        let kinds = KindTag::ALL.iter().fold(div().flex().gap(px(6.)), |d, &k| {
-            d.child(
+        let cur_shell = self.shell.read(cx).text().trim().to_string();
+        let quick = quick_shells(&self.shells);
+        let quick_paths: Vec<String> = quick.iter().map(|(_, p)| p.clone()).collect();
+        let mut kinds = div().flex().flex_wrap().gap(px(6.)).child(
+            chip("kind-ssh", "SSH", self.kind == KindTag::Ssh).on_click(cx.listener(|ed, _, _, cx| {
+                ed.kind = KindTag::Ssh;
+                ed.error = None;
+                ed.update_port_placeholder(cx);
+                cx.notify();
+            })),
+        );
+        for (short, path) in &quick {
+            let p = path.clone();
+            let on = self.kind == KindTag::Local && cur_shell == *path;
+            kinds = kinds.child(
+                chip(SharedString::from(format!("kind-sh-{short}")), *short, on).on_click(cx.listener(
+                    move |ed, _, _, cx| ed.apply_shell_choice(p.clone(), cx),
+                )),
+            );
+        }
+        let other_local_on = self.kind == KindTag::Local && !quick_paths.contains(&cur_shell);
+        kinds = kinds.child(
+            chip("kind-local", "Local", other_local_on).on_click(cx.listener(move |ed, _, _, cx| {
+                ed.kind = KindTag::Local;
+                ed.error = None;
+                ed.show_advanced = false;
+                let cur = ed.shell.read(cx).text().trim().to_string();
+                if quick_paths.contains(&cur) {
+                    ed.shell.update(cx, |i, cx| {
+                        i.set_text("");
+                        cx.notify();
+                    });
+                }
+                ed.update_port_placeholder(cx);
+                cx.notify();
+            })),
+        );
+        for k in [KindTag::Vnc, KindTag::Rdp, KindTag::Telnet, KindTag::Serial] {
+            kinds = kinds.child(
                 chip(
                     SharedString::from(format!("kind-{}", k.label())),
                     k.label(),
@@ -1094,34 +1597,28 @@ impl Render for ProfileEditor {
                 .on_click(cx.listener(move |ed, _, _, cx| {
                     ed.kind = k;
                     ed.error = None;
+                    ed.show_advanced = false;
                     ed.update_port_placeholder(cx);
                     cx.notify();
                 })),
-            )
-        });
-
-        let folder_store = Store {
-            groups: self.groups.clone(),
-            profiles: Vec::new(),
-        };
-        let mut groups = div().flex().flex_wrap().gap(px(6.)).child(
-            chip("grp-none", "Raíz", self.group.is_none()).on_click(cx.listener(|ed, _, _, cx| {
-                ed.group = None;
-                cx.notify();
-            })),
-        );
-        for (i, (g, _depth)) in folder_store.ordered_folders().into_iter().enumerate() {
-            let id = g.id.clone();
-            let path_label = folder_store.folder_path(&g.id);
-            groups = groups.child(
-                chip(("grp", i), path_label, self.group.as_ref() == Some(&g.id)).on_click(cx.listener(
-                    move |ed, _, _, cx| {
-                        ed.group = Some(id.clone());
-                        cx.notify();
-                    },
-                )),
             );
         }
+
+        let folder_field = folder_selector_control(
+            "prof-folder-picker",
+            self.group.as_deref(),
+            &self.groups,
+            |ed, window, cx| {
+                ed.folder_picker = Some(FolderPicker::new(ed.group.clone()));
+                window.focus(&ed.focus);
+                cx.notify();
+            },
+            |ed, cx| {
+                ed.group = None;
+                cx.notify();
+            },
+            cx,
+        );
 
         let mut colors = div().flex().items_center().gap(px(8.)).child(
             div()
@@ -1215,10 +1712,36 @@ impl Render for ProfileEditor {
                 .on_click(cx.listener(|ed, _, window, cx| ed.save(true, window, cx))),
             );
 
-        dialog_frame(560.)
+        let picker_overlay = self.folder_picker.as_ref().map(|picker| {
+            render_folder_picker(
+                "Elegir carpeta",
+                &self.groups,
+                None,
+                picker,
+                |ed: &mut ProfileEditor| &mut ed.folder_picker,
+                |ed: &mut ProfileEditor, chosen| ed.group = chosen,
+                cx,
+            )
+        });
+
+        let main_dialog = dialog_frame(560.)
             .id("profile-editor")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|ed, ev: &KeyDownEvent, window, cx| {
+                if ed.folder_picker.is_some() {
+                    if ev.keystroke.key == "escape" {
+                        ed.folder_picker = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if ev.keystroke.key == "enter" {
+                        if let Some(p) = ed.folder_picker.take() {
+                            ed.group = p.selected;
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    return;
+                }
                 if ev.keystroke.key == "escape" {
                     close_modal(&ed.workspace, window, cx);
                     cx.stop_propagation();
@@ -1280,9 +1803,9 @@ impl Render for ProfileEditor {
                     .p(px(18.))
                     .overflow_y_scroll()
                     .when(!(self.kind == KindTag::Ssh && self.show_advanced), |d| {
-                        d.child(field("Protocolo", kinds))
+                        d.child(field("Tipo", kinds))
                             .child(field("Nombre", self.name.clone()))
-                            .child(field("Carpeta", groups))
+                            .child(field("Carpeta", folder_field))
                             .child(field("Color", colors))
                             .child(crate::ui::divider())
                     })
@@ -1295,7 +1818,16 @@ impl Render for ProfileEditor {
                         d.child(div().text_size(px(12.5)).text_color(to_hsla(t.ansi[1])).child(e))
                     }),
             )
-            .child(footer)
+            .child(footer);
+
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(main_dialog)
+            .children(picker_overlay)
     }
 }
 
@@ -1306,8 +1838,8 @@ pub struct GroupDialog {
     /// Some(id) when editing an existing folder.
     id: Option<String>,
     parent: Option<String>,
-    /// Valid parent choices as (folder_id, full_path).
-    parent_choices: Vec<(String, String)>,
+    groups: Vec<Group>,
+    folder_picker: Option<FolderPicker>,
     name: Entity<TextInput>,
     error: Option<String>,
     focus: FocusHandle,
@@ -1329,22 +1861,23 @@ impl GroupDialog {
             .map(|g| g.parent.clone())
             .unwrap_or(default_parent);
         let id = existing.map(|g| g.id);
-        let parent_choices: Vec<(String, String)> = store
-            .ordered_folders()
-            .into_iter()
-            .filter(|(g, _)| {
-                id.as_deref()
-                    .is_none_or(|self_id| !store.is_descendant(&g.id, self_id))
-            })
-            .map(|(g, _)| {
-                let path = store.folder_path(&g.id);
-                (g.id, path)
-            })
-            .collect();
         let name = cx.new(|cx| TextInput::new("Producción, Europa, Clientes…", cx).with_text(text));
         let sub = cx.subscribe_in(&name, window, |d, _, ev: &InputEvent, window, cx| match ev {
-            InputEvent::Submit => d.save(window, cx),
-            InputEvent::Cancel => close_modal(&d.workspace, window, cx),
+            InputEvent::Submit => {
+                if let Some(p) = d.folder_picker.take() {
+                    d.parent = p.selected;
+                    cx.notify();
+                } else {
+                    d.save(window, cx);
+                }
+            }
+            InputEvent::Cancel => {
+                if d.folder_picker.take().is_some() {
+                    cx.notify();
+                } else {
+                    close_modal(&d.workspace, window, cx);
+                }
+            }
             InputEvent::Changed if d.error.take().is_some() => cx.notify(),
             _ => {}
         });
@@ -1353,7 +1886,8 @@ impl GroupDialog {
             workspace,
             id,
             parent,
-            parent_choices,
+            groups: store.groups,
+            folder_picker: None,
             name,
             error: None,
             focus: cx.focus_handle(),
@@ -1424,27 +1958,51 @@ impl Render for GroupDialog {
             "Nueva carpeta"
         };
 
-        let mut parents = div().flex().flex_wrap().gap(px(6.)).child(
-            chip("parent-root", "Raíz", self.parent.is_none()).on_click(cx.listener(|d, _, _, cx| {
+        let location_field = folder_selector_control(
+            "grp-parent-picker",
+            self.parent.as_deref(),
+            &self.groups,
+            |d, window, cx| {
+                d.folder_picker = Some(FolderPicker::new(d.parent.clone()));
+                window.focus(&d.focus);
+                cx.notify();
+            },
+            |d, cx| {
                 d.parent = None;
                 cx.notify();
-            })),
+            },
+            cx,
         );
-        for (i, (pid, path)) in self.parent_choices.iter().enumerate() {
-            let pid = pid.clone();
-            let on = self.parent.as_deref() == Some(pid.as_str());
-            parents = parents.child(
-                chip(("parent", i), path.clone(), on).on_click(cx.listener(move |d, _, _, cx| {
-                    d.parent = Some(pid.clone());
-                    cx.notify();
-                })),
-            );
-        }
+        let picker_overlay = self.folder_picker.as_ref().map(|picker| {
+            render_folder_picker(
+                "Elegir ubicación",
+                &self.groups,
+                self.id.as_deref(),
+                picker,
+                |d: &mut GroupDialog| &mut d.folder_picker,
+                |d: &mut GroupDialog, chosen| d.parent = chosen,
+                cx,
+            )
+        });
 
-        dialog_frame(440.)
+        let main_dialog = dialog_frame(440.)
             .id("group-dialog")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|d, ev: &KeyDownEvent, window, cx| {
+                if d.folder_picker.is_some() {
+                    if ev.keystroke.key == "escape" {
+                        d.folder_picker = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if ev.keystroke.key == "enter" {
+                        if let Some(p) = d.folder_picker.take() {
+                            d.parent = p.selected;
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                    return;
+                }
                 if ev.keystroke.key == "escape" {
                     close_modal(&d.workspace, window, cx);
                     cx.stop_propagation();
@@ -1468,12 +2026,7 @@ impl Render for GroupDialog {
                     .flex_col()
                     .gap(px(14.))
                     .child(field("Nombre", self.name.clone()))
-                    .when(!self.parent_choices.is_empty(), |d| {
-                        d.child(field(
-                            "Ubicación",
-                            div().id("parent-list").max_h(px(140.)).overflow_y_scroll().child(parents),
-                        ))
-                    })
+                    .child(field("Ubicación", location_field))
                     .when_some(self.error.clone(), |d, e| {
                         d.child(div().text_size(px(12.)).text_color(to_hsla(t.ansi[1])).child(e))
                     }),
@@ -1494,6 +2047,15 @@ impl Render for GroupDialog {
                     .child(
                         button("g-save", "Guardar", true).on_click(cx.listener(|d, _, window, cx| d.save(window, cx))),
                     ),
-            )
+            );
+
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(main_dialog)
+            .children(picker_overlay)
     }
 }
