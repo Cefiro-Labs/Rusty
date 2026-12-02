@@ -2388,13 +2388,14 @@ impl Render for Workspace {
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &Zoom, window, _| window.zoom_window())
             .on_action(|_: &About, window, cx| {
-                let _ = window.prompt(
+                // Info only: nothing to do with the answer.
+                drop(window.prompt(
                     PromptLevel::Info,
                     &format!("Rusty {}", env!("CARGO_PKG_VERSION")),
                     Some("Terminal y cliente SSH, Telnet, serie, VNC y RDP para macOS."),
                     &["Aceptar"],
                     cx,
-                );
+                ));
             })
             .on_action(cx.listener(|ws, _: &CloseActive, window, cx| {
                 if ws.modal.is_some() {

@@ -490,7 +490,7 @@ pub const THEMES: &[Theme] = &[
         surface: hex(0xeee8d5),
         surface_hover: hex(0xe4ddc8),
         border: hex(0xd9d2bf),
-        muted: hex(0x657b83),
+        muted: hex(0x536a71),
         accent: hex(0x268bd2),
         gradient: None,
     },

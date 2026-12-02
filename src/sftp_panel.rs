@@ -1638,9 +1638,11 @@ impl Render for SftpPanel {
                 let (label, color) = match &tr.status {
                     None => {
                         let rate = tr.done as f32 / secs;
-                        let eta = (tr.total > tr.done && rate > 1.0 && secs > 1.0)
-                            .then(|| format!(" · quedan {}", human_duration((tr.total - tr.done) as f32 / rate)))
-                            .unwrap_or_default();
+                        let eta = if tr.total > tr.done && rate > 1.0 && secs > 1.0 {
+                            format!(" · quedan {}", human_duration((tr.total - tr.done) as f32 / rate))
+                        } else {
+                            String::new()
+                        };
                         (format!("{} · {}/s{eta}", human_size(tr.done), human_size(rate as u64)), t.accent)
                     }
                     Some(Ok(())) => {
