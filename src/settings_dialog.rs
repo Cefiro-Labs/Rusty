@@ -103,14 +103,18 @@ fn toggle(id: &'static str, on: bool, label: &'static str) -> Stateful<Div> {
         .text_size(px(12.5))
         .child(
             div()
-                .w(px(30.))
+                .w(px(32.))
                 .h(px(18.))
                 .rounded_full()
                 .p(px(2.))
                 .flex()
                 .when(on, |d| d.justify_end().bg(to_hsla(t.accent)))
-                .when(!on, |d| d.bg(to_hsla(t.surface_hover)))
-                .child(div().size(px(14.)).rounded_full().bg(to_hsla(t.foreground))),
+                .when(!on, |d| {
+                    d.bg(to_hsla(t.surface_hover))
+                        .border_1()
+                        .border_color(crate::theme::hairline(t))
+                })
+                .child(div().size(px(14.)).rounded_full().bg(white())),
         )
         .child(label)
 }

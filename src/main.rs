@@ -31,7 +31,9 @@ mod x11;
 mod zmodem;
 
 use gpui::*;
-use workspace::{CloseActive, NewTab, NewWindow, OpenSettings, Quit, SplitDown, SplitRight, ToggleSftp, ToggleSidebar};
+use workspace::{
+    CloseActive, NewTab, NewWindow, OpenSettings, QuickConnect, Quit, SplitDown, SplitRight, ToggleSftp, ToggleSidebar,
+};
 
 fn main() {
     settings::load();
@@ -51,6 +53,7 @@ fn main() {
                 items: vec![
                     MenuItem::action("Nueva pestaña", NewTab),
                     MenuItem::action("Nueva ventana", NewWindow),
+                    MenuItem::action("Conexión rápida", QuickConnect),
                     MenuItem::separator(),
                     MenuItem::action("Dividir a la derecha", SplitRight),
                     MenuItem::action("Dividir abajo", SplitDown),
@@ -66,19 +69,13 @@ fn main() {
                 ],
             },
         ]);
-        // ⌘N also works with no window open.
+        // ⌘N also works with no window open (standard macOS terminal behavior).
         cx.on_action(|_: &NewWindow, cx| workspace::open_window(workspace::Initial::Default, cx));
         cx.on_action(|_: &Quit, cx| {
             workspace::save_session(cx);
             cx.quit();
         });
         workspace::open_initial_windows(cx);
-        cx.on_window_closed(|cx| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
         cx.activate(true);
     });
 }

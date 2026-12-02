@@ -22,7 +22,7 @@ use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{color_by_name, theme, to_hsla};
 use crate::workspace::Workspace;
 
-const BAUDS: [u32; 6] = [9600, 19200, 38400, 57600, 115200, 230400];
+const BAUDS: [u32; 8] = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600];
 
 // ---- small building blocks ---------------------------------------------------
 
@@ -34,16 +34,17 @@ pub fn button(id: impl Into<ElementId>, label: impl Into<SharedString>, primary:
         .h(px(28.))
         .flex()
         .items_center()
-        .rounded(px(6.))
+        .rounded(px(7.))
         .text_size(px(12.5))
         .when(primary, |d| {
             d.bg(to_hsla(t.accent))
-                .text_color(to_hsla(t.background))
+                .text_color(crate::theme::on_accent(t))
                 .font_weight(FontWeight::SEMIBOLD)
+                .hover(|d| d.bg(to_hsla(t.accent).opacity(0.88)))
         })
         .when(!primary, |d| {
             d.border_1()
-                .border_color(to_hsla(t.border))
+                .border_color(crate::theme::hairline(t))
                 .text_color(to_hsla(t.foreground))
                 .hover(|d| d.bg(to_hsla(t.surface_hover)))
         })
@@ -89,15 +90,17 @@ pub fn dialog_frame(width: f32) -> Div {
     let t = theme();
     div()
         .w(px(width))
-        .max_h(relative(0.9))
+        .max_w(relative(0.92))
+        .max_h(relative(0.88))
         .flex()
         .flex_col()
-        .rounded(px(10.))
+        .rounded(px(12.))
         .bg(to_hsla(t.surface))
         .border_1()
-        .border_color(to_hsla(t.border))
+        .border_color(crate::theme::hairline(t))
         .shadow_lg()
         .text_color(to_hsla(t.foreground))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
 fn close_modal(ws: &WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {

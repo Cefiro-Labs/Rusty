@@ -322,11 +322,48 @@ pub fn to_hsla(c: Rgb) -> Hsla {
     .into()
 }
 
-fn dim(c: Rgb) -> Rgb {
+/// True when the theme has a light background (e.g. Catppuccin Latte, Solarized Light).
+pub fn is_light(t: &Theme) -> bool {
+    let lum = 0.2126 * (t.background.r as f32) + 0.7152 * (t.background.g as f32) + 0.0722 * (t.background.b as f32);
+    lum > 140.0
+}
+
+/// Crisp, subtle 1px hairline border tuned for both dark and light surfaces.
+pub fn hairline(t: &Theme) -> Hsla {
+    if is_light(t) {
+        Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.09 }.into()
+    } else {
+        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }.into()
+    }
+}
+
+/// Harmonious chrome surface color respecting window opacity/vibrancy.
+pub fn chrome_bg(t: &Theme) -> Hsla {
+    let op = crate::settings::get().opacity;
+    if op < 1.0 {
+        to_hsla(t.surface).opacity(op.max(0.78))
+    } else {
+        to_hsla(t.surface)
+    }
+}
+
+/// High-contrast foreground color on top of `t.accent`.
+pub fn on_accent(t: &Theme) -> Hsla {
+    let lum = 0.2126 * (t.accent.r as f32) + 0.7152 * (t.accent.g as f32) + 0.0722 * (t.accent.b as f32);
+    if lum > 155.0 {
+        Rgba { r: 0.07, g: 0.08, b: 0.11, a: 1.0 }.into()
+    } else {
+        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }.into()
+    }
+}
+
+/// Blend `c` toward `bg` so dimmed text stays legible on both dark and light themes.
+fn dim_toward(c: Rgb, bg: Rgb) -> Rgb {
+    let mix = |a: u8, b: u8| -> u8 { ((a as f32) * 0.65 + (b as f32) * 0.35).round() as u8 };
     Rgb {
-        r: (c.r as u16 * 2 / 3) as u8,
-        g: (c.g as u16 * 2 / 3) as u8,
-        b: (c.b as u16 * 2 / 3) as u8,
+        r: mix(c.r, bg.r),
+        g: mix(c.g, bg.g),
+        b: mix(c.b, bg.b),
     }
 }
 
@@ -362,12 +399,12 @@ pub fn resolve(theme: &Theme, overrides: &Colors, color: Color) -> Rgb {
                 NamedColor::Foreground | NamedColor::BrightForeground => theme.foreground,
                 NamedColor::Background => theme.background,
                 NamedColor::Cursor => theme.cursor,
-                NamedColor::DimForeground => dim(theme.foreground),
+                NamedColor::DimForeground => dim_toward(theme.foreground, theme.background),
                 n if (n as usize) < 16 => theme.ansi[n as usize],
                 // Dim variants (DimBlack..DimWhite) follow the normal colors.
                 n => {
                     let base = (n as usize).saturating_sub(NamedColor::DimBlack as usize);
-                    dim(theme.ansi[base.min(7)])
+                    dim_toward(theme.ansi[base.min(7)], theme.background)
                 }
             }
         }

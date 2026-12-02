@@ -68,10 +68,10 @@ pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Call
         .py(px(4.))
         .flex()
         .flex_col()
-        .rounded(px(8.))
+        .rounded(px(9.))
         .bg(to_hsla(t.surface))
         .border_1()
-        .border_color(to_hsla(t.surface_hover))
+        .border_color(crate::theme::hairline(t))
         .shadow_lg()
         .text_size(px(12.5))
         .text_color(to_hsla(t.foreground))
@@ -83,7 +83,7 @@ pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Call
         });
     for (i, e) in entries.into_iter().enumerate() {
         match e {
-            Entry::Separator => menu = menu.child(div().my(px(4.)).h(px(1.)).bg(to_hsla(t.surface_hover))),
+            Entry::Separator => menu = menu.child(div().my(px(4.)).h(px(1.)).bg(crate::theme::hairline(t))),
             Entry::Item {
                 label,
                 shortcut,

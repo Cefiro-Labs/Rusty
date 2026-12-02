@@ -284,18 +284,19 @@ impl Pane {
                     .min_w_0()
                     .min_h_0()
                     .size_full()
-                    .border_t_2()
-                    .border_color(if is_active {
-                        to_hsla(t.accent).opacity(0.6)
-                    } else {
-                        transparent_black()
+                    .when(multi, |d| {
+                        d.border_t_1().border_color(if is_active {
+                            to_hsla(t.accent).opacity(0.75)
+                        } else {
+                            transparent_black()
+                        })
                     })
                     .child(term.clone())
                     .into_any_element()
             }
             Pane::Split { id, axis, ratio, a, b } => {
                 let (id, row) = (*id, *axis == Axis::Row);
-                let line = div().bg(to_hsla(t.border));
+                let line = div().bg(crate::theme::hairline(t));
                 let line = if row {
                     line.w(px(1.)).h_full()
                 } else {
@@ -307,8 +308,8 @@ impl Pane {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .bg(to_hsla(t.background))
-                    .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                    .bg(transparent_black())
+                    .hover(|d| d.bg(to_hsla(t.accent).opacity(0.28)))
                     .cursor(if row {
                         CursorStyle::ResizeLeftRight
                     } else {
@@ -1119,19 +1120,13 @@ impl Workspace {
 
     fn render_tab_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
-        let mut bar = div()
-            .id("tabbar")
-            .h(px(TITLEBAR_H))
-            .flex_none()
+        let mut strip = div()
+            .flex_1()
+            .min_w_0()
             .flex()
             .items_center()
             .gap(px(4.))
-            .pl(px(TRAFFIC_LIGHTS_W))
-            .pr(px(8.))
-            .bg(to_hsla(t.surface))
-            .border_b_1()
-            .border_color(to_hsla(t.border))
-            .text_size(px(12.));
+            .overflow_hidden();
         for (i, tab) in self.tabs.iter().enumerate() {
             let active = i == self.active;
             let leaves = tab.leaves();
@@ -1152,7 +1147,7 @@ impl Workspace {
                 String::new()
             };
             let drag_title = title.clone();
-            bar = bar.child(
+            strip = strip.child(
                 div()
                     .id(("tab", i))
                     .group("tab")
@@ -1160,17 +1155,24 @@ impl Workspace {
                     .items_center()
                     .gap(px(6.))
                     .h(px(26.))
-                    .pl(px(12.))
+                    .pl(px(10.))
                     .pr(px(6.))
-                    .max_w(px(220.))
+                    .min_w(px(64.))
+                    .max_w(px(210.))
                     .rounded(px(6.))
                     .text_color(to_hsla(if active { t.foreground } else { t.muted }))
-                    .when(active, |d| d.bg(to_hsla(t.background)))
-                    .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                    .when(active, |d| {
+                        d.bg(to_hsla(t.background))
+                            .border_1()
+                            .border_color(crate::theme::hairline(t))
+                    })
+                    .when(!active, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
                     .when_some(tab.color, |d, c| d.border_b_2().border_color(to_hsla(c)))
                     .child(div().flex_none().size(px(6.)).rounded_full().bg(to_hsla(dot)))
                     .child(
                         div()
+                            .flex_1()
+                            .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
@@ -1221,9 +1223,10 @@ impl Workspace {
                     .on_drop(cx.listener(move |ws, d: &DraggedTab, _, cx| ws.move_tab(d.index, i, cx))),
             );
         }
-        bar.child(
+        strip = strip.child(
             div()
                 .id("newtab")
+                .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
@@ -1236,35 +1239,72 @@ impl Workspace {
                     let launch = ws.local_here(window, cx);
                     ws.open_tab(launch, window, cx)
                 })),
-        )
-        .child(div().flex_1())
-        .child(
-            div()
-                .id("sftp-toggle")
-                .px(px(10.))
-                .h(px(24.))
-                .flex()
-                .items_center()
-                .rounded(px(6.))
-                .text_color(to_hsla(if self.sftp_open { t.accent } else { t.muted }))
-                .hover(|d| d.bg(to_hsla(t.surface_hover)))
-                .child("SFTP")
-                .on_click(cx.listener(|ws, _, window, cx| ws.toggle_sftp(window, cx))),
-        )
-        .child(
-            div()
-                .id("settings")
-                .px(px(8.))
-                .h(px(24.))
-                .flex()
-                .items_center()
-                .rounded(px(6.))
-                .text_size(px(14.))
-                .text_color(to_hsla(t.muted))
-                .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
-                .child("⚙")
-                .on_click(cx.listener(|ws, _, window, cx| ws.open_settings(window, cx))),
-        )
+        );
+
+        div()
+            .id("tabbar")
+            .h(px(TITLEBAR_H))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .pl(px(TRAFFIC_LIGHTS_W))
+            .pr(px(8.))
+            .bg(crate::theme::chrome_bg(t))
+            .border_b_1()
+            .border_color(crate::theme::hairline(t))
+            .text_size(px(12.))
+            .child(
+                div()
+                    .id("sidebar-toggle")
+                    .flex_none()
+                    .size(px(26.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .text_size(px(13.))
+                    .text_color(to_hsla(if self.show_sidebar { t.foreground } else { t.muted }))
+                    .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
+                    .child("◧")
+                    .on_click(cx.listener(|ws, _, _, cx| {
+                        ws.show_sidebar = !ws.show_sidebar;
+                        cx.notify();
+                    })),
+            )
+            .child(strip)
+            .child(
+                div()
+                    .id("sftp-toggle")
+                    .flex_none()
+                    .px(px(9.))
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(6.))
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(to_hsla(if self.sftp_open { t.accent } else { t.muted }))
+                    .when(self.sftp_open, |d| d.bg(to_hsla(t.accent).opacity(0.14)))
+                    .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                    .child("SFTP")
+                    .on_click(cx.listener(|ws, _, window, cx| ws.toggle_sftp(window, cx))),
+            )
+            .child(
+                div()
+                    .id("settings")
+                    .flex_none()
+                    .size(px(26.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(6.))
+                    .text_size(px(13.5))
+                    .text_color(to_hsla(t.muted))
+                    .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
+                    .child("⚙")
+                    .on_click(cx.listener(|ws, _, window, cx| ws.open_settings(window, cx))),
+            )
     }
 }
 
@@ -1454,8 +1494,12 @@ impl Render for Workspace {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .bg(black().opacity(0.45))
+                        .bg(black().opacity(0.42))
                         .occlude()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|ws, _, window, cx| ws.close_modal(window, cx)),
+                        )
                         .child(m),
                 )
             })

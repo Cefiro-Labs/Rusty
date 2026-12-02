@@ -87,8 +87,16 @@ impl Sidebar {
                     sb.query = input.read(cx).text().to_string();
                     sb.selected = 0;
                 }
-                InputEvent::Up => sb.selected = sb.selected.saturating_sub(1),
-                InputEvent::Down => sb.selected = (sb.selected + 1).min(sb.visible().len().saturating_sub(1)),
+                InputEvent::Up => {
+                    if !sb.query.is_empty() {
+                        sb.selected = sb.selected.saturating_sub(1);
+                    }
+                }
+                InputEvent::Down => {
+                    if !sb.query.is_empty() {
+                        sb.selected = (sb.selected + 1).min(sb.visible().len().saturating_sub(1));
+                    }
+                }
                 InputEvent::Submit => sb.submit(window, cx),
                 InputEvent::Cancel => {
                     sb.clear_search(cx);
@@ -388,12 +396,18 @@ impl Render for Sidebar {
                 );
             }
         } else {
+            let shell_sub = {
+                static SHELL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+                SHELL
+                    .get_or_init(|| std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()))
+                    .clone()
+            };
             list = list.child(
                 self.row(
                     "local",
                     &Item {
                         name: "Terminal local".into(),
-                        subtitle: std::env::var("SHELL").unwrap_or_default(),
+                        subtitle: shell_sub,
                         group: String::new(),
                         color: t.muted,
                         kind: KindTag::Local,
@@ -422,11 +436,18 @@ impl Render for Sidebar {
                     .group("ghead")
                     .flex()
                     .items_center()
-                    .gap(px(2.))
-                    .pl(px(14.))
+                    .gap(px(5.))
+                    .pl(px(12.))
                     .pr(px(8.))
-                    .pt(px(10.))
-                    .pb(px(3.))
+                    .pt(px(12.))
+                    .pb(px(4.))
+                    .child(
+                        div()
+                            .flex_none()
+                            .text_size(px(10.))
+                            .text_color(to_hsla(t.muted).opacity(0.8))
+                            .child(if collapsed { "▸" } else { "▾" }),
+                    )
                     .child(
                         div()
                             .flex_1()
@@ -437,12 +458,18 @@ impl Render for Sidebar {
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(to_hsla(t.muted))
-                            .child(format!(
-                                "{} {}  {}",
-                                if collapsed { "▸" } else { "▾" },
-                                title.to_uppercase(),
-                                members.len()
-                            )),
+                            .child(title.to_uppercase()),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .px(px(5.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(to_hsla(t.surface_hover))
+                            .text_size(px(10.))
+                            .text_color(to_hsla(t.muted))
+                            .child(members.len().to_string()),
                     )
                     .on_click(cx.listener(move |sb, _, _, cx| {
                         if !sb.collapsed.remove(&k) {
@@ -556,9 +583,9 @@ impl Render for Sidebar {
             .h_full()
             .flex()
             .flex_col()
-            .bg(to_hsla(t.surface))
+            .bg(crate::theme::chrome_bg(t))
             .border_r_1()
-            .border_color(to_hsla(t.border))
+            .border_color(crate::theme::hairline(t))
             .child(div().p(px(8.)).child(self.search.clone()))
             .when_some(self.error.clone(), |d, e| {
                 d.child(
