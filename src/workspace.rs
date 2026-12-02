@@ -621,6 +621,33 @@ impl Workspace {
         self.open_tab_with(launch, Some(p.name.clone()), color, p.login_script.clone(), window, cx);
     }
 
+    pub fn open_in_split(
+        &mut self,
+        launch: Launch,
+        title: Option<String>,
+        color: Option<Rgb>,
+        script: Vec<crate::script::Step>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(current) = self.focused_terminal(window, cx) else {
+            self.open_tab_with(launch, title, color, script, window, cx);
+            return;
+        };
+        let new = self.make_terminal(launch, title, color, script, window, cx);
+        let tab = &mut self.tabs[self.active];
+        tab.root.split(current.entity_id(), Axis::Row, new.clone());
+        tab.last_focused = Some(new.clone());
+        window.focus(&new.read(cx).focus_handle(cx).clone());
+        self.changed(cx);
+    }
+
+    pub fn open_profile_in_split(&mut self, p: &Profile, window: &mut Window, cx: &mut Context<Self>) {
+        let launch = p.launch(&crate::ssh_config::SshConfig::load_default());
+        let color = p.color.as_deref().map(color_by_name);
+        self.open_in_split(launch, Some(p.name.clone()), color, p.login_script.clone(), window, cx);
+    }
+
     fn open_tab_with(
         &mut self,
         launch: Launch,
@@ -706,6 +733,42 @@ impl Workspace {
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let d = cx.new(|cx| crate::settings_dialog::SettingsDialog::new(window, cx));
         self.open_modal(d.into(), cx);
+    }
+
+    pub fn duplicate_profile(&mut self, mut p: Profile, cx: &mut Context<Self>) {
+        p.id = crate::profiles::new_id("p");
+        p.name = format!("{} (copia)", p.name);
+        let res = Store::load().and_then(|mut s| {
+            s.upsert(p);
+            s.save()
+        });
+        if res.is_ok() {
+            self.profiles_changed(cx);
+        }
+    }
+
+    pub fn delete_profile(&mut self, p: Profile, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("¿Borrar el perfil «{}»?", p.name),
+            Some("Esta acción no se puede deshacer."),
+            &["Borrar perfil", "Cancelar"],
+            cx,
+        );
+        cx.spawn(async move |ws, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let res = Store::load().and_then(|mut s| {
+                s.profiles.retain(|x| x.id != p.id);
+                s.save()
+            });
+            if res.is_ok() {
+                crate::keychain::forget(&p.id);
+                let _ = ws.update(cx, |ws, cx| ws.profiles_changed(cx));
+            }
+        })
+        .detach();
     }
 
     pub fn delete_group(&mut self, g: Group, window: &mut Window, cx: &mut Context<Self>) {

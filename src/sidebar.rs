@@ -1,12 +1,15 @@
-//! Connection sidebar with nested folder tree, drag-and-drop organization,
-//! `~/.ssh/config` import, fuzzy search, and quick connect.
+//! Connection sidebar behaving like a native macOS file explorer:
+//! nested folders, left-click to select/expand, double-click to connect,
+//! right-click context menus, drag-and-drop organization, and fuzzy search.
 
 use std::collections::HashSet;
+use std::rc::Rc;
 
 use alacritty_terminal::vte::ansi::Rgb;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
+use crate::menu::{Entry as MenuEntry, context_menu};
 use crate::profiles::{Group, KindTag, Launch, Profile, ProfileKind, Store, new_id};
 use crate::ssh::{AuthMethod, SshTarget};
 use crate::ssh_config::SshConfig;
@@ -30,6 +33,23 @@ struct Item {
     /// Saved profile, or None for a ~/.ssh/config host.
     profile: Option<Profile>,
     launch: Launch,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum SelectedNode {
+    Local,
+    Folder(String),
+    Profile(String),
+    SshHost(String),
+}
+
+#[derive(Clone)]
+enum ContextTarget {
+    Root,
+    Local,
+    Folder(Group),
+    Profile(Box<Profile>),
+    SshHost(Box<Item>),
 }
 
 #[derive(Clone)]
@@ -72,8 +92,12 @@ pub struct Sidebar {
     error: Option<String>,
     search: Entity<TextInput>,
     query: String,
+    /// Selected index while filtering with the search box.
     selected: usize,
+    /// Selected node in file-explorer mode.
+    selected_node: Option<SelectedNode>,
     collapsed: HashSet<String>,
+    menu: Option<(ContextTarget, Point<Pixels>)>,
     _sub: Subscription,
 }
 
@@ -97,10 +121,6 @@ fn fuzzy(query: &str, text: &str) -> Option<usize> {
         }
     }
     Some(score)
-}
-
-fn icon_button(id: impl Into<ElementId>, icon_name: &'static str) -> Stateful<Div> {
-    crate::ui::icon_btn(id, icon_name, 22., false)
 }
 
 impl Sidebar {
@@ -140,7 +160,9 @@ impl Sidebar {
             search,
             query: String::new(),
             selected: 0,
+            selected_node: None,
             collapsed: HashSet::new(),
+            menu: None,
             _sub: sub,
         };
         s.reload();
@@ -355,6 +377,154 @@ impl Sidebar {
         direct + nested
     }
 
+    fn render_context_menu(&self, target: ContextTarget, pos: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let weak = cx.entity().downgrade();
+        let w = weak.clone();
+        let on_close = Rc::new(move |_: &mut Window, cx: &mut App| {
+            let _ = w.update(cx, |sb, cx| {
+                sb.menu = None;
+                cx.notify();
+            });
+        });
+
+        let entries: Vec<MenuEntry> = match target {
+            ContextTarget::Folder(g) => {
+                let collapsed = self.collapsed.contains(&g.id);
+                let (w1, w2, w3, w4, w5) = (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak.clone());
+                let (id_toggle, id_prof, id_sub) = (g.id.clone(), g.id.clone(), g.id.clone());
+                let (g_edit, g_del) = (g.clone(), g);
+                vec![
+                    MenuEntry::item(if collapsed { "Abrir carpeta" } else { "Plegar carpeta" }, move |_, cx| {
+                        let _ = w1.update(cx, |sb, cx| {
+                            if !sb.collapsed.remove(&id_toggle) {
+                                sb.collapsed.insert(id_toggle.clone());
+                            }
+                            cx.notify();
+                        });
+                    }),
+                    MenuEntry::Separator,
+                    MenuEntry::item("Nueva conexión aquí…", move |window, cx| {
+                        let _ = w2.update(cx, |sb, cx| sb.new_profile(Some(id_prof.clone()), window, cx));
+                    }),
+                    MenuEntry::item("Nueva subcarpeta…", move |window, cx| {
+                        let p = id_sub.clone();
+                        let _ = w3.update(cx, |sb, cx| {
+                            sb.with_ws(cx, |ws, cx| ws.group_dialog(None, Some(p), window, cx))
+                        });
+                    }),
+                    MenuEntry::Separator,
+                    MenuEntry::item("Renombrar / mover…", move |window, cx| {
+                        let f = g_edit.clone();
+                        let _ = w4.update(cx, |sb, cx| {
+                            sb.with_ws(cx, |ws, cx| ws.group_dialog(Some(f), None, window, cx))
+                        });
+                    }),
+                    MenuEntry::item("Borrar carpeta…", move |window, cx| {
+                        let f = g_del.clone();
+                        let _ = w5.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.delete_group(f, window, cx)));
+                    })
+                    .danger(),
+                ]
+            }
+            ContextTarget::Profile(p) => {
+                let p = *p;
+                let (w1, w2, w3, w4, w5) = (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak.clone());
+                let (p1, p2, p3, p4, p5) = (p.clone(), p.clone(), p.clone(), p.clone(), p);
+                vec![
+                    MenuEntry::item("Conectar", move |window, cx| {
+                        let _ = w1.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.open_profile(&p1, window, cx)));
+                    }),
+                    MenuEntry::item("Abrir en panel dividido", move |window, cx| {
+                        let _ = w2.update(cx, |sb, cx| {
+                            sb.with_ws(cx, |ws, cx| ws.open_profile_in_split(&p2, window, cx))
+                        });
+                    }),
+                    MenuEntry::Separator,
+                    MenuEntry::item("Editar perfil…", move |window, cx| {
+                        let p = p3.clone();
+                        let _ = w3.update(cx, |sb, cx| {
+                            sb.with_ws(cx, |ws, cx| ws.edit_profile(p, true, window, cx))
+                        });
+                    }),
+                    MenuEntry::item("Duplicar", move |_, cx| {
+                        let p = p4.clone();
+                        let _ = w4.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.duplicate_profile(p, cx)));
+                    }),
+                    MenuEntry::Separator,
+                    MenuEntry::item("Borrar perfil…", move |window, cx| {
+                        let p = p5.clone();
+                        let _ = w5.update(cx, |sb, cx| {
+                            sb.with_ws(cx, |ws, cx| ws.delete_profile(p, window, cx))
+                        });
+                    })
+                    .danger(),
+                ]
+            }
+            ContextTarget::SshHost(item) => {
+                let item = *item;
+                let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
+                let (i1, i2, i3) = (item.clone(), item.clone(), item);
+                vec![
+                    MenuEntry::item("Conectar", move |window, cx| {
+                        let _ = w1.update(cx, |sb, cx| sb.open(&i1, window, cx));
+                    }),
+                    MenuEntry::item("Abrir en panel dividido", move |window, cx| {
+                        let launch = i2.launch.clone();
+                        let title = Some(i2.name.clone());
+                        let _ = w2.update(cx, |sb, cx| {
+                            sb.with_ws(cx, |ws, cx| {
+                                ws.open_in_split(launch, title, None, Vec::new(), window, cx)
+                            })
+                        });
+                    }),
+                    MenuEntry::Separator,
+                    MenuEntry::item("Guardar como perfil…", move |window, cx| {
+                        let _ = w3.update(cx, |sb, cx| sb.save_as_profile(&i3, window, cx));
+                    }),
+                ]
+            }
+            ContextTarget::Local => {
+                let (w1, w2) = (weak.clone(), weak.clone());
+                vec![
+                    MenuEntry::item("Abrir nueva pestaña", move |window, cx| {
+                        let _ = w1.update(cx, |sb, cx| {
+                            sb.with_ws(cx, |ws, cx| ws.open_tab(Launch::local(), window, cx))
+                        });
+                    }),
+                    MenuEntry::item("Abrir en panel dividido", move |window, cx| {
+                        let _ = w2.update(cx, |sb, cx| {
+                            sb.with_ws(cx, |ws, cx| {
+                                ws.open_in_split(Launch::local(), None, None, Vec::new(), window, cx)
+                            })
+                        });
+                    }),
+                ]
+            }
+            ContextTarget::Root => {
+                let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
+                vec![
+                    MenuEntry::item("Nueva conexión…", move |window, cx| {
+                        let _ = w1.update(cx, |sb, cx| sb.new_profile(None, window, cx));
+                    }),
+                    MenuEntry::item("Nueva carpeta…", move |window, cx| {
+                        let _ = w2.update(cx, |sb, cx| {
+                            sb.with_ws(cx, |ws, cx| ws.group_dialog(None, None, window, cx))
+                        });
+                    }),
+                    MenuEntry::Separator,
+                    MenuEntry::item("Recargar lista", move |_, cx| {
+                        let _ = w3.update(cx, |sb, cx| {
+                            sb.reload();
+                            cx.notify();
+                        });
+                    }),
+                ]
+            }
+        };
+
+        context_menu(pos, entries, on_close).into_any_element()
+    }
+
     fn row(
         &self,
         id: impl Into<ElementId>,
@@ -371,10 +541,9 @@ impl Sidebar {
         };
         div()
             .id(id)
-            .group("row")
             .mx(px(8.))
             .pl(px(9. + indent_px))
-            .pr(px(8.))
+            .pr(px(10.))
             .py(px(6.))
             .rounded(px(8.))
             .flex()
@@ -382,9 +551,9 @@ impl Sidebar {
             .gap(px(9.))
             .cursor_pointer()
             .when(selected, |d| {
-                d.bg(to_hsla(t.accent).opacity(0.14))
+                d.bg(to_hsla(t.accent).opacity(0.15))
                     .border_1()
-                    .border_color(to_hsla(t.accent).opacity(0.32))
+                    .border_color(to_hsla(t.accent).opacity(0.35))
             })
             .when(!selected, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
             .child(kind_badge(item.kind, item.color))
@@ -418,24 +587,40 @@ impl Sidebar {
     }
 
     fn profile_row(&self, i: usize, item: &Item, indent_px: f32, cx: &mut Context<Self>) -> AnyElement {
+        let node_id = match &item.profile {
+            Some(p) => SelectedNode::Profile(p.id.clone()),
+            None => SelectedNode::SshHost(item.name.clone()),
+        };
+        let is_selected = self.selected_node.as_ref() == Some(&node_id);
         let open_item = item.clone();
-        let edit_item = item.clone();
-        let is_profile = item.profile.is_some();
+        let ctx_target = match &item.profile {
+            Some(p) => ContextTarget::Profile(Box::new(p.clone())),
+            None => ContextTarget::SshHost(Box::new(item.clone())),
+        };
+        let sel_click = node_id.clone();
+        let sel_right = node_id;
+
         let base = self
-            .row(("item", i), item, false, indent_px, false)
-            .child(
-                icon_button(("edit", i), if is_profile { "edit" } else { "plus" })
-                    .invisible()
-                    .group_hover("row", |s| s.visible())
-                    .on_click(cx.listener(move |sb, _, window, cx| {
-                        cx.stop_propagation();
-                        match edit_item.profile.clone() {
-                            Some(p) => sb.with_ws(cx, |ws, cx| ws.edit_profile(p, true, window, cx)),
-                            None => sb.save_as_profile(&edit_item, window, cx),
-                        }
-                    })),
-            )
-            .on_click(cx.listener(move |sb, _, window, cx| sb.open(&open_item, window, cx)));
+            .row(("item", i), item, is_selected, indent_px, false)
+            .on_click(cx.listener(move |sb, ev: &ClickEvent, window, cx| {
+                cx.stop_propagation();
+                sb.selected_node = Some(sel_click.clone());
+                sb.menu = None;
+                if ev.click_count() >= 2 {
+                    sb.open(&open_item, window, cx);
+                } else {
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |sb, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    sb.selected_node = Some(sel_right.clone());
+                    sb.menu = Some((ctx_target.clone(), ev.position));
+                    cx.notify();
+                }),
+            );
 
         if let Some(p) = &item.profile {
             let drag = DraggedNode::Profile {
@@ -473,14 +658,12 @@ impl Sidebar {
                 continue;
             }
             let collapsed = self.collapsed.contains(&g.id);
+            let is_selected = self.selected_node.as_ref() == Some(&SelectedNode::Folder(g.id.clone()));
             let total = self.folder_total(&g.id, &mut HashSet::new());
             let indent = (depth as f32) * 14.0;
             let gid_toggle = g.id.clone();
             let gid_drop = g.id.clone();
-            let gid_new_profile = g.id.clone();
-            let gid_new_sub = g.id.clone();
-            let g_edit = g.clone();
-            let g_del = g.clone();
+            let g_ctx = g.clone();
             let drag_folder = DraggedNode::Folder {
                 id: g.id.clone(),
                 label: g.name.clone(),
@@ -488,17 +671,21 @@ impl Sidebar {
 
             let folder_row = div()
                 .id(SharedString::from(format!("folder-{}", g.id)))
-                .group("fhead")
                 .mx(px(8.))
                 .pl(px(8. + indent))
-                .pr(px(6.))
+                .pr(px(10.))
                 .h(px(30.))
                 .rounded(px(7.))
                 .flex()
                 .items_center()
                 .gap(px(6.))
                 .cursor_pointer()
-                .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                .when(is_selected, |d| {
+                    d.bg(to_hsla(t.accent).opacity(0.15))
+                        .border_1()
+                        .border_color(to_hsla(t.accent).opacity(0.35))
+                })
+                .when(!is_selected, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
                 .drag_over::<DraggedNode>(move |s, _, _, _| {
                     s.bg(to_hsla(t.accent).opacity(0.18))
                         .border_1()
@@ -546,55 +733,24 @@ impl Sidebar {
                         .text_color(to_hsla(t.muted))
                         .child(total.to_string()),
                 )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(1.))
-                        .invisible()
-                        .group_hover("fhead", |s| s.visible())
-                        .child(
-                            icon_button(SharedString::from(format!("f-add-{}", g.id)), "plus").on_click(cx.listener(
-                                move |sb, _, window, cx| {
-                                    cx.stop_propagation();
-                                    sb.new_profile(Some(gid_new_profile.clone()), window, cx);
-                                },
-                            )),
-                        )
-                        .child(
-                            icon_button(SharedString::from(format!("f-sub-{}", g.id)), "folder-plus").on_click(
-                                cx.listener(move |sb, _, window, cx| {
-                                    cx.stop_propagation();
-                                    let p = gid_new_sub.clone();
-                                    sb.with_ws(cx, |ws, cx| ws.group_dialog(None, Some(p), window, cx));
-                                }),
-                            ),
-                        )
-                        .child(
-                            icon_button(SharedString::from(format!("f-ren-{}", g.id)), "edit").on_click(cx.listener(
-                                move |sb, _, window, cx| {
-                                    cx.stop_propagation();
-                                    let folder = g_edit.clone();
-                                    sb.with_ws(cx, |ws, cx| ws.group_dialog(Some(folder), None, window, cx));
-                                },
-                            )),
-                        )
-                        .child(
-                            icon_button(SharedString::from(format!("f-del-{}", g.id)), "trash").on_click(cx.listener(
-                                move |sb, _, window, cx| {
-                                    cx.stop_propagation();
-                                    let folder = g_del.clone();
-                                    sb.with_ws(cx, |ws, cx| ws.delete_group(folder, window, cx));
-                                },
-                            )),
-                        ),
-                )
                 .on_click(cx.listener(move |sb, _, _, cx| {
+                    cx.stop_propagation();
+                    sb.selected_node = Some(SelectedNode::Folder(gid_toggle.clone()));
+                    sb.menu = None;
                     if !sb.collapsed.remove(&gid_toggle) {
                         sb.collapsed.insert(gid_toggle.clone());
                     }
                     cx.notify();
-                }));
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |sb, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        sb.selected_node = Some(SelectedNode::Folder(g_ctx.id.clone()));
+                        sb.menu = Some((ContextTarget::Folder(g_ctx.clone()), ev.position));
+                        cx.notify();
+                    }),
+                );
 
             *list = std::mem::replace(list, div().id("tmp")).child(folder_row);
 
@@ -667,7 +823,19 @@ impl Render for Sidebar {
             .min_h_0()
             .overflow_y_scroll()
             .py(px(4.))
-            .gap(px(2.));
+            .gap(px(2.))
+            .on_click(cx.listener(|sb, _, _, cx| {
+                sb.selected_node = None;
+                sb.menu = None;
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|sb, ev: &MouseDownEvent, _, cx| {
+                    sb.menu = Some((ContextTarget::Root, ev.position));
+                    cx.notify();
+                }),
+            );
 
         if filtering {
             let vis = self.visible();
@@ -675,7 +843,10 @@ impl Render for Sidebar {
                 let it = item.clone();
                 list = list.child(
                     self.row(("hit", i), item, i == self.selected, 0.0, true)
-                        .on_click(cx.listener(move |sb, _, window, cx| sb.open(&it, window, cx))),
+                        .on_click(cx.listener(move |sb, _, window, cx| {
+                            cx.stop_propagation();
+                            sb.open(&it, window, cx);
+                        })),
                 );
             }
             if vis.is_empty() {
@@ -695,6 +866,7 @@ impl Render for Sidebar {
                     .get_or_init(|| std::env::var("SHELL").unwrap_or_else(|_| "/bin/zsh".into()))
                     .clone()
             };
+            let local_sel = self.selected_node == Some(SelectedNode::Local);
             list = list.child(
                 self.row(
                     "local",
@@ -708,16 +880,32 @@ impl Render for Sidebar {
                         profile: None,
                         launch: Launch::local(),
                     },
-                    false,
+                    local_sel,
                     0.0,
                     false,
                 )
-                .on_click(
-                    cx.listener(|sb, _, window, cx| sb.with_ws(cx, |ws, cx| ws.open_tab(Launch::local(), window, cx))),
+                .on_click(cx.listener(|sb, ev: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
+                    sb.selected_node = Some(SelectedNode::Local);
+                    sb.menu = None;
+                    if ev.click_count() >= 2 {
+                        sb.with_ws(cx, |ws, cx| ws.open_tab(Launch::local(), window, cx));
+                    } else {
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|sb, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        sb.selected_node = Some(SelectedNode::Local);
+                        sb.menu = Some((ContextTarget::Local, ev.position));
+                        cx.notify();
+                    }),
                 ),
             );
 
-            // Root "CONEXIONES" header — also acts as the drop zone to move folders/profiles back to root.
+            // Root "CONEXIONES" header — drop zone for moving folders/profiles back to root.
             let root_profiles: Vec<(usize, Item)> = self
                 .items
                 .iter()
@@ -730,7 +918,6 @@ impl Render for Sidebar {
                 list = list.child(
                     div()
                         .id("connections-root-header")
-                        .group("rhead")
                         .mx(px(8.))
                         .mt(px(10.))
                         .px(px(8.))
@@ -738,7 +925,6 @@ impl Render for Sidebar {
                         .rounded(px(6.))
                         .flex()
                         .items_center()
-                        .justify_between()
                         .drag_over::<DraggedNode>(move |s, _, _, _| {
                             s.bg(to_hsla(t.accent).opacity(0.18))
                                 .border_1()
@@ -747,33 +933,20 @@ impl Render for Sidebar {
                         .on_drop(cx.listener(|sb, d: &DraggedNode, _, cx| {
                             sb.handle_drop(d, None, cx);
                         }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|sb, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                sb.menu = Some((ContextTarget::Root, ev.position));
+                                cx.notify();
+                            }),
+                        )
                         .child(
                             div()
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(to_hsla(t.muted))
                                 .child("CONEXIONES"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(2.))
-                                .invisible()
-                                .group_hover("rhead", |s| s.visible())
-                                .child(
-                                    icon_button("root-add-prof", "plus").on_click(cx.listener(|sb, _, window, cx| {
-                                        cx.stop_propagation();
-                                        sb.new_profile(None, window, cx);
-                                    })),
-                                )
-                                .child(
-                                    icon_button("root-add-dir", "folder-plus").on_click(cx.listener(
-                                        |sb, _, window, cx| {
-                                            cx.stop_propagation();
-                                            sb.with_ws(cx, |ws, cx| ws.group_dialog(None, None, window, cx));
-                                        },
-                                    )),
-                                ),
                         ),
                 );
             }
@@ -837,6 +1010,7 @@ impl Render for Sidebar {
                                 .child(ssh_items.len().to_string()),
                         )
                         .on_click(cx.listener(|sb, _, _, cx| {
+                            cx.stop_propagation();
                             if !sb.collapsed.remove(SSH_CONFIG) {
                                 sb.collapsed.insert(SSH_CONFIG.into());
                             }
@@ -869,6 +1043,12 @@ impl Render for Sidebar {
                 .child(crate::ui::icon(icon_name, 13., to_hsla(t.muted)))
                 .child(label)
         };
+        let selected_folder = || match &self.selected_node {
+            Some(SelectedNode::Folder(id)) => Some(id.clone()),
+            _ => None,
+        };
+        let sel_f1 = selected_folder();
+        let sel_f2 = selected_folder();
         let footer = div()
             .flex()
             .items_center()
@@ -879,11 +1059,14 @@ impl Render for Sidebar {
             .border_color(hairline(t))
             .child(
                 footer_btn("new-profile", "plus", "Perfil")
-                    .on_click(cx.listener(|sb, _, window, cx| sb.new_profile(None, window, cx))),
+                    .on_click(cx.listener(move |sb, _, window, cx| sb.new_profile(sel_f1.clone(), window, cx))),
             )
-            .child(footer_btn("new-folder", "folder-plus", "Carpeta").on_click(
-                cx.listener(|sb, _, window, cx| sb.with_ws(cx, |ws, cx| ws.group_dialog(None, None, window, cx))),
-            ))
+            .child(footer_btn("new-folder", "folder-plus", "Carpeta").on_click(cx.listener(
+                move |sb, _, window, cx| {
+                    let parent = sel_f2.clone();
+                    sb.with_ws(cx, |ws, cx| ws.group_dialog(None, parent, window, cx));
+                },
+            )))
             .child(div().flex_1())
             .child(crate::ui::icon_btn("reload", "refresh", 28., false).on_click(cx.listener(|sb, _, _, cx| {
                 sb.reload();
@@ -934,6 +1117,11 @@ impl Render for Sidebar {
                 )
             });
 
+        let menu = self
+            .menu
+            .clone()
+            .map(|(target, pos)| self.render_context_menu(target, pos, cx));
+
         div()
             .w(px(SIDEBAR_W))
             .flex_none()
@@ -943,6 +1131,12 @@ impl Render for Sidebar {
             .bg(crate::theme::chrome_bg(t))
             .border_r_1()
             .border_color(hairline(t))
+            .on_key_down(cx.listener(|sb, ev: &KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape" && sb.menu.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .child(search_bar)
             .when_some(self.error.clone(), |d, e| {
                 d.child(
@@ -956,6 +1150,7 @@ impl Render for Sidebar {
             })
             .child(list)
             .child(footer)
+            .children(menu)
     }
 }
 
