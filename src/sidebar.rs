@@ -410,6 +410,7 @@ impl Sidebar {
             kind: ProfileKind::Ssh {
                 host: String::new(),
                 port: 22,
+                port_explicit: false,
                 user: String::new(),
                 auth: AuthMethod::Auto,
                 identity_file: String::new(),
@@ -453,6 +454,7 @@ impl Sidebar {
             kind: ProfileKind::Ssh {
                 host: item.name.clone(),
                 port: 22,
+                port_explicit: false,
                 user: String::new(),
                 auth: AuthMethod::Auto,
                 identity_file: String::new(),

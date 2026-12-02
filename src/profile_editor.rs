@@ -623,6 +623,7 @@ impl ProfileEditor {
             ProfileKind::Ssh {
                 host: h,
                 port: p,
+                port_explicit,
                 user: u,
                 auth: a,
                 identity_file,
@@ -640,7 +641,11 @@ impl ProfileEditor {
                 proxy = pr.clone();
                 ssh_shell = sh.clone();
                 host = h.clone();
-                port = if *p == 22 { String::new() } else { p.to_string() };
+                port = if *p == 22 && !*port_explicit {
+                    String::new()
+                } else {
+                    p.to_string()
+                };
                 user = u.clone();
                 auth = *a;
                 identity = identity_file.clone();
@@ -886,6 +891,7 @@ impl ProfileEditor {
                 ProfileKind::Ssh {
                     host,
                     port: parse_port(self.text(&self.port, cx), 22)?,
+                    port_explicit: !self.text(&self.port, cx).is_empty(),
                     user: self.text(&self.user, cx),
                     auth: self.auth,
                     identity_file: self.text(&self.identity, cx),

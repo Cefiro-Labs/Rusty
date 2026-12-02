@@ -784,6 +784,7 @@ impl Workspace {
             kind: crate::profiles::ProfileKind::Ssh {
                 host: String::new(),
                 port: 22,
+                port_explicit: false,
                 user: String::new(),
                 auth: crate::ssh::AuthMethod::Auto,
                 identity_file: String::new(),
@@ -2308,11 +2309,9 @@ impl Render for Workspace {
                         .items_center()
                         .justify_center()
                         .bg(black().opacity(0.42))
+                        // A stray click outside must not throw away what was
+                        // typed in a dialog: Esc, ⌘W or its buttons close it.
                         .occlude()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|ws, _, window, cx| ws.close_modal(window, cx)),
-                        )
                         .child(m),
                 )
             })
