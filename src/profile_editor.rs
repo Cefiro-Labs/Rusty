@@ -2196,6 +2196,8 @@ impl Render for ProfileEditor {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(if self.existing { "Editar perfil" } else { "Nuevo perfil" }),
                     )
+                    // Protocol first, then the pages for that protocol.
+                    .child(div().w_full().child(field("Protocolo", kinds)))
                     .when_some(tab_bar, |d, bar| d.child(bar)),
             )
             .child(
@@ -2209,8 +2211,7 @@ impl Render for ProfileEditor {
                     .p(px(18.))
                     .overflow_y_scroll()
                     .when(tab == EditorTab::General, |d| {
-                        d.child(field("Protocolo", kinds))
-                            .child(field("Nombre", self.name.clone()))
+                        d.child(field("Nombre", self.name.clone()))
                             .child(field("Carpeta", folder_field))
                             .child(field("Color", colors))
                             .child(crate::ui::divider())
