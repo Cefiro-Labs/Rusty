@@ -112,11 +112,13 @@ pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) 
     let t = theme();
     div()
         .id(id)
+        .flex_none()
         .px(px(10.))
         .h(px(26.))
         .flex()
         .items_center()
         .justify_center()
+        .whitespace_nowrap()
         .rounded(px(5.))
         .text_size(px(12.))
         .cursor_pointer()
@@ -147,6 +149,7 @@ pub fn switch_row(
     div()
         .id(id)
         .w_full()
+        .min_w_0()
         .flex()
         .items_center()
         .justify_between()
@@ -154,18 +157,21 @@ pub fn switch_row(
         .cursor_pointer()
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(2.))
                 .child(
                     div()
+                        .w_full()
                         .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(to_hsla(t.foreground))
                         .child(title),
                 )
                 .when_some(subtitle, |d, sub| {
-                    d.child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(sub))
+                    d.child(div().w_full().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(sub))
                 }),
         )
         .child(
@@ -192,6 +198,8 @@ pub fn card() -> Div {
     let t = theme();
     div()
         .w_full()
+        .min_w_0()
+        .overflow_hidden()
         .flex()
         .flex_col()
         .rounded(px(8.))
@@ -202,7 +210,7 @@ pub fn card() -> Div {
 
 /// Horizontal hairline divider inside a card or sheet.
 pub fn divider() -> Div {
-    div().w_full().h(px(1.)).bg(hairline(theme()))
+    div().w_full().h(px(1.)).flex_none().bg(hairline(theme()))
 }
 
 /// Section heading above a settings card.

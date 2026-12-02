@@ -79,29 +79,65 @@ fn setting_row(title: &'static str, subtitle: Option<&'static str>, control: imp
     let t = theme();
     div()
         .w_full()
+        .min_w_0()
         .px(px(14.))
         .py(px(11.))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(16.))
+        .gap(px(14.))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .flex_col()
                 .gap(px(2.))
                 .child(
                     div()
+                        .w_full()
                         .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(to_hsla(t.foreground))
                         .child(title),
                 )
                 .when_some(subtitle, |d, sub| {
-                    d.child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(sub))
+                    d.child(div().w_full().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(sub))
                 }),
         )
         .child(div().flex_none().child(control))
+}
+
+fn setting_row_stacked(title: &'static str, subtitle: Option<&'static str>, control: impl IntoElement) -> Div {
+    let t = theme();
+    div()
+        .w_full()
+        .min_w_0()
+        .px(px(14.))
+        .py(px(11.))
+        .flex()
+        .flex_col()
+        .gap(px(9.))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_hsla(t.foreground))
+                        .child(title),
+                )
+                .when_some(subtitle, |d, sub| {
+                    d.child(div().w_full().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(sub))
+                }),
+        )
+        .child(div().w_full().min_w_0().child(control))
 }
 
 fn stepper(
@@ -203,7 +239,7 @@ impl SettingsDialog {
             (ThemeFilter::Solid, format!("Colores fijos ({solid_count})")),
         ]
         .into_iter()
-        .fold(div().flex().flex_wrap().gap(px(6.)), |d, (mode, label)| {
+        .fold(div().w_full().flex().flex_wrap().gap(px(6.)), |d, (mode, label)| {
             let on = self.theme_filter == mode;
             d.child(
                 ui::chip(SharedString::from(format!("tf-{label}")), label, on).on_click(
@@ -218,7 +254,7 @@ impl SettingsDialog {
         let grad_controls = active_grad.map(|g| {
             let intensities = [0.15f32, 0.30, 0.45, 0.70, 1.0]
                 .into_iter()
-                .fold(div().flex().flex_wrap().gap(px(6.)), |d, v| {
+                .fold(div().w_full().flex().flex_wrap().gap(px(6.)), |d, v| {
                     let pct = (v * 100.0).round() as u8;
                     let on = (st.gradient_intensity - v).abs() < 0.03;
                     d.child(
@@ -229,7 +265,7 @@ impl SettingsDialog {
 
             let dirs = crate::gradients::Direction::ALL
                 .into_iter()
-                .fold(div().flex().flex_wrap().gap(px(6.)), |d, (dir, label)| {
+                .fold(div().flex().gap(px(6.)), |d, (dir, label)| {
                     d.child(
                         ui::chip(
                             SharedString::from(format!("gdir-{label}")),
@@ -242,62 +278,75 @@ impl SettingsDialog {
 
             let active_meta = format!("{:02}/20 · {} · {} ({})", g.index, g.name, g.effect_label, g.param_label);
 
-            div().child(ui::section_heading("AJUSTES DEL GRADIENTE")).child(
-                ui::card()
-                    .child(
-                        div()
-                            .w_full()
-                            .px(px(14.))
-                            .py(px(10.))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(12.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(div().size(px(8.)).rounded_full().bg(to_hsla(t.accent)))
-                                    .child(
-                                        div()
-                                            .font_family(crate::theme::mono_font())
-                                            .text_size(px(11.))
-                                            .text_color(to_hsla(t.muted))
-                                            .child(active_meta),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .h(px(10.))
-                                    .w(px(68.))
-                                    .rounded(px(3.))
-                                    .overflow_hidden()
-                                    .children(g.stops.into_iter().map(|c| div().flex_1().h_full().bg(to_hsla(c)))),
+            div()
+                .w_full()
+                .min_w_0()
+                .child(ui::section_heading("AJUSTES DEL GRADIENTE"))
+                .child(
+                    ui::card()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .px(px(14.))
+                                .py(px(10.))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(12.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .child(div().size(px(8.)).flex_none().rounded_full().bg(to_hsla(t.accent)))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .font_family(crate::theme::mono_font())
+                                                .text_size(px(11.))
+                                                .text_color(to_hsla(t.muted))
+                                                .child(active_meta),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex_none()
+                                        .flex()
+                                        .h(px(10.))
+                                        .w(px(68.))
+                                        .rounded(px(3.))
+                                        .overflow_hidden()
+                                        .children(g.stops.into_iter().map(|c| div().flex_1().h_full().bg(to_hsla(c)))),
+                                ),
+                        )
+                        .child(ui::divider())
+                        .child(setting_row_stacked(
+                            "Intensidad en terminal",
+                            Some("Mezcla el gradiente sobre el fondo del tema para mantener contraste al escribir"),
+                            intensities,
+                        ))
+                        .child(ui::divider())
+                        .child(setting_row("Dirección", None, dirs))
+                        .child(ui::divider())
+                        .child(
+                            div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
+                                ui::switch_row(
+                                    "grad-effect",
+                                    st.gradient_effect,
+                                    "Efecto de textura procedural",
+                                    Some("Trama vectorial nativa de cada tema (fluted glass, CRT, dither, líneas…)"),
+                                )
+                                .on_click(|_, _, cx| change(|s| s.gradient_effect = !s.gradient_effect, cx)),
                             ),
-                    )
-                    .child(ui::divider())
-                    .child(setting_row(
-                        "Intensidad en terminal",
-                        Some("Mezcla el gradiente sobre el fondo del tema para mantener contraste al escribir"),
-                        intensities,
-                    ))
-                    .child(ui::divider())
-                    .child(setting_row("Dirección", None, dirs))
-                    .child(ui::divider())
-                    .child(
-                        div().px(px(14.)).py(px(11.)).child(
-                            ui::switch_row(
-                                "grad-effect",
-                                st.gradient_effect,
-                                "Efecto de textura procedural",
-                                Some("Trama vectorial nativa de cada tema (fluted glass, CRT, dither, líneas…)"),
-                            )
-                            .on_click(|_, _, cx| change(|s| s.gradient_effect = !s.gradient_effect, cx)),
                         ),
-                    ),
-            )
+                )
         });
 
         let mut grad_grid = div().flex().flex_wrap().gap(px(10.));
@@ -536,7 +585,7 @@ impl SettingsDialog {
 
         let opacity = [1.0f32, 0.95, 0.9, 0.85, 0.8, 0.7]
             .into_iter()
-            .fold(div().flex().flex_wrap().gap(px(6.)), |d, o| {
+            .fold(div().w_full().flex().flex_wrap().gap(px(6.)), |d, o| {
                 let label = format!("{}%", (o * 100.0).round());
                 d.child(
                     ui::chip(
@@ -549,6 +598,9 @@ impl SettingsDialog {
             });
 
         div()
+            .w_full()
+            .min_w_0()
+            .p(px(22.))
             .flex()
             .flex_col()
             .gap(px(18.))
@@ -557,20 +609,38 @@ impl SettingsDialog {
             .when(self.theme_filter != ThemeFilter::Solid, |d| {
                 d.child(
                     div()
+                        .w_full()
+                        .min_w_0()
                         .child(ui::section_heading("TEMAS CON GRADIENTE · 20"))
                         .child(grad_grid),
                 )
             })
             .when(self.theme_filter != ThemeFilter::Gradient, |d| {
-                d.child(div().child(ui::section_heading("COLORES FIJOS · OSCUROS")).child(solid_dark_grid))
-                    .child(div().child(ui::section_heading("COLORES FIJOS · CLAROS")).child(solid_light_grid))
+                d.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .child(ui::section_heading("COLORES FIJOS · OSCUROS"))
+                        .child(solid_dark_grid),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .child(ui::section_heading("COLORES FIJOS · CLAROS"))
+                        .child(solid_light_grid),
+                )
             })
             .child(
-                div().child(ui::section_heading("VENTANA")).child(ui::card().child(setting_row(
-                    "Opacidad",
-                    Some("Por debajo del 100% activa el desenfoque nativo de macOS"),
-                    opacity,
-                ))),
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .child(ui::section_heading("VENTANA"))
+                    .child(ui::card().child(setting_row_stacked(
+                        "Opacidad",
+                        Some("Por debajo del 100% activa el desenfoque nativo de macOS"),
+                        opacity,
+                    ))),
             )
     }
 
@@ -655,7 +725,7 @@ impl SettingsDialog {
             (FontWeightChoice::Medium, "Medio (más nítido)"),
         ]
         .into_iter()
-        .fold(div().flex().gap(px(6.)), |d, (w, l)| {
+        .fold(div().w_full().flex().flex_wrap().gap(px(6.)), |d, (w, l)| {
             d.child(ui::chip(l, l, st.font_weight == w).on_click(move |_, _, cx| change(|s| s.font_weight = w, cx)))
         });
 
@@ -670,12 +740,15 @@ impl SettingsDialog {
         });
 
         div()
+            .w_full()
+            .min_w_0()
+            .p(px(22.))
             .flex()
             .flex_col()
             .gap(px(16.))
-            .child(div().child(ui::section_heading("VISTA PREVIA")).child(preview))
+            .child(div().w_full().min_w_0().child(ui::section_heading("VISTA PREVIA")).child(preview))
             .child(
-                div().child(ui::section_heading("FUENTE")).child(
+                div().w_full().min_w_0().child(ui::section_heading("FUENTE")).child(
                     ui::card()
                         .p(px(14.))
                         .gap(px(10.))
@@ -693,7 +766,7 @@ impl SettingsDialog {
                 ),
             )
             .child(
-                div().child(ui::section_heading("MÉTRICAS Y CURSOR")).child(
+                div().w_full().min_w_0().child(ui::section_heading("MÉTRICAS Y CURSOR")).child(
                     ui::card()
                         .child(setting_row(
                             "Tamaño de fuente",
@@ -717,7 +790,7 @@ impl SettingsDialog {
                             ),
                         ))
                         .child(ui::divider())
-                        .child(setting_row(
+                        .child(setting_row_stacked(
                             "Grosor del trazo",
                             Some("Recomendado «Medio» para máximo contraste en pantallas oscuras"),
                             weight,
@@ -739,7 +812,7 @@ impl SettingsDialog {
 
         let scrollback = [1_000usize, 5_000, 10_000, 50_000, 100_000]
             .into_iter()
-            .fold(div().flex().flex_wrap().gap(px(6.)), |d, n| {
+            .fold(div().w_full().flex().flex_wrap().gap(px(6.)), |d, n| {
                 let label = if n >= 1000 {
                     format!("{}k", n / 1000)
                 } else {
@@ -771,18 +844,24 @@ impl SettingsDialog {
         }
 
         div()
+            .w_full()
+            .min_w_0()
+            .p(px(22.))
             .flex()
             .flex_col()
             .gap(px(18.))
             .child(
-                div().child(ui::section_heading("TERMINAL LOCAL")).child(
+                div().w_full().min_w_0().child(ui::section_heading("TERMINAL LOCAL")).child(
                     ui::card().p(px(14.)).gap(px(10.)).child(
                         div()
+                            .w_full()
+                            .min_w_0()
                             .flex()
                             .flex_col()
                             .gap(px(2.))
                             .child(
                                 div()
+                                    .w_full()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(to_hsla(t.foreground))
@@ -790,6 +869,7 @@ impl SettingsDialog {
                             )
                             .child(
                                 div()
+                                    .w_full()
                                     .text_size(px(11.5))
                                     .text_color(to_hsla(t.muted))
                                     .child("Se usa al abrir nuevas pestañas locales (⌘T, + o Terminal local)"),
@@ -799,10 +879,10 @@ impl SettingsDialog {
                 ),
             )
             .child(
-                div().child(ui::section_heading("RATÓN Y PORTAPAPELES")).child(
+                div().w_full().min_w_0().child(ui::section_heading("RATÓN Y PORTAPAPELES")).child(
                     ui::card()
                         .child(
-                            div().px(px(14.)).py(px(11.)).child(
+                            div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
                                 ui::switch_row(
                                     "copy-sel",
                                     st.copy_on_select,
@@ -817,10 +897,10 @@ impl SettingsDialog {
                 ),
             )
             .child(
-                div().child(ui::section_heading("SESIÓN E HISTORIAL")).child(
+                div().w_full().min_w_0().child(ui::section_heading("SESIÓN E HISTORIAL")).child(
                     ui::card()
                         .child(
-                            div().px(px(14.)).py(px(11.)).child(
+                            div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
                                 ui::switch_row(
                                     "restore",
                                     st.restore_session,
@@ -831,7 +911,7 @@ impl SettingsDialog {
                             ),
                         )
                         .child(ui::divider())
-                        .child(setting_row(
+                        .child(setting_row_stacked(
                             "Líneas de historial",
                             Some("Memoria de desplazamiento hacia atrás por panel"),
                             scrollback,
@@ -971,7 +1051,6 @@ impl Render for SettingsDialog {
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .p(px(22.))
                             .overflow_y_scroll()
                             .child(body),
                     ),

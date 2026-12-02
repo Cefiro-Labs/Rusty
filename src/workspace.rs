@@ -2071,7 +2071,7 @@ impl Render for Workspace {
             .unwrap_or_else(|| self.render_welcome(cx));
         let gradient_layer = crate::theme::active_gradient().map(|preset| {
             let intensity = if is_welcome {
-                st.gradient_intensity.max(0.88)
+                (0.45 + 0.55 * st.gradient_intensity).clamp(0.45, 1.0)
             } else {
                 st.gradient_intensity
             };
