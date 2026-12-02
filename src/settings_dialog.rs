@@ -602,28 +602,39 @@ impl Render for SettingsDialog {
             let on = self.tab == tab;
             div()
                 .id(id)
+                .relative()
                 .w_full()
                 .px(px(10.))
-                .h(px(34.))
+                .h(px(32.))
                 .flex()
                 .items_center()
                 .gap(px(9.))
-                .rounded(px(8.))
+                .rounded(px(6.))
                 .cursor_pointer()
-                .text_size(px(13.))
+                .text_size(px(12.5))
                 .when(on, |d| {
-                    d.bg(to_hsla(t.accent).opacity(0.15))
+                    d.bg(to_hsla(t.surface_hover))
                         .text_color(to_hsla(t.foreground))
                         .font_weight(FontWeight::SEMIBOLD)
+                        .child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .top(px(6.))
+                                .bottom(px(6.))
+                                .w(px(2.))
+                                .rounded_full()
+                                .bg(to_hsla(t.accent)),
+                        )
                 })
                 .when(!on, |d| {
                     d.text_color(to_hsla(t.muted))
                         .font_weight(FontWeight::MEDIUM)
-                        .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
+                        .hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.65)).text_color(to_hsla(t.foreground)))
                 })
                 .child(ui::icon(
                     icon_name,
-                    15.,
+                    14.5,
                     if on { to_hsla(t.accent) } else { to_hsla(t.muted) },
                 ))
                 .child(label)
@@ -680,9 +691,17 @@ impl Render for SettingsDialog {
                                 div()
                                     .px(px(10.))
                                     .py(px(6.))
-                                    .text_size(px(11.))
-                                    .text_color(to_hsla(t.muted))
-                                    .child(format!("Rusty {}", env!("CARGO_PKG_VERSION"))),
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .child(ui::icon("rusty-mark", 14., to_hsla(t.accent)))
+                                    .child(
+                                        div()
+                                            .font_family(crate::theme::mono_font())
+                                            .text_size(px(10.5))
+                                            .text_color(to_hsla(t.muted))
+                                            .child(format!("Rusty {}", env!("CARGO_PKG_VERSION"))),
+                                    ),
                             ),
                     )
                     // Right content pane

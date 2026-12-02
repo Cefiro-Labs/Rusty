@@ -17,11 +17,11 @@ use crate::session::{GridSize, Session};
 use crate::sftp_panel::SftpPanel;
 use crate::state::{SavedPane, SavedState, SavedTab, SavedWindow};
 use crate::terminal_view::{TerminalEvent, TerminalView};
-use crate::theme::{color_by_name, kind_color, theme, to_hsla};
+use crate::theme::{color_by_name, kind_color, mono_font, theme, to_hsla};
 
-pub const TITLEBAR_H: f32 = 42.0;
+pub const TITLEBAR_H: f32 = 38.0;
 /// Room for the macOS traffic lights.
-const TRAFFIC_LIGHTS_W: f32 = 80.0;
+const TRAFFIC_LIGHTS_W: f32 = 78.0;
 const GUTTER: f32 = 5.0;
 
 actions!(
@@ -92,7 +92,7 @@ pub fn open_window(initial: Initial, cx: &mut App) {
         titlebar: Some(TitlebarOptions {
             title: Some("Rusty".into()),
             appears_transparent: true,
-            traffic_light_position: Some(point(px(14.), px(15.))),
+            traffic_light_position: Some(point(px(14.), px(13.))),
         }),
         window_min_size: Some(size(px(480.), px(300.))),
         window_background: if crate::settings::get().opacity < 1.0 {
@@ -1353,15 +1353,28 @@ impl Workspace {
 
     fn render_tab_bar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
+        let tab_icon = |kind: crate::profiles::KindTag| -> &'static str {
+            match kind {
+                crate::profiles::KindTag::Local => "terminal",
+                crate::profiles::KindTag::Ssh => "server",
+                crate::profiles::KindTag::Telnet => "radio",
+                crate::profiles::KindTag::Serial => "cpu",
+                crate::profiles::KindTag::Vnc | crate::profiles::KindTag::Rdp => "monitor",
+            }
+        };
+
         let mut strip = div()
             .flex_1()
             .min_w_0()
+            .h_full()
             .flex()
-            .items_center()
-            .gap(px(4.))
+            .items_end()
             .overflow_hidden();
+
         for (i, tab) in self.tabs.iter().enumerate() {
             let active = i == self.active;
+            let next_active = i + 1 == self.active;
+            let is_last = i + 1 == self.tabs.len();
             let leaves = tab.leaves();
             let title = self.tab_title(i, window, cx);
             let shown = if active {
@@ -1370,126 +1383,184 @@ impl Workspace {
                 tab.last_focused.clone()
             }
             .or_else(|| leaves.first().cloned());
-            let dot = tab
+            let kind = shown
+                .as_ref()
+                .and_then(|tv| tv.read(cx).session().launch.as_ref().map(Launch::tag))
+                .unwrap_or(crate::profiles::KindTag::Local);
+            let accent_bar = tab.color.unwrap_or(t.accent);
+            let icon_tint = tab
                 .color
-                .or_else(|| shown.as_ref().and_then(|t| self.colors.get(&t.entity_id()).copied()))
-                .unwrap_or(t.muted);
+                .or_else(|| {
+                    (kind != crate::profiles::KindTag::Local)
+                        .then(|| shown.as_ref().and_then(|tv| self.colors.get(&tv.entity_id()).copied()))
+                        .flatten()
+                })
+                .unwrap_or(if active { t.foreground } else { t.muted });
             let pane_count = leaves.len();
             let drag_title = title.clone();
-            strip = strip.child(
-                div()
-                    .id(("tab", i))
-                    .group("tab")
-                    .flex()
-                    .items_center()
-                    .gap(px(7.))
-                    .h(px(28.))
-                    .pl(px(10.))
-                    .pr(px(6.))
-                    .min_w(px(72.))
-                    .max_w(px(220.))
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .text_size(px(12.5))
-                    .text_color(to_hsla(if active { t.foreground } else { t.muted }))
-                    .when(active, |d| {
-                        d.font_weight(FontWeight::MEDIUM)
-                            .bg(crate::theme::surface_elevated(t))
-                            .border_1()
-                            .border_color(crate::theme::hairline_strong(t))
-                    })
-                    .when(!active, |d| {
-                        d.hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
-                    })
-                    .when_some(tab.color, |d, c| d.border_b_2().border_color(to_hsla(c)))
-                    .child(div().flex_none().size(px(6.5)).rounded_full().bg(to_hsla(dot)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(title),
-                    )
-                    .when(pane_count > 1, |d| {
-                        d.child(
+
+            let tab_el = div()
+                .id(("tab", i))
+                .group("tab")
+                .relative()
+                .flex()
+                .items_center()
+                .gap(px(7.))
+                .h(px(33.))
+                .pl(px(11.))
+                .pr(px(7.))
+                .min_w(px(84.))
+                .max_w(px(224.))
+                .rounded_t(px(7.))
+                .cursor_pointer()
+                .text_size(px(12.))
+                .text_color(to_hsla(if active { t.foreground } else { t.muted }))
+                .when(active, |d| {
+                    d.font_weight(FontWeight::MEDIUM)
+                        .bg(to_hsla(t.background))
+                        .border_t_1()
+                        .border_l_1()
+                        .border_r_1()
+                        .border_color(crate::theme::hairline(t))
+                        // Top signature bar (Ghostty × Tabby flush integration).
+                        .child(
                             div()
-                                .flex_none()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(4.))
-                                .bg(to_hsla(t.surface_hover))
-                                .text_size(px(10.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(to_hsla(t.muted))
-                                .child(pane_count.to_string()),
+                                .absolute()
+                                .top_0()
+                                .left(px(8.))
+                                .right(px(8.))
+                                .h(px(2.))
+                                .rounded_b(px(2.))
+                                .bg(to_hsla(accent_bar)),
                         )
-                    })
-                    .child(
+                })
+                .when(!active, |d| {
+                    d.mb(px(1.))
+                        .h(px(32.))
+                        .hover(|d| {
+                            d.bg(to_hsla(t.surface_hover).opacity(0.65))
+                                .text_color(to_hsla(t.foreground))
+                        })
+                        .when_some(tab.color, |d, c| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .top(px(1.))
+                                    .left(px(10.))
+                                    .right(px(10.))
+                                    .h(px(1.5))
+                                    .rounded_full()
+                                    .bg(to_hsla(c).opacity(0.55)),
+                            )
+                        })
+                })
+                .child(crate::ui::icon(
+                    tab_icon(kind),
+                    12.5,
+                    if active {
+                        to_hsla(icon_tint)
+                    } else {
+                        to_hsla(icon_tint).opacity(0.75)
+                    },
+                ))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(title),
+                )
+                .when(pane_count > 1, |d| {
+                    d.child(
                         div()
-                            .id(("tab-close", i))
                             .flex_none()
-                            .size(px(18.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(5.))
-                            .invisible()
-                            .group_hover("tab", |s| s.visible())
-                            .when(active, |d| d.visible())
-                            .hover(|d| d.bg(to_hsla(t.surface_hover)))
-                            .child(crate::ui::icon("close", 11., to_hsla(t.muted)))
-                            .on_click(cx.listener(move |ws, _, window, cx| {
-                                cx.stop_propagation();
-                                ws.close_tab(i, window, cx);
-                            })),
+                            .font_family(mono_font())
+                            .text_size(px(10.))
+                            .text_color(to_hsla(t.muted))
+                            .child(format!("{pane_count}×")),
                     )
-                    .on_click(cx.listener(move |ws, ev: &ClickEvent, window, cx| {
-                        if ev.click_count() >= 2 {
-                            ws.rename_tab(i, window, cx);
-                        } else {
-                            ws.switch_tab(i, window, cx);
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
-                            ws.tab_menu = Some((TabMenu::Tab(i), ev.position));
-                            cx.notify();
-                        }),
-                    )
-                    .on_drag(
-                        DraggedTab {
-                            index: i,
-                            title: drag_title,
-                        },
-                        |d, _, _, cx| cx.new(|_| d.clone()),
-                    )
-                    .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(to_hsla(t.accent).opacity(0.22)))
-                    .on_drop(cx.listener(move |ws, d: &DraggedTab, _, cx| ws.move_tab(d.index, i, cx))),
-            );
-        }
-        strip = strip.child(
-            crate::ui::icon_btn("newtab", "plus", 28., false)
-                .on_click(cx.listener(|ws, _, window, cx| {
-                    let launch = ws.local_here(window, cx);
-                    ws.open_tab(launch, window, cx)
+                })
+                .child(
+                    div()
+                        .id(("tab-close", i))
+                        .flex_none()
+                        .size(px(17.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .invisible()
+                        .group_hover("tab", |s| s.visible())
+                        .when(active, |d| d.visible())
+                        .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                        .child(crate::ui::icon("close", 10.5, to_hsla(t.muted)))
+                        .on_click(cx.listener(move |ws, _, window, cx| {
+                            cx.stop_propagation();
+                            ws.close_tab(i, window, cx);
+                        })),
+                )
+                .on_click(cx.listener(move |ws, ev: &ClickEvent, window, cx| {
+                    if ev.click_count() >= 2 {
+                        ws.rename_tab(i, window, cx);
+                    } else {
+                        ws.switch_tab(i, window, cx);
+                    }
                 }))
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
-                        ws.tab_menu = Some((TabMenu::NewTab, ev.position));
+                    cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                        ws.tab_menu = Some((TabMenu::Tab(i), ev.position));
                         cx.notify();
                     }),
-                ),
+                )
+                .on_drag(
+                    DraggedTab {
+                        index: i,
+                        title: drag_title,
+                    },
+                    |d, _, _, cx| cx.new(|_| d.clone()),
+                )
+                .drag_over::<DraggedTab>(move |s, _, _, _| s.bg(to_hsla(t.accent).opacity(0.18)))
+                .on_drop(cx.listener(move |ws, d: &DraggedTab, _, cx| ws.move_tab(d.index, i, cx)));
+
+            strip = strip.child(tab_el);
+            // Quiet native macOS hairline between two adjacent inactive tabs.
+            if !active && !next_active && !is_last {
+                strip = strip.child(
+                    div()
+                        .flex_none()
+                        .w(px(1.))
+                        .h(px(14.))
+                        .mb(px(10.))
+                        .bg(crate::theme::hairline(t)),
+                );
+            }
+        }
+        strip = strip.child(
+            div().pl(px(4.)).pb(px(5.)).child(
+                crate::ui::icon_btn("newtab", "plus", 26., false)
+                    .on_click(cx.listener(|ws, _, window, cx| {
+                        let launch = ws.local_here(window, cx);
+                        ws.open_tab(launch, window, cx)
+                    }))
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|ws, ev: &MouseDownEvent, _, cx| {
+                            ws.tab_menu = Some((TabMenu::NewTab, ev.position));
+                            cx.notify();
+                        }),
+                    ),
+            ),
         );
 
-        let vsep = || div().flex_none().w(px(1.)).h(px(16.)).mx(px(3.)).bg(crate::theme::hairline(t));
+        let vsep = || div().flex_none().w(px(1.)).h(px(14.)).mx(px(3.)).bg(crate::theme::hairline(t));
         let is_ssh = self.active_is_ssh(window, cx);
 
         div()
             .id("tabbar")
+            .relative()
             .h(px(TITLEBAR_H))
             .flex_none()
             .flex()
@@ -1498,10 +1569,18 @@ impl Workspace {
             .pl(px(TRAFFIC_LIGHTS_W))
             .pr(px(10.))
             .bg(crate::theme::chrome_bg(t))
-            .border_b_1()
-            .border_color(crate::theme::hairline(t))
+            // Bottom hairline drawn beneath tabs so the active tab physically merges into the terminal.
             .child(
-                crate::ui::icon_btn("sidebar-toggle", "sidebar", 28., self.show_sidebar).on_click(cx.listener(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.))
+                    .bg(crate::theme::hairline(t)),
+            )
+            .child(
+                crate::ui::icon_btn("sidebar-toggle", "sidebar", 26., self.show_sidebar).on_click(cx.listener(
                     |ws, _, _, cx| {
                         ws.show_sidebar = !ws.show_sidebar;
                         cx.notify();
@@ -1516,25 +1595,26 @@ impl Workspace {
                     div()
                         .id("sftp-toggle")
                         .flex_none()
-                        .px(px(9.))
-                        .h(px(28.))
+                        .px(px(8.))
+                        .h(px(26.))
                         .flex()
                         .items_center()
                         .gap(px(5.))
-                        .rounded(px(7.))
+                        .rounded(px(5.))
                         .cursor_pointer()
-                        .text_size(px(12.))
+                        .font_family(mono_font())
+                        .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(to_hsla(if self.sftp_open { t.accent } else { t.muted }))
                         .when(self.sftp_open, |d| {
-                            d.bg(to_hsla(t.accent).opacity(0.14))
+                            d.bg(to_hsla(t.accent).opacity(0.12))
                                 .border_1()
-                                .border_color(to_hsla(t.accent).opacity(0.3))
+                                .border_color(to_hsla(t.accent).opacity(0.35))
                         })
                         .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
                         .child(crate::ui::icon(
                             "folder",
-                            14.,
+                            13.,
                             if self.sftp_open {
                                 to_hsla(t.accent)
                             } else {
@@ -1546,7 +1626,7 @@ impl Workspace {
                 )
             })
             .child(
-                crate::ui::icon_btn("settings", "settings", 28., false)
+                crate::ui::icon_btn("settings", "settings", 26., false)
                     .on_click(cx.listener(|ws, _, window, cx| ws.open_settings(window, cx))),
             )
     }
@@ -1556,107 +1636,116 @@ impl Workspace {
         let default_shell = crate::settings::effective_default_shell();
         let default_shell_short = crate::profiles::shell_short_name(&default_shell);
 
-        let action_card = |id: &'static str,
-                           icon_name: &'static str,
-                           title: &'static str,
-                           subtitle: String,
-                           shortcut: Option<&'static str>| {
-            div()
-                .id(id)
-                .flex_1()
-                .min_w_0()
-                .p(px(14.))
-                .rounded(px(11.))
-                .bg(crate::theme::surface_elevated(t))
-                .border_1()
-                .border_color(crate::theme::hairline(t))
-                .hover(|d| {
-                    d.bg(to_hsla(t.surface_hover))
-                        .border_color(to_hsla(t.accent).opacity(0.45))
-                })
-                .cursor_pointer()
-                .flex()
-                .flex_col()
-                .gap(px(10.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .size(px(30.))
-                                .rounded(px(8.))
-                                .bg(to_hsla(t.accent).opacity(0.13))
-                                .border_1()
-                                .border_color(to_hsla(t.accent).opacity(0.22))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(crate::ui::icon(icon_name, 15., to_hsla(t.accent))),
-                        )
-                        .when_some(shortcut, |d, sc| {
-                            d.child(
-                                div()
-                                    .px(px(6.))
-                                    .py(px(2.))
-                                    .rounded(px(5.))
-                                    .bg(to_hsla(t.background))
-                                    .border_1()
-                                    .border_color(crate::theme::hairline(t))
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(to_hsla(t.muted))
-                                    .child(sc),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.))
-                        .child(
-                            div()
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(to_hsla(t.foreground))
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(to_hsla(t.muted))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(subtitle),
-                        ),
-                )
-        };
-
         let locals = self
             .sidebar
             .as_ref()
             .map(|sb| sb.read(cx).local_profiles())
             .unwrap_or_default();
-        let mut quick_strip = div().flex().flex_wrap().gap(px(6.));
+        let remotes = self
+            .sidebar
+            .as_ref()
+            .map(|sb| sb.read(cx).remote_profiles())
+            .unwrap_or_default();
+
+        let cmd_row = |id: &'static str,
+                       icon_name: &'static str,
+                       label: &'static str,
+                       meta: String,
+                       shortcut: Option<&'static str>| {
+            div()
+                .id(id)
+                .group("wrow")
+                .w_full()
+                .h(px(36.))
+                .px(px(10.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.75)))
+                .child(crate::ui::icon(icon_name, 14.5, to_hsla(t.muted)))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_hsla(t.foreground))
+                        .child(label),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .font_family(mono_font())
+                        .text_size(px(11.))
+                        .text_color(to_hsla(t.muted))
+                        .child(meta),
+                )
+                .when_some(shortcut, |d, sc| d.child(crate::ui::kbd(sc)))
+        };
+
+        let mut shell_strip = div().flex().flex_wrap().gap(px(6.));
         if !locals.is_empty() {
-            for (i, p) in locals.into_iter().take(6).enumerate() {
+            for (i, p) in locals.iter().take(6).enumerate() {
+                let p = p.clone();
                 let label = p.name.clone();
-                quick_strip = quick_strip.child(
-                    crate::ui::chip(("welcome-loc", i), label, false).on_click(cx.listener(
-                        move |ws, _, window, cx| ws.open_profile(&p, window, cx),
-                    )),
+                shell_strip = shell_strip.child(
+                    div()
+                        .id(("welcome-loc", i))
+                        .h(px(26.))
+                        .px(px(9.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(crate::theme::hairline(t))
+                        .bg(to_hsla(t.surface))
+                        .hover(|d| {
+                            d.bg(to_hsla(t.surface_hover))
+                                .border_color(to_hsla(t.accent).opacity(0.55))
+                                .text_color(to_hsla(t.foreground))
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .font_family(mono_font())
+                        .text_size(px(11.5))
+                        .text_color(to_hsla(t.muted))
+                        .child(crate::ui::icon("terminal", 12., to_hsla(t.accent)))
+                        .child(label)
+                        .on_click(cx.listener(move |ws, _, window, cx| ws.open_profile(&p, window, cx))),
                 );
             }
         } else {
             for (i, path) in self.shells.iter().take(5).enumerate() {
                 let label = crate::profiles::shell_chip_label(path, &self.shells);
                 let shell = path.clone();
-                quick_strip = quick_strip.child(
-                    crate::ui::chip(("welcome-sh", i), label, false).on_click(cx.listener(
-                        move |ws, _, window, cx| {
+                shell_strip = shell_strip.child(
+                    div()
+                        .id(("welcome-sh", i))
+                        .h(px(26.))
+                        .px(px(9.))
+                        .rounded(px(5.))
+                        .border_1()
+                        .border_color(crate::theme::hairline(t))
+                        .bg(to_hsla(t.surface))
+                        .hover(|d| {
+                            d.bg(to_hsla(t.surface_hover))
+                                .border_color(to_hsla(t.accent).opacity(0.55))
+                                .text_color(to_hsla(t.foreground))
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .font_family(mono_font())
+                        .text_size(px(11.5))
+                        .text_color(to_hsla(t.muted))
+                        .child(crate::ui::icon("terminal", 12., to_hsla(t.muted)))
+                        .child(label)
+                        .on_click(cx.listener(move |ws, _, window, cx| {
                             ws.open_tab(
                                 Launch::Local(LocalOpts {
                                     shell: Some(shell.clone()),
@@ -1665,32 +1754,64 @@ impl Workspace {
                                 window,
                                 cx,
                             );
-                        },
-                    )),
+                        })),
                 );
             }
         }
 
-        let hint = |key: &'static str, label: &'static str| {
-            div()
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .child(
-                    div()
-                        .px(px(5.))
-                        .py(px(1.))
-                        .rounded(px(4.))
-                        .bg(to_hsla(t.surface))
-                        .border_1()
-                        .border_color(crate::theme::hairline(t))
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(to_hsla(t.foreground))
-                        .child(key),
-                )
-                .child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(label))
-        };
+        let mut remote_list = div().flex().flex_col().gap(px(1.));
+        let has_remotes = !remotes.is_empty();
+        for (i, p) in remotes.into_iter().take(4).enumerate() {
+            let icon_name = match p.kind.tag() {
+                crate::profiles::KindTag::Local => "terminal",
+                crate::profiles::KindTag::Ssh => "server",
+                crate::profiles::KindTag::Telnet => "radio",
+                crate::profiles::KindTag::Serial => "cpu",
+                crate::profiles::KindTag::Vnc | crate::profiles::KindTag::Rdp => "monitor",
+            };
+            let tint = p
+                .color
+                .as_deref()
+                .map(color_by_name)
+                .unwrap_or_else(|| kind_color(p.kind.tag()));
+            let sub = p.subtitle();
+            let name = p.name.clone();
+            remote_list = remote_list.child(
+                div()
+                    .id(("welcome-rem", i))
+                    .h(px(32.))
+                    .px(px(10.))
+                    .rounded(px(6.))
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.75)))
+                    .child(crate::ui::icon(icon_name, 13.5, to_hsla(tint)))
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(to_hsla(t.foreground))
+                            .child(name),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .justify_end()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font_family(mono_font())
+                            .text_size(px(11.))
+                            .text_color(to_hsla(t.muted))
+                            .child(sub),
+                    )
+                    .on_click(cx.listener(move |ws, _, window, cx| ws.open_profile(&p, window, cx))),
+            );
+        }
 
         div()
             .id("welcome-screen")
@@ -1701,138 +1822,151 @@ impl Workspace {
             .p(px(32.))
             .child(
                 div()
-                    .w(px(520.))
+                    .w(px(460.))
                     .max_w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(22.))
+                    .gap(px(18.))
+                    // Architectural brand header
                     .child(
                         div()
+                            .pb(px(14.))
+                            .border_b_1()
+                            .border_color(crate::theme::hairline(t))
                             .flex()
                             .items_center()
-                            .gap(px(14.))
+                            .justify_between()
                             .child(
                                 div()
-                                    .size(px(44.))
-                                    .rounded(px(12.))
-                                    .bg(to_hsla(t.accent).opacity(0.14))
-                                    .border_1()
-                                    .border_color(to_hsla(t.accent).opacity(0.28))
                                     .flex()
                                     .items_center()
-                                    .justify_center()
-                                    .child(crate::ui::icon("terminal", 22., to_hsla(t.accent))),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.))
+                                    .gap(px(10.))
+                                    .child(crate::ui::icon("rusty-mark", 24., to_hsla(t.accent)))
                                     .child(
                                         div()
-                                            .text_size(px(20.))
+                                            .text_size(px(17.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(to_hsla(t.foreground))
                                             .child("Rusty"),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .text_color(to_hsla(t.muted))
-                                            .child("Sin sesiones activas · elige una acción o abre una conexión"),
-                                    ),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(10.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(10.))
-                                    .child(
-                                        action_card(
-                                            "welcome-local",
-                                            "terminal",
-                                            "Terminal local",
-                                            format!("{default_shell_short} · {default_shell}"),
-                                            Some("⌘T"),
-                                        )
-                                        .on_click(cx.listener(|ws, _, window, cx| {
-                                            ws.open_tab(Launch::local(), window, cx);
-                                        })),
-                                    )
-                                    .child(
-                                        action_card(
-                                            "welcome-new-conn",
-                                            "server",
-                                            "Nueva conexión",
-                                            "SSH, zsh, sh, VNC, RDP, Telnet o Serie".into(),
-                                            None,
-                                        )
-                                        .on_click(cx.listener(|ws, _, window, cx| {
-                                            ws.new_connection(window, cx);
-                                        })),
                                     ),
                             )
                             .child(
                                 div()
-                                    .flex()
-                                    .gap(px(10.))
-                                    .child(
-                                        action_card(
-                                            "welcome-new-folder",
-                                            "folder-plus",
-                                            "Nueva carpeta",
-                                            "Organiza conexiones y subcarpetas".into(),
-                                            None,
-                                        )
-                                        .on_click(cx.listener(|ws, _, window, cx| {
-                                            ws.group_dialog(None, None, window, cx);
-                                        })),
-                                    )
-                                    .child(
-                                        action_card(
-                                            "welcome-settings",
-                                            "settings",
-                                            "Ajustes",
-                                            "Temas, fuente, shell y comportamiento".into(),
-                                            Some("⌘,"),
-                                        )
-                                        .on_click(cx.listener(|ws, _, window, cx| {
-                                            ws.open_settings(window, cx);
-                                        })),
-                                    ),
+                                    .font_family(mono_font())
+                                    .text_size(px(11.))
+                                    .text_color(to_hsla(t.muted))
+                                    .child(format!("{default_shell_short} · macOS")),
                             ),
                     )
+                    // Clean command-palette style actions (zero SaaS cards)
                     .child(
                         div()
+                            .mx(px(-10.))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                cmd_row(
+                                    "welcome-local",
+                                    "terminal",
+                                    "Nueva terminal local",
+                                    default_shell,
+                                    Some("⌘T"),
+                                )
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    ws.open_tab(Launch::local(), window, cx);
+                                })),
+                            )
+                            .child(
+                                cmd_row(
+                                    "welcome-new-conn",
+                                    "plus",
+                                    "Nueva conexión…",
+                                    "SSH · zsh · sh · VNC · RDP".into(),
+                                    None,
+                                )
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    ws.new_connection(window, cx);
+                                })),
+                            )
+                            .child(
+                                cmd_row(
+                                    "welcome-new-folder",
+                                    "folder-plus",
+                                    "Nueva carpeta…",
+                                    "Organizar en árbol".into(),
+                                    None,
+                                )
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    ws.group_dialog(None, None, window, cx);
+                                })),
+                            )
+                            .child(
+                                cmd_row(
+                                    "welcome-search",
+                                    "search",
+                                    "Buscar o conectar…",
+                                    "Perfiles y ~/.ssh/config".into(),
+                                    Some("⌘P"),
+                                )
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    ws.show_sidebar = true;
+                                    if let Some(sb) = ws.sidebar.clone() {
+                                        sb.update(cx, |sb, cx| sb.focus_search(window, cx));
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                cmd_row(
+                                    "welcome-settings",
+                                    "settings",
+                                    "Ajustes…",
+                                    "Tema · tipografía · shell".into(),
+                                    Some("⌘,"),
+                                )
+                                .on_click(cx.listener(|ws, _, window, cx| {
+                                    ws.open_settings(window, cx);
+                                })),
+                            ),
+                    )
+                    .when(has_remotes, |d| {
+                        d.child(
+                            div()
+                                .pt(px(14.))
+                                .border_t_1()
+                                .border_color(crate::theme::hairline(t))
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.))
+                                .child(
+                                    div()
+                                        .font_family(mono_font())
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(to_hsla(t.muted))
+                                        .child("CONEXIONES"),
+                                )
+                                .child(div().mx(px(-10.)).child(remote_list)),
+                        )
+                    })
+                    .child(
+                        div()
+                            .pt(px(14.))
+                            .border_t_1()
+                            .border_color(crate::theme::hairline(t))
                             .flex()
                             .flex_col()
                             .gap(px(8.))
                             .child(
                                 div()
-                                    .text_size(px(10.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .font_family(mono_font())
+                                    .text_size(px(10.))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(to_hsla(t.muted))
-                                    .child("ABRIR TERMINAL DIRECTAMENTE"),
+                                    .child(if locals.is_empty() { "SHELLS" } else { "TERMINALES LOCALES" }),
                             )
-                            .child(quick_strip),
-                    )
-                    .child(
-                        div()
-                            .pt(px(8.))
-                            .border_t_1()
-                            .border_color(crate::theme::hairline(t))
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(16.))
-                            .child(hint("⌘P", "Buscar o conectar"))
-                            .child(hint("⌘B", "Barra lateral"))
-                            .child(hint("⌘N", "Nueva ventana"))
-                            .child(hint("⌘Q", "Salir")),
+                            .child(shell_strip),
                     ),
             )
             .into_any_element()

@@ -29,6 +29,96 @@ const fn hex(v: u32) -> Rgb {
 
 pub const THEMES: &[Theme] = &[
     Theme {
+        name: "Rusty",
+        foreground: hex(0xeceae4),
+        background: hex(0x111214),
+        cursor: hex(0xdf6f42),
+        selection: hex(0x3a261e),
+        ansi: [
+            hex(0x2c2e33),
+            hex(0xe56b6f),
+            hex(0x7bc28c),
+            hex(0xe2b36b),
+            hex(0x6e9fe3),
+            hex(0xbe8ee0),
+            hex(0x64c2c4),
+            hex(0xd6d3cb),
+            hex(0x666a73),
+            hex(0xf28488),
+            hex(0x94d6a3),
+            hex(0xf0c989),
+            hex(0x8cb8f5),
+            hex(0xd4abf0),
+            hex(0x82d6d8),
+            hex(0xf7f5f0),
+        ],
+        surface: hex(0x18191c),
+        surface_hover: hex(0x25272c),
+        border: hex(0x282a30),
+        muted: hex(0x92959e),
+        accent: hex(0xdf6f42),
+    },
+    Theme {
+        name: "Paper",
+        foreground: hex(0x1a1917),
+        background: hex(0xfaf9f6),
+        cursor: hex(0xc45127),
+        selection: hex(0xf2dfd5),
+        ansi: [
+            hex(0x262421),
+            hex(0xb83227),
+            hex(0x266e40),
+            hex(0x94620a),
+            hex(0x24599c),
+            hex(0x7c3e9c),
+            hex(0x1b7178),
+            hex(0x6e6a63),
+            hex(0x5c5852),
+            hex(0xd14338),
+            hex(0x338751),
+            hex(0xb07814),
+            hex(0x3471bf),
+            hex(0x9654b8),
+            hex(0x268a91),
+            hex(0x8f8a80),
+        ],
+        surface: hex(0xf1efe9),
+        surface_hover: hex(0xe6e3db),
+        border: hex(0xdcd8ce),
+        muted: hex(0x66625a),
+        accent: hex(0xc45127),
+    },
+    Theme {
+        name: "Ghost",
+        foreground: hex(0xe6eaf2),
+        background: hex(0x15171c),
+        cursor: hex(0x7aa2f7),
+        selection: hex(0x293347),
+        ansi: [
+            hex(0x282c36),
+            hex(0xf7768e),
+            hex(0x9ece6a),
+            hex(0xe0af68),
+            hex(0x7aa2f7),
+            hex(0xbb9af7),
+            hex(0x7dcfff),
+            hex(0xc0caf5),
+            hex(0x565f89),
+            hex(0xff899d),
+            hex(0xafd67a),
+            hex(0xe9c080),
+            hex(0x8db0ff),
+            hex(0xc7a9ff),
+            hex(0xa4daff),
+            hex(0xf0f4ff),
+        ],
+        surface: hex(0x1c1f26),
+        surface_hover: hex(0x282d38),
+        border: hex(0x2a2f3a),
+        muted: hex(0x8b93a8),
+        accent: hex(0x7aa2f7),
+    },
+    Theme {
         name: "Obsidian",
         foreground: hex(0xedf0f5),
         background: hex(0x0f1115),
@@ -60,10 +150,10 @@ pub const THEMES: &[Theme] = &[
     },
     Theme {
         name: "Alabaster",
-        foreground: hex(0x14171c),
+        foreground: hex(0x161614),
         background: hex(0xffffff),
-        cursor: hex(0x2563eb),
-        selection: hex(0xdbeafe),
+        cursor: hex(0xc45127),
+        selection: hex(0xebe7df),
         ansi: [
             hex(0x1f2328),
             hex(0xcf222e),
@@ -82,11 +172,11 @@ pub const THEMES: &[Theme] = &[
             hex(0x3192aa),
             hex(0x8c959f),
         ],
-        surface: hex(0xf4f5f8),
-        surface_hover: hex(0xe6e9f0),
-        border: hex(0xdde1ea),
-        muted: hex(0x596373),
-        accent: hex(0x2563eb),
+        surface: hex(0xf3f2ef),
+        surface_hover: hex(0xe7e6e1),
+        border: hex(0xdcdbd5),
+        muted: hex(0x61605b),
+        accent: hex(0xc45127),
     },
     Theme {
         name: "Catppuccin Mocha",
@@ -519,6 +609,15 @@ pub fn color_by_name(name: &str) -> Rgb {
         "cyan" => a[6],
         "white" => a[7],
         _ => theme().muted,
+    }
+}
+
+/// Default UI monospace family for technical metadata (hosts, paths, shortcuts).
+pub fn mono_font() -> &'static str {
+    if crate::settings::has_sf_mono() {
+        ".SF NS Mono"
+    } else {
+        "Menlo"
     }
 }
 

@@ -16,10 +16,10 @@ use crate::profiles::{Group, KindTag, Launch, Profile, ProfileKind, Store, new_i
 use crate::ssh::{AuthMethod, SshTarget};
 use crate::ssh_config::SshConfig;
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{color_by_name, hairline, hairline_strong, kind_color, surface_elevated, theme, to_hsla};
+use crate::theme::{color_by_name, hairline, kind_color, mono_font, surface_elevated, theme, to_hsla};
 use crate::workspace::Workspace;
 
-pub const SIDEBAR_W: f32 = 268.0;
+pub const SIDEBAR_W: f32 = 248.0;
 
 const UNGROUPED: &str = "_none";
 const SSH_CONFIG: &str = "_ssh_config";
@@ -293,6 +293,16 @@ impl Sidebar {
             .iter()
             .filter_map(|i| i.profile.as_ref())
             .filter(|p| p.kind.tag() == KindTag::Local)
+            .cloned()
+            .collect()
+    }
+
+    /// Saved non-local connection profiles (cached from the last reload).
+    pub fn remote_profiles(&self) -> Vec<Profile> {
+        self.items
+            .iter()
+            .filter_map(|i| i.profile.as_ref())
+            .filter(|p| p.kind.tag() != KindTag::Local)
             .cloned()
             .collect()
     }
@@ -685,19 +695,33 @@ impl Sidebar {
         };
         div()
             .id(id)
+            .relative()
             .flex_none()
             .mx(px(8.))
-            .pl(px(9. + indent_px))
-            .pr(px(10.))
-            .py(px(6.))
-            .rounded(px(8.))
+            .pl(px(10. + indent_px))
+            .pr(px(8.))
+            .py(px(5.))
+            .rounded(px(6.))
             .flex()
             .items_center()
             .gap(px(9.))
             .cursor_pointer()
-            .when(selected, |d| d.bg(to_hsla(t.accent).opacity(0.16)))
-            .when(!selected, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
-            .child(kind_badge(item.kind, item.color))
+            .when(selected, |d| {
+                d.bg(to_hsla(t.surface_hover)).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(5.))
+                        .bottom(px(5.))
+                        .w(px(2.))
+                        .rounded_full()
+                        .bg(to_hsla(t.accent)),
+                )
+            })
+            .when(!selected, |d| {
+                d.hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.75)))
+            })
+            .child(kind_icon(item.kind, item.color))
             .child(
                 div()
                     .flex()
@@ -717,7 +741,8 @@ impl Sidebar {
                     )
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .font_family(mono_font())
+                            .text_size(px(10.5))
                             .text_color(to_hsla(t.muted))
                             .overflow_hidden()
                             .whitespace_nowrap()
@@ -812,22 +837,36 @@ impl Sidebar {
 
             let folder_row = div()
                 .id(SharedString::from(format!("folder-{}", g.id)))
+                .relative()
                 .flex_none()
                 .mx(px(8.))
                 .pl(px(8. + indent))
-                .pr(px(10.))
-                .h(px(30.))
-                .rounded(px(7.))
+                .pr(px(9.))
+                .h(px(28.))
+                .rounded(px(6.))
                 .border_1()
                 .border_color(gpui::transparent_black())
                 .flex()
                 .items_center()
                 .gap(px(6.))
                 .cursor_pointer()
-                .when(is_selected, |d| d.bg(to_hsla(t.accent).opacity(0.16)))
-                .when(!is_selected, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
+                .when(is_selected, |d| {
+                    d.bg(to_hsla(t.surface_hover)).child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .top(px(5.))
+                            .bottom(px(5.))
+                            .w(px(2.))
+                            .rounded_full()
+                            .bg(to_hsla(t.accent)),
+                    )
+                })
+                .when(!is_selected, |d| {
+                    d.hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.75)))
+                })
                 .drag_over::<DraggedNode>(move |s, _, _, _| {
-                    s.bg(to_hsla(t.accent).opacity(0.18))
+                    s.bg(to_hsla(t.accent).opacity(0.14))
                         .border_color(to_hsla(t.accent).opacity(0.55))
                 })
                 .on_drop(cx.listener(move |sb, d: &DraggedNode, _, cx| {
@@ -836,12 +875,12 @@ impl Sidebar {
                 .on_drag(drag_folder, |d, _, _, cx| cx.new(|_| d.clone()))
                 .child(crate::ui::icon(
                     if collapsed { "chevron-right" } else { "chevron-down" },
-                    12.,
+                    11.5,
                     to_hsla(t.muted),
                 ))
                 .child(crate::ui::icon(
                     "folder",
-                    14.,
+                    13.5,
                     if collapsed {
                         to_hsla(t.muted)
                     } else {
@@ -863,12 +902,8 @@ impl Sidebar {
                 .child(
                     div()
                         .flex_none()
-                        .px(px(5.))
-                        .py(px(1.))
-                        .rounded(px(5.))
-                        .bg(to_hsla(t.surface_hover))
+                        .font_family(mono_font())
                         .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
                         .text_color(to_hsla(t.muted))
                         .child(total.to_string()),
                 )
@@ -928,8 +963,8 @@ impl Sidebar {
     }
 }
 
-/// Refined monochrome protocol icon in a soft tinted badge.
-fn kind_badge(kind: KindTag, color: Rgb) -> Div {
+/// Direct monochrome protocol icon without decorative box clutter.
+fn kind_icon(kind: KindTag, color: Rgb) -> Svg {
     let icon_name = match kind {
         KindTag::Local => "terminal",
         KindTag::Ssh => "server",
@@ -937,17 +972,7 @@ fn kind_badge(kind: KindTag, color: Rgb) -> Div {
         KindTag::Serial => "cpu",
         KindTag::Vnc | KindTag::Rdp => "monitor",
     };
-    div()
-        .flex_none()
-        .size(px(26.))
-        .rounded(px(7.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .bg(to_hsla(color).opacity(0.14))
-        .border_1()
-        .border_color(to_hsla(color).opacity(0.2))
-        .child(crate::ui::icon(icon_name, 14., to_hsla(color)))
+    crate::ui::icon(icon_name, 14.5, to_hsla(color))
 }
 
 impl Render for Sidebar {
@@ -1041,8 +1066,9 @@ impl Render for Sidebar {
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_family(mono_font())
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(to_hsla(t.muted))
                                 .child("LOCAL"),
                         ),
@@ -1159,8 +1185,9 @@ impl Render for Sidebar {
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_family(mono_font())
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(to_hsla(t.muted))
                                 .child("CONEXIONES"),
                         ),
@@ -1210,19 +1237,17 @@ impl Render for Sidebar {
                         .child(
                             div()
                                 .flex_1()
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
+                                .font_family(mono_font())
+                                .text_size(px(10.))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(to_hsla(t.muted))
                                 .child("~/.SSH/CONFIG"),
                         )
                         .child(
                             div()
-                                .px(px(5.))
-                                .py(px(1.))
-                                .rounded(px(5.))
-                                .bg(to_hsla(t.surface_hover))
+                                .flex_none()
+                                .font_family(mono_font())
                                 .text_size(px(10.5))
-                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(to_hsla(t.muted))
                                 .child(ssh_items.len().to_string()),
                         )
@@ -1247,13 +1272,13 @@ impl Render for Sidebar {
             div()
                 .id(id)
                 .flex_1()
-                .px(px(9.))
-                .h(px(28.))
+                .px(px(8.))
+                .h(px(26.))
                 .flex()
                 .items_center()
                 .justify_center()
                 .gap(px(5.))
-                .rounded(px(7.))
+                .rounded(px(5.))
                 .cursor_pointer()
                 .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
@@ -1271,15 +1296,16 @@ impl Render for Sidebar {
         let footer = div()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .px(px(10.))
-            .py(px(8.))
+            .gap(px(4.))
+            .px(px(8.))
+            .py(px(7.))
             .border_t_1()
             .border_color(hairline(t))
             .child(
                 footer_btn("new-profile", "plus", "Perfil")
                     .on_click(cx.listener(move |sb, _, window, cx| sb.new_profile(sel_f1.clone(), window, cx))),
             )
+            .child(div().flex_none().w(px(1.)).h(px(14.)).bg(hairline(t)))
             .child(footer_btn("new-folder", "folder-plus", "Carpeta").on_click(cx.listener(
                 move |sb, _, window, cx| {
                     let parent = sel_f2.clone();
@@ -1291,24 +1317,12 @@ impl Render for Sidebar {
             .relative()
             .flex()
             .items_center()
-            .p(px(10.))
+            .px(px(9.))
+            .pt(px(9.))
+            .pb(px(6.))
             .child(div().flex_1().min_w_0().child(self.search.clone()))
             .when(self.query.is_empty(), |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .right(px(17.))
-                        .px(px(5.))
-                        .py(px(1.))
-                        .rounded(px(4.))
-                        .bg(to_hsla(t.surface_hover))
-                        .border_1()
-                        .border_color(hairline_strong(t))
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(to_hsla(t.muted))
-                        .child("⌘P"),
-                )
+                d.child(div().absolute().right(px(15.)).child(crate::ui::kbd("⌘P")))
             })
             .when(!self.query.is_empty(), |d| {
                 d.child(

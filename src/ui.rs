@@ -3,7 +3,7 @@
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
-use crate::theme::{hairline, hairline_strong, on_accent, surface_elevated, theme, to_hsla};
+use crate::theme::{hairline, hairline_strong, mono_font, on_accent, surface_elevated, theme, to_hsla};
 use crate::workspace::Workspace;
 
 /// Monochrome vector icon from `src/icons.rs`.
@@ -13,6 +13,24 @@ pub fn icon(name: &'static str, size_px: f32, color: Hsla) -> Svg {
         .size(px(size_px))
         .flex_none()
         .text_color(color)
+}
+
+/// Crisp monospace keycap badge (e.g. `⌘T`, `⌘P`).
+pub fn kbd(label: impl Into<SharedString>) -> Div {
+    let t = theme();
+    div()
+        .flex_none()
+        .px(px(5.))
+        .py(px(1.))
+        .rounded(px(4.))
+        .bg(surface_elevated(t))
+        .border_1()
+        .border_color(hairline_strong(t))
+        .font_family(mono_font())
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(to_hsla(t.muted))
+        .child(label.into())
 }
 
 /// Square ghost icon button with refined hover state.
@@ -25,14 +43,18 @@ pub fn icon_btn(id: impl Into<ElementId>, icon_name: &'static str, size_px: f32,
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(6.))
+        .rounded(px(5.))
         .cursor_pointer()
-        .when(active, |d| d.bg(to_hsla(t.accent).opacity(0.16)))
+        .when(active, |d| d.bg(to_hsla(t.surface_hover)))
         .hover(|d| d.bg(to_hsla(t.surface_hover)))
         .child(icon(
             icon_name,
             (size_px * 0.56).round(),
-            if active { to_hsla(t.accent) } else { to_hsla(t.muted) },
+            if active {
+                to_hsla(t.foreground)
+            } else {
+                to_hsla(t.muted)
+            },
         ))
 }
 
@@ -48,19 +70,19 @@ pub fn btn(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Butto
     let t = theme();
     div()
         .id(id)
-        .px(px(13.))
-        .h(px(30.))
+        .px(px(12.))
+        .h(px(29.))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(7.))
+        .rounded(px(6.))
         .text_size(px(12.5))
         .cursor_pointer()
         .when(kind == ButtonKind::Primary, |d| {
             d.bg(to_hsla(t.accent))
                 .text_color(on_accent(t))
                 .font_weight(FontWeight::SEMIBOLD)
-                .hover(|d| d.bg(to_hsla(t.accent).opacity(0.88)))
+                .hover(|d| d.bg(to_hsla(t.accent).opacity(0.9)))
         })
         .when(kind == ButtonKind::Secondary, |d| {
             d.bg(surface_elevated(t))
@@ -77,7 +99,7 @@ pub fn btn(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Butto
         })
         .when(kind == ButtonKind::Danger, |d| {
             d.border_1()
-                .border_color(to_hsla(t.ansi[1]).opacity(0.32))
+                .border_color(to_hsla(t.ansi[1]).opacity(0.35))
                 .text_color(to_hsla(t.ansi[1]))
                 .font_weight(FontWeight::MEDIUM)
                 .hover(|d| d.bg(to_hsla(t.ansi[1]).opacity(0.12)))
@@ -90,18 +112,18 @@ pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) 
     let t = theme();
     div()
         .id(id)
-        .px(px(11.))
-        .h(px(28.))
+        .px(px(10.))
+        .h(px(26.))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(7.))
-        .text_size(px(12.5))
+        .rounded(px(5.))
+        .text_size(px(12.))
         .cursor_pointer()
         .border_1()
         .when(on, |d| {
-            d.border_color(to_hsla(t.accent).opacity(0.65))
-                .bg(to_hsla(t.accent).opacity(0.15))
+            d.border_color(to_hsla(t.accent).opacity(0.75))
+                .bg(to_hsla(t.accent).opacity(0.12))
                 .text_color(to_hsla(t.foreground))
                 .font_weight(FontWeight::MEDIUM)
         })
@@ -172,7 +194,7 @@ pub fn card() -> Div {
         .w_full()
         .flex()
         .flex_col()
-        .rounded(px(10.))
+        .rounded(px(8.))
         .bg(surface_elevated(t))
         .border_1()
         .border_color(hairline(t))
@@ -186,8 +208,9 @@ pub fn divider() -> Div {
 /// Section heading above a settings card.
 pub fn section_heading(title: &'static str) -> Div {
     div()
-        .text_size(px(11.5))
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_family(mono_font())
+        .text_size(px(10.5))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(to_hsla(theme().muted))
         .pb(px(6.))
         .child(title)
@@ -203,7 +226,7 @@ pub fn sheet_frame(width: f32) -> Div {
         .flex()
         .flex_col()
         .overflow_hidden()
-        .rounded(px(14.))
+        .rounded(px(11.))
         .bg(to_hsla(t.surface))
         .border_1()
         .border_color(hairline_strong(t))
