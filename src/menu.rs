@@ -171,13 +171,15 @@ pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Call
 
 // ---- text prompt ---------------------------------------------------------------
 
+type PromptSubmit = Rc<dyn Fn(String, &mut Window, &mut App) -> Result<(), String>>;
+
 pub struct PromptDialog {
     title: SharedString,
     confirm: SharedString,
     input: Entity<TextInput>,
     error: Option<String>,
     /// Returns Err(message) to keep the dialog open.
-    on_submit: Rc<dyn Fn(String, &mut Window, &mut App) -> Result<(), String>>,
+    on_submit: PromptSubmit,
     _sub: Subscription,
 }
 

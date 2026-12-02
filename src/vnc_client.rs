@@ -271,7 +271,7 @@ fn handle_event(ev: VncEvent, remote: &Remote) -> Result<()> {
             if let Ok(img) = image::load_from_memory_with_format(&data, image::ImageFormat::Jpeg) {
                 let (iw, ih) = (img.width(), img.height());
                 let mut rgba = img.to_rgba8().into_raw();
-                for px in rgba.chunks_exact_mut(4) {
+                for px in rgba.as_chunks_mut::<4>().0 {
                     px.swap(0, 2);
                 }
                 remote

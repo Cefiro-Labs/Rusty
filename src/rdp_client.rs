@@ -361,7 +361,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
         for out in outputs {
             match out {
                 ActiveStageOutput::ResponseFrame(frame) => {
-                    let _ = tokio::time::timeout(Duration::from_secs(2), writer.write_all(&frame))
+                    tokio::time::timeout(Duration::from_secs(2), writer.write_all(&frame))
                         .await
                         .map_err(|_| anyhow!("tiempo de espera agotado enviando trama RDP"))?
                         .map_err(|e| anyhow!("conexión: {e}"))?;
@@ -655,6 +655,7 @@ mod real {
         wait(&s, "Pulsa R");
         assert!(!screen(&s).contains("(yes/no)"), "{}", screen(&s));
         let _ = child.kill();
+        let _ = child.wait();
         let _ = std::fs::remove_dir_all(&home);
     }
 }

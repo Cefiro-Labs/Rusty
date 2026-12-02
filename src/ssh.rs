@@ -525,6 +525,9 @@ fn client_config(target: &SshTarget) -> Arc<client::Config> {
     })
 }
 
+type ConnectFut<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(Handle<Client>, Vec<Handle<Client>>)>> + Send + 'a>>;
+
 /// Connect (through ProxyJump if configured) and authenticate.
 /// Returns the target handle alongside any jump-host handles that must stay alive.
 fn connect_and_auth<'a>(
@@ -532,7 +535,7 @@ fn connect_and_auth<'a>(
     tty: &'a Tty,
     depth: usize,
     extras: Option<Arc<Extras>>,
-) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(Handle<Client>, Vec<Handle<Client>>)>> + Send + 'a>> {
+) -> ConnectFut<'a> {
     Box::pin(async move {
         if depth > 4 {
             bail!("demasiados saltos ProxyJump");
@@ -609,8 +612,8 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
     };
 
     // 1. ssh-agent
-    if use_agent && let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_env().await {
-        if let Ok(ids) = agent.request_identities().await {
+    if use_agent && let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_env().await
+        && let Ok(ids) = agent.request_identities().await {
             for id in ids {
                 let russh::keys::agent::AgentIdentity::PublicKey { key, .. } = id else {
                     continue;
@@ -623,7 +626,6 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
                 }
             }
         }
-    }
 
     // 2. Key files (configured ones, else the usual defaults)
     let mut files = if use_keys {

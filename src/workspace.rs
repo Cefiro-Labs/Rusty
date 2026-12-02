@@ -521,11 +521,10 @@ impl Workspace {
                     let v = term.read(cx);
                     let mut launch = v.session().launch.clone().unwrap_or_else(Launch::local);
                     // Local shells come back in the directory they were in.
-                    if let Launch::Local(opts) = &mut launch {
-                        if let Some(cwd) = v.local_cwd() {
+                    if let Launch::Local(opts) = &mut launch
+                        && let Some(cwd) = v.local_cwd() {
                             opts.cwd = Some(cwd);
                         }
-                    }
                     let c = colors.get(&term.entity_id()).copied().unwrap_or(theme().muted);
                     SavedPane::Leaf {
                         title: v.title.to_string(),
@@ -1064,7 +1063,8 @@ impl Workspace {
                 cx.notify();
             });
         });
-        let act = |f: Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>| {
+        type WsAction = Rc<dyn Fn(&mut Workspace, &mut Window, &mut Context<Workspace>)>;
+        let act = |f: WsAction| {
             let w = weak.clone();
             move |window: &mut Window, cx: &mut App| {
                 let f = f.clone();

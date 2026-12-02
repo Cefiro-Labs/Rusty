@@ -352,11 +352,10 @@ impl ProfileEditor {
         let sub = cx.subscribe_in(input, window, |ed, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Submit => ed.save(false, window, cx),
             InputEvent::Cancel => close_modal(&ed.workspace, window, cx),
-            InputEvent::Changed => {
-                if ed.error.take().is_some() {
+            InputEvent::Changed
+                if ed.error.take().is_some() => {
                     cx.notify();
                 }
-            }
             _ => {}
         });
         self._subs.push(sub);
@@ -694,8 +693,8 @@ impl ProfileEditor {
         });
         let identity = self.identity.clone();
         cx.spawn(async move |_, cx| {
-            if let Ok(Ok(Some(paths))) = rx.await {
-                if let Some(p) = paths.first() {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(p) = paths.first() {
                     let home = dirs::home_dir().unwrap_or_default();
                     let shown = match p.strip_prefix(&home) {
                         Ok(rest) => format!("~/{}", rest.display()),
@@ -706,7 +705,6 @@ impl ProfileEditor {
                         cx.notify();
                     });
                 }
-            }
         })
         .detach();
     }

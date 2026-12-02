@@ -80,12 +80,11 @@ impl Decoder {
                         DO => reply.extend([IAC, WONT, opt]),
                         WILL if opt == ECHO || opt == SGA => reply.extend([IAC, DO, opt]),
                         WILL => reply.extend([IAC, DONT, opt]),
-                        DONT if opt == NAWS => {
-                            if self.naws {
+                        DONT if opt == NAWS
+                            && self.naws => {
                                 self.naws = false;
                                 reply.extend([IAC, WONT, NAWS]);
                             }
-                        }
                         _ => {}
                     }
                     St::Data
@@ -312,7 +311,7 @@ mod tests {
 
     #[test]
     fn encoding() {
-        assert_eq!(encode(&[b'l', b's', b'\r']), vec![b'l', b's', b'\r', 0]);
+        assert_eq!(encode(b"ls\r"), vec![b'l', b's', b'\r', 0]);
         assert_eq!(encode(&[255]), vec![255, 255]);
         assert_eq!(encode(b"\r\n"), b"\r\n".to_vec());
     }

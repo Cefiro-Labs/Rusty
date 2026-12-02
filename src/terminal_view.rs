@@ -1171,8 +1171,8 @@ fn paint_frame(
 
         // Cursor goes under the glyph.
         let mut cursor_fg = None;
-        if let Some((cr, cc, shape)) = frame.cursor {
-            if cr == r && frame.marked.is_none() {
+        if let Some((cr, cc, shape)) = frame.cursor
+            && cr == r && frame.marked.is_none() {
                 let cb = Bounds::new(point(origin.x + m.cell_w * cc as f32, y), size(m.cell_w, m.line_h));
                 let color = to_hsla(theme.cursor);
                 match (shape, focused) {
@@ -1193,7 +1193,6 @@ fn paint_frame(
                     _ => window.paint_quad(quad(cb, px(0.), transparent_black(), px(1.), color, BorderStyle::Solid)),
                 }
             }
-        }
 
         // Text: one shaped line per row, runs grouped by style.
         if row.iter().all(|c| c.ch == ' ' && !c.underline && !c.strike) {
@@ -1226,8 +1225,8 @@ fn paint_frame(
             });
             let len = cell.ch.len_utf8();
             text.push(cell.ch);
-            if let Some(last) = runs.last_mut() {
-                if last.font == f
+            if let Some(last) = runs.last_mut()
+                && last.font == f
                     && last.color == color
                     && last.underline == underline
                     && last.strikethrough == strikethrough
@@ -1235,7 +1234,6 @@ fn paint_frame(
                     last.len += len;
                     continue;
                 }
-            }
             runs.push(TextRun {
                 len,
                 font: f,
