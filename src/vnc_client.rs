@@ -663,8 +663,10 @@ mod tests {
     /// picture arrives.
     #[test]
     fn through_gateway() {
-        // The same gradient as `against_rustvncserver`, so the picture takes
-        // the same encodings as a direct connection.
+        // A gradient, not a flat colour: for flat areas rustvncserver sends
+        // Tight "fill" pixels in memory order (B, G, R) where the RFB spec
+        // says R, G, B, so its colours come out swapped with any spec-following
+        // client (direct or not). Real servers follow the spec.
         let (w, h) = (320u16, 200u16);
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
