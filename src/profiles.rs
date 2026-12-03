@@ -1,11 +1,14 @@
-//! Connection profiles and groups, stored in ~/.config/rusty/profiles.toml.
-//! Four kinds, like Tabby: local shell, SSH, Telnet and serial port.
+//! Connection profiles, folders and gateways, stored in ~/.config/rusty/profiles.toml.
+//! Six kinds: local shell, SSH, Telnet, serial port, VNC and RDP. Profiles and
+//! folders may name a gateway (see `gateway.rs`); a profile without one uses
+//! the nearest folder's.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::gateway::Gateway;
 use crate::ssh::{AuthMethod, SshTarget};
 use crate::ssh_config::{SshConfig, expand_tilde};
 
@@ -15,6 +18,8 @@ pub struct Store {
     pub groups: Vec<Group>,
     #[serde(default)]
     pub profiles: Vec<Profile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub gateways: Vec<Gateway>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -24,6 +29,9 @@ pub struct Group {
     /// Parent folder id (None = root folder). Backwards-compatible with flat groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
+    /// Gateway for what it contains (id, or `gateway::DIRECT`); `None` = the parent's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -40,6 +48,9 @@ pub struct Profile {
     /// Theme, font, log... for text tabs (local, SSH, Telnet, serial).
     #[serde(default, skip_serializing_if = "crate::term_options::TermOptions::is_default")]
     pub terminal: crate::term_options::TermOptions,
+    /// Gateway id, or `gateway::DIRECT`; `None` = the folder's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
     #[serde(flatten)]
     pub kind: ProfileKind,
 }
@@ -189,6 +200,11 @@ impl KindTag {
         }
     }
 
+    /// Whether it connects over the network, and so can use a gateway.
+    pub fn uses_gateway(self) -> bool {
+        matches!(self, KindTag::Ssh | KindTag::Telnet | KindTag::Vnc | KindTag::Rdp)
+    }
+
     /// Icon name (see `src/icons.rs`).
     pub fn icon(self) -> &'static str {
         match self {
@@ -300,6 +316,8 @@ pub enum Launch {
         port: u16,
         #[serde(default)]
         options: crate::telnet::TelnetOptions,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gateway: Option<Gateway>,
     },
     Serial {
         device: String,
@@ -324,6 +342,28 @@ impl Launch {
             Launch::Serial { .. } => KindTag::Serial,
             Launch::Vnc(_) => KindTag::Vnc,
             Launch::Rdp(_) => KindTag::Rdp,
+        }
+    }
+
+    /// The gateway it connects through, if any.
+    pub fn gateway(&self) -> Option<&Gateway> {
+        match self {
+            Launch::Ssh(t) => t.gateway.as_ref(),
+            Launch::Telnet { gateway, .. } => gateway.as_ref(),
+            Launch::Vnc(t) => t.gateway.as_ref(),
+            Launch::Rdp(t) => t.gateway.as_ref(),
+            Launch::Local(_) | Launch::Serial { .. } => None,
+        }
+    }
+
+    /// Route it through `gw` (`None` = direct). Local and serial ignore it.
+    pub fn set_gateway(&mut self, gw: Option<Gateway>) {
+        match self {
+            Launch::Ssh(t) => t.gateway = gw,
+            Launch::Telnet { gateway, .. } => *gateway = gw,
+            Launch::Vnc(t) => t.gateway = gw,
+            Launch::Rdp(t) => t.gateway = gw,
+            Launch::Local(_) | Launch::Serial { .. } => {}
         }
     }
 
@@ -355,6 +395,7 @@ impl Profile {
             color: None,
             login_script: Vec::new(),
             terminal: Default::default(),
+            gateway: None,
             kind: ProfileKind::Ssh {
                 host,
                 port: 22,
@@ -391,6 +432,7 @@ impl Profile {
             color: None,
             login_script: Vec::new(),
             terminal: Default::default(),
+            gateway: None,
             kind: ProfileKind::Local {
                 shell: String::new(),
                 args: Vec::new(),
@@ -540,6 +582,7 @@ impl Profile {
                 host: host.clone(),
                 port: *port,
                 options: options.clone(),
+                gateway: None,
             },
             ProfileKind::Serial { device, baud, options } => Launch::Serial {
                 device: device.clone(),
@@ -559,6 +602,7 @@ impl Profile {
                 keychain_id: save_password.then(|| self.id.clone()),
                 name: Some(self.name.clone()),
                 options: options.clone(),
+                gateway: None,
             }),
             ProfileKind::Rdp {
                 host,
@@ -575,9 +619,17 @@ impl Profile {
                 keychain_id: save_password.then(|| self.id.clone()),
                 name: Some(self.name.clone()),
                 options: options.clone(),
+                gateway: None,
             }),
         }
     }
+}
+
+/// How a profile opens, with its gateway, reading the profiles and
+/// `~/.ssh/config` from disk.
+pub fn launch_of(p: &Profile) -> Launch {
+    let store = Store::load().unwrap_or_default();
+    store.launch(p, &SshConfig::load_default())
 }
 
 pub fn new_id(prefix: &str) -> String {
@@ -669,6 +721,7 @@ impl Store {
                 color: None,
                 login_script: Vec::new(),
                 terminal: Default::default(),
+                gateway: None,
                 kind: ProfileKind::Ssh {
                     host: h.host,
                     port: h.port.unwrap_or(22),
@@ -690,6 +743,72 @@ impl Store {
         store
     }
 
+    /// How a profile opens, with the gateway it or its folders choose.
+    pub fn launch(&self, p: &Profile, ssh: &SshConfig) -> Launch {
+        let mut l = p.launch(ssh);
+        if p.kind.tag().uses_gateway() {
+            l.set_gateway(self.gateway_for(p.gateway.as_deref(), p.group.as_deref()));
+        }
+        l
+    }
+
+    /// The gateway that applies to something with its own choice `own` in
+    /// `folder`: its own, else the nearest folder's. An id that names no
+    /// gateway gives a `Missing` one, which refuses to connect.
+    pub fn gateway_for(&self, own: Option<&str>, folder: Option<&str>) -> Option<Gateway> {
+        let chosen = own.map(str::to_string).or_else(|| self.folder_gateway(folder));
+        match chosen.as_deref() {
+            None | Some(crate::gateway::DIRECT) => None,
+            Some(id) => Some(
+                self.gateways
+                    .iter()
+                    .find(|g| g.id == id)
+                    .cloned()
+                    .unwrap_or_else(|| Gateway::missing(id)),
+            ),
+        }
+    }
+
+    /// The gateway id chosen by `folder` or the nearest folder above it.
+    pub fn folder_gateway(&self, folder: Option<&str>) -> Option<String> {
+        let mut cur = folder;
+        let mut hops = 0usize;
+        while let Some(id) = cur {
+            let g = self.groups.iter().find(|g| g.id == id)?;
+            if let Some(gw) = &g.gateway {
+                return Some(gw.clone());
+            }
+            hops += 1;
+            if hops > self.groups.len() {
+                break;
+            }
+            cur = g.parent.as_deref();
+        }
+        None
+    }
+
+    pub fn upsert_gateway(&mut self, g: Gateway) {
+        match self.gateways.iter_mut().find(|x| x.id == g.id) {
+            Some(x) => *x = g,
+            None => self.gateways.push(g),
+        }
+    }
+
+    /// Delete a gateway; profiles and folders that chose it go back to inheriting.
+    pub fn remove_gateway(&mut self, id: &str) {
+        self.gateways.retain(|g| g.id != id);
+        for p in &mut self.profiles {
+            if p.gateway.as_deref() == Some(id) {
+                p.gateway = None;
+            }
+        }
+        for g in &mut self.groups {
+            if g.gateway.as_deref() == Some(id) {
+                g.gateway = None;
+            }
+        }
+    }
+
     /// Id of the root folder with this name, creating it if needed.
     pub fn group_id_for(&mut self, name: &str) -> String {
         if let Some(g) = self.groups.iter().find(|g| g.parent.is_none() && g.name == name) {
@@ -706,6 +825,7 @@ impl Store {
             id: id.clone(),
             name: name.to_string(),
             parent: valid_parent,
+            gateway: None,
         });
         id
     }
@@ -967,6 +1087,7 @@ mod tests {
                 color: Some("blue".into()),
                 login_script: Vec::new(),
                 terminal: Default::default(),
+                gateway: None,
                 kind: ProfileKind::Local {
                     shell: "/bin/zsh".into(),
                     args: vec!["-l".into()],
@@ -995,6 +1116,7 @@ mod tests {
                     highlights: vec!["error".into()],
                     ..Default::default()
                 },
+                gateway: Some("gw1".into()),
                 kind: ProfileKind::Ssh {
                     host: "web1".into(),
                     port: 2222,
@@ -1030,6 +1152,7 @@ mod tests {
                 color: None,
                 login_script: Vec::new(),
                 terminal: Default::default(),
+                gateway: None,
                 kind: ProfileKind::Telnet {
                     host: "192.168.1.1".into(),
                     port: 23,
@@ -1047,6 +1170,7 @@ mod tests {
                 color: None,
                 login_script: Vec::new(),
                 terminal: Default::default(),
+                gateway: None,
                 kind: ProfileKind::Serial {
                     device: "/dev/cu.usbmodem1".into(),
                     baud: 9600,
@@ -1061,6 +1185,137 @@ mod tests {
         let text = toml::to_string_pretty(&s).unwrap();
         let back: Store = toml::from_str(&text).unwrap();
         assert_eq!(back, s, "{text}");
+    }
+
+    fn telnet(id: &str, group: Option<String>, gateway: Option<&str>) -> Profile {
+        Profile {
+            id: id.into(),
+            name: id.into(),
+            group,
+            color: None,
+            login_script: Vec::new(),
+            terminal: Default::default(),
+            gateway: gateway.map(str::to_string),
+            kind: ProfileKind::Telnet {
+                host: "10.0.0.5".into(),
+                port: 23,
+                options: Default::default(),
+            },
+        }
+    }
+
+    #[test]
+    fn gateway_inherited_from_folders() {
+        let mut s = Store::default();
+        let a = crate::gateway::Gateway {
+            id: "gwa".into(),
+            name: "Cliente A".into(),
+            ..crate::gateway::Gateway::new_socks5()
+        };
+        let b = crate::gateway::Gateway {
+            id: "gwb".into(),
+            name: "Cliente B".into(),
+            ..crate::gateway::Gateway::new_socks5()
+        };
+        s.upsert_gateway(a.clone());
+        s.upsert_gateway(b.clone());
+        let top = s.create_folder("Cliente A", None);
+        let sub = s.create_folder("Routers", Some(top.clone()));
+        s.groups.iter_mut().find(|g| g.id == top).unwrap().gateway = Some("gwa".into());
+        let ssh = SshConfig::default();
+        let gw_of = |s: &Store, p: &Profile| s.launch(p, &ssh).gateway().map(|g| g.id.clone());
+
+        // Two levels down, the top folder's gateway applies.
+        assert_eq!(
+            gw_of(&s, &telnet("p1", Some(sub.clone()), None)).as_deref(),
+            Some("gwa")
+        );
+        // The profile's own choice wins, including "direct".
+        assert_eq!(
+            gw_of(&s, &telnet("p2", Some(sub.clone()), Some("gwb"))).as_deref(),
+            Some("gwb")
+        );
+        assert_eq!(
+            gw_of(&s, &telnet("p3", Some(sub.clone()), Some(crate::gateway::DIRECT))),
+            None
+        );
+        // A subfolder can opt out for everything inside it.
+        s.groups.iter_mut().find(|g| g.id == sub).unwrap().gateway = Some(crate::gateway::DIRECT.into());
+        assert_eq!(gw_of(&s, &telnet("p4", Some(sub.clone()), None)), None);
+        // Outside any folder: direct.
+        assert_eq!(gw_of(&s, &telnet("p5", None, None)), None);
+        // A gateway that is gone refuses to connect instead of going direct.
+        let gone = s.launch(&telnet("p6", None, Some("gwz")), &ssh);
+        assert_eq!(gone.gateway().unwrap().kind, crate::gateway::GatewayKind::Missing);
+        // Local shells never use one.
+        let mut local = Profile::new_local(Some(top.clone()));
+        local.gateway = Some("gwa".into());
+        assert!(s.launch(&local, &ssh).gateway().is_none());
+
+        // Deleting a gateway sends its users back to inheriting.
+        s.profiles.push(telnet("p7", Some(sub.clone()), Some("gwb")));
+        s.remove_gateway("gwb");
+        assert_eq!(s.profiles[0].gateway, None);
+        assert_eq!(s.gateways, vec![a]);
+
+        // Saved and loaded back intact.
+        let text = toml::to_string_pretty(&s).unwrap();
+        let back: Store = toml::from_str(&text).unwrap();
+        assert_eq!(back, s, "{text}");
+    }
+
+    /// Open tabs are saved with their gateway (session.toml) and come back with it.
+    #[test]
+    fn launch_with_gateway_roundtrip() {
+        #[derive(Serialize, Deserialize, PartialEq, Debug)]
+        struct W {
+            panes: Vec<Launch>,
+        }
+        let gw = crate::gateway::Gateway {
+            id: "gwa".into(),
+            name: "Cliente A".into(),
+            ..crate::gateway::Gateway::new_socks5()
+        };
+        let mut ssh = Launch::Ssh(SshTarget {
+            host: "10.0.0.5".into(),
+            port: 22,
+            user: "ana".into(),
+            ..Default::default()
+        });
+        ssh.set_gateway(Some(gw.clone()));
+        let mut telnet = telnet("t", None, None).launch(&SshConfig::default());
+        telnet.set_gateway(Some(gw.clone()));
+        let w = W {
+            panes: vec![ssh, telnet, Launch::local()],
+        };
+        let text = toml::to_string_pretty(&w).unwrap();
+        let back: W = toml::from_str(&text).unwrap();
+        assert_eq!(back, w, "{text}");
+        assert_eq!(back.panes[0].gateway(), Some(&gw));
+    }
+
+    #[test]
+    fn old_files_have_no_gateways() {
+        let s: Store = toml::from_str(
+            r#"
+[[groups]]
+id = "g"
+name = "Lab"
+
+[[profiles]]
+id = "x"
+name = "min"
+group = "g"
+type = "telnet"
+host = "h"
+"#,
+        )
+        .unwrap();
+        assert!(s.gateways.is_empty());
+        assert_eq!(s.groups[0].gateway, None);
+        assert_eq!(s.profiles[0].gateway, None);
+        let text = toml::to_string_pretty(&s).unwrap();
+        assert!(!text.contains("gateway"), "{text}");
     }
 
     #[test]
@@ -1092,6 +1347,7 @@ host = "h"
             color: None,
             login_script: Vec::new(),
             terminal: Default::default(),
+            gateway: None,
             kind: ProfileKind::Telnet {
                 host: "h".into(),
                 port: 23,
@@ -1112,6 +1368,7 @@ host = "h"
             color: None,
             login_script: Vec::new(),
             terminal: Default::default(),
+            gateway: None,
             kind: ProfileKind::Ssh {
                 host: "10.0.0.5".into(),
                 port: 2200,
@@ -1163,6 +1420,7 @@ host = "h"
             color: None,
             login_script: Vec::new(),
             terminal: Default::default(),
+            gateway: None,
             kind: ProfileKind::Telnet {
                 host: "h".into(),
                 port: 23,

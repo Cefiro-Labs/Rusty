@@ -45,6 +45,9 @@ pub struct RdpTarget {
     pub name: Option<String>,
     #[serde(default)]
     pub options: RdpOptions,
+    /// Where the connection leaves from (see `gateway.rs`); `None` = from the Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<crate::gateway::Gateway>,
 }
 
 /// Where the clipboard may flow.
@@ -431,18 +434,32 @@ fn known_hosts_path() -> Option<std::path::PathBuf> {
     dirs::home_dir().map(|h| h.join(".config/rusty/rdp_known_hosts"))
 }
 
+/// Entry name in `rdp_known_hosts` for a server.
+fn known_hosts_key(gateway: Option<&crate::gateway::Gateway>, clean_host: &str, port: u16) -> String {
+    let prefix = gateway.map(|g| g.rdp_key_prefix()).unwrap_or_default();
+    format!("{prefix}{clean_host}:{port}")
+}
+
 fn fingerprint(key: &[u8]) -> String {
     let d = sha2::Sha256::digest(key);
     d.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
 }
 
 /// Trust on first use, like SSH: remember the server key's fingerprint.
-async fn check_server_key(tty: &Tty, host: &str, port: u16, key: &[u8]) -> Result<()> {
+/// Servers behind a gateway are kept apart (`gw/<id>/host:port`), since the
+/// same address can be a different machine on each gateway's network.
+async fn check_server_key(
+    tty: &Tty,
+    gateway: Option<&crate::gateway::Gateway>,
+    host: &str,
+    port: u16,
+    key: &[u8],
+) -> Result<()> {
     let clean_host = host.trim().to_ascii_lowercase();
     if clean_host.is_empty() || clean_host.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         bail!("nombre de host RDP no válido: «{host}»");
     }
-    let id = format!("{clean_host}:{port}");
+    let id = known_hosts_key(gateway, &clean_host, port);
     let fp = fingerprint(key);
     let path = known_hosts_path().ok_or_else(|| anyhow!("no se pudo localizar el directorio HOME"))?;
     let text = std::fs::read_to_string(&path).unwrap_or_default();
@@ -605,13 +622,27 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     let step = Duration::from_secs(20);
     let late = || anyhow!("tiempo de espera agotado");
     let handshake = async {
-    let stream = tokio::time::timeout(
-        Duration::from_secs(15),
-        tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
-    )
-    .await
-    .map_err(|_| late())??;
-    let client_addr = stream.local_addr()?;
+    let (stream, client_addr) = match &target.gateway {
+        Some(gw) => {
+            tty.info(&format!("Saliendo por el gateway «{}»…", gw.name));
+            let s = crate::gateway::connect(gw, &target.host, target.port, &target.user, tty)
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            // Our address on the gateway's network is unknown here; the
+            // server only shows it in its logs.
+            (crate::gateway::SyncStream::new(s), std::net::SocketAddr::from(([0, 0, 0, 0], 0)))
+        }
+        None => {
+            let tcp = tokio::time::timeout(
+                Duration::from_secs(15),
+                tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
+            )
+            .await
+            .map_err(|_| late())??;
+            let addr = tcp.local_addr()?;
+            (crate::gateway::SyncStream::new(Box::new(tcp)), addr)
+        }
+    };
     let mut framed = TokioFramed::new(stream);
     let mut connector = ClientConnector::new(config(user, password.clone(), domain, size, &target.options), client_addr);
     attach_channels(&mut connector, &target.options, &clip_tx, &dvc_tx);
@@ -628,7 +659,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     let key = ironrdp_tls::extract_tls_server_public_key(&cert)
         .ok_or_else(|| anyhow!("el servidor no presentó una clave pública"))?
         .to_vec();
-    check_server_key(tty, &target.host, target.port, &key).await?;
+    check_server_key(tty, target.gateway.as_ref(), &target.host, target.port, &key).await?;
     let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
     let mut framed = TokioFramed::new_with_leftover(tls, leftover);
     let mut no_network = NoNetwork;
@@ -1262,6 +1293,16 @@ mod real {
     }
 
     #[test]
+    fn known_hosts_key_per_gateway() {
+        let gw = crate::gateway::testing::socks5_gateway(1080);
+        assert_eq!(super::known_hosts_key(None, "10.0.0.5", 3389), "10.0.0.5:3389");
+        assert_eq!(
+            super::known_hosts_key(Some(&gw), "10.0.0.5", 3389),
+            "gw/gwtest/10.0.0.5:3389"
+        );
+    }
+
+    #[test]
     #[ignore]
     fn against_ironrdp_server() {
         let spec = std::env::var("RUSTY_RDP_SERVER").unwrap();
@@ -1361,11 +1402,36 @@ mod real {
 
         // Second time: same server key, no question; a wrong password is refused.
         drop(s);
-        let s = connect_session(target);
+        let s = connect_session(target.clone());
         wait(&s, "Contraseña de ana");
         s.write(b"mala\r".to_vec());
         wait(&s, "Pulsa R");
         assert!(!screen(&s).contains("(yes/no)"), "{}", screen(&s));
+        drop(s);
+
+        // Through a gateway the same address is another server: asked again,
+        // and the name is resolved by the gateway.
+        let (sport, seen) = crate::gateway::testing::socks5_server("rdp-interno");
+        let s = connect_session(RdpTarget {
+            host: "rdp-interno".into(),
+            gateway: Some(crate::gateway::testing::socks5_gateway(sport)),
+            ..target
+        });
+        wait(&s, "Contraseña de ana");
+        s.write(b"s3cr3t\r".to_vec());
+        wait(&s, "(yes/no)");
+        assert_eq!(seen.lock().unwrap().as_slice(), [format!("rdp-interno:{port}")]);
+        let kh = std::fs::read_to_string(home.join(".config/rusty/rdp_known_hosts")).unwrap();
+        assert!(!kh.contains("rdp-interno"), "aún no aceptado: {kh}");
+        s.write(b"yes\r".to_vec());
+        let start = Instant::now();
+        while !std::fs::read_to_string(home.join(".config/rusty/rdp_known_hosts"))
+            .unwrap()
+            .contains(&format!("gw/gwtest/rdp-interno:{port}"))
+        {
+            assert!(start.elapsed() < Duration::from_secs(10), "{}", screen(&s));
+            std::thread::sleep(Duration::from_millis(30));
+        }
         let _ = child.kill();
         let _ = child.wait();
         let _ = std::fs::remove_dir_all(&home);

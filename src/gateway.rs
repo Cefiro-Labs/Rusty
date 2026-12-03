@@ -1,0 +1,411 @@
+//! Gateways: where a profile's connections leave from.
+//!
+//! A gateway is a named exit point shared by many profiles: a proxy (SOCKS5,
+//! HTTP CONNECT or a command) or an SSH server used as a jump host. Profiles
+//! and folders pick one (folders pass it down to what they contain), and every
+//! network backend (SSH, Telnet, VNC, RDP) asks [`connect`] for its stream
+//! instead of opening a TCP connection from the Mac.
+//!
+//! Hosts reached through a gateway live on another network, where addresses
+//! can repeat (two clients with the same 10.0.0.5), so each gateway keeps its
+//! own SSH `known_hosts` and its own RDP fingerprints.
+//!
+//! A profile that names a gateway never falls back to a direct connection: a
+//! gateway that no longer exists refuses to connect.
+
+use serde::{Deserialize, Serialize};
+
+use crate::proxy::{Proxy, ProxyKind, Stream};
+use crate::ssh::Tty;
+
+/// Value of a profile's or folder's `gateway` that forces a direct connection,
+/// overriding the one inherited from its folder.
+pub const DIRECT: &str = "direct";
+
+/// How long a proxy gets to open the stream.
+const PROXY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Gateway {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color: Option<String>,
+    #[serde(flatten)]
+    pub kind: GatewayKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+pub enum GatewayKind {
+    /// A SOCKS5 or HTTP CONNECT proxy, or a command that relays stdin/stdout
+    /// (`%h`, `%p` and `%r` are replaced), like an SSH ProxyCommand.
+    Proxy {
+        #[serde(default)]
+        proxy: Proxy,
+    },
+    /// An SSH server used as a jump host (`ssh -J`): an alias of
+    /// `~/.ssh/config`, `user@host[:port]`, or a chain `a,b`.
+    Ssh {
+        #[serde(default)]
+        jump: String,
+    },
+    /// Named by a profile but no longer defined. Connecting fails instead of
+    /// silently going direct.
+    Missing,
+}
+
+impl GatewayKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            GatewayKind::Proxy { proxy } => match proxy.kind {
+                ProxyKind::Socks5 => "SOCKS5",
+                ProxyKind::Http => "HTTP",
+                ProxyKind::Command => "Comando",
+                ProxyKind::None => "Proxy",
+            },
+            GatewayKind::Ssh { .. } => "SSH",
+            GatewayKind::Missing => "No existe",
+        }
+    }
+}
+
+impl Gateway {
+    /// A new SOCKS5 gateway, ready for the editor.
+    pub fn new_socks5() -> Self {
+        Gateway {
+            id: crate::profiles::new_id("gw"),
+            name: String::new(),
+            color: None,
+            kind: GatewayKind::Proxy {
+                proxy: Proxy {
+                    kind: ProxyKind::Socks5,
+                    value: String::new(),
+                },
+            },
+        }
+    }
+
+    /// Stand-in for an id that names no gateway.
+    pub fn missing(id: &str) -> Self {
+        Gateway {
+            id: id.to_string(),
+            name: id.to_string(),
+            color: None,
+            kind: GatewayKind::Missing,
+        }
+    }
+
+    /// Where it leads, for the sidebar and the editor.
+    pub fn subtitle(&self) -> String {
+        match &self.kind {
+            GatewayKind::Proxy { proxy } if proxy.kind == ProxyKind::Command => proxy.value.clone(),
+            // Never show a password typed as user:pass@host:port.
+            GatewayKind::Proxy { proxy } => {
+                let addr = proxy.value.rsplit_once('@').map_or(proxy.value.as_str(), |(_, a)| a);
+                format!("{} {addr}", self.kind.label())
+            }
+            GatewayKind::Ssh { jump } => format!("SSH {jump}"),
+            GatewayKind::Missing => "gateway eliminado".into(),
+        }
+    }
+
+    /// Why it cannot be used as it is, if anything is missing.
+    pub fn problem(&self) -> Option<String> {
+        match &self.kind {
+            GatewayKind::Proxy { proxy } if proxy.kind == ProxyKind::None => {
+                Some(format!("El gateway «{}» no tiene proxy configurado.", self.name))
+            }
+            GatewayKind::Proxy { proxy } if proxy.value.trim().is_empty() => {
+                Some(format!("El gateway «{}» no tiene dirección.", self.name))
+            }
+            GatewayKind::Ssh { jump } if jump.trim().is_empty() => {
+                Some(format!("El gateway «{}» no tiene servidor SSH.", self.name))
+            }
+            GatewayKind::Missing => Some(format!(
+                "El gateway «{}» ya no existe. Elige otro en el perfil o en su carpeta.",
+                self.id
+            )),
+            _ => None,
+        }
+    }
+
+    /// The id as a file name: only letters, digits, `-` and `_`.
+    fn file_id(&self) -> String {
+        let id: String = self
+            .id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if id.is_empty() { "_".into() } else { id }
+    }
+
+    /// SSH `known_hosts` for the hosts reached through this gateway.
+    pub fn known_hosts_path(&self) -> std::path::PathBuf {
+        dirs::home_dir()
+            .unwrap_or_default()
+            .join(".config/rusty/known_hosts.d")
+            .join(self.file_id())
+    }
+
+    /// Prefix of this gateway's entries in `rdp_known_hosts`.
+    pub fn rdp_key_prefix(&self) -> String {
+        format!("gw/{}/", self.file_id())
+    }
+}
+
+/// Open a stream to `host:port` through the gateway. The host name travels
+/// to the gateway as it is, so it is resolved there, never by the Mac's DNS.
+/// `user` fills `%r` in a proxy command; `tty` shows progress and asks for
+/// SSH passwords or host keys.
+pub async fn connect(gw: &Gateway, host: &str, port: u16, user: &str, tty: &Tty) -> Result<Box<dyn Stream>, String> {
+    if let Some(why) = gw.problem() {
+        return Err(why);
+    }
+    match &gw.kind {
+        GatewayKind::Proxy { proxy } => {
+            let tty2 = tty.clone();
+            let open = crate::proxy::connect_logged(proxy, host, port, user, move |line| {
+                tty2.error(&format!("Gateway: {line}"))
+            });
+            tokio::time::timeout(PROXY_TIMEOUT, open)
+                .await
+                .map_err(|_| format!("el gateway «{}» no respondió a tiempo", gw.name))?
+                .map_err(|e| format!("gateway «{}»: {e}", gw.name))
+        }
+        GatewayKind::Ssh { jump } => crate::ssh::open_tunnel(jump, host, port, tty)
+            .await
+            .map_err(|e| format!("gateway «{}»: {e:#}", gw.name)),
+        GatewayKind::Missing => Err(gw.problem().unwrap_or_default()),
+    }
+}
+
+/// A stream that is also `Sync`, for libraries that want one (IronRDP, vnc-rs).
+/// Only ever used through `&mut`, so the lock is never contended.
+pub struct SyncStream(std::sync::Mutex<Box<dyn Stream>>);
+
+impl SyncStream {
+    pub fn new(s: Box<dyn Stream>) -> Self {
+        SyncStream(std::sync::Mutex::new(s))
+    }
+
+    fn inner(self: std::pin::Pin<&mut Self>) -> std::pin::Pin<&mut Box<dyn Stream>> {
+        let s = self.get_mut().0.get_mut().unwrap_or_else(|e| e.into_inner());
+        std::pin::Pin::new(s)
+    }
+}
+
+impl tokio::io::AsyncRead for SyncStream {
+    fn poll_read(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.inner().poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for SyncStream {
+    fn poll_write(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        self.inner().poll_write(cx, buf)
+    }
+    fn poll_flush(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.inner().poll_flush(cx)
+    }
+    fn poll_shutdown(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        self.inner().poll_shutdown(cx)
+    }
+}
+
+/// A blocking socket joined to a gateway stream, for backends that run on
+/// plain threads (Telnet). Bytes are relayed on the async runtime until either
+/// side closes.
+pub fn blocking_socket(stream: Box<dyn Stream>) -> std::io::Result<std::os::unix::net::UnixStream> {
+    let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
+    ours.set_nonblocking(true)?;
+    crate::ssh::runtime().spawn(async move {
+        let Ok(mut ours) = tokio::net::UnixStream::from_std(ours) else {
+            return;
+        };
+        let mut stream = stream;
+        let _ = tokio::io::copy_bidirectional(&mut ours, &mut stream).await;
+    });
+    Ok(theirs)
+}
+
+/// Test helpers: a SOCKS5 server on localhost that remembers what it was asked for.
+#[cfg(test)]
+pub(crate) mod testing {
+    use std::sync::{Arc, Mutex};
+
+    /// Start a SOCKS5 proxy on 127.0.0.1. Requests for `alias` go to
+    /// 127.0.0.1, so tests can prove a name was resolved by the proxy. Returns
+    /// the port and the `host:port` of every request.
+    pub fn socks5_server(alias: &'static str) -> (u16, Arc<Mutex<Vec<String>>>) {
+        let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log = seen.clone();
+        crate::ssh::runtime().spawn(async move {
+            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+            loop {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    return;
+                };
+                let log = log.clone();
+                tokio::spawn(async move {
+                    use tokio::io::AsyncWriteExt;
+                    let Ok((h, p, reply)) = crate::forward::socks_handshake(&mut s).await else {
+                        return;
+                    };
+                    log.lock().unwrap().push(format!("{h}:{p}"));
+                    let real = if h == alias { "127.0.0.1".to_string() } else { h };
+                    match tokio::net::TcpStream::connect((real.as_str(), p)).await {
+                        Ok(t) => {
+                            if s.write_all(&reply(true)).await.is_ok() {
+                                crate::forward::pipe(s, t).await;
+                            }
+                        }
+                        Err(_) => {
+                            let _ = s.write_all(&reply(false)).await;
+                        }
+                    }
+                });
+            }
+        });
+        (port, seen)
+    }
+
+    pub fn socks5_gateway(port: u16) -> super::Gateway {
+        super::Gateway {
+            id: "gwtest".into(),
+            name: "Prueba".into(),
+            color: None,
+            kind: super::GatewayKind::Proxy {
+                proxy: crate::proxy::Proxy {
+                    kind: crate::proxy::ProxyKind::Socks5,
+                    value: format!("127.0.0.1:{port}"),
+                },
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn toml_roundtrip_and_paths() {
+        let gws = vec![
+            Gateway {
+                id: "gw1".into(),
+                name: "Cliente A".into(),
+                color: Some("green".into()),
+                kind: GatewayKind::Proxy {
+                    proxy: Proxy {
+                        kind: ProxyKind::Socks5,
+                        value: "ana:x@127.0.0.1:1080".into(),
+                    },
+                },
+            },
+            Gateway {
+                id: "gw2".into(),
+                name: "Bastión".into(),
+                color: None,
+                kind: GatewayKind::Ssh {
+                    jump: "ana@bastion:2222".into(),
+                },
+            },
+        ];
+        #[derive(Serialize, Deserialize, PartialEq, Debug)]
+        struct W {
+            gateways: Vec<Gateway>,
+        }
+        let text = toml::to_string_pretty(&W { gateways: gws.clone() }).unwrap();
+        let back: W = toml::from_str(&text).unwrap();
+        assert_eq!(back.gateways, gws, "{text}");
+        assert_eq!(gws[0].subtitle(), "SOCKS5 127.0.0.1:1080");
+        assert!(gws[0].problem().is_none());
+        assert!(Gateway::missing("x").problem().is_some());
+
+        let odd = Gateway {
+            id: "../a b".into(),
+            ..gws[1].clone()
+        };
+        assert!(odd.known_hosts_path().ends_with("known_hosts.d/___a_b"));
+        assert_eq!(odd.rdp_key_prefix(), "gw/___a_b/");
+    }
+
+    #[test]
+    fn missing_gateway_refuses() {
+        let (tx, _rx) = flume::unbounded();
+        let (_ktx, krx) = flume::unbounded();
+        let tty = Tty::new(tx, krx);
+        let r = crate::ssh::runtime().block_on(connect(&Gateway::missing("gone"), "h", 22, "u", &tty));
+        assert!(r.is_err());
+    }
+
+    /// Through a SOCKS5 gateway the host name reaches the proxy unresolved,
+    /// and the blocking bridge carries bytes both ways.
+    #[test]
+    fn socks5_gateway_resolves_remotely() {
+        let echo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let eport = echo.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in echo.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut r = s.try_clone().unwrap();
+                    let mut w = s;
+                    let _ = std::io::copy(&mut r, &mut w);
+                });
+            }
+        });
+        let (sport, seen) = testing::socks5_server("solo-en-el-gateway.invalid");
+        let gw = testing::socks5_gateway(sport);
+        let (tx, _rx) = flume::unbounded();
+        let (_ktx, krx) = flume::unbounded();
+        let tty = Tty::new(tx, krx);
+        let mut s = crate::ssh::runtime()
+            .block_on(connect(&gw, "solo-en-el-gateway.invalid", eport, "u", &tty))
+            .unwrap();
+        crate::ssh::runtime().block_on(async {
+            s.write_all(b"ping").await.unwrap();
+            let mut b = [0u8; 4];
+            s.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"ping");
+        });
+        assert_eq!(
+            seen.lock().unwrap().as_slice(),
+            [format!("solo-en-el-gateway.invalid:{eport}")]
+        );
+
+        let s = crate::ssh::runtime()
+            .block_on(connect(&gw, "127.0.0.1", eport, "u", &tty))
+            .unwrap();
+        let mut sock = blocking_socket(s).unwrap();
+        use std::io::{Read, Write};
+        sock.write_all(b"pong").unwrap();
+        let mut b = [0u8; 4];
+        sock.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"pong");
+    }
+}

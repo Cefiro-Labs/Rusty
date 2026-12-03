@@ -68,6 +68,7 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
 | `ssh_config.rs` | Lector mínimo de `~/.ssh/config` (Host, comodines, Include) |
 | `forward.rs` / `forwards_dialog.rs` | Redirecciones -L/-R/-D y su diálogo en vivo |
 | `proxy.rs` | SOCKS5, HTTP CONNECT y ProxyCommand |
+| `gateway.rs` / `gateway_dialog.rs` | Gateways (proxy o salto SSH) por los que salen perfiles y carpetas; `connect()` da el flujo a cada backend; known_hosts por gateway |
 | `x11.rs` | Reenvío X11 hacia XQuartz |
 | `sftp_panel.rs` | Panel SFTP lateral que reutiliza la conexión SSH de la pestaña |
 | `telnet.rs` | Cliente Telnet (ECHO, SGA, NAWS, TERMINAL-TYPE) |
@@ -91,8 +92,9 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
 
 ### Archivos del usuario
 
-Todo bajo `~/.config/rusty/`: `settings.toml`, `profiles.toml`, `session.toml`,
-`rdp_known_hosts` (y `config.toml` antiguo). SSH usa `~/.ssh/config` y `~/.ssh/known_hosts`.
+Todo bajo `~/.config/rusty/`: `settings.toml`, `profiles.toml` (perfiles, carpetas y
+gateways), `session.toml`, `rdp_known_hosts`, `known_hosts.d/<gateway>` (y `config.toml`
+antiguo). SSH usa `~/.ssh/config` y `~/.ssh/known_hosts`.
 
 ## Convenciones
 
