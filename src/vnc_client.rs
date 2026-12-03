@@ -13,6 +13,60 @@ use crate::remote::{Input, Remote, char_keysym, keysym, mod_keysym};
 use crate::session::{GridSize, Resizer, Session};
 use crate::ssh::{ChanReader, ChanWriter, Tty, runtime};
 
+/// How many colours to ask the server for.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum VncQuality {
+    /// Millions of colours; Tight (JPEG) when the server has it.
+    #[default]
+    Full,
+    /// Thousands of colours (16 bits), lossless: about half the data.
+    Reduced,
+}
+
+impl VncQuality {
+    pub const ALL: [VncQuality; 2] = [VncQuality::Full, VncQuality::Reduced];
+    pub fn label(self) -> &'static str {
+        match self {
+            VncQuality::Full => "Millones de colores",
+            VncQuality::Reduced => "Miles de colores (más rápido)",
+        }
+    }
+}
+
+/// Settings of a VNC profile.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VncOptions {
+    /// Watch only: no keyboard or mouse goes to the server.
+    pub view_only: bool,
+    /// Real size (one remote pixel per point) instead of fitting the pane.
+    pub actual_size: bool,
+    pub clipboard: crate::rdp_client::ClipboardMode,
+    pub auto_reconnect: bool,
+    /// Let other viewers stay connected.
+    pub shared: bool,
+    pub quality: VncQuality,
+    /// ⌘ shortcuts arrive as Ctrl (for a PC or Linux desktop).
+    pub cmd_as_ctrl: bool,
+    /// Draw the remote pointer here, so it follows the mouse without lag.
+    pub local_cursor: bool,
+}
+
+impl Default for VncOptions {
+    fn default() -> Self {
+        Self {
+            view_only: false,
+            actual_size: false,
+            clipboard: crate::rdp_client::ClipboardMode::Both,
+            auto_reconnect: false,
+            shared: true,
+            quality: VncQuality::Full,
+            cmd_as_ctrl: false,
+            local_cursor: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VncTarget {
     pub host: String,
@@ -25,6 +79,8 @@ pub struct VncTarget {
     pub keychain_id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub options: VncOptions,
 }
 
 impl VncTarget {
@@ -52,6 +108,13 @@ pub fn connect_session(target: VncTarget) -> Session {
     );
     session.launch = Some(Launch::Vnc(target.clone()));
     let (remote, input) = Remote::new(session.waker());
+    {
+        use std::sync::atomic::Ordering::Relaxed;
+        let o = &target.options;
+        remote.offer_clipboard.store(o.clipboard.to_remote() && !o.view_only, Relaxed);
+        remote.cmd_as_ctrl.store(o.cmd_as_ctrl, Relaxed);
+        remote.actual_size.store(o.actual_size, Relaxed);
+    }
     session.remote = Some(remote.clone());
     session.link = remote.link.clone();
     let tty = Tty::new(screen_tx, keys_rx);
@@ -66,6 +129,7 @@ pub fn connect_session(target: VncTarget) -> Session {
                 Err(e) => Err(anyhow!("error interno de la conexión VNC: {e}")),
             };
             remote.set_active(false);
+            let was_up = remote.link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
             let why = match r {
                 Ok(()) => {
                     crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
@@ -75,6 +139,12 @@ pub fn connect_session(target: VncTarget) -> Session {
             };
             crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
             tty.error(&format!("\n{why}"));
+            if was_up && target.options.auto_reconnect {
+                tty.info(crate::session::AUTO_RECONNECT_HINT);
+                if crate::session::auto_reconnect_countdown(&tty.keys).await {
+                    continue;
+                }
+            }
             tty.info(crate::session::RECONNECT_HINT);
             if !crate::session::wait_reconnect_choice_async(&tty.keys).await {
                 break;
@@ -156,15 +226,24 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
         };
         connector = connector.set_ard_credentials(target.user.clone(), pass);
     }
-    let starting = connector
-        .add_encoding(VncEncoding::Tight)
+    let o = &target.options;
+    let reduced = o.quality == VncQuality::Reduced;
+    // Tight and the pointer shape only come in 32 bits.
+    if !reduced {
+        connector = connector.add_encoding(VncEncoding::Tight);
+    }
+    connector = connector
         .add_encoding(VncEncoding::Zrle)
         .add_encoding(VncEncoding::Trle)
         .add_encoding(VncEncoding::CopyRect)
         .add_encoding(VncEncoding::Raw)
-        .add_encoding(VncEncoding::DesktopSizePseudo)
-        .allow_shared(true)
-        .set_pixel_format(PixelFormat::bgra())
+        .add_encoding(VncEncoding::DesktopSizePseudo);
+    if o.local_cursor && !reduced {
+        connector = connector.add_encoding(VncEncoding::CursorPseudo);
+    }
+    let starting = connector
+        .allow_shared(o.shared)
+        .set_pixel_format(if reduced { rgb565() } else { PixelFormat::bgra() })
         .build()?
         .try_start();
     // The handshake has no timeout of its own, and must stop if the tab closes.
@@ -205,19 +284,25 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     let mut last_input: Option<std::time::Instant> = None;
     let clipboard_ok =
         |last: Option<std::time::Instant>| last.is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+    let to_local = o.clipboard.to_local();
+    let pf = if reduced { Pixels::Rgb565 } else { Pixels::Bgra };
     loop {
         tokio::select! {
             ev = vnc.recv_event() => {
                 let ev = ev.map_err(|e| anyhow!("VNC: {e}"))?;
-                handle_event(ev, remote, clipboard_ok(last_input))?;
+                handle_event(ev, remote, to_local && clipboard_ok(last_input), pf)?;
                 // Drain what is already there before repainting.
                 while let Ok(Some(ev)) = vnc.poll_event().await {
-                    handle_event(ev, remote, clipboard_ok(last_input))?;
+                    handle_event(ev, remote, to_local && clipboard_ok(last_input), pf)?;
                 }
                 remote.changed();
             }
             i = input.recv_async() => {
                 let Ok(i) = i else { break };
+                // Watching only: everything but closing stays here.
+                if o.view_only && i != Input::Close {
+                    continue;
+                }
                 last_input = Some(std::time::Instant::now());
                 let events: Vec<X11Event> = match i {
                     Input::Mouse { x, y, buttons: b } => {
@@ -251,6 +336,7 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                             [X11Event::KeyEvent((k, true).into()), X11Event::KeyEvent((k, false).into())]
                         })
                         .collect(),
+                    Input::Clipboard(t) if o.clipboard.to_remote() => vec![X11Event::CopyText(latin1(&t))],
                     Input::Clipboard(_) => Vec::new(),
                     Input::Close => {
                         let _ = vnc.close().await;
@@ -269,7 +355,47 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     Ok(())
 }
 
-fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool) -> Result<()> {
+/// The pixel layout asked of the server.
+#[derive(Clone, Copy, PartialEq)]
+enum Pixels {
+    Bgra,
+    Rgb565,
+}
+
+/// 16-bit colour, little endian: 5 red, 6 green, 5 blue.
+fn rgb565() -> PixelFormat {
+    let mut pf = PixelFormat::bgra();
+    pf.bits_per_pixel = 16;
+    pf.depth = 16;
+    pf.big_endian_flag = 0;
+    pf.true_color_flag = 1;
+    pf.red_max = 31;
+    pf.green_max = 63;
+    pf.blue_max = 31;
+    pf.red_shift = 11;
+    pf.green_shift = 5;
+    pf.blue_shift = 0;
+    pf
+}
+
+/// RGB565 (little endian) to BGRA.
+fn rgb565_to_bgra(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(data.len() * 2);
+    for px in data.chunks_exact(2) {
+        let v = u16::from_le_bytes([px[0], px[1]]);
+        let (r, g, b) = ((v >> 11) & 0x1f, (v >> 5) & 0x3f, v & 0x1f);
+        // Spread to 8 bits so white stays white.
+        out.extend_from_slice(&[(b << 3 | b >> 2) as u8, (g << 2 | g >> 4) as u8, (r << 3 | r >> 2) as u8, 255]);
+    }
+    out
+}
+
+/// The RFB clipboard is Latin-1: other characters become "?".
+fn latin1(s: &str) -> String {
+    s.chars().map(|c| if (c as u32) < 256 { c } else { '?' }).collect()
+}
+
+fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool, pf: Pixels) -> Result<()> {
     match ev {
         VncEvent::SetResolution(s) => {
             remote
@@ -280,11 +406,25 @@ fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool) -> Result<
             remote.set_active(true);
         }
         VncEvent::RawImage(r, data) => {
+            let data = if pf == Pixels::Rgb565 { rgb565_to_bgra(&data) } else { data };
             remote
                 .screen
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .blit(r.x as u32, r.y as u32, r.width as u32, r.height as u32, &data);
+        }
+        VncEvent::SetCursor(r, data) => {
+            let mut slot = remote.cursor.lock().unwrap_or_else(|e| e.into_inner());
+            let generation = slot.as_ref().map_or(0, |c| c.generation) + 1;
+            let (w, h) = (r.width as u32, r.height as u32);
+            *slot = (w > 0 && h > 0 && data.len() == (w * h * 4) as usize).then(|| crate::remote::RemoteCursor {
+                width: w,
+                height: h,
+                hot_x: r.x as u32,
+                hot_y: r.y as u32,
+                bgra: data,
+                generation,
+            });
         }
         VncEvent::Copy(dst, src) => {
             remote.screen.lock().unwrap_or_else(|e| e.into_inner()).copy_rect(
@@ -440,5 +580,76 @@ mod tests {
             }
             assert!(start.elapsed() < Duration::from_secs(5), "ratón={mouse} tecla={key}");
         }
+    }
+
+    /// Thousands of colours (16-bit pixels) and watching only: the picture
+    /// arrives close to the original, and the mouse is not sent.
+    #[test]
+    fn reduced_colours_view_only() {
+        let (w, h) = (64u16, 48u16);
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let (server, mut events) = VncServer::new(w, h, "prueba".into(), None);
+        let mut rgba = vec![0u8; w as usize * h as usize * 4];
+        for px in rgba.chunks_exact_mut(4) {
+            px.copy_from_slice(&[240, 120, 16, 255]);
+        }
+        let server = std::sync::Arc::new(server);
+        let srv = server.clone();
+        runtime().block_on(async { srv.framebuffer().update_cropped(&rgba, 0, 0, w, h).await.unwrap() });
+        let srv = server.clone();
+        runtime().spawn(async move {
+            let _ = srv.listen(port).await;
+        });
+        std::thread::sleep(Duration::from_millis(200));
+
+        let s = connect_session(VncTarget {
+            host: "127.0.0.1".into(),
+            port,
+            options: super::VncOptions {
+                quality: super::VncQuality::Reduced,
+                view_only: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let r = s.remote.clone().unwrap();
+        let start = Instant::now();
+        loop {
+            {
+                let sc = r.screen.lock().unwrap();
+                if r.is_active() && sc.width == w as u32 {
+                    let o = (10 * w as usize + 10) * 4;
+                    let (b, g, rr) = (sc.bgra[o], sc.bgra[o + 1], sc.bgra[o + 2]);
+                    // 5/6/5 bits: within a few steps of the original.
+                    if rr.abs_diff(240) <= 8 && g.abs_diff(120) <= 4 && b.abs_diff(16) <= 8 {
+                        break;
+                    }
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "sin imagen:\n{}", screen(&s));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        r.input.send(Input::Mouse { x: 5, y: 5, buttons: 1 }).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        while let Ok(ev) = events.try_recv() {
+            assert!(!matches!(ev, ServerEvent::PointerMove { .. }), "solo ver: no debe llegar el ratón");
+        }
+    }
+
+    #[test]
+    fn colours_and_clipboard_text() {
+        // White, pure red and pure blue in RGB565 (little endian) -> BGRA.
+        let px = [0xff, 0xff, 0x00, 0xf8, 0x1f, 0x00];
+        assert_eq!(
+            super::rgb565_to_bgra(&px),
+            vec![255, 255, 255, 255, 0, 0, 255, 255, 255, 0, 0, 255]
+        );
+        assert_eq!(super::latin1("año €5"), "año ?5");
+        let o = super::VncOptions::default();
+        assert!(o.shared && !o.view_only && !o.actual_size);
     }
 }

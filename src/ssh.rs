@@ -2,6 +2,7 @@
 //! known_hosts checking, ProxyJump. Prompts (passwords, host-key confirmation)
 //! are shown inside the terminal itself.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -57,6 +58,82 @@ impl AuthMethod {
     }
 }
 
+/// What to do with a host key that is not in known_hosts yet.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum HostKeyPolicy {
+    /// Show the fingerprint and ask (like OpenSSH).
+    #[default]
+    Ask,
+    /// Save new keys without asking; a changed key is still refused.
+    AcceptNew,
+    /// Only hosts already in known_hosts.
+    Strict,
+}
+
+impl HostKeyPolicy {
+    pub const ALL: [HostKeyPolicy; 3] = [HostKeyPolicy::Ask, HostKeyPolicy::AcceptNew, HostKeyPolicy::Strict];
+    pub fn label(self) -> &'static str {
+        match self {
+            HostKeyPolicy::Ask => "Preguntar",
+            HostKeyPolicy::AcceptNew => "Aceptar las nuevas",
+            HostKeyPolicy::Strict => "Solo las conocidas",
+        }
+    }
+}
+
+/// Connection settings of an SSH profile.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SshOptions {
+    /// Seconds between keepalives; 0 = off.
+    pub keepalive_secs: u32,
+    /// Give up connecting after this many seconds.
+    pub connect_timeout_secs: u32,
+    /// Reconnect on its own when an established session drops.
+    pub auto_reconnect: bool,
+    /// zlib compression, for slow links.
+    pub compression: bool,
+    /// Offer only the chosen key files, not every key in the agent.
+    pub identities_only: bool,
+    pub host_key: HostKeyPolicy,
+    /// Also allow SHA-1 key exchange and MACs and CBC ciphers (old devices).
+    pub legacy_algorithms: bool,
+    /// Variables sent to the server (it must accept them with AcceptEnv).
+    pub env: BTreeMap<String, String>,
+    /// TERM given to the server; empty = xterm-256color.
+    pub term: String,
+    /// The SFTP panel of this connection.
+    pub sftp: crate::sftp_panel::SftpOptions,
+}
+
+impl Default for SshOptions {
+    fn default() -> Self {
+        Self {
+            keepalive_secs: 30,
+            connect_timeout_secs: 15,
+            auto_reconnect: false,
+            compression: false,
+            identities_only: false,
+            host_key: HostKeyPolicy::Ask,
+            legacy_algorithms: false,
+            env: BTreeMap::new(),
+            term: String::new(),
+            sftp: Default::default(),
+        }
+    }
+}
+
+impl SshOptions {
+    pub fn term_name(&self) -> &str {
+        let t = self.term.trim();
+        if t.is_empty() { "xterm-256color" } else { t }
+    }
+}
+
+pub const KEEPALIVES: [u32; 6] = [0, 15, 30, 60, 120, 300];
+pub const CONNECT_TIMEOUTS: [u32; 5] = [5, 10, 15, 30, 60];
+pub const TERM_NAMES: [&str; 5] = ["xterm-256color", "xterm", "vt100", "vt220", "linux"];
+
 /// Where to connect. `alias` is the ~/.ssh/config Host name (or profile name).
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SshTarget {
@@ -82,6 +159,8 @@ pub struct SshTarget {
     /// Optional remote shell or command to run instead of the server's default login shell.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shell: Option<String>,
+    #[serde(default)]
+    pub options: SshOptions,
 }
 
 impl SshTarget {
@@ -117,6 +196,7 @@ impl SshTarget {
                 None => Default::default(),
             },
             shell: None,
+            options: SshOptions::default(),
         }
     }
 
@@ -269,6 +349,7 @@ pub struct Client {
     extras: Option<Arc<Extras>>,
     /// Lets the connect timeout stand still while the user answers a prompt.
     user_wait: Arc<UserWait>,
+    host_key: HostKeyPolicy,
 }
 
 /// Tracks whether the handshake is blocked on the user (host-key question),
@@ -444,6 +525,25 @@ impl client::Handler for Client {
         };
         match russh::keys::check_known_hosts(&self.host, self.port, key) {
             Ok(true) => Ok(true),
+            Ok(false) if self.host_key == HostKeyPolicy::Strict => {
+                self.tty.error(&format!(
+                    "'{}' no está en known_hosts y el perfil solo admite claves conocidas. Conexión rechazada.",
+                    self.host
+                ));
+                Ok(false)
+            }
+            Ok(false) if self.host_key == HostKeyPolicy::AcceptNew => {
+                let fp = key.fingerprint(HashAlg::Sha256);
+                match russh::keys::known_hosts::learn_known_hosts(&self.host, self.port, key) {
+                    Ok(()) => self.tty.info(&format!(
+                        "'{}' añadido a known_hosts ({} {fp}).",
+                        self.host,
+                        key.algorithm().as_str()
+                    )),
+                    Err(e) => self.tty.error(&format!("No se pudo guardar en known_hosts: {e}")),
+                }
+                Ok(true)
+            }
             Ok(false) => {
                 let fp = key.fingerprint(HashAlg::Sha256);
                 self.tty.print(&format!(
@@ -625,9 +725,40 @@ fn client_config(target: &SshTarget) -> Arc<client::Config> {
             },
         ]);
     }
+    let o = &target.options;
+    if o.compression {
+        preferred.compression = std::borrow::Cow::Borrowed(&[
+            russh::compression::ZLIB_LEGACY,
+            russh::compression::ZLIB,
+            russh::compression::NONE,
+        ]);
+    }
+    if o.legacy_algorithms {
+        let mut kex = preferred.kex.to_vec();
+        kex.extend([
+            russh::kex::ECDH_SHA2_NISTP256,
+            russh::kex::ECDH_SHA2_NISTP384,
+            russh::kex::ECDH_SHA2_NISTP521,
+            russh::kex::DH_G14_SHA1,
+            russh::kex::DH_GEX_SHA1,
+            russh::kex::DH_G1_SHA1,
+        ]);
+        preferred.kex = std::borrow::Cow::Owned(kex);
+        let mut cipher = preferred.cipher.to_vec();
+        cipher.extend([
+            russh::cipher::AES_128_GCM,
+            russh::cipher::AES_256_CBC,
+            russh::cipher::AES_192_CBC,
+            russh::cipher::AES_128_CBC,
+        ]);
+        preferred.cipher = std::borrow::Cow::Owned(cipher);
+        let mut mac = preferred.mac.to_vec();
+        mac.extend([russh::mac::HMAC_SHA1_ETM, russh::mac::HMAC_SHA1]);
+        preferred.mac = std::borrow::Cow::Owned(mac);
+    }
     Arc::new(client::Config {
         inactivity_timeout: None,
-        keepalive_interval: Some(std::time::Duration::from_secs(30)),
+        keepalive_interval: (o.keepalive_secs > 0).then(|| std::time::Duration::from_secs(u64::from(o.keepalive_secs))),
         keepalive_max: 4,
         preferred,
         ..Default::default()
@@ -656,8 +787,9 @@ fn connect_and_auth<'a>(
             tty: tty.weak(),
             extras,
             user_wait: user_wait.clone(),
+            host_key: target.options.host_key,
         };
-        let timeout = std::time::Duration::from_secs(15);
+        let timeout = std::time::Duration::from_secs(u64::from(target.options.connect_timeout_secs.max(1)));
         let late = || anyhow!("tiempo de espera agotado conectando a {}:{}", target.host, target.port);
         let mut jumps = Vec::new();
         let mut handle = if let Some(jump) = &target.proxy_jump {
@@ -671,6 +803,11 @@ fn connect_and_auth<'a>(
             if !earlier.is_empty() {
                 jt.proxy_jump = Some(earlier.join(","));
             }
+            // Jump hosts connect the same way as the target.
+            jt.options = SshOptions {
+                env: BTreeMap::new(),
+                ..target.options.clone()
+            };
             tty.info(&format!("Saltando a través de {}…", jt.label()));
             let (jh, mut inner_jumps) = connect_and_auth(&jt, tty, depth + 1, None).await?;
             let ch = jh
@@ -748,7 +885,8 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
     .await
     .ok()
     .flatten()
-    .unwrap_or(false);
+    .unwrap_or(false)
+        || target.options.identities_only;
     let configured: Vec<russh::keys::PublicKey> = if use_keys {
         target.identity_files.iter().filter_map(|p| public_half(p)).collect()
     } else {
@@ -1041,6 +1179,7 @@ pub fn connect_session(target: SshTarget) -> Session {
                 forwards.stop_all();
             }
             *handle_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            let was_up = link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
             let why = match result {
                 Ok(End::Exited) | Ok(End::TabClosed) => break,
                 Ok(End::Lost) => "Se ha perdido la conexión.".to_string(),
@@ -1048,6 +1187,13 @@ pub fn connect_session(target: SshTarget) -> Session {
             };
             set_link(&link, LINK_DOWN);
             tty.error(&format!("\n{why}"));
+            if was_up && target.options.auto_reconnect {
+                tty.info(crate::session::AUTO_RECONNECT_HINT);
+                if crate::session::auto_reconnect_countdown(&tty.keys).await {
+                    tty.print("\n");
+                    continue;
+                }
+            }
             tty.info(crate::session::RECONNECT_HINT);
             if crate::session::wait_reconnect_choice_async(&tty.keys).await {
                 tty.print("\n");
@@ -1117,7 +1263,7 @@ async fn run_shell(
     channel
         .request_pty(
             false,
-            "xterm-256color",
+            target.options.term_name(),
             size.0.cols as u32,
             size.0.rows as u32,
             0,
@@ -1139,6 +1285,9 @@ async fn run_shell(
         .filter(|l| !l.is_empty())
         .unwrap_or_else(crate::session::default_lang);
     let _ = channel.set_env(false, "LANG", lang).await;
+    for (k, v) in &target.options.env {
+        let _ = channel.set_env(false, k.as_str(), v.as_str()).await;
+    }
     match target.shell.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(sh) => {
             let cmd = if !sh.contains(char::is_whitespace) && crate::profiles::is_login_shell_bin(sh) {
@@ -1218,4 +1367,36 @@ async fn run_shell(
 /// A channel ending while the connection is still up means the shell closed it.
 fn handle_alive(handle: &SshHandle) -> bool {
     !handle.is_closed()
+}
+
+#[cfg(test)]
+mod options_tests {
+    use super::{SshOptions, SshTarget, client_config};
+
+    #[test]
+    fn profile_options_reach_the_client() {
+        let mut t = SshTarget {
+            host: "example.invalid".into(),
+            port: 22,
+            ..Default::default()
+        };
+        let c = client_config(&t);
+        assert_eq!(c.keepalive_interval, Some(std::time::Duration::from_secs(30)));
+        assert_eq!(c.preferred.compression[0], russh::compression::NONE);
+        assert!(!c.preferred.cipher.contains(&russh::cipher::AES_128_CBC));
+
+        t.options = SshOptions {
+            keepalive_secs: 0,
+            compression: true,
+            legacy_algorithms: true,
+            ..Default::default()
+        };
+        let c = client_config(&t);
+        assert_eq!(c.keepalive_interval, None);
+        assert_eq!(c.preferred.compression[0], russh::compression::ZLIB_LEGACY);
+        assert!(c.preferred.cipher.contains(&russh::cipher::AES_128_CBC));
+        assert!(c.preferred.kex.contains(&russh::kex::DH_G14_SHA1));
+        assert!(c.preferred.mac.contains(&russh::mac::HMAC_SHA1));
+        assert_eq!(SshOptions::default().term_name(), "xterm-256color");
+    }
 }

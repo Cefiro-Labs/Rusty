@@ -639,7 +639,7 @@ impl Sidebar {
                         let title = Some(i2.name.clone());
                         let _ = w2.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| {
-                                ws.open_in_split(launch, title, None, Vec::new(), window, cx)
+                                ws.open_in_split(launch, title, None, Default::default(), window, cx)
                             })
                         });
                     }),
@@ -660,7 +660,7 @@ impl Sidebar {
                     MenuEntry::item("Abrir en panel dividido", move |window, cx| {
                         let _ = w2.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| {
-                                ws.open_in_split(Launch::local(), None, None, Vec::new(), window, cx)
+                                ws.open_in_split(Launch::local(), None, None, Default::default(), window, cx)
                             })
                         });
                     }),

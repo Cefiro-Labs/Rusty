@@ -664,7 +664,15 @@ impl Workspace {
                 color: [r, g, b],
                 launch,
                 script,
-            } => Pane::Leaf(self.make_terminal(launch, Some(title), Some(Rgb { r, g, b }), script, window, cx)),
+                terminal,
+            } => Pane::Leaf(self.make_terminal(
+                launch,
+                Some(title),
+                Some(Rgb { r, g, b }),
+                crate::session::TabSetup { script, terminal },
+                window,
+                cx,
+            )),
             SavedPane::Split { row, ratio, a, b } => Pane::Split {
                 id: next_split_id(),
                 axis: if row { Axis::Row } else { Axis::Column },
@@ -693,6 +701,7 @@ impl Workspace {
                         color: [c.r, c.g, c.b],
                         launch,
                         script: v.session().script.clone(),
+                        terminal: v.session().terminal.clone(),
                     }
                 }
                 Pane::Split { axis, ratio, a, b, .. } => SavedPane::Split {
@@ -734,7 +743,7 @@ impl Workspace {
         launch: Launch,
         title: Option<String>,
         color: Option<Rgb>,
-        script: Vec<crate::script::Step>,
+        setup: crate::session::TabSetup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalView> {
@@ -762,13 +771,19 @@ impl Workspace {
                 }
             }),
             Launch::Ssh(target) => crate::ssh::connect_session(target.clone()),
-            Launch::Telnet { host, port } => crate::telnet::connect_session(host.clone(), *port),
-            Launch::Serial { device, baud } => crate::serial::connect_session(device.clone(), *baud),
+            Launch::Telnet { host, port, options } => {
+                crate::telnet::connect_session(host.clone(), *port, options.clone())
+            }
+            Launch::Serial { device, baud, options } => {
+                crate::serial::connect_session(device.clone(), *baud, options.clone())
+            }
             Launch::Vnc(t) => crate::vnc_client::connect_session(t.clone()),
             Launch::Rdp(t) => crate::rdp_client::connect_session(t.clone()),
         };
         let mut session = session;
-        session.set_login_script(script);
+        // The log first: it picks up what was printed before the script takes it.
+        session.set_terminal(setup.terminal, &title);
+        session.set_login_script(setup.script);
         let term = cx.new(|cx| TerminalView::new(session, title, window, cx));
         self.colors.insert(term.entity_id(), color);
         self.watch_terminal(&term, window, cx);
@@ -797,13 +812,24 @@ impl Workspace {
     }
 
     pub fn open_tab(&mut self, launch: Launch, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_tab_with(launch, None, None, Vec::new(), window, cx);
+        self.open_tab_with(launch, None, None, Default::default(), window, cx);
+    }
+
+    /// A local profile set to start where the focused shell is.
+    fn inherit_cwd(&self, launch: &mut Launch, window: &Window, cx: &App) {
+        if let Launch::Local(o) = launch
+            && o.inherit_cwd
+            && let Some(dir) = self.focused_terminal(window, cx).and_then(|t| t.read(cx).local_cwd())
+        {
+            o.cwd = Some(dir);
+        }
     }
 
     pub fn open_profile(&mut self, p: &Profile, window: &mut Window, cx: &mut Context<Self>) {
-        let launch = p.launch(&crate::ssh_config::SshConfig::load_default());
+        let mut launch = p.launch(&crate::ssh_config::SshConfig::load_default());
+        self.inherit_cwd(&mut launch, window, cx);
         let color = p.color.as_deref().map(color_by_name);
-        self.open_tab_with(launch, Some(p.name.clone()), color, p.login_script.clone(), window, cx);
+        self.open_tab_with(launch, Some(p.name.clone()), color, p.setup(), window, cx);
     }
 
     pub fn open_in_split(
@@ -811,15 +837,15 @@ impl Workspace {
         launch: Launch,
         title: Option<String>,
         color: Option<Rgb>,
-        script: Vec<crate::script::Step>,
+        setup: crate::session::TabSetup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let Some(current) = self.focused_terminal(window, cx) else {
-            self.open_tab_with(launch, title, color, script, window, cx);
+            self.open_tab_with(launch, title, color, setup, window, cx);
             return;
         };
-        let new = self.make_terminal(launch, title, color, script, window, cx);
+        let new = self.make_terminal(launch, title, color, setup, window, cx);
         let tab = &mut self.tabs[self.active];
         tab.root.split(current.entity_id(), Axis::Row, new.clone());
         tab.last_focused = Some(new.clone());
@@ -828,9 +854,10 @@ impl Workspace {
     }
 
     pub fn open_profile_in_split(&mut self, p: &Profile, window: &mut Window, cx: &mut Context<Self>) {
-        let launch = p.launch(&crate::ssh_config::SshConfig::load_default());
+        let mut launch = p.launch(&crate::ssh_config::SshConfig::load_default());
+        self.inherit_cwd(&mut launch, window, cx);
         let color = p.color.as_deref().map(color_by_name);
-        self.open_in_split(launch, Some(p.name.clone()), color, p.login_script.clone(), window, cx);
+        self.open_in_split(launch, Some(p.name.clone()), color, p.setup(), window, cx);
     }
 
     fn open_tab_with(
@@ -838,11 +865,11 @@ impl Workspace {
         launch: Launch,
         title: Option<String>,
         color: Option<Rgb>,
-        script: Vec<crate::script::Step>,
+        setup: crate::session::TabSetup,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let term = self.make_terminal(launch, title, color, script, window, cx);
+        let term = self.make_terminal(launch, title, color, setup, window, cx);
         window.focus(&term.read(cx).focus_handle(cx).clone());
         self.tabs.push(Tab {
             root: Pane::Leaf(term.clone()),
@@ -1035,8 +1062,8 @@ impl Workspace {
         }
         let title = current.read(cx).title.to_string();
         let color = self.colors.get(&current.entity_id()).copied();
-        let script = current.read(cx).session().script.clone();
-        let new = self.make_terminal(launch, Some(title), color, script, window, cx);
+        let setup = current.read(cx).session().setup();
+        let new = self.make_terminal(launch, Some(title), color, setup, window, cx);
         let tab = &mut self.tabs[self.active];
         tab.root.split(current.entity_id(), axis, new.clone());
         tab.last_focused = Some(new.clone());
@@ -1308,9 +1335,9 @@ impl Workspace {
             opts.cwd = v.local_cwd().or(opts.cwd.take());
         }
         let title = v.title.to_string();
-        let script = v.session().script.clone();
+        let setup = v.session().setup();
         let color = self.colors.get(&term.entity_id()).copied();
-        self.open_tab_with(launch, Some(title), color, script, window, cx);
+        self.open_tab_with(launch, Some(title), color, setup, window, cx);
     }
 
     fn rename_tab(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -1448,6 +1475,7 @@ impl Workspace {
                     label: target.label(),
                     slot: s.ssh_handle.clone(),
                     terminal: term.downgrade(),
+                    options: target.options.sftp.clone(),
                 }),
                 _ => None,
             }

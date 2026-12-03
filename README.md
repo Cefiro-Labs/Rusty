@@ -30,6 +30,7 @@ Crea `dist/Rusty.app` (con icono). Arrástrala a Aplicaciones. Para desarrollo:
 | ⌘, | Ajustes |
 | ⌘M / ⌘H / ⌥⌘H | Minimizar / ocultar Rusty / ocultar las demás apps |
 | ⌘C / ⌘V / ⌘A / ⌘K | Copiar / pegar / seleccionar todo / limpiar |
+| ⇧⌘B | Enviar BREAK por el puerto serie |
 | ⌘ + clic | Abrir enlace (URLs y enlaces OSC 8) |
 | ⇧ + ratón | Seleccionar aunque la app capture el ratón (vim, htop) |
 | ⌥ + arrastrar | Selección en bloque |
@@ -79,13 +80,31 @@ La barra lateral muestra tus perfiles en carpetas (que pueden anidarse) y, apart
 
 | Tipo | Campos |
 |---|---|
-| Local | shell, argumentos, carpeta inicial, variables de entorno |
+| Local | shell, argumentos, carpeta inicial, variables de entorno; arranque en su pestaña |
 | SSH | host (o alias de `~/.ssh/config`), puerto, usuario, autenticación, clave, ProxyJump, guardar contraseña |
 | Telnet | host, puerto |
-| Serie | dispositivo (`/dev/cu.*`, detectados automáticamente), baudios (8N1) |
+| Serie | dispositivo (`/dev/cu.*`, detectados automáticamente), baudios; puerto y texto en sus pestañas |
 
 Se guardan en `~/.config/rusty/profiles.toml`; los hosts del antiguo `config.toml` se
 importan la primera vez.
+
+### Local
+
+- **Arranque**: un comando que se escribe al abrir (`htop`, `tmux attach`…), shell de
+  inicio de sesión o no (`-l`), abrir en la carpeta de la pestaña actual y qué hacer al
+  terminar la shell: cerrar, cerrar solo si no hubo error o dejarla abierta para leer el
+  último mensaje (Intro o Esc la cierra).
+
+### Pestaña Terminal (Local, SSH, Telnet y serie)
+
+- **Tema** propio del perfil (por ejemplo, uno rojizo para producción), **fuente** y
+  **tamaño de letra**.
+- **Palabras resaltadas** en toda la salida (`error, warning…`, sin importar mayúsculas).
+- **Campana**: nada, sonido o destello.
+- **Historial** propio (líneas guardadas por encima de la pantalla).
+- Borrar envía **^H** en vez de DEL, para equipos antiguos.
+- **Registro**: guarda lo que se ve en un archivo de texto sin colores, uno por pestaña,
+  en `~/Documents/Rusty/Registros` o la carpeta que elijas.
 
 ### SSH
 
@@ -109,6 +128,28 @@ contra `~/.ssh/known_hosts`.
 - **Reenviar el agente** (`ForwardAgent`) y **X11** (`ForwardX11`; necesita XQuartz).
 - **Proxy**: SOCKS5 o HTTP CONNECT (`[usuario:clave@]host:puerto`) o un comando
   (`ProxyCommand`, con `%h %p %r`), también desde `~/.ssh/config`.
+- **Red**: keepalive (o ninguno), tiempo máximo para conectar y compresión zlib.
+- **Seguridad**: qué hacer con una clave de host nueva (preguntar, aceptarla o rechazarla),
+  probar solo la clave elegida (`IdentitiesOnly`) y permitir algoritmos antiguos (SHA-1,
+  CBC) para equipos viejos.
+- **Sesión**: reconectar sola si se corta, `TERM` y variables de entorno remotas (el
+  servidor debe aceptarlas con `AcceptEnv`). Para abrir un programa en vez de la shell,
+  escríbelo en «Shell».
+
+### Telnet
+
+Qué envía Intro (CR NUL, CR+LF, LF o CR), eco local (no, siempre o solo si el servidor no
+lo hace), el tipo de terminal que se anuncia, modo crudo (TCP sin negociar nada, para
+consolas de servidores de terminales) y reconectar sola si se corta.
+
+### Serie
+
+- **Puerto**: bits de datos (5–8), paridad (ninguna, par, impar), bits de parada (1 o 2),
+  control de flujo (RTS/CTS o XON/XOFF), DTR y RTS al abrir (desactívalos si la placa se
+  reinicia al conectar) y volver a abrir el puerto sola cuando se reconecta el USB.
+- **Texto**: qué envía Intro (CR, LF o CR+LF), salto de línea al recibir LF, eco local,
+  pausas entre caracteres y entre líneas al pegar, vista hexadecimal y hora en cada línea.
+- **BREAK**: ⇧⌘B o Edición › Enviar BREAK.
 
 ### Script de inicio de sesión
 
@@ -140,7 +181,11 @@ funcionan igual que con un terminal.
   - **Sesión**: reconectar solo si se corta (Esc lo cancela).
 - **VNC**: contraseña VNC, o usuario y contraseña de macOS para la «Compartición de pantalla»
   de otro Mac (autenticación ARD). Codificaciones Tight (JPEG), ZRLE, TRLE, CopyRect y Raw.
-  El portapapeles remoto se copia al del Mac.
+  - **Pantalla**: ajustar a la ventana o tamaño real (la imagen se desplaza con el puntero),
+    millones o miles de colores (16 bits, más rápido) y dibujar el puntero aquí, sin retraso.
+  - **Control**: solo ver, portapapeles (en los dos sentidos, solo hacia el remoto, solo
+    hacia el Mac o ninguno; lo copiado en el Mac pasa al hacer clic), enviar ⌘ como Ctrl
+    para PC o Linux, compartir la sesión con otros visores y reconectar sola.
 - Teclado: el texto (con tildes, ñ y teclas muertas) va como texto; las teclas especiales y
   ⌃+tecla como teclas. ⌘V pega el portapapeles en el remoto; el resto de atajos con ⌘ siguen
   siendo de Rusty.
@@ -166,6 +211,10 @@ autenticada (también tras reconectar); si la pestaña aún está conectando, es
   (pasa el ratón por encima para ver qué hace cada uno). También puedes arrastrar desde
   Finder.
 - Las transferencias muestran velocidad y tiempo restante; **Limpiar** quita las terminadas.
+- En la pestaña **Archivos** del perfil SSH: carpeta remota al abrir, carpeta para las
+  descargas, mostrar ocultos, qué hacer si el archivo ya existe (preguntar, sobrescribir,
+  saltar o solo si es más nuevo), conservar fecha y permisos, y cuántos archivos copiar a
+  la vez dentro de una carpeta.
 
 Para que Rusty sepa la carpeta del shell remoto, el título debe ser «user@host: ruta»
 (lo normal en Debian/Ubuntu) o el shell debe enviar OSC 7. En bash, por ejemplo:

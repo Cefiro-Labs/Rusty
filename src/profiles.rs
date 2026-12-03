@@ -37,6 +37,9 @@ pub struct Profile {
     /// Wait for text / type a reply, after connecting.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub login_script: Vec<crate::script::Step>,
+    /// Theme, font, log... for text tabs (local, SSH, Telnet, serial).
+    #[serde(default, skip_serializing_if = "crate::term_options::TermOptions::is_default")]
+    pub terminal: crate::term_options::TermOptions,
     #[serde(flatten)]
     pub kind: ProfileKind,
 }
@@ -71,6 +74,8 @@ pub enum ProfileKind {
         cwd: String,
         #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
         env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "LocalOptions::is_default")]
+        options: LocalOptions,
     },
     Ssh {
         host: String,
@@ -102,16 +107,22 @@ pub enum ProfileKind {
         /// Optional remote shell (e.g. `zsh`, `bash`, `sh`, `fish`; empty = remote default).
         #[serde(default, skip_serializing_if = "is_empty")]
         shell: String,
+        #[serde(default)]
+        options: crate::ssh::SshOptions,
     },
     Telnet {
         host: String,
         #[serde(default = "default_telnet_port")]
         port: u16,
+        #[serde(default)]
+        options: crate::telnet::TelnetOptions,
     },
     Serial {
         device: String,
         #[serde(default = "default_baud")]
         baud: u32,
+        #[serde(default)]
+        options: crate::serial::SerialOptions,
     },
     Vnc {
         host: String,
@@ -122,6 +133,8 @@ pub enum ProfileKind {
         user: String,
         #[serde(default)]
         save_password: bool,
+        #[serde(default)]
+        options: crate::vnc_client::VncOptions,
     },
     Rdp {
         host: String,
@@ -205,6 +218,60 @@ impl ProfileKind {
 /// Named colors for profiles (mapped to the theme's ANSI palette).
 pub const COLORS: [&str; 7] = ["red", "green", "yellow", "blue", "magenta", "cyan", "white"];
 
+/// What a local tab does when its shell ends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OnExit {
+    /// Close the tab.
+    #[default]
+    Close,
+    /// Close it only when the shell ended without an error.
+    CloseIfClean,
+    /// Keep it open to read what was printed.
+    Keep,
+}
+
+impl OnExit {
+    pub const ALL: [OnExit; 3] = [OnExit::Close, OnExit::CloseIfClean, OnExit::Keep];
+    pub fn label(self) -> &'static str {
+        match self {
+            OnExit::Close => "Cerrar",
+            OnExit::CloseIfClean => "Cerrar si no hubo error",
+            OnExit::Keep => "Dejar abierta",
+        }
+    }
+    /// Whether a shell that ended with `code` (None = unknown) closes its tab.
+    pub fn closes(self, code: Option<u32>) -> bool {
+        match self {
+            OnExit::Close => true,
+            OnExit::CloseIfClean => code.unwrap_or(0) == 0,
+            OnExit::Keep => false,
+        }
+    }
+}
+
+/// Extra options of a local profile.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LocalOptions {
+    /// Typed into the shell once it starts.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub startup_command: String,
+    /// Start the shell without `-l` (no login profile).
+    #[serde(skip_serializing_if = "is_false")]
+    pub no_login: bool,
+    pub on_exit: OnExit,
+    /// Start in the folder of the focused local tab.
+    #[serde(skip_serializing_if = "is_false")]
+    pub inherit_cwd: bool,
+}
+
+impl LocalOptions {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Options for a local shell.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -213,6 +280,13 @@ pub struct LocalOpts {
     pub args: Vec<String>,
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub startup_command: String,
+    #[serde(skip_serializing_if = "is_false")]
+    pub no_login: bool,
+    pub on_exit: OnExit,
+    #[serde(skip_serializing_if = "is_false")]
+    pub inherit_cwd: bool,
 }
 
 /// How to start a terminal.
@@ -221,8 +295,18 @@ pub struct LocalOpts {
 pub enum Launch {
     Local(LocalOpts),
     Ssh(SshTarget),
-    Telnet { host: String, port: u16 },
-    Serial { device: String, baud: u32 },
+    Telnet {
+        host: String,
+        port: u16,
+        #[serde(default)]
+        options: crate::telnet::TelnetOptions,
+    },
+    Serial {
+        device: String,
+        baud: u32,
+        #[serde(default)]
+        options: crate::serial::SerialOptions,
+    },
     Vnc(crate::vnc_client::VncTarget),
     Rdp(crate::rdp_client::RdpTarget),
 }
@@ -252,7 +336,7 @@ impl Launch {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| shell_short_name(&crate::settings::effective_default_shell())),
             Launch::Ssh(t) => t.label(),
-            Launch::Telnet { host, port } => format!("telnet {host}:{port}"),
+            Launch::Telnet { host, port, .. } => format!("telnet {host}:{port}"),
             Launch::Serial { device, .. } => device.trim_start_matches("/dev/").to_string(),
             Launch::Vnc(t) => t.label(),
             Launch::Rdp(t) => t.label(),
@@ -270,6 +354,7 @@ impl Profile {
             group,
             color: None,
             login_script: Vec::new(),
+            terminal: Default::default(),
             kind: ProfileKind::Ssh {
                 host,
                 port: 22,
@@ -284,7 +369,16 @@ impl Profile {
                 x11: false,
                 proxy: Default::default(),
                 shell: String::new(),
+                options: Default::default(),
             },
+        }
+    }
+
+    /// Login script and terminal options for its tabs.
+    pub fn setup(&self) -> crate::session::TabSetup {
+        crate::session::TabSetup {
+            script: self.login_script.clone(),
+            terminal: self.terminal.clone(),
         }
     }
 
@@ -296,11 +390,13 @@ impl Profile {
             group,
             color: None,
             login_script: Vec::new(),
+            terminal: Default::default(),
             kind: ProfileKind::Local {
                 shell: String::new(),
                 args: Vec::new(),
                 cwd: String::new(),
                 env: Default::default(),
+                options: Default::default(),
             },
         }
     }
@@ -309,10 +405,13 @@ impl Profile {
     /// directory): with one of these, the generic "Terminal local" entry is
     /// redundant.
     pub fn is_plain_default_shell(&self, default_shell: &str) -> bool {
-        let ProfileKind::Local { shell, args, cwd, .. } = &self.kind else {
+        let ProfileKind::Local {
+            shell, args, cwd, options, ..
+        } = &self.kind
+        else {
             return false;
         };
-        if !cwd.trim().is_empty() || !args.is_empty() {
+        if !cwd.trim().is_empty() || !args.is_empty() || !options.is_default() || !self.terminal.is_default() {
             return false;
         }
         let s = shell.trim();
@@ -338,8 +437,8 @@ impl Profile {
                 let p = if *port == 22 { String::new() } else { format!(":{port}") };
                 format!("{u}{host}{p}")
             }
-            ProfileKind::Telnet { host, port } => format!("telnet {host}:{port}"),
-            ProfileKind::Serial { device, baud } => format!("{device} · {baud}"),
+            ProfileKind::Telnet { host, port, .. } => format!("telnet {host}:{port}"),
+            ProfileKind::Serial { device, baud, options } => format!("{device} · {baud} · {}", options.frame()),
             ProfileKind::Vnc { host, port, user, .. } => {
                 let u = if user.is_empty() {
                     String::new()
@@ -375,11 +474,21 @@ impl Profile {
 
     pub fn launch(&self, ssh: &SshConfig) -> Launch {
         match &self.kind {
-            ProfileKind::Local { shell, args, cwd, env } => Launch::Local(LocalOpts {
+            ProfileKind::Local {
+                shell,
+                args,
+                cwd,
+                env,
+                options,
+            } => Launch::Local(LocalOpts {
                 shell: (!shell.trim().is_empty()).then(|| expand_tilde(shell.trim()).to_string_lossy().to_string()),
                 args: args.clone(),
                 cwd: (!cwd.trim().is_empty()).then(|| expand_tilde(cwd.trim())),
                 env: env.iter().map(|(k, v)| (k.clone(), v.clone())).collect(),
+                startup_command: options.startup_command.clone(),
+                no_login: options.no_login,
+                on_exit: options.on_exit,
+                inherit_cwd: options.inherit_cwd,
             }),
             ProfileKind::Ssh {
                 host,
@@ -395,8 +504,10 @@ impl Profile {
                 x11,
                 proxy,
                 shell,
+                options,
             } => {
                 let mut t = SshTarget::resolve(host, ssh);
+                t.options = options.clone();
                 t.alias = Some(self.name.clone());
                 if !user.is_empty() {
                     t.user = user.clone();
@@ -425,25 +536,29 @@ impl Profile {
                 }
                 Launch::Ssh(t)
             }
-            ProfileKind::Telnet { host, port } => Launch::Telnet {
+            ProfileKind::Telnet { host, port, options } => Launch::Telnet {
                 host: host.clone(),
                 port: *port,
+                options: options.clone(),
             },
-            ProfileKind::Serial { device, baud } => Launch::Serial {
+            ProfileKind::Serial { device, baud, options } => Launch::Serial {
                 device: device.clone(),
                 baud: *baud,
+                options: options.clone(),
             },
             ProfileKind::Vnc {
                 host,
                 port,
                 user,
                 save_password,
+                options,
             } => Launch::Vnc(crate::vnc_client::VncTarget {
                 host: host.clone(),
                 port: *port,
                 user: user.clone(),
                 keychain_id: save_password.then(|| self.id.clone()),
                 name: Some(self.name.clone()),
+                options: options.clone(),
             }),
             ProfileKind::Rdp {
                 host,
@@ -553,6 +668,7 @@ impl Store {
                 group,
                 color: None,
                 login_script: Vec::new(),
+                terminal: Default::default(),
                 kind: ProfileKind::Ssh {
                     host: h.host,
                     port: h.port.unwrap_or(22),
@@ -567,6 +683,7 @@ impl Store {
                     x11: false,
                     proxy: Default::default(),
                     shell: String::new(),
+                    options: Default::default(),
                 },
             });
         }
@@ -849,11 +966,17 @@ mod tests {
                 group: None,
                 color: Some("blue".into()),
                 login_script: Vec::new(),
+                terminal: Default::default(),
                 kind: ProfileKind::Local {
                     shell: "/bin/zsh".into(),
                     args: vec!["-l".into()],
                     cwd: "~/src".into(),
                     env: BTreeMap::from([("FOO".into(), "1".into())]),
+                    options: LocalOptions {
+                        startup_command: "htop".into(),
+                        on_exit: OnExit::Keep,
+                        ..Default::default()
+                    },
                 },
             },
             Profile {
@@ -865,6 +988,13 @@ mod tests {
                     expect: "/\\$ $/".into(),
                     send: "sudo -i".into(),
                 }],
+                terminal: crate::term_options::TermOptions {
+                    theme: "Nord".into(),
+                    font_size: 15.0,
+                    log: true,
+                    highlights: vec!["error".into()],
+                    ..Default::default()
+                },
                 kind: ProfileKind::Ssh {
                     host: "web1".into(),
                     port: 2222,
@@ -885,6 +1015,12 @@ mod tests {
                         value: "p:3128".into(),
                     },
                     shell: "zsh".into(),
+                    options: crate::ssh::SshOptions {
+                        keepalive_secs: 60,
+                        auto_reconnect: true,
+                        env: [("EDITOR".to_string(), "vim".to_string())].into(),
+                        ..Default::default()
+                    },
                 },
             },
             Profile {
@@ -893,9 +1029,15 @@ mod tests {
                 group: Some(g),
                 color: None,
                 login_script: Vec::new(),
+                terminal: Default::default(),
                 kind: ProfileKind::Telnet {
                     host: "192.168.1.1".into(),
                     port: 23,
+                    options: crate::telnet::TelnetOptions {
+                        enter: crate::telnet::Enter::CrLf,
+                        raw: true,
+                        ..Default::default()
+                    },
                 },
             },
             Profile {
@@ -904,9 +1046,15 @@ mod tests {
                 group: None,
                 color: None,
                 login_script: Vec::new(),
+                terminal: Default::default(),
                 kind: ProfileKind::Serial {
                     device: "/dev/cu.usbmodem1".into(),
                     baud: 9600,
+                    options: crate::serial::SerialOptions {
+                        parity: crate::serial::Parity::Even,
+                        data_bits: 7,
+                        ..Default::default()
+                    },
                 },
             },
         ];
@@ -943,9 +1091,11 @@ host = "h"
             group: Some(g.clone()),
             color: None,
             login_script: Vec::new(),
+            terminal: Default::default(),
             kind: ProfileKind::Telnet {
                 host: "h".into(),
                 port: 23,
+                options: Default::default(),
             },
         });
         s.remove_group(&g);
@@ -961,6 +1111,7 @@ host = "h"
             group: None,
             color: None,
             login_script: Vec::new(),
+            terminal: Default::default(),
             kind: ProfileKind::Ssh {
                 host: "10.0.0.5".into(),
                 port: 2200,
@@ -975,6 +1126,7 @@ host = "h"
                 x11: false,
                 proxy: Default::default(),
                 shell: "zsh".into(),
+                options: Default::default(),
             },
         };
         let Launch::Ssh(t) = p.launch(&SshConfig::default()) else {
@@ -1010,9 +1162,11 @@ host = "h"
             group: Some(eu.clone()),
             color: None,
             login_script: Vec::new(),
+            terminal: Default::default(),
             kind: ProfileKind::Telnet {
                 host: "h".into(),
                 port: 23,
+                options: Default::default(),
             },
         });
         s.remove_group(&eu);

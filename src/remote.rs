@@ -143,7 +143,28 @@ pub struct Remote {
     pub link: crate::session::Link,
     /// The session shares the Mac clipboard with the remote one (RDP).
     pub clipboard_sync: AtomicBool,
+    /// Hand the Mac clipboard to the remote one on each click, without
+    /// pressing its paste keys (VNC).
+    pub offer_clipboard: AtomicBool,
+    /// ⌘ shortcuts go to the remote desktop as Ctrl (a PC or Linux).
+    pub cmd_as_ctrl: AtomicBool,
+    /// One remote pixel per point, panned with the pointer, instead of fitted.
+    pub actual_size: AtomicBool,
+    /// The remote pointer, drawn locally where the mouse is.
+    pub cursor: Mutex<Option<RemoteCursor>>,
     wake: flume::Sender<SessionEvent>,
+}
+
+/// A pointer image sent by the server (BGRA) and its hot spot.
+#[derive(Clone, Default)]
+pub struct RemoteCursor {
+    pub width: u32,
+    pub height: u32,
+    pub hot_x: u32,
+    pub hot_y: u32,
+    pub bgra: Vec<u8>,
+    /// Bumped when the image changes.
+    pub generation: u64,
 }
 
 /// Resolves when the tab is closed, so a handshake still in flight can be
@@ -169,6 +190,10 @@ impl Remote {
             viewport: Mutex::new((0.0, 0.0, 1.0)),
             link: crate::session::Link::default(),
             clipboard_sync: AtomicBool::new(false),
+            offer_clipboard: AtomicBool::new(false),
+            cmd_as_ctrl: AtomicBool::new(false),
+            actual_size: AtomicBool::new(false),
+            cursor: Mutex::new(None),
             wake,
         });
         (r, rx)

@@ -9,6 +9,72 @@ use crate::profiles::Launch;
 use crate::session::{GridSize, Resizer, Session};
 use crate::ssh::{ChanReader, ChanWriter};
 
+/// What Return sends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum Enter {
+    /// CR NUL, as the protocol says.
+    #[default]
+    CrNul,
+    CrLf,
+    Lf,
+    Cr,
+}
+
+impl Enter {
+    pub const ALL: [Enter; 4] = [Enter::CrNul, Enter::CrLf, Enter::Lf, Enter::Cr];
+    pub fn label(self) -> &'static str {
+        match self {
+            Enter::CrNul => "Estándar (CR NUL)",
+            Enter::CrLf => "CR+LF",
+            Enter::Lf => "LF",
+            Enter::Cr => "CR",
+        }
+    }
+}
+
+/// When to show typed text locally.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LocalEcho {
+    /// Never: the server echoes.
+    #[default]
+    Off,
+    /// Only while the server has not said it echoes.
+    Auto,
+    On,
+}
+
+impl LocalEcho {
+    pub const ALL: [LocalEcho; 3] = [LocalEcho::Off, LocalEcho::Auto, LocalEcho::On];
+    pub fn label(self) -> &'static str {
+        match self {
+            LocalEcho::Off => "No",
+            LocalEcho::Auto => "Si el servidor no lo hace",
+            LocalEcho::On => "Siempre",
+        }
+    }
+}
+
+/// Settings of a telnet profile.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TelnetOptions {
+    pub enter: Enter,
+    pub local_echo: LocalEcho,
+    /// TERM sent to the server; empty = xterm-256color.
+    pub term: String,
+    /// No option negotiation: bytes go through untouched (raw TCP).
+    pub raw: bool,
+    /// Reconnect on its own when an established session drops.
+    pub auto_reconnect: bool,
+}
+
+impl TelnetOptions {
+    pub fn term_name(&self) -> &str {
+        let t = self.term.trim();
+        if t.is_empty() { "xterm-256color" } else { t }
+    }
+}
+
 const IAC: u8 = 255;
 const DONT: u8 = 254;
 const DO: u8 = 253;
@@ -40,9 +106,20 @@ pub struct Decoder {
     st: St,
     sb: Vec<u8>,
     pub naws: bool,
+    /// The server said WILL ECHO.
+    pub server_echo: bool,
+    /// TERM to announce; empty = xterm-256color.
+    pub term: String,
 }
 
 impl Decoder {
+    pub fn with_term(term: &str) -> Self {
+        Self {
+            term: term.to_string(),
+            ..Default::default()
+        }
+    }
+
     pub fn feed(&mut self, input: &[u8], size: GridSize) -> (Vec<u8>, Vec<u8>) {
         let (mut out, mut reply) = (Vec::new(), Vec::new());
         for &b in input {
@@ -78,7 +155,13 @@ impl Decoder {
                         }
                         DO if opt == TTYPE => reply.extend([IAC, WILL, TTYPE]),
                         DO => reply.extend([IAC, WONT, opt]),
-                        WILL if opt == ECHO || opt == SGA => reply.extend([IAC, DO, opt]),
+                        WILL if opt == ECHO || opt == SGA => {
+                            if opt == ECHO {
+                                self.server_echo = true;
+                            }
+                            reply.extend([IAC, DO, opt])
+                        }
+                        WONT if opt == ECHO => self.server_echo = false,
                         WILL => reply.extend([IAC, DONT, opt]),
                         DONT if opt == NAWS
                             && self.naws => {
@@ -100,7 +183,8 @@ impl Decoder {
                     // TERMINAL-TYPE SEND -> IS xterm-256color
                     if self.sb.as_slice() == [TTYPE, 1] {
                         reply.extend([IAC, SB, TTYPE, 0]);
-                        reply.extend(b"XTERM-256COLOR");
+                        let term = if self.term.trim().is_empty() { "xterm-256color" } else { self.term.trim() };
+                        reply.extend(term.to_ascii_uppercase().bytes().filter(|&b| b != IAC));
                         reply.extend([IAC, SE]);
                     }
                     St::Data
@@ -133,18 +217,45 @@ pub fn naws(size: GridSize) -> Vec<u8> {
 }
 
 /// Escape IAC and send CR as CR NUL, as the protocol requires.
+#[cfg(test)]
 pub fn encode(input: &[u8]) -> Vec<u8> {
+    encode_with(input, Enter::CrNul, false)
+}
+
+/// Bytes for the wire: Return as chosen, IAC escaped unless raw.
+pub fn encode_with(input: &[u8], enter: Enter, raw: bool) -> Vec<u8> {
     let mut v = Vec::with_capacity(input.len());
     for (i, &b) in input.iter().enumerate() {
-        v.push(b);
-        if b == IAC {
-            v.push(IAC);
-        }
         if b == b'\r' && input.get(i + 1) != Some(&b'\n') {
-            v.push(0);
+            v.extend_from_slice(match enter {
+                Enter::CrNul if raw => b"\r",
+                Enter::CrNul => b"\r\0",
+                Enter::CrLf => b"\r\n",
+                Enter::Lf => b"\n",
+                Enter::Cr => b"\r",
+            });
+            continue;
+        }
+        v.push(b);
+        if b == IAC && !raw {
+            v.push(IAC);
         }
     }
     v
+}
+
+/// What local echo shows for typed bytes.
+fn echo_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            b'\r' => out.extend_from_slice(b"\r\n"),
+            0x7f | 0x08 => out.extend_from_slice(b"\x08 \x08"),
+            0x1b => {}
+            _ => out.push(b),
+        }
+    }
+    out
 }
 
 struct NawsResizer(flume::Sender<GridSize>);
@@ -155,7 +266,7 @@ impl Resizer for NawsResizer {
     }
 }
 
-pub fn connect_session(host: String, port: u16) -> Session {
+pub fn connect_session(host: String, port: u16, opts: TelnetOptions) -> Session {
     // Bounded: a flood of output blocks this reader (and so TCP) instead of
     // growing without limit.
     let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
@@ -173,6 +284,7 @@ pub fn connect_session(host: String, port: u16) -> Session {
     session.launch = Some(Launch::Telnet {
         host: host.clone(),
         port,
+        options: opts.clone(),
     });
 
     let link = session.link.clone();
@@ -183,18 +295,24 @@ pub fn connect_session(host: String, port: u16) -> Session {
         };
         loop {
             set_link(&link, LINK_CONNECTING);
-            let failure = run_once(&host, port, &screen_tx, &keys_rx, &resize_rx, &link, &say);
+            let failure = run_once(&host, port, &opts, &screen_tx, &keys_rx, &resize_rx, &link, &say);
             // A clean close ends the tab like a shell exit. A failure stays on
             // screen and offers to reconnect, or nobody would see why.
             let Some(e) = failure else { break };
             if keys_rx.is_disconnected() {
                 break;
             }
+            let was_up = link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
             set_link(&link, LINK_DOWN);
-            say(format!(
-                "\n\x1b[31m{e}\x1b[0m\n\x1b[2m{}\x1b[0m\n",
-                crate::session::RECONNECT_HINT
-            ));
+            say(format!("\n\x1b[31m{e}\x1b[0m\n"));
+            if was_up && opts.auto_reconnect {
+                say(format!("\x1b[2m{}\x1b[0m\n", crate::session::AUTO_RECONNECT_HINT));
+                if crate::session::auto_reconnect_countdown_blocking(&keys_rx) {
+                    say("\n".into());
+                    continue;
+                }
+            }
+            say(format!("\x1b[2m{}\x1b[0m\n", crate::session::RECONNECT_HINT));
             if !crate::session::wait_reconnect_choice(&keys_rx) {
                 break;
             }
@@ -207,9 +325,11 @@ pub fn connect_session(host: String, port: u16) -> Session {
 
 /// One telnet connection, until it ends. `None` = closed cleanly (or the tab
 /// was closed); `Some(reason)` = it could not connect or the connection broke.
+#[allow(clippy::too_many_arguments)]
 fn run_once(
     host: &str,
     port: u16,
+    opts: &TelnetOptions,
     screen_tx: &flume::Sender<Vec<u8>>,
     keys_rx: &flume::Receiver<Vec<u8>>,
     resize_rx: &flume::Receiver<GridSize>,
@@ -241,6 +361,7 @@ fn run_once(
     let _ = stream.set_nodelay(true);
     let size = Arc::new(Mutex::new(GridSize { cols: 80, rows: 24 }));
     let naws_on = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let server_echo = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (Ok(w_stream), Ok(s_stream)) = (stream.try_clone(), stream.try_clone()) else {
         return Some("No se pudo duplicar el socket TCP.".into());
     };
@@ -249,18 +370,29 @@ fn run_once(
 
     // Keys and resizes -> server.
     let keys_thread = {
-        let (writer, size, naws_on) = (writer.clone(), size.clone(), naws_on.clone());
+        let (writer, size, naws_on, server_echo) = (writer.clone(), size.clone(), naws_on.clone(), server_echo.clone());
         let (keys_rx, resize_rx) = (keys_rx.clone(), resize_rx.clone());
+        let (o, echo_tx) = (opts.clone(), screen_tx.clone());
         std::thread::spawn(move || {
             loop {
                 let alive = flume::Selector::new()
                     .recv(&stop_rx, |_| false)
                     .recv(&keys_rx, |k| match k {
-                        Ok(bytes) => writer
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .write_all(&encode(&bytes))
-                            .is_ok(),
+                        Ok(bytes) => {
+                            let echo = match o.local_echo {
+                                LocalEcho::Off => false,
+                                LocalEcho::On => true,
+                                LocalEcho::Auto => !server_echo.load(std::sync::atomic::Ordering::Relaxed),
+                            };
+                            if echo {
+                                let _ = echo_tx.send(echo_bytes(&bytes));
+                            }
+                            writer
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .write_all(&encode_with(&bytes, o.enter, o.raw))
+                                .is_ok()
+                        }
                         Err(_) => false,
                     })
                     .recv(&resize_rx, |r| match r {
@@ -288,7 +420,7 @@ fn run_once(
 
     // Server -> screen.
     let mut reader = stream;
-    let mut dec = Decoder::default();
+    let mut dec = Decoder::with_term(opts.term_name());
     let mut buf = vec![0u8; 32 * 1024];
     let mut failure = None;
     loop {
@@ -299,10 +431,16 @@ fn run_once(
                 failure = Some(format!("Conexión perdida: {e}"));
                 break;
             }
+            Ok(n) if opts.raw => {
+                if screen_tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
             Ok(n) => {
                 let cur_size = *size.lock().unwrap_or_else(|e| e.into_inner());
                 let (out, reply) = dec.feed(&buf[..n], cur_size);
                 naws_on.store(dec.naws, std::sync::atomic::Ordering::Relaxed);
+                server_echo.store(dec.server_echo, std::sync::atomic::Ordering::Relaxed);
                 if !reply.is_empty() {
                     let _ = writer.lock().unwrap_or_else(|e| e.into_inner()).write_all(&reply);
                 }
@@ -351,6 +489,21 @@ mod tests {
         assert_eq!(encode(b"ls\r"), vec![b'l', b's', b'\r', 0]);
         assert_eq!(encode(&[255]), vec![255, 255]);
         assert_eq!(encode(b"\r\n"), b"\r\n".to_vec());
+        assert_eq!(encode_with(b"ls\r", Enter::CrLf, false), b"ls\r\n");
+        assert_eq!(encode_with(b"ls\r", Enter::Lf, false), b"ls\n");
+        assert_eq!(encode_with(&[b'\r', 255], Enter::CrNul, true), vec![b'\r', 255]);
+    }
+
+    #[test]
+    fn options() {
+        // The chosen TERM is announced, and WILL/WONT ECHO is tracked.
+        let mut d = Decoder::with_term("vt100");
+        let (_, r) = d.feed(&[IAC, SB, TTYPE, 1, IAC, SE, IAC, WILL, ECHO], SZ);
+        assert!(r.windows(5).any(|w| w == b"VT100"), "{r:?}");
+        assert!(d.server_echo);
+        d.feed(&[IAC, WONT, ECHO], SZ);
+        assert!(!d.server_echo);
+        assert_eq!(echo_bytes(b"ab\r\x7f"), b"ab\r\n\x08 \x08");
     }
 
     #[test]
@@ -371,7 +524,7 @@ mod tests {
             c.write_all(b"\r\nhola ana\r\n").unwrap();
             got
         });
-        let s = connect_session("127.0.0.1".into(), port);
+        let s = connect_session("127.0.0.1".into(), port, Default::default());
         let screen = || {
             use alacritty_terminal::grid::Dimensions;
             use alacritty_terminal::index::{Column, Line, Point};
