@@ -163,7 +163,11 @@ funcionan igual que con un terminal.
   - **Sesión**: reconectar solo si se corta (Esc lo cancela).
 - **VNC**: contraseña VNC, o usuario y contraseña de macOS para la «Compartición de pantalla»
   de otro Mac (autenticación ARD). Codificaciones Tight (JPEG), ZRLE, TRLE, CopyRect y Raw.
-  El portapapeles remoto se copia al del Mac.
+  - **Pantalla**: ajustar a la ventana o tamaño real (la imagen se desplaza con el puntero),
+    millones o miles de colores (16 bits, más rápido) y dibujar el puntero aquí, sin retraso.
+  - **Control**: solo ver, portapapeles (en los dos sentidos, solo hacia el remoto, solo
+    hacia el Mac o ninguno; lo copiado en el Mac pasa al hacer clic), enviar ⌘ como Ctrl
+    para PC o Linux, compartir la sesión con otros visores y reconectar sola.
 - Teclado: el texto (con tildes, ñ y teclas muertas) va como texto; las teclas especiales y
   ⌃+tecla como teclas. ⌘V pega el portapapeles en el remoto; el resto de atajos con ⌘ siguen
   siendo de Rusty.

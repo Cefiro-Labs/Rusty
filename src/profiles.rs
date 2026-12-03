@@ -128,6 +128,8 @@ pub enum ProfileKind {
         user: String,
         #[serde(default)]
         save_password: bool,
+        #[serde(default)]
+        options: crate::vnc_client::VncOptions,
     },
     Rdp {
         host: String,
@@ -459,12 +461,14 @@ impl Profile {
                 port,
                 user,
                 save_password,
+                options,
             } => Launch::Vnc(crate::vnc_client::VncTarget {
                 host: host.clone(),
                 port: *port,
                 user: user.clone(),
                 keychain_id: save_password.then(|| self.id.clone()),
                 name: Some(self.name.clone()),
+                options: options.clone(),
             }),
             ProfileKind::Rdp {
                 host,

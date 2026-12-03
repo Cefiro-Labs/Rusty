@@ -73,6 +73,8 @@ pub struct TerminalView {
     /// Remote desktop: last uploaded frame and where it was drawn.
     video: Option<(u64, Arc<RenderImage>)>,
     video_rect: Option<Bounds<Pixels>>,
+    /// The remote pointer image, uploaded (by its generation).
+    cursor_img: Option<(u64, Arc<RenderImage>)>,
     remote_buttons: u8,
     remote_mods: Modifiers,
     /// Keys sent as key-down, to send their key-up.
@@ -240,6 +242,7 @@ impl TerminalView {
             menu: None,
             video: None,
             video_rect: None,
+            cursor_img: None,
             remote_buttons: 0,
             remote_mods: Modifiers::default(),
             remote_keys: Default::default(),
@@ -326,6 +329,28 @@ impl TerminalView {
     fn remote_key(&mut self, ev: &KeyDownEvent, r: &Remote, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
         let m = k.modifiers;
+        if m.platform && r.cmd_as_ctrl.load(std::sync::atomic::Ordering::Relaxed) && !rusty_shortcut(k) {
+            // ⌘ works like Ctrl on a PC: ⌘C, ⌘V, ⌘Z… (Rusty keeps its own).
+            if k.key == "v"
+                && r.offer_clipboard.load(std::sync::atomic::Ordering::Relaxed)
+                && let Some(t) = cx.read_from_clipboard().and_then(|c| c.text())
+            {
+                let _ = r.input.send(RemoteInput::Clipboard(t.to_string()));
+            }
+            let _ = r.input.send(RemoteInput::Modifier {
+                which: Mod::Control,
+                down: true,
+            });
+            for down in [true, false] {
+                let _ = r.input.send(RemoteInput::Key { key: k.key.clone(), down });
+            }
+            let _ = r.input.send(RemoteInput::Modifier {
+                which: Mod::Control,
+                down: false,
+            });
+            cx.stop_propagation();
+            return;
+        }
         if m.platform {
             // ⌘ shortcuts stay with Rusty; ⌘V pastes into the remote desktop.
             if k.key == "v" {
@@ -820,7 +845,8 @@ impl TerminalView {
         window.focus(&self.focus);
         if let Some(r) = self.active_remote() {
             // Offer what was copied on the Mac meanwhile, so Ctrl+V works there.
-            if r.clipboard_sync.load(std::sync::atomic::Ordering::Relaxed)
+            if (r.clipboard_sync.load(std::sync::atomic::Ordering::Relaxed)
+                || r.offer_clipboard.load(std::sync::atomic::Ordering::Relaxed))
                 && let Some(t) = cx.read_from_clipboard().and_then(|c| c.text())
             {
                 let _ = r.input.send(RemoteInput::Clipboard(t.to_string()));
@@ -882,6 +908,12 @@ impl TerminalView {
     fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
         if let Some(r) = self.active_remote() {
             self.remote_mouse(&r, ev.position);
+            // The picture pans with the pointer, or the pointer is drawn here.
+            if r.actual_size.load(std::sync::atomic::Ordering::Relaxed)
+                || r.cursor.lock().unwrap_or_else(|e| e.into_inner()).is_some()
+            {
+                cx.notify();
+            }
             return;
         }
         let Some((row, col, side)) = self.cell_at(ev.position) else {
@@ -1614,11 +1646,34 @@ impl Render for TerminalView {
     }
 }
 
+/// Where a picture of length `content` starts inside `view`: centred when it
+/// fits, else panned so `pointer` (0..1 across the view) shows that part.
+fn pan_offset(view: f32, content: f32, pointer: f32) -> f32 {
+    if content <= view {
+        (view - content) / 2.0
+    } else {
+        -(content - view) * pointer.clamp(0.0, 1.0)
+    }
+}
+
+/// ⌘ keys Rusty keeps for itself even when ⌘ goes to the remote desktop as Ctrl.
+fn rusty_shortcut(k: &Keystroke) -> bool {
+    let m = k.modifiers;
+    m.shift
+        || m.alt
+        || matches!(
+            k.key.as_str(),
+            "t" | "n" | "w" | "q" | "d" | "p" | "b" | "m" | "h" | "," | "[" | "]" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "tab"
+        )
+}
+
 impl TerminalView {
     /// The remote desktop, fitted to the pane.
     fn render_remote(&mut self, r: Arc<Remote>, cx: &mut Context<Self>) -> AnyElement {
         let entity = cx.entity();
         let focus = self.focus.clone();
+        let rp = r.clone();
+        let has_cursor = r.cursor.lock().unwrap_or_else(|e| e.into_inner()).is_some();
         div()
             .id("remote")
             .track_focus(&self.focus)
@@ -1639,6 +1694,7 @@ impl TerminalView {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .size_full()
             .bg(black())
+            .when(has_cursor, |d| d.cursor(CursorStyle::None))
             .child(
                 canvas(
                     {
@@ -1679,17 +1735,50 @@ impl TerminalView {
                             return;
                         }
                         let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                        let k = (bw / iw).min(bh / ih);
+                        let actual = rp.actual_size.load(std::sync::atomic::Ordering::Relaxed);
+                        let k = if actual { 1.0 } else { (bw / iw).min(bh / ih) };
                         let (dw, dh) = (iw * k, ih * k);
+                        let mouse = window.mouse_position();
+                        let mx = f32::from(mouse.x - bounds.origin.x) / bw;
+                        let my = f32::from(mouse.y - bounds.origin.y) / bh;
                         let dest = Bounds::new(
                             point(
-                                bounds.origin.x + px((bw - dw) / 2.0),
-                                bounds.origin.y + px((bh - dh) / 2.0),
+                                bounds.origin.x + px(pan_offset(bw, dw, mx)),
+                                bounds.origin.y + px(pan_offset(bh, dh, my)),
                             ),
                             size(px(dw), px(dh)),
                         );
-                        let _ = window.paint_image(dest, Corners::default(), img, 0, false);
+                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                            let _ = window.paint_image(dest, Corners::default(), img, 0, false);
+                        });
                         entity.update(cx, |v, _| v.video_rect = Some(dest));
+                        // The remote pointer, where the mouse is.
+                        let cursor = rp.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                        if let Some(c) = cursor
+                            && bounds.contains(&mouse)
+                        {
+                            let cached = entity.read(cx).cursor_img.clone();
+                            let cimg = match cached {
+                                Some((g, i)) if g == c.generation => Some(i),
+                                old => {
+                                    if let Some((_, o)) = old {
+                                        let _ = window.drop_image(o);
+                                    }
+                                    let made = image::RgbaImage::from_raw(c.width, c.height, c.bgra.clone())
+                                        .map(|b| Arc::new(RenderImage::new(vec![image::Frame::new(b)])));
+                                    entity.update(cx, |v, _| v.cursor_img = made.clone().map(|i| (c.generation, i)));
+                                    made
+                                }
+                            };
+                            if let Some(cimg) = cimg {
+                                let at = point(
+                                    mouse.x - px(c.hot_x as f32 * k),
+                                    mouse.y - px(c.hot_y as f32 * k),
+                                );
+                                let csize = size(px(c.width as f32 * k), px(c.height as f32 * k));
+                                let _ = window.paint_image(Bounds::new(at, csize), Corners::default(), cimg, 0, false);
+                            }
+                        }
                     },
                 )
                 .size_full(),
@@ -1700,7 +1789,16 @@ impl TerminalView {
 
 #[cfg(test)]
 mod tests {
-    use super::{find_url, regex_escape};
+    use super::{find_url, pan_offset, regex_escape};
+
+    #[test]
+    fn panning() {
+        // Fits: centred. Larger: follows the pointer from edge to edge.
+        assert_eq!(pan_offset(100.0, 60.0, 0.9), 20.0);
+        assert_eq!(pan_offset(100.0, 300.0, 0.0), 0.0);
+        assert_eq!(pan_offset(100.0, 300.0, 1.0), -200.0);
+        assert_eq!(pan_offset(100.0, 300.0, 0.5), -100.0);
+    }
     use crate::session::{GridSize, Session};
     use alacritty_terminal::grid::Dimensions;
     use alacritty_terminal::index::{Boundary, Direction, Line, Point as GridPoint, Side};
