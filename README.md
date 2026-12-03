@@ -117,6 +117,39 @@ para SFTP), Telnet, VNC y RDP.
 - Si el perfil SSH tiene además su propio proxy o `ProxyCommand`, manda el gateway.
 - VNC no cifra: desde el gateway hasta el servidor el tráfico va en claro.
 
+#### Gateways VPN (WireGuard y OpenVPN)
+
+Un gateway también puede ser una **VPN WireGuard** u **OpenVPN** que Rusty conecta dentro
+de una pequeña máquina virtual Linux propia (Virtualization.framework, solo Mac con Apple
+silicon). Así puedes tener a la vez las VPN de varios clientes, aunque usen las mismas
+subredes, y ninguna toca la red del Mac: ni rutas, ni DNS, ni interfaces nuevas.
+
+- **Nuevo gateway** › *WireGuard* o *OpenVPN* › **Importar archivo…** (un `.conf` o un
+  `.ovpn`) o **Pegar**. Los archivos que el `.ovpn` menciona (`ca`, `cert`, `key`,
+  `tls-auth`…) se incorporan al importarlo. Si el servidor OpenVPN pide usuario y
+  contraseña, se escriben en el gateway.
+- La configuración y la contraseña se guardan en el **Llavero** (`gateway:<id>`), nunca
+  en `profiles.toml`.
+- La VPN se conecta sola la primera vez que abres un perfil que sale por ella; la pestaña
+  muestra el progreso. La barra lateral indica si está *conectando*, *conectada* o
+  *caída*, y la etiqueta de la pestaña se pone roja si el túnel cae. Clic derecho ›
+  **Desconectar la VPN**.
+- **Kill switch**: las conexiones de un gateway VPN solo pueden salir por su túnel. Si el
+  túnel cae, fallan en vez de salir por tu red normal. Los nombres se resuelven con el DNS
+  que da la VPN.
+- La VM arranca en menos de un segundo, usa unos 60 MB de memoria con varias VPN y sigue
+  en marcha al cerrar Rusty mientras haya VPN conectadas; sin ellas se apaga sola a los
+  diez minutos. **Ajustes › Gateways VPN** muestra su estado, permite apagarla, ver los
+  registros y cambiar procesadores y memoria.
+- La primera vez Rusty descarga la imagen de la VM (unos 28 MB) de las *releases* del
+  repositorio y comprueba su SHA-256. Mientras el repositorio sea privado necesita un
+  token: el de `gh auth login` o la variable `GITHUB_TOKEN`. También necesita `gvproxy`,
+  que ya trae podman (`brew install podman`).
+- Al ejecutar con `cargo run`, la primera vez Rusty se copia a
+  `~/Library/Application Support/Rusty/bin/rusty-vmd` y se firma con el permiso de
+  virtualización; `scripts/bundle.sh` firma la app con ese permiso directamente.
+- Registros, sockets e imágenes: `~/Library/Application Support/Rusty/vm/`.
+
 ### Local
 
 - **Arranque**: un comando que se escribe al abrir (`htop`, `tmux attach`…), shell de

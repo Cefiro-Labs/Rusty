@@ -29,5 +29,17 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </dict>
 </plist>
 PLIST
-codesign --force --deep -s - "$APP" 2>/dev/null || true
+# The gateway micro-VM (rusty --vmd) needs the virtualization entitlement.
+ENT=$(mktemp)
+cat > "$ENT" <<ENTITLEMENTS
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>com.apple.security.virtualization</key><true/>
+</dict>
+</plist>
+ENTITLEMENTS
+codesign --force --deep -s - --entitlements "$ENT" "$APP" 2>/dev/null || true
+rm -f "$ENT"
 echo "Listo: $APP"

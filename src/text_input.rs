@@ -83,6 +83,12 @@ impl TextInput {
         self
     }
 
+    /// Shows bullets instead of the text (passwords).
+    pub fn masked(mut self) -> Self {
+        self.masked = true;
+        self
+    }
+
     pub fn select_all(&mut self) {
         self.cursor = self.len();
         self.anchor = (self.cursor > 0).then_some(0);

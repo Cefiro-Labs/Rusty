@@ -3,12 +3,18 @@
 name: VM de gateways
 
 on:
+  # Any branch: the first build of a new image version (vm/Cargo.toml) is
+  # published as release vm-vX.Y.Z; Rusty pins its hashes (src/vmd.rs, IMAGE)
+  # and downloads it from there. Later builds of the same version only test.
   push:
-    branches: [main]
     paths: ["vm/**", ".github/workflows/vm-image.yml"]
+
   pull_request:
     paths: ["vm/**", ".github/workflows/vm-image.yml"]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   image:
@@ -39,3 +45,16 @@ jobs:
             vm/out/rootfs.erofs
             vm/out/SHA256SUMS
             vm/out/rootfs-packages.txt
+      - name: Publicar la release (solo la primera vez de cada versión)
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          tag="vm-v$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "La release $tag ya existe: no se toca (cambia la versión en vm/Cargo.toml para publicar otra)."
+            exit 0
+          fi
+          gh release create "$tag" out/Image out/rootfs.erofs out/SHA256SUMS out/rootfs-packages.txt \
+            --target "$GITHUB_SHA" --prerelease --title "Imagen de la VM de gateways $tag" \
+            --notes "Kernel e imagen raíz de la micro-VM de gateways, construidos por CI desde $GITHUB_SHA. Rusty comprueba estos SHA-256 antes de usarlos: $(tr '\n' ' ' < out/SHA256SUMS)"

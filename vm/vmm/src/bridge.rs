@@ -18,7 +18,7 @@ pub type Dial = Arc<dyn Fn() -> io::Result<UnixStream> + Send + Sync>;
 
 /// Reads one line without buffering past it (the rest of the stream may be
 /// a raw pipe).
-fn read_line_unbuffered(s: &mut impl Read) -> io::Result<String> {
+pub fn read_line_unbuffered(s: &mut impl Read) -> io::Result<String> {
     let mut line = Vec::new();
     let mut b = [0u8; 1];
     loop {

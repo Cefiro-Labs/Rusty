@@ -15,11 +15,9 @@
 // Off macOS only `ctl` and the tests are built.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-mod bridge;
+use rusty_vmm::bridge;
 #[cfg(target_os = "macos")]
-mod sign;
-#[cfg(target_os = "macos")]
-mod vm;
+use rusty_vmm::{sign, vm};
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -127,7 +125,7 @@ fn run(args: &[String]) -> Result<(), String> {
             _ => return Err(format!("argumento desconocido: {a}\n{USAGE}")),
         }
     }
-    sign::ensure_entitled()?;
+    sign::ensure_entitled("rusty-vmm")?;
 
     let image_dir = std::fs::canonicalize(&image_dir).map_err(|e| format!("{}: {e}", image_dir.display()))?;
     let gvproxy = gvproxy

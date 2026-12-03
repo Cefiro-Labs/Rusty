@@ -1,7 +1,9 @@
 //! Gateways: where a profile's connections leave from.
 //!
 //! A gateway is a named exit point shared by many profiles: a proxy (SOCKS5,
-//! HTTP CONNECT or a command) or an SSH server used as a jump host. Profiles
+//! HTTP CONNECT or a command), an SSH server used as a jump host, or a VPN
+//! (WireGuard, OpenVPN) that runs isolated inside the gateway micro-VM
+//! (`vmd`), so it never changes the Mac's routes or DNS. Profiles
 //! and folders pick one (folders pass it down to what they contain), and every
 //! network backend (SSH, Telnet, VNC, RDP) asks [`connect`] for its stream
 //! instead of opening a TCP connection from the Mac.
@@ -50,12 +52,26 @@ pub enum GatewayKind {
         #[serde(default)]
         jump: String,
     },
+    /// WireGuard inside the gateway micro-VM; its configuration is in the
+    /// Keychain (see `vmd`).
+    Wireguard {},
+    /// OpenVPN inside the gateway micro-VM; the `.ovpn` and the password are
+    /// in the Keychain.
+    Openvpn {
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        user: String,
+    },
     /// Named by a profile but no longer defined. Connecting fails instead of
     /// silently going direct.
     Missing,
 }
 
 impl GatewayKind {
+    /// Whether it runs inside the gateway micro-VM.
+    pub fn in_vm(&self) -> bool {
+        matches!(self, GatewayKind::Wireguard {} | GatewayKind::Openvpn { .. })
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             GatewayKind::Proxy { proxy } => match proxy.kind {
@@ -65,6 +81,8 @@ impl GatewayKind {
                 ProxyKind::None => "Proxy",
             },
             GatewayKind::Ssh { .. } => "SSH",
+            GatewayKind::Wireguard {} => "WireGuard",
+            GatewayKind::Openvpn { .. } => "OpenVPN",
             GatewayKind::Missing => "No existe",
         }
     }
@@ -106,6 +124,7 @@ impl Gateway {
                 format!("{} {addr}", self.kind.label())
             }
             GatewayKind::Ssh { jump } => format!("SSH {jump}"),
+            GatewayKind::Wireguard {} | GatewayKind::Openvpn { .. } => format!("{} en la VM", self.kind.label()),
             GatewayKind::Missing => "gateway eliminado".into(),
         }
     }
@@ -182,6 +201,7 @@ pub async fn connect(gw: &Gateway, host: &str, port: u16, user: &str, tty: &Tty)
         GatewayKind::Ssh { jump } => crate::ssh::open_tunnel(jump, host, port, tty)
             .await
             .map_err(|e| format!("gateway «{}»: {e:#}", gw.name)),
+        GatewayKind::Wireguard {} | GatewayKind::Openvpn { .. } => crate::vmd::connect(gw, host, port, tty).await,
         GatewayKind::Missing => Err(gw.problem().unwrap_or_default()),
     }
 }

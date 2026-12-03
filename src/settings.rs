@@ -93,6 +93,10 @@ pub struct Settings {
     pub sftp_width: f32,
     /// Sidebar folders left collapsed.
     pub collapsed_folders: Vec<String>,
+    /// CPUs of the gateway micro-VM.
+    pub vm_cpus: usize,
+    /// Memory of the gateway micro-VM, in MiB.
+    pub vm_memory_mib: u64,
 }
 
 impl Default for Settings {
@@ -119,6 +123,8 @@ impl Default for Settings {
             sidebar_width: 248.0,
             sftp_width: 360.0,
             collapsed_folders: Vec::new(),
+            vm_cpus: 2,
+            vm_memory_mib: 512,
         }
     }
 }

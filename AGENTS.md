@@ -68,7 +68,8 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
 | `ssh_config.rs` | Lector mínimo de `~/.ssh/config` (Host, comodines, Include) |
 | `forward.rs` / `forwards_dialog.rs` | Redirecciones -L/-R/-D y su diálogo en vivo |
 | `proxy.rs` | SOCKS5, HTTP CONNECT y ProxyCommand |
-| `gateway.rs` / `gateway_dialog.rs` | Gateways (proxy o salto SSH) por los que salen perfiles y carpetas; `connect()` da el flujo a cada backend; known_hosts por gateway |
+| `gateway.rs` / `gateway_dialog.rs` | Gateways (proxy, salto SSH o VPN en la micro-VM) por los que salen perfiles y carpetas; `connect()` da el flujo a cada backend; known_hosts por gateway |
+| `vmd.rs` | Gateways VPN: arranca el daemon `rusty --vmd` (crate `vm/vmm`), levanta el túnel con la configuración del Llavero y abre flujos dentro; estados para la barra lateral |
 | `x11.rs` | Reenvío X11 hacia XQuartz |
 | `sftp_panel.rs` | Panel SFTP lateral que reutiliza la conexión SSH de la pestaña |
 | `telnet.rs` | Cliente Telnet (ECHO, SGA, NAWS, TERMINAL-TYPE) |
@@ -94,7 +95,8 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
 
 Todo bajo `~/.config/rusty/`: `settings.toml`, `profiles.toml` (perfiles, carpetas y
 gateways), `session.toml`, `rdp_known_hosts`, `known_hosts.d/<gateway>` (y `config.toml`
-antiguo). SSH usa `~/.ssh/config` y `~/.ssh/known_hosts`.
+antiguo). SSH usa `~/.ssh/config` y `~/.ssh/known_hosts`. La VM de gateways guarda imagen,
+sockets y registros en `~/Library/Application Support/Rusty/vm/`.
 
 ## Convenciones
 
@@ -117,8 +119,9 @@ antiguo). SSH usa `~/.ssh/config` y `~/.ssh/known_hosts`.
 
 ## VM de gateways (`vm/`)
 
-Prototipo (Fase 0) de la micro-VM Linux que aislará las VPN; workspace de Cargo
-aparte, la compilación de la app no lo toca. Detalles en `vm/README.md`.
+Micro-VM Linux que aísla las VPN de los gateways. `vm/` es un workspace de Cargo aparte;
+la app depende por ruta de `vm/vmm` (biblioteca: daemon, imagen, puente vsock), pero no de
+`vm/agent`, que solo compila para Linux. Detalles en `vm/README.md`.
 
 ```bash
 cd vm && cargo test                    # tests del agente y de rusty-vmm (Linux o macOS)
@@ -127,5 +130,9 @@ vm/image/test-e2e.py                   # e2e en QEMU
 ```
 
 - `vm/agent` solo compila para Linux (corre dentro de la VM); `vm/vmm` ejecuta la VM solo en
-  macOS, pero su puente SOCKS/control se prueba también en Linux.
+  macOS, pero su puente, el daemon, la descarga de la imagen y la importación de `.conf`/`.ovpn`
+  se prueban también en Linux.
+- Cambiar el agente o la imagen: sube la versión de `vm/Cargo.toml` → el primer CI de esa
+  versión publica la release `vm-vX.Y.Z` → fija la etiqueta y los SHA-256 en `IMAGE` de
+  `src/vmd.rs`.
 - Los mensajes al usuario van en español, igual que en la app.

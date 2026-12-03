@@ -587,6 +587,8 @@ pub struct Workspace {
     /// Last known window frame, saved with the session.
     bounds: WindowBounds,
     _bounds_sub: Option<Subscription>,
+    /// Redraws the tab badges when a VPN tunnel changes state.
+    _tunnels: Option<Task<()>>,
 }
 
 impl Workspace {
@@ -612,7 +614,21 @@ impl Workspace {
             tab_scroll: ScrollHandle::new(),
             bounds: window.window_bounds(),
             _bounds_sub: None,
+            _tunnels: None,
         };
+        ws._tunnels = Some(cx.spawn(async move |this, cx| {
+            let mut seen = crate::vmd::generation();
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                let now = crate::vmd::generation();
+                if now != seen {
+                    seen = now;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }
+        }));
         ws._bounds_sub = Some(cx.observe_window_bounds(window, |ws, window, _| {
             ws.bounds = window.window_bounds();
         }));
@@ -965,7 +981,11 @@ impl Workspace {
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("¿Borrar el gateway «{}»?", g.name),
-            Some("Los perfiles y carpetas que lo usan pasan a heredar el de su carpeta. Las pestañas abiertas siguen conectadas."),
+            Some(if g.kind.in_vm() {
+                "Los perfiles y carpetas que lo usan pasan a heredar el de su carpeta. Su VPN se desconecta y su configuración se borra del Llavero."
+            } else {
+                "Los perfiles y carpetas que lo usan pasan a heredar el de su carpeta. Las pestañas abiertas siguen conectadas."
+            }),
             &["Borrar gateway", "Cancelar"],
             cx,
         );
@@ -977,6 +997,10 @@ impl Workspace {
                 s.remove_gateway(&g.id);
                 s.save()
             });
+            if g.kind.in_vm() {
+                // Its tunnel and its secrets go with it.
+                std::thread::spawn(move || crate::vmd::forget(&g));
+            }
             let _ = ws.update(cx, |ws, cx| ws.profiles_changed(cx));
         })
         .detach();
@@ -1721,10 +1745,12 @@ impl Workspace {
                     .as_ref()
                     .and_then(Launch::gateway)
                     .map(|g| {
-                        (
-                            g.name.clone(),
-                            g.color.as_deref().map(color_by_name).unwrap_or(t.accent),
-                        )
+                        let color = g.color.as_deref().map(color_by_name).unwrap_or(t.accent);
+                        // A VPN gateway whose tunnel fell shows in red.
+                        match g.kind.in_vm().then(|| crate::vmd::state(&g.id)) {
+                            Some(crate::vmd::TunnelState::Down(_)) => (format!("{} (VPN caída)", g.name), t.ansi[1]),
+                            _ => (g.name.clone(), color),
+                        }
                     })
             });
             let link_dot = shown.as_ref().and_then(|tv| {
