@@ -34,7 +34,7 @@ mod x11;
 mod zmodem;
 
 use gpui::*;
-use terminal_view::{ClearBuffer, Copy, Find, Paste, SelectAll};
+use terminal_view::{ClearBuffer, Copy, Find, Paste, SelectAll, SendBreak};
 use workspace::{
     About, CloseActive, Hide, HideOthers, Minimize, NewTab, NewWindow, NextTab, OpenSettings, PrevTab, QuickConnect,
     Quit, ShowAll, SplitDown, SplitRight, ToggleSftp, ToggleSidebar, Zoom,
@@ -100,6 +100,8 @@ fn main() {
                     MenuItem::separator(),
                     MenuItem::action("Buscar…", Find),
                     MenuItem::action("Limpiar", ClearBuffer),
+                    MenuItem::separator(),
+                    MenuItem::action("Enviar BREAK (serie)", SendBreak),
                 ],
             },
             Menu {

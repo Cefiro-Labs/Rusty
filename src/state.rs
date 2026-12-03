@@ -159,6 +159,7 @@ mod tests {
                             b: Box::new(leaf(Launch::Serial {
                                 device: "/dev/cu.x".into(),
                                 baud: 9600,
+                                options: Default::default(),
                             })),
                         },
                     },

@@ -763,7 +763,9 @@ impl Workspace {
             }),
             Launch::Ssh(target) => crate::ssh::connect_session(target.clone()),
             Launch::Telnet { host, port } => crate::telnet::connect_session(host.clone(), *port),
-            Launch::Serial { device, baud } => crate::serial::connect_session(device.clone(), *baud),
+            Launch::Serial { device, baud, options } => {
+                crate::serial::connect_session(device.clone(), *baud, options.clone())
+            }
             Launch::Vnc(t) => crate::vnc_client::connect_session(t.clone()),
             Launch::Rdp(t) => crate::rdp_client::connect_session(t.clone()),
         };

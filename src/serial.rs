@@ -1,10 +1,264 @@
-//! Serial port sessions (raw 8N1 via termios).
+//! Serial port sessions (raw termios: data bits, parity, stop bits, flow control).
 
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd};
 
+use serde::{Deserialize, Serialize};
+
 use crate::profiles::Launch;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Parity {
+    #[default]
+    None,
+    Even,
+    Odd,
+}
+
+impl Parity {
+    pub const ALL: [Parity; 3] = [Parity::None, Parity::Even, Parity::Odd];
+    pub fn label(self) -> &'static str {
+        match self {
+            Parity::None => "Ninguna",
+            Parity::Even => "Par",
+            Parity::Odd => "Impar",
+        }
+    }
+    fn letter(self) -> char {
+        match self {
+            Parity::None => 'N',
+            Parity::Even => 'E',
+            Parity::Odd => 'O',
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FlowControl {
+    #[default]
+    None,
+    RtsCts,
+    XonXoff,
+}
+
+impl FlowControl {
+    pub const ALL: [FlowControl; 3] = [FlowControl::None, FlowControl::RtsCts, FlowControl::XonXoff];
+    pub fn label(self) -> &'static str {
+        match self {
+            FlowControl::None => "Ninguno",
+            FlowControl::RtsCts => "Hardware (RTS/CTS)",
+            FlowControl::XonXoff => "Software (XON/XOFF)",
+        }
+    }
+}
+
+/// What a line break is on the wire.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum NewLine {
+    #[default]
+    Cr,
+    Lf,
+    CrLf,
+}
+
+impl NewLine {
+    pub const ALL: [NewLine; 3] = [NewLine::Cr, NewLine::Lf, NewLine::CrLf];
+    pub fn label(self) -> &'static str {
+        match self {
+            NewLine::Cr => "CR",
+            NewLine::Lf => "LF",
+            NewLine::CrLf => "CR+LF",
+        }
+    }
+    pub fn bytes(self) -> &'static [u8] {
+        match self {
+            NewLine::Cr => b"\r",
+            NewLine::Lf => b"\n",
+            NewLine::CrLf => b"\r\n",
+        }
+    }
+}
+
+/// Port settings and how text is sent and shown.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SerialOptions {
+    /// 5 to 8.
+    pub data_bits: u8,
+    pub parity: Parity,
+    /// 1 or 2.
+    pub stop_bits: u8,
+    pub flow: FlowControl,
+    /// Sent for Return.
+    pub send_newline: NewLine,
+    /// Show a received LF on a new line (as CR+LF).
+    pub lf_is_newline: bool,
+    pub local_echo: bool,
+    /// Modem lines raised when the port opens (low keeps an Arduino from resetting).
+    pub dtr: bool,
+    pub rts: bool,
+    /// Pauses while sending, for devices that drop characters.
+    pub char_delay_ms: u32,
+    pub line_delay_ms: u32,
+    /// Wait for the device to come back when it goes away (USB unplugged).
+    pub auto_reopen: bool,
+    /// Show received bytes in hexadecimal.
+    pub hex_view: bool,
+    /// Put the time at the start of each received line.
+    pub timestamps: bool,
+}
+
+impl Default for SerialOptions {
+    fn default() -> Self {
+        Self {
+            data_bits: 8,
+            parity: Parity::None,
+            stop_bits: 1,
+            flow: FlowControl::None,
+            send_newline: NewLine::Cr,
+            lf_is_newline: false,
+            local_echo: false,
+            dtr: true,
+            rts: true,
+            char_delay_ms: 0,
+            line_delay_ms: 0,
+            auto_reopen: false,
+            hex_view: false,
+            timestamps: false,
+        }
+    }
+}
+
+impl SerialOptions {
+    /// "8N1", "7E2"…
+    pub fn frame(&self) -> String {
+        format!("{}{}{}", self.data_bits, self.parity.letter(), self.stop_bits)
+    }
+}
+
+pub const DATA_BITS: [u8; 4] = [5, 6, 7, 8];
+
+/// Bytes typed by the user, ready for the wire: Return becomes the chosen
+/// line break.
+pub fn encode_keys(o: &SerialOptions, bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        if b == b'\r' {
+            out.extend_from_slice(o.send_newline.bytes());
+        } else {
+            out.push(b);
+        }
+    }
+    out
+}
+
+/// Turns received bytes into what the terminal shows (line breaks, hex view,
+/// timestamps). Keeps state between reads.
+pub struct RxView {
+    opts: SerialOptions,
+    /// Next byte starts a line.
+    line_start: bool,
+    last: u8,
+    /// Hex mode: bytes of the current row.
+    row: Vec<u8>,
+    clock: Box<dyn Fn() -> String + Send>,
+}
+
+impl RxView {
+    pub fn new(opts: SerialOptions) -> Self {
+        Self::with_clock(opts, Box::new(local_time))
+    }
+
+    fn with_clock(opts: SerialOptions, clock: Box<dyn Fn() -> String + Send>) -> Self {
+        Self {
+            opts,
+            line_start: true,
+            last: 0,
+            row: Vec::new(),
+            clock,
+        }
+    }
+
+    fn stamp(&mut self, out: &mut Vec<u8>) {
+        if self.line_start && self.opts.timestamps {
+            out.extend_from_slice(format!("\x1b[2m[{}]\x1b[0m ", (self.clock)()).as_bytes());
+        }
+        self.line_start = false;
+    }
+
+    pub fn feed(&mut self, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(data.len() * 2);
+        if self.opts.hex_view {
+            for &b in data {
+                self.stamp(&mut out);
+                out.extend_from_slice(format!("{b:02X} ").as_bytes());
+                self.row.push(b);
+                if self.row.len() == 16 {
+                    let text: String = self
+                        .row
+                        .iter()
+                        .map(|&c| if (0x20..0x7f).contains(&c) { c as char } else { '.' })
+                        .collect();
+                    out.extend_from_slice(format!(" \x1b[2m{text}\x1b[0m\r\n").as_bytes());
+                    self.row.clear();
+                    self.line_start = true;
+                }
+            }
+            return out;
+        }
+        for &b in data {
+            if b == b'\n' {
+                if self.opts.lf_is_newline && self.last != b'\r' {
+                    out.push(b'\r');
+                }
+                out.push(b);
+                self.line_start = true;
+            } else if b == b'\r' {
+                out.push(b);
+            } else {
+                self.stamp(&mut out);
+                out.push(b);
+            }
+            self.last = b;
+        }
+        out
+    }
+}
+
+/// Local wall-clock time as HH:MM:SS.mmm.
+fn local_time() -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default();
+    let secs = now.as_secs() as libc::time_t;
+    // SAFETY: localtime_r fills the struct we own.
+    let tm = unsafe {
+        let mut tm: libc::tm = std::mem::zeroed();
+        libc::localtime_r(&secs, &mut tm);
+        tm
+    };
+    format!("{:02}:{:02}:{:02}.{:03}", tm.tm_hour, tm.tm_min, tm.tm_sec, now.subsec_millis())
+}
+
+/// Raise or lower DTR and RTS.
+fn set_modem_lines(fd: libc::c_int, dtr: bool, rts: bool) {
+    #[cfg(target_os = "macos")]
+    {
+        const TIOCMBIS: libc::c_ulong = 0x8004_746c;
+        const TIOCMBIC: libc::c_ulong = 0x8004_746b;
+        const TIOCM_DTR: libc::c_int = 0x2;
+        const TIOCM_RTS: libc::c_int = 0x4;
+        for (bit, on) in [(TIOCM_DTR, dtr), (TIOCM_RTS, rts)] {
+            // SAFETY: plain ioctl on a descriptor we own, with an int argument.
+            unsafe {
+                libc::ioctl(fd, if on { TIOCMBIS } else { TIOCMBIC }, &bit);
+            }
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = (fd, dtr, rts);
+}
 use crate::session::{GridSize, Resizer, Session};
 use crate::ssh::{ChanReader, ChanWriter};
 
@@ -13,7 +267,7 @@ impl Resizer for NoResize {
     fn resize(&self, _: GridSize, _: u16, _: u16) {}
 }
 
-fn open_port(device: &str, baud: u32) -> std::io::Result<File> {
+fn open_port(device: &str, baud: u32, o: &SerialOptions) -> std::io::Result<File> {
     let path = std::ffi::CString::new(device).map_err(|_| std::io::Error::other("ruta no válida"))?;
     // SAFETY: plain libc calls on a file descriptor we own.
     unsafe {
@@ -35,8 +289,31 @@ fn open_port(device: &str, baud: u32) -> std::io::Result<File> {
             return Err(std::io::Error::last_os_error());
         }
         libc::cfmakeraw(&mut tio);
-        tio.c_cflag &= !(libc::CSIZE | libc::PARENB | libc::CSTOPB | libc::CRTSCTS);
-        tio.c_cflag |= libc::CS8 | libc::CLOCAL | libc::CREAD;
+        tio.c_cflag &= !(libc::CSIZE | libc::PARENB | libc::PARODD | libc::CSTOPB | libc::CRTSCTS);
+        tio.c_cflag |= libc::CLOCAL | libc::CREAD;
+        tio.c_cflag |= match o.data_bits {
+            5 => libc::CS5,
+            6 => libc::CS6,
+            7 => libc::CS7,
+            _ => libc::CS8,
+        };
+        match o.parity {
+            Parity::None => {}
+            Parity::Even => tio.c_cflag |= libc::PARENB,
+            Parity::Odd => tio.c_cflag |= libc::PARENB | libc::PARODD,
+        }
+        if o.stop_bits == 2 {
+            tio.c_cflag |= libc::CSTOPB;
+        }
+        match o.flow {
+            FlowControl::None => {}
+            FlowControl::RtsCts => tio.c_cflag |= libc::CRTSCTS,
+            FlowControl::XonXoff => {
+                tio.c_iflag |= libc::IXON | libc::IXOFF;
+                tio.c_cc[libc::VSTART] = 0x11;
+                tio.c_cc[libc::VSTOP] = 0x13;
+            }
+        }
         tio.c_cc[libc::VMIN] = 1;
         tio.c_cc[libc::VTIME] = 0;
 
@@ -65,13 +342,15 @@ fn open_port(device: &str, baud: u32) -> std::io::Result<File> {
             #[cfg(not(target_os = "macos"))]
             return Err(std::io::Error::last_os_error());
         }
+        set_modem_lines(fd, o.dtr, o.rts);
         Ok(file)
     }
 }
 
-pub fn connect_session(device: String, baud: u32) -> Session {
+pub fn connect_session(device: String, baud: u32, opts: SerialOptions) -> Session {
     let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
     let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
+    let (break_tx, break_rx) = flume::unbounded::<()>();
     let mut session = Session::from_streams(
         GridSize { cols: 80, rows: 24 },
         Box::new(ChanReader {
@@ -84,7 +363,9 @@ pub fn connect_session(device: String, baud: u32) -> Session {
     session.launch = Some(Launch::Serial {
         device: device.clone(),
         baud,
+        options: opts.clone(),
     });
+    session.serial_break = Some(break_tx);
 
     let link = session.link.clone();
     std::thread::spawn(move || {
@@ -94,7 +375,7 @@ pub fn connect_session(device: String, baud: u32) -> Session {
         };
         loop {
             set_link(&link, LINK_CONNECTING);
-            let Some(e) = run_once(&device, baud, &screen_tx, &keys_rx, &link, &say) else {
+            let Some(e) = run_once(&device, baud, &opts, &screen_tx, &keys_rx, &break_rx, &link, &say) else {
                 break;
             };
             if keys_rx.is_disconnected() {
@@ -104,11 +385,23 @@ pub fn connect_session(device: String, baud: u32) -> Session {
             // mid-session starts on a fresh line; a failed open is line one.
             let was_up = link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
             set_link(&link, LINK_DOWN);
-            say(format!(
-                "{}\x1b[31m{e}\x1b[0m\n\x1b[2m{}\x1b[0m\n",
-                if was_up { "\n" } else { "" },
-                crate::session::RECONNECT_HINT
-            ));
+            if opts.auto_reopen && (was_up || !std::path::Path::new(&device).exists()) {
+                say(format!(
+                    "{}\x1b[31m{e}\x1b[0m\n\x1b[2mEsperando a que vuelva {device}… · Esc para dejar de esperar.\x1b[0m\n",
+                    if was_up { "\n" } else { "" },
+                ));
+                match wait_for_device(&device, &keys_rx) {
+                    Some(true) => continue,
+                    None => break,
+                    Some(false) => {}
+                }
+            } else {
+                say(format!(
+                    "{}\x1b[31m{e}\x1b[0m\n",
+                    if was_up { "\n" } else { "" },
+                ));
+            }
+            say(format!("\x1b[2m{}\x1b[0m\n", crate::session::RECONNECT_HINT));
             if !crate::session::wait_reconnect_choice(&keys_rx) {
                 break;
             }
@@ -118,42 +411,105 @@ pub fn connect_session(device: String, baud: u32) -> Session {
     session
 }
 
+/// Wait until the device file is back. `Some(true)` = it is, `Some(false)` =
+/// the user pressed Esc, `None` = the tab was closed.
+fn wait_for_device(device: &str, keys_rx: &flume::Receiver<Vec<u8>>) -> Option<bool> {
+    while keys_rx.try_recv().is_ok() {}
+    loop {
+        match keys_rx.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(k) if k == b"\x1b" => return Some(false),
+            Ok(_) | Err(flume::RecvTimeoutError::Timeout) => {}
+            Err(flume::RecvTimeoutError::Disconnected) => return None,
+        }
+        if std::path::Path::new(device).exists() {
+            // Give the driver a moment to finish setting the port up.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            return Some(true);
+        }
+    }
+}
+
+/// Write typed bytes, pausing after each character or line when asked.
+fn send_keys(w: &mut File, o: &SerialOptions, bytes: &[u8]) -> std::io::Result<()> {
+    let wire = encode_keys(o, bytes);
+    if o.char_delay_ms == 0 && o.line_delay_ms == 0 {
+        return w.write_all(&wire);
+    }
+    let last = o.send_newline.bytes().last().copied().unwrap_or(b'\r');
+    for &b in &wire {
+        w.write_all(&[b])?;
+        let pause = if b == last { o.line_delay_ms.max(o.char_delay_ms) } else { o.char_delay_ms };
+        if pause > 0 {
+            std::thread::sleep(std::time::Duration::from_millis(u64::from(pause)));
+        }
+    }
+    Ok(())
+}
+
+/// What local echo shows for typed bytes.
+fn echo_bytes(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    for &b in bytes {
+        match b {
+            b'\r' => out.extend_from_slice(b"\r\n"),
+            0x7f | 0x08 => out.extend_from_slice(b"\x08 \x08"),
+            _ => out.push(b),
+        }
+    }
+    out
+}
+
 /// One session on the port. `None` = the tab was closed; `Some(reason)` = the
 /// port could not be opened or went away.
+#[allow(clippy::too_many_arguments)]
 fn run_once(
     device: &str,
     baud: u32,
+    opts: &SerialOptions,
     screen_tx: &flume::Sender<Vec<u8>>,
     keys_rx: &flume::Receiver<Vec<u8>>,
+    break_rx: &flume::Receiver<()>,
     link: &crate::session::Link,
     say: &dyn Fn(String),
 ) -> Option<String> {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
-    let port = match open_port(device, baud) {
+    let port = match open_port(device, baud, opts) {
         Ok(p) => p,
         Err(e) => return Some(format!("No se pudo abrir {device}: {e}")),
     };
     crate::session::set_link(link, crate::session::LINK_UP);
-    say(format!("\x1b[2mConectado a {device} a {baud} baudios.\x1b[0m\n"));
+    say(format!(
+        "\x1b[2mConectado a {device} a {baud} baudios, {}.\x1b[0m\n",
+        opts.frame()
+    ));
     let Ok(mut writer) = port.try_clone() else {
         return Some("No se pudo duplicar el descriptor serie.".into());
     };
+    while break_rx.try_recv().is_ok() {}
     // Set when the tab is closed (the key channel disconnects).
     let closed = Arc::new(AtomicBool::new(false));
     // Set when this session ends, so the key thread stops taking keys that
     // belong to the reconnect prompt.
     let done = Arc::new(AtomicBool::new(false));
     let writer_thread = {
-        let (closed, done, keys_rx) = (closed.clone(), done.clone(), keys_rx.clone());
+        let (closed, done, keys_rx, break_rx) = (closed.clone(), done.clone(), keys_rx.clone(), break_rx.clone());
+        let (o, echo_tx) = (opts.clone(), screen_tx.clone());
         std::thread::spawn(move || {
             loop {
                 if done.load(Ordering::Relaxed) {
                     return;
                 }
-                match keys_rx.recv_timeout(std::time::Duration::from_millis(200)) {
+                if break_rx.try_recv().is_ok() {
+                    // SAFETY: tcsendbreak on a descriptor we own (0 = the default ~0.25-0.5 s).
+                    unsafe { libc::tcsendbreak(writer.as_raw_fd(), 0) };
+                }
+                match keys_rx.recv_timeout(std::time::Duration::from_millis(100)) {
                     Ok(bytes) => {
-                        if writer.write_all(&bytes).is_err() {
+                        if o.local_echo {
+                            let _ = echo_tx.send(echo_bytes(&bytes));
+                        }
+                        if send_keys(&mut writer, &o, &bytes).is_err() {
                             return;
                         }
                     }
@@ -165,6 +521,7 @@ fn run_once(
         })
     };
     // Poll so a closed tab ends the loop.
+    let mut view = RxView::new(opts.clone());
     let mut reader = port;
     let fd = reader.as_raw_fd();
     let mut buf = vec![0u8; 8192];
@@ -197,7 +554,7 @@ fn run_once(
                     break;
                 }
                 Ok(n) => {
-                    if screen_tx.send(buf[..n].to_vec()).is_err() {
+                    if screen_tx.send(view.feed(&buf[..n])).is_err() {
                         break;
                     }
                 }
@@ -252,7 +609,7 @@ mod tests {
                 .to_string()
         };
         let mut master = unsafe { std::fs::File::from_raw_fd(master) };
-        let s = super::connect_session(slave_path.clone(), 9600);
+        let s = super::connect_session(slave_path.clone(), 9600, Default::default());
         let screen = || {
             let t = s.term.lock();
             let g = t.grid();
@@ -287,7 +644,7 @@ mod tests {
 
     #[test]
     fn missing_device_shows_error() {
-        let s = super::connect_session("/dev/cu.no-existe".into(), 9600);
+        let s = super::connect_session("/dev/cu.no-existe".into(), 9600, Default::default());
         let start = Instant::now();
         loop {
             let text: String = {
@@ -301,5 +658,62 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "{text}");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    #[test]
+    fn return_becomes_the_chosen_line_break() {
+        use super::{NewLine, SerialOptions, encode_keys};
+        let mut o = SerialOptions::default();
+        assert_eq!(encode_keys(&o, b"ls\r"), b"ls\r");
+        o.send_newline = NewLine::CrLf;
+        assert_eq!(encode_keys(&o, b"ls\r"), b"ls\r\n");
+        o.send_newline = NewLine::Lf;
+        assert_eq!(encode_keys(&o, b"a\rb"), b"a\nb");
+    }
+
+    #[test]
+    fn frame_names() {
+        use super::{Parity, SerialOptions};
+        assert_eq!(SerialOptions::default().frame(), "8N1");
+        let o = SerialOptions {
+            data_bits: 7,
+            parity: Parity::Even,
+            stop_bits: 2,
+            ..Default::default()
+        };
+        assert_eq!(o.frame(), "7E2");
+    }
+
+    #[test]
+    fn received_text_views() {
+        use super::{RxView, SerialOptions};
+        let clock = || Box::new(|| "12:00:00.000".to_string()) as Box<dyn Fn() -> String + Send>;
+        // LF alone starts a line only when asked.
+        let mut v = RxView::with_clock(SerialOptions::default(), clock());
+        assert_eq!(v.feed(b"a\nb"), b"a\nb");
+        let o = SerialOptions {
+            lf_is_newline: true,
+            ..Default::default()
+        };
+        let mut v = RxView::with_clock(o, clock());
+        assert_eq!(v.feed(b"a\nb\r\nc"), b"a\r\nb\r\nc");
+        // Timestamps at the start of every line, even across reads.
+        let o = SerialOptions {
+            timestamps: true,
+            ..Default::default()
+        };
+        let mut v = RxView::with_clock(o, clock());
+        let stamp = "\x1b[2m[12:00:00.000]\x1b[0m ";
+        assert_eq!(String::from_utf8(v.feed(b"ok\r\n")).unwrap(), format!("{stamp}ok\r\n"));
+        assert_eq!(String::from_utf8(v.feed(b"x")).unwrap(), format!("{stamp}x"));
+        // Hex: 16 bytes a row, then the printable text.
+        let o = SerialOptions {
+            hex_view: true,
+            ..Default::default()
+        };
+        let mut v = RxView::with_clock(o, clock());
+        let out = String::from_utf8(v.feed(b"ABCDEFGHIJKLMNO\n")).unwrap();
+        assert!(out.starts_with("41 42 43 "), "{out}");
+        assert!(out.ends_with(" \x1b[2mABCDEFGHIJKLMNO.\x1b[0m\r\n"), "{out}");
     }
 }

@@ -112,6 +112,8 @@ pub enum ProfileKind {
         device: String,
         #[serde(default = "default_baud")]
         baud: u32,
+        #[serde(default)]
+        options: crate::serial::SerialOptions,
     },
     Vnc {
         host: String,
@@ -222,7 +224,12 @@ pub enum Launch {
     Local(LocalOpts),
     Ssh(SshTarget),
     Telnet { host: String, port: u16 },
-    Serial { device: String, baud: u32 },
+    Serial {
+        device: String,
+        baud: u32,
+        #[serde(default)]
+        options: crate::serial::SerialOptions,
+    },
     Vnc(crate::vnc_client::VncTarget),
     Rdp(crate::rdp_client::RdpTarget),
 }
@@ -339,7 +346,7 @@ impl Profile {
                 format!("{u}{host}{p}")
             }
             ProfileKind::Telnet { host, port } => format!("telnet {host}:{port}"),
-            ProfileKind::Serial { device, baud } => format!("{device} · {baud}"),
+            ProfileKind::Serial { device, baud, options } => format!("{device} · {baud} · {}", options.frame()),
             ProfileKind::Vnc { host, port, user, .. } => {
                 let u = if user.is_empty() {
                     String::new()
@@ -429,9 +436,10 @@ impl Profile {
                 host: host.clone(),
                 port: *port,
             },
-            ProfileKind::Serial { device, baud } => Launch::Serial {
+            ProfileKind::Serial { device, baud, options } => Launch::Serial {
                 device: device.clone(),
                 baud: *baud,
+                options: options.clone(),
             },
             ProfileKind::Vnc {
                 host,
@@ -907,6 +915,11 @@ mod tests {
                 kind: ProfileKind::Serial {
                     device: "/dev/cu.usbmodem1".into(),
                     baud: 9600,
+                    options: crate::serial::SerialOptions {
+                        parity: crate::serial::Parity::Even,
+                        data_bits: 7,
+                        ..Default::default()
+                    },
                 },
             },
         ];

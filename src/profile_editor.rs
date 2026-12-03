@@ -39,6 +39,9 @@ enum EditorTab {
     Forwards,
     /// Terminals: the login script.
     Login,
+    /// Serial pages.
+    Port,
+    Text,
     /// RDP pages.
     Display,
     Devices,
@@ -53,6 +56,8 @@ impl EditorTab {
             EditorTab::Network => "Red",
             EditorTab::Forwards => "Redirecciones",
             EditorTab::Login => "Inicio de sesión",
+            EditorTab::Port => "Puerto",
+            EditorTab::Text => "Texto",
             EditorTab::Display => "Pantalla",
             EditorTab::Devices => "Dispositivos",
             EditorTab::Experience => "Experiencia",
@@ -68,7 +73,8 @@ impl EditorTab {
             KindTag::Rdp => &[General, Display, Devices, Experience, Input],
             // The login script answers terminal output; VNC has none.
             KindTag::Vnc => &[General],
-            KindTag::Local | KindTag::Telnet | KindTag::Serial => &[General, Login],
+            KindTag::Serial => &[General, Port, Text, Login],
+            KindTag::Local | KindTag::Telnet => &[General, Login],
         }
     }
 }
@@ -553,6 +559,8 @@ pub struct ProfileEditor {
     rdp: crate::rdp_client::RdpOptions,
     /// Typing a custom desktop size (instead of a preset).
     rdp_custom: bool,
+    /// Serial port and text options.
+    serial: crate::serial::SerialOptions,
     rdp_w: Entity<TextInput>,
     rdp_h: Entity<TextInput>,
     rdp_folder: Entity<TextInput>,
@@ -638,6 +646,7 @@ impl ProfileEditor {
         let (mut auth, mut save_password) = (AuthMethod::Auto, false);
         let (mut fwds, mut agent_forward, mut x11, mut proxy) = (Vec::new(), false, false, Proxy::default());
         let mut rdp = crate::rdp_client::RdpOptions::default();
+        let mut serial = crate::serial::SerialOptions::default();
         match &profile.kind {
             ProfileKind::Local {
                 shell: s,
@@ -690,9 +699,14 @@ impl ProfileEditor {
                 host = h.clone();
                 port = if *p == 23 { String::new() } else { p.to_string() };
             }
-            ProfileKind::Serial { device: d, baud: b } => {
+            ProfileKind::Serial {
+                device: d,
+                baud: b,
+                options,
+            } => {
                 device = d.clone();
                 baud = b.to_string();
+                serial = options.clone();
             }
             ProfileKind::Vnc {
                 host: h,
@@ -774,6 +788,7 @@ impl ProfileEditor {
             rdp_h: mk("1080", if rdp.fits_pane() { String::new() } else { rdp.height.to_string() }, cx),
             rdp_folder: mk("Ninguna (ej. ~/Compartido)", rdp.shared_folder.clone(), cx),
             rdp,
+            serial,
             folder_picker: None,
             initial: String::new(),
             _subs: Vec::new(),
@@ -1016,7 +1031,11 @@ impl ProfileEditor {
                 } else {
                     b.parse().map_err(|_| format!("Baudios no válidos: «{b}»"))?
                 };
-                ProfileKind::Serial { device, baud }
+                ProfileKind::Serial {
+                    device,
+                    baud,
+                    options: self.serial.clone(),
+                }
             }
             KindTag::Vnc => {
                 let host = self.text(&self.host, cx);
@@ -1664,6 +1683,124 @@ impl ProfileEditor {
         }
     }
 
+    fn render_serial_page(&self, tab: EditorTab, col: Div, cx: &mut Context<Self>) -> Div {
+        use crate::serial::{DATA_BITS, FlowControl, NewLine, Parity, SerialOptions};
+        let t = theme();
+        let o = &self.serial;
+        let row = || div().flex().flex_wrap().gap(px(6.));
+        let hint = |text: &'static str| div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(text);
+        fn pick(
+            id: impl Into<ElementId>,
+            label: impl Into<SharedString>,
+            on: bool,
+            cx: &mut Context<ProfileEditor>,
+            f: impl Fn(&mut SerialOptions) + 'static,
+        ) -> Stateful<Div> {
+            crate::ui::chip(id, label, on).on_click(cx.listener(move |ed, _, _, cx| {
+                f(&mut ed.serial);
+                cx.notify();
+            }))
+        }
+        fn check(
+            id: &'static str,
+            on: bool,
+            label: &'static str,
+            cx: &mut Context<ProfileEditor>,
+            f: impl Fn(&mut SerialOptions) + 'static,
+        ) -> Stateful<Div> {
+            checkbox(id, on, label).on_click(cx.listener(move |ed, _, _, cx| {
+                f(&mut ed.serial);
+                cx.notify();
+            }))
+        }
+        let page = match tab {
+            EditorTab::Port => {
+                let bits = DATA_BITS.iter().copied().fold(row(), |d, b| {
+                    d.child(pick(("ser-bits", b as usize), b.to_string(), o.data_bits == b, cx, move |o| {
+                        o.data_bits = b
+                    }))
+                });
+                let parity = Parity::ALL.iter().copied().enumerate().fold(row(), |d, (i, p)| {
+                    d.child(pick(("ser-parity", i), p.label(), o.parity == p, cx, move |o| o.parity = p))
+                });
+                let stop = [1u8, 2].into_iter().fold(row(), |d, b| {
+                    d.child(pick(("ser-stop", b as usize), b.to_string(), o.stop_bits == b, cx, move |o| {
+                        o.stop_bits = b
+                    }))
+                });
+                let flow = FlowControl::ALL.iter().copied().enumerate().fold(row(), |d, (i, f)| {
+                    d.child(pick(("ser-flow", i), f.label(), o.flow == f, cx, move |o| o.flow = f))
+                });
+                col.child(
+                    div()
+                        .flex()
+                        .gap(px(18.))
+                        .child(field("Bits de datos", bits))
+                        .child(field("Bits de parada", stop)),
+                )
+                .child(field("Paridad", parity))
+                .child(hint("Lo más común es 8 bits, sin paridad y 1 de parada (8N1)."))
+                .child(field("Control de flujo", flow))
+                .child(crate::ui::divider())
+                .child(check("ser-dtr", o.dtr, "Activar DTR al abrir el puerto", cx, |o| o.dtr = !o.dtr))
+                .child(check("ser-rts", o.rts, "Activar RTS al abrir el puerto", cx, |o| o.rts = !o.rts))
+                .child(hint("Desactívalos si la placa (Arduino, ESP32…) se reinicia al conectar."))
+                .child(check(
+                    "ser-reopen",
+                    o.auto_reopen,
+                    "Volver a abrir el puerto cuando se reconecte el USB",
+                    cx,
+                    |o| o.auto_reopen = !o.auto_reopen,
+                ))
+            }
+            EditorTab::Text => {
+                let nl = NewLine::ALL.iter().copied().enumerate().fold(row(), |d, (i, n)| {
+                    d.child(pick(("ser-nl", i), n.label(), o.send_newline == n, cx, move |o| {
+                        o.send_newline = n
+                    }))
+                });
+                let delays = |id: &'static str, current: u32, values: &[u32], set: fn(&mut SerialOptions, u32), cx: &mut Context<Self>| {
+                    values.iter().copied().fold(row(), |d, ms| {
+                        let label = if ms == 0 { "Sin pausa".to_string() } else { format!("{ms} ms") };
+                        d.child(pick((id, ms as usize), label, current == ms, cx, move |o| set(o, ms)))
+                    })
+                };
+                let char_delay = delays("ser-cdelay", o.char_delay_ms, &[0, 1, 2, 5, 10, 20], |o, v| o.char_delay_ms = v, cx);
+                let line_delay = delays("ser-ldelay", o.line_delay_ms, &[0, 10, 50, 100, 250, 500], |o, v| o.line_delay_ms = v, cx);
+                col.child(field("Intro envía", nl))
+                    .child(check(
+                        "ser-lf",
+                        o.lf_is_newline,
+                        "Empezar una línea nueva al recibir LF",
+                        cx,
+                        |o| o.lf_is_newline = !o.lf_is_newline,
+                    ))
+                    .child(hint("Actívalo si lo recibido sale en escalera (el equipo solo manda LF)."))
+                    .child(check("ser-echo", o.local_echo, "Eco local (mostrar lo que escribes)", cx, |o| {
+                        o.local_echo = !o.local_echo
+                    }))
+                    .child(crate::ui::divider())
+                    .child(field("Pausa entre caracteres", char_delay))
+                    .child(field("Pausa entre líneas", line_delay))
+                    .child(hint("Para equipos lentos que pierden caracteres al pegar."))
+                    .child(crate::ui::divider())
+                    .child(check("ser-hex", o.hex_view, "Mostrar lo recibido en hexadecimal", cx, |o| {
+                        o.hex_view = !o.hex_view
+                    }))
+                    .child(check(
+                        "ser-time",
+                        o.timestamps,
+                        "Poner la hora al principio de cada línea recibida",
+                        cx,
+                        |o| o.timestamps = !o.timestamps,
+                    ))
+                    .child(hint("BREAK: menú Edición › Enviar BREAK (⇧⌘B) con la pestaña abierta."))
+            }
+            _ => return col,
+        };
+        page
+    }
+
     /// Everything except the General page.
     fn render_tab_page(&self, tab: EditorTab, cx: &mut Context<Self>) -> Div {
         let col = div().flex().flex_col().gap(px(12.));
@@ -1694,6 +1831,7 @@ impl ProfileEditor {
                         ))),
                 ),
             EditorTab::Login => col.child(field("Script de inicio de sesión", self.render_script(cx))),
+            EditorTab::Port | EditorTab::Text => self.render_serial_page(tab, col, cx),
             EditorTab::Display | EditorTab::Devices | EditorTab::Experience | EditorTab::Input => {
                 self.render_rdp_page(tab, col, cx)
             }
@@ -1707,6 +1845,27 @@ impl ProfileEditor {
         let n = |b: bool| usize::from(b);
         match tab {
             EditorTab::General => 0,
+            EditorTab::Port | EditorTab::Text => {
+                let d = crate::serial::SerialOptions::default();
+                let s = &self.serial;
+                if tab == EditorTab::Port {
+                    n(s.data_bits != d.data_bits)
+                        + n(s.parity != d.parity)
+                        + n(s.stop_bits != d.stop_bits)
+                        + n(s.flow != d.flow)
+                        + n(s.dtr != d.dtr)
+                        + n(s.rts != d.rts)
+                        + n(s.auto_reopen != d.auto_reopen)
+                } else {
+                    n(s.send_newline != d.send_newline)
+                        + n(s.lf_is_newline != d.lf_is_newline)
+                        + n(s.local_echo != d.local_echo)
+                        + n(s.char_delay_ms != d.char_delay_ms)
+                        + n(s.line_delay_ms != d.line_delay_ms)
+                        + n(s.hex_view != d.hex_view)
+                        + n(s.timestamps != d.timestamps)
+                }
+            }
             EditorTab::Network => {
                 n(!self.jump.read(cx).text().trim().is_empty()) + n(self.proxy_kind != ProxyKind::None)
             }

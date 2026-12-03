@@ -29,7 +29,7 @@ const MAX_VISIBLE_MATCHES: usize = 1000;
 /// Count at most this many matches in the whole scrollback.
 const MAX_COUNTED_MATCHES: usize = 9999;
 
-actions!(terminal, [Copy, Paste, SelectAll, Find, ClearBuffer]);
+actions!(terminal, [Copy, Paste, SelectAll, Find, ClearBuffer, SendBreak]);
 
 /// Shortcuts that only apply while a terminal (not a remote desktop) has focus.
 pub fn bind_keys(cx: &mut App) {
@@ -39,6 +39,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-a", SelectAll, Some("Terminal")),
         KeyBinding::new("cmd-f", Find, Some("Terminal")),
         KeyBinding::new("cmd-k", ClearBuffer, Some("Terminal")),
+        KeyBinding::new("cmd-shift-b", SendBreak, Some("Terminal")),
     ]);
 }
 
@@ -1510,6 +1511,12 @@ impl Render for TerminalView {
                 }
             }))
             .on_action(cx.listener(|v, _: &Find, window, cx| v.open_search(window, cx)))
+            .on_action(cx.listener(|v, _: &SendBreak, _, _| {
+                // Only serial sessions have a line to break.
+                if let Some(tx) = &v.session.serial_break {
+                    let _ = tx.send(());
+                }
+            }))
             .on_action(cx.listener(|v, _: &ClearBuffer, window, cx| {
                 if v.terminal_focused(window, cx) {
                     v.clear();

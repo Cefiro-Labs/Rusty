@@ -30,6 +30,7 @@ Crea `dist/Rusty.app` (con icono). Arrástrala a Aplicaciones. Para desarrollo:
 | ⌘, | Ajustes |
 | ⌘M / ⌘H / ⌥⌘H | Minimizar / ocultar Rusty / ocultar las demás apps |
 | ⌘C / ⌘V / ⌘A / ⌘K | Copiar / pegar / seleccionar todo / limpiar |
+| ⇧⌘B | Enviar BREAK por el puerto serie |
 | ⌘ + clic | Abrir enlace (URLs y enlaces OSC 8) |
 | ⇧ + ratón | Seleccionar aunque la app capture el ratón (vim, htop) |
 | ⌥ + arrastrar | Selección en bloque |
@@ -82,7 +83,7 @@ La barra lateral muestra tus perfiles en carpetas (que pueden anidarse) y, apart
 | Local | shell, argumentos, carpeta inicial, variables de entorno |
 | SSH | host (o alias de `~/.ssh/config`), puerto, usuario, autenticación, clave, ProxyJump, guardar contraseña |
 | Telnet | host, puerto |
-| Serie | dispositivo (`/dev/cu.*`, detectados automáticamente), baudios (8N1) |
+| Serie | dispositivo (`/dev/cu.*`, detectados automáticamente), baudios; puerto y texto en sus pestañas |
 
 Se guardan en `~/.config/rusty/profiles.toml`; los hosts del antiguo `config.toml` se
 importan la primera vez.
@@ -109,6 +110,15 @@ contra `~/.ssh/known_hosts`.
 - **Reenviar el agente** (`ForwardAgent`) y **X11** (`ForwardX11`; necesita XQuartz).
 - **Proxy**: SOCKS5 o HTTP CONNECT (`[usuario:clave@]host:puerto`) o un comando
   (`ProxyCommand`, con `%h %p %r`), también desde `~/.ssh/config`.
+
+### Serie
+
+- **Puerto**: bits de datos (5–8), paridad (ninguna, par, impar), bits de parada (1 o 2),
+  control de flujo (RTS/CTS o XON/XOFF), DTR y RTS al abrir (desactívalos si la placa se
+  reinicia al conectar) y volver a abrir el puerto sola cuando se reconecta el USB.
+- **Texto**: qué envía Intro (CR, LF o CR+LF), salto de línea al recibir LF, eco local,
+  pausas entre caracteres y entre líneas al pegar, vista hexadecimal y hora en cada línea.
+- **BREAK**: ⇧⌘B o Edición › Enviar BREAK.
 
 ### Script de inicio de sesión
 

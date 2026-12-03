@@ -177,6 +177,8 @@ pub struct Session {
     pub pid: Option<u32>,
     /// SSH port forwards of this tab.
     pub forwards: Option<Arc<crate::forward::Forwards>>,
+    /// Sends a BREAK on a serial line.
+    pub serial_break: Option<flume::Sender<()>>,
     /// Remote desktop (VNC / RDP) shown instead of the text grid once connected.
     pub remote: Option<Arc<crate::remote::Remote>>,
     /// Connection state of a remote backend (`LINK_*`), shown on the tab.
@@ -352,6 +354,7 @@ impl Session {
             ssh_handle: Arc::default(),
             pid: None,
             forwards: None,
+            serial_break: None,
             remote: None,
             link: Link::default(),
             ui: ui_tx.clone(),
