@@ -24,6 +24,7 @@ mod ssh_config;
 mod ssh_tests;
 mod state;
 mod telnet;
+mod term_options;
 mod terminal_view;
 mod text_input;
 mod theme;

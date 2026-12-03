@@ -45,6 +45,10 @@ enum EditorTab {
     Files,
     /// Terminals: the login script.
     Login,
+    /// Local: startup command, login shell, what happens on exit.
+    Startup,
+    /// Text terminals: theme, font, log, keys, highlights, bell.
+    Terminal,
     /// Serial pages.
     Port,
     Text,
@@ -67,6 +71,8 @@ impl EditorTab {
             EditorTab::Session => "Sesión",
             EditorTab::Files => "Archivos",
             EditorTab::Login => "Inicio de sesión",
+            EditorTab::Startup => "Arranque",
+            EditorTab::Terminal => "Terminal",
             EditorTab::Port => "Puerto",
             EditorTab::Text => "Texto",
             EditorTab::Control => "Control",
@@ -81,13 +87,13 @@ impl EditorTab {
     fn for_kind(kind: KindTag) -> &'static [EditorTab] {
         use EditorTab::*;
         match kind {
-            KindTag::Ssh => &[General, Network, Security, Forwards, Session, Files, Login],
+            KindTag::Ssh => &[General, Network, Security, Forwards, Session, Terminal, Files, Login],
             KindTag::Rdp => &[General, Display, Devices, Experience, Input],
             // The login script answers terminal output; VNC has none.
             KindTag::Vnc => &[General, Display, Control],
-            KindTag::Serial => &[General, Port, Text, Login],
-            KindTag::Telnet => &[General, Text, Login],
-            KindTag::Local => &[General, Login],
+            KindTag::Serial => &[General, Port, Text, Terminal, Login],
+            KindTag::Telnet => &[General, Text, Terminal, Login],
+            KindTag::Local => &[General, Startup, Terminal, Login],
         }
     }
 }
@@ -579,6 +585,13 @@ pub struct ProfileEditor {
     vnc: crate::vnc_client::VncOptions,
     /// TERM for SSH and Telnet.
     term: Entity<TextInput>,
+    local: crate::profiles::LocalOptions,
+    startup: Entity<TextInput>,
+    /// Terminal page: options, and the inputs for font, log folder and words.
+    term_opts: crate::term_options::TermOptions,
+    font: Entity<TextInput>,
+    log_dir: Entity<TextInput>,
+    words: Entity<TextInput>,
     sftp_remote: Entity<TextInput>,
     sftp_local: Entity<TextInput>,
     rdp_w: Entity<TextInput>,
@@ -671,13 +684,16 @@ impl ProfileEditor {
         let mut telnet = crate::telnet::TelnetOptions::default();
         let mut vnc = crate::vnc_client::VncOptions::default();
         let mut term = String::new();
+        let mut local = crate::profiles::LocalOptions::default();
         match &profile.kind {
             ProfileKind::Local {
                 shell: s,
                 args: a,
                 cwd: c,
                 env: e,
+                options,
             } => {
+                local = options.clone();
                 shell = s.clone();
                 args = a.iter().map(|a| quote_word(a)).collect::<Vec<_>>().join(" ");
                 cwd = c.clone();
@@ -835,6 +851,12 @@ impl ProfileEditor {
             telnet,
             vnc,
             term: mk("xterm-256color", term, cx),
+            startup: mk("(opcional) ej. htop, tmux attach, cd ~/proyecto && git status", local.startup_command.clone(), cx),
+            local,
+            font: mk("La de Ajustes (ej. Menlo, JetBrains Mono)", profile.terminal.font_family.clone(), cx),
+            log_dir: mk("~/Documents/Rusty/Registros", profile.terminal.log_dir.clone(), cx),
+            words: mk("error, warning, fallo", profile.terminal.highlights.join(", "), cx),
+            term_opts: profile.terminal.clone(),
             sftp_remote: mk("La del terminal (ej. /var/www o ~/proyecto)", sftp_remote, cx),
             sftp_local: mk("~/Downloads", sftp_local, cx),
             folder_picker: None,
@@ -907,6 +929,10 @@ impl ProfileEditor {
             self.cwd.clone(),
             self.env.clone(),
             self.term.clone(),
+            self.startup.clone(),
+            self.font.clone(),
+            self.log_dir.clone(),
+            self.words.clone(),
             self.sftp_remote.clone(),
             self.sftp_local.clone(),
             self.host.clone(),
@@ -946,6 +972,10 @@ impl ProfileEditor {
             out.push_str(&format!("{k:?},"));
         }
         out.push_str(&format!("{:?}|{}|", self.rdp, self.rdp_custom));
+        out.push_str(&format!(
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|",
+            self.local, self.term_opts, self.serial, self.ssh, self.telnet, self.vnc
+        ));
         for input in self.inputs() {
             out.push('\u{1f}');
             out.push_str(input.read(cx).text());
@@ -1015,6 +1045,10 @@ impl ProfileEditor {
                     args: split_words(&self.text(&self.args, cx))?,
                     cwd: self.text(&self.cwd, cx),
                     env,
+                    options: crate::profiles::LocalOptions {
+                        startup_command: self.text(&self.startup, cx),
+                        ..self.local.clone()
+                    },
                 }
             }
             KindTag::Ssh => {
@@ -1170,6 +1204,16 @@ impl ProfileEditor {
             group: self.group.clone(),
             color: self.color.clone(),
             login_script,
+            terminal: if matches!(self.kind, KindTag::Vnc | KindTag::Rdp) {
+                Default::default()
+            } else {
+                crate::term_options::TermOptions {
+                    font_family: self.text(&self.font, cx),
+                    log_dir: self.text(&self.log_dir, cx),
+                    highlights: crate::term_options::parse_words(&self.text(&self.words, cx)),
+                    ..self.term_opts.clone()
+                }
+            },
             kind,
         })
     }
@@ -2144,6 +2188,139 @@ impl ProfileEditor {
             )
     }
 
+    fn render_startup_page(&self, col: Div, cx: &mut Context<Self>) -> Div {
+        use crate::profiles::{LocalOptions, OnExit};
+        let t = theme();
+        let o = &self.local;
+        let hint = |text: &'static str| div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(text);
+        fn check(
+            id: &'static str,
+            on: bool,
+            label: &'static str,
+            cx: &mut Context<ProfileEditor>,
+            f: impl Fn(&mut LocalOptions) + 'static,
+        ) -> Stateful<Div> {
+            checkbox(id, on, label).on_click(cx.listener(move |ed, _, _, cx| {
+                f(&mut ed.local);
+                cx.notify();
+            }))
+        }
+        let on_exit = OnExit::ALL.iter().copied().enumerate().fold(div().flex().flex_wrap().gap(px(6.)), |d, (i, e)| {
+            d.child(crate::ui::chip(("local-exit", i), e.label(), o.on_exit == e).on_click(cx.listener(
+                move |ed, _, _, cx| {
+                    ed.local.on_exit = e;
+                    cx.notify();
+                },
+            )))
+        });
+        col.child(field("Comando al abrir", self.startup.clone()))
+            .child(hint("Se escribe en la shell en cuanto arranca, como si lo teclearas."))
+            .child(check(
+                "local-login",
+                !o.no_login,
+                "Shell de inicio de sesión (lee .zprofile, .bash_profile…)",
+                cx,
+                |o| o.no_login = !o.no_login,
+            ))
+            .child(hint("Solo cuando no hay argumentos: con argumentos se usan tal cual."))
+            .child(check(
+                "local-inherit",
+                o.inherit_cwd,
+                "Abrir en la carpeta de la pestaña actual",
+                cx,
+                |o| o.inherit_cwd = !o.inherit_cwd,
+            ))
+            .child(crate::ui::divider())
+            .child(field("Al terminar la shell", on_exit))
+            .child(hint("Dejarla abierta permite leer el último mensaje; Intro o Esc la cierra."))
+    }
+
+    fn render_terminal_page(&self, col: Div, cx: &mut Context<Self>) -> Div {
+        use crate::term_options::{Bell, FONT_SIZES, SCROLLBACKS, TermOptions};
+        let t = theme();
+        let o = &self.term_opts;
+        let row = || div().flex().flex_wrap().gap(px(6.));
+        let hint = |text: &'static str| div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(text);
+        fn pick(
+            id: impl Into<ElementId>,
+            label: impl Into<SharedString>,
+            on: bool,
+            cx: &mut Context<ProfileEditor>,
+            f: impl Fn(&mut TermOptions) + 'static,
+        ) -> Stateful<Div> {
+            crate::ui::chip(id, label, on).on_click(cx.listener(move |ed, _, _, cx| {
+                f(&mut ed.term_opts);
+                cx.notify();
+            }))
+        }
+        fn check(
+            id: &'static str,
+            on: bool,
+            label: &'static str,
+            cx: &mut Context<ProfileEditor>,
+            f: impl Fn(&mut TermOptions) + 'static,
+        ) -> Stateful<Div> {
+            checkbox(id, on, label).on_click(cx.listener(move |ed, _, _, cx| {
+                f(&mut ed.term_opts);
+                cx.notify();
+            }))
+        }
+        let themes = crate::theme::THEMES.iter().enumerate().fold(
+            row().child(pick("term-theme-app", "El de la app", o.theme.is_empty(), cx, |o| o.theme.clear())),
+            |d, (i, th)| {
+                let name = th.name;
+                d.child(pick(("term-theme", i), name, o.theme == name, cx, move |o| o.theme = name.to_string()))
+            },
+        );
+        let sizes = FONT_SIZES.iter().copied().enumerate().fold(row(), |d, (i, sz)| {
+            let label = if sz == 0.0 { "La de la app".to_string() } else { format!("{sz}") };
+            d.child(pick(("term-size", i), label, o.font_size == sz, cx, move |o| o.font_size = sz))
+        });
+        let scroll = SCROLLBACKS.iter().copied().enumerate().fold(row(), |d, (i, n)| {
+            let label = if n == 0 { "El de la app".to_string() } else { format!("{n} líneas") };
+            d.child(pick(("term-scroll", i), label, o.scrollback == n, cx, move |o| o.scrollback = n))
+        });
+        let bell = Bell::ALL.iter().copied().enumerate().fold(row(), |d, (i, b)| {
+            d.child(pick(("term-bell", i), b.label(), o.bell == b, cx, move |o| o.bell = b))
+        });
+        col.child(field("Tema", themes))
+            .child(hint("Un tema distinto ayuda a distinguir producción de pruebas de un vistazo."))
+            .child(field("Fuente", self.font.clone()))
+            .child(field("Tamaño de letra", sizes))
+            .child(crate::ui::divider())
+            .child(field("Palabras resaltadas", self.words.clone()))
+            .child(hint("Separadas por comas; da igual mayúsculas o minúsculas."))
+            .child(field("Campana", bell))
+            .child(field("Historial", scroll))
+            .child(check(
+                "term-bs",
+                o.backspace_ctrl_h,
+                "La tecla de borrar envía ^H (para equipos antiguos)",
+                cx,
+                |o| o.backspace_ctrl_h = !o.backspace_ctrl_h,
+            ))
+            .child(crate::ui::divider())
+            .child(check("term-log", o.log, "Guardar la sesión en un archivo de texto", cx, |o| o.log = !o.log))
+            .when(o.log, |d| {
+                d.child(field(
+                    "Carpeta de los registros",
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(div().flex_1().child(self.log_dir.clone()))
+                        .child(
+                            crate::ui::btn("term-log-pick", "Elegir…", crate::ui::ButtonKind::Secondary).on_click(
+                                cx.listener(|ed, _, _, cx| {
+                                    let input = ed.log_dir.clone();
+                                    ed.pick_folder_into(input, "Carpeta de los registros", cx);
+                                }),
+                            ),
+                        ),
+                ))
+                .child(hint("Un archivo por pestaña, con el nombre y la hora, sin colores ni códigos."))
+            })
+    }
+
     /// Everything except the General page.
     fn render_tab_page(&self, tab: EditorTab, cx: &mut Context<Self>) -> Div {
         let col = div().flex().flex_col().gap(px(12.));
@@ -2180,6 +2357,8 @@ impl ProfileEditor {
                         ))),
                 ),
             EditorTab::Login => col.child(field("Script de inicio de sesión", self.render_script(cx))),
+            EditorTab::Startup => self.render_startup_page(col, cx),
+            EditorTab::Terminal => self.render_terminal_page(col, cx),
             EditorTab::Port | EditorTab::Text => self.render_serial_page(tab, col, cx),
             EditorTab::Display | EditorTab::Control if self.kind == KindTag::Vnc => self.render_vnc_page(tab, col, cx),
             EditorTab::Control => col,
@@ -2270,6 +2449,26 @@ impl ProfileEditor {
             }
             EditorTab::Forwards => self.forwards.len() + n(self.agent_forward) + n(self.x11),
             EditorTab::Login => self.script.len(),
+            EditorTab::Startup => {
+                let d = crate::profiles::LocalOptions::default();
+                let o = &self.local;
+                n(!self.startup.read(cx).text().trim().is_empty())
+                    + n(o.no_login != d.no_login)
+                    + n(o.on_exit != d.on_exit)
+                    + n(o.inherit_cwd != d.inherit_cwd)
+            }
+            EditorTab::Terminal => {
+                let d = crate::term_options::TermOptions::default();
+                let o = &self.term_opts;
+                n(o.theme != d.theme)
+                    + n(!self.font.read(cx).text().trim().is_empty())
+                    + n(o.font_size != d.font_size)
+                    + n(o.scrollback != d.scrollback)
+                    + n(o.log != d.log)
+                    + n(o.backspace_ctrl_h != d.backspace_ctrl_h)
+                    + n(!self.words.read(cx).text().trim().is_empty())
+                    + n(o.bell != d.bell)
+            }
             EditorTab::Control => 0,
             EditorTab::Display => {
                 n(o.width != d.width || o.height != d.height || self.rdp_custom)

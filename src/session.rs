@@ -37,6 +37,8 @@ struct Shared {
     zmodem_cancel: std::sync::atomic::AtomicBool,
     /// Waiting for the user to accept an incoming Zmodem transfer.
     zmodem_confirm: std::sync::atomic::AtomicBool,
+    /// Session log on disk, when the profile asks for one.
+    log: std::sync::Mutex<Option<crate::term_options::SessionLog>>,
 }
 
 /// Size of the terminal grid in cells.
@@ -201,6 +203,17 @@ pub trait Resizer: Send {
     fn foreground_pid(&self) -> Option<i32> {
         None
     }
+    /// Exit code of a local process that has ended.
+    fn exit_code(&self) -> Option<u32> {
+        None
+    }
+}
+
+/// What a new tab carries over from its profile besides how to connect.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TabSetup {
+    pub script: Vec<crate::script::Step>,
+    pub terminal: crate::term_options::TermOptions,
 }
 
 pub struct Session {
@@ -224,6 +237,8 @@ pub struct Session {
     ui: flume::Sender<SessionEvent>,
     /// Login script of the profile (kept for splits and restore).
     pub script: Vec<crate::script::Step>,
+    /// Theme, font, log... of the profile (kept for splits and restore).
+    pub terminal: crate::term_options::TermOptions,
     shared: Arc<Shared>,
     zmodem_pick: flume::Sender<Option<Vec<std::path::PathBuf>>>,
     /// Directory reported by the shell with OSC 7 (`file://host/path`).
@@ -248,7 +263,7 @@ impl Session {
             ui: ui_tx.clone(),
             to_backend: backend_tx.clone(),
         };
-        let term = Arc::new(FairMutex::new(Term::new(term_config(), &size, listener)));
+        let term = Arc::new(FairMutex::new(Term::new(term_config(&Default::default()), &size, listener)));
         let reported_cwd: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
         let cwd_r = reported_cwd.clone();
         let shared: Arc<Shared> = Arc::default();
@@ -277,6 +292,10 @@ impl Session {
                         Err(_) => break,
                         Ok(n) => {
                             let chunk = buf[..n].to_vec();
+                            let mut log = shared_r.log.lock().unwrap_or_else(|e| e.into_inner());
+                            if let Some(log) = log.as_mut() {
+                                log.write(&chunk);
+                            }
                             // Sequences can straddle two reads: an unfinished
                             // OSC 7 is carried over to the next chunk.
                             let found = if osc_carry.is_empty() {
@@ -313,6 +332,7 @@ impl Session {
                                     }
                                 }
                             }
+                            drop(log);
                             // A Zmodem header split across two reads: look at the
                             // end of the last chunk joined to the start of this one.
                             let mut joined = Vec::new();
@@ -398,6 +418,7 @@ impl Session {
             ui: ui_tx.clone(),
             reported_cwd,
             script: Vec::new(),
+            terminal: Default::default(),
             shared,
             zmodem_pick: pick_tx,
             settings_gen: crate::settings::generation(),
@@ -414,8 +435,48 @@ impl Session {
         let g = crate::settings::generation();
         if g != self.settings_gen {
             self.settings_gen = g;
-            self.term.lock().set_options(term_config());
+            self.term.lock().set_options(term_config(&self.terminal));
         }
+    }
+
+    /// Apply the profile's terminal options: scrollback and session log.
+    pub fn set_terminal(&mut self, opts: crate::term_options::TermOptions, title: &str) {
+        if opts.scrollback > 0 {
+            self.term.lock().set_options(term_config(&opts));
+        }
+        if opts.log && self.remote.is_none() {
+            let dir = opts.log_folder();
+            match crate::term_options::SessionLog::create(&dir, title) {
+                Ok(mut log) => {
+                    let path = log.path.clone();
+                    {
+                        // Output that came before the log was opened (the
+                        // reader keeps the log locked while it files a chunk).
+                        let mut slot = self.shared.log.lock().unwrap_or_else(|e| e.into_inner());
+                        log.write(&self.shared.recent.lock().unwrap_or_else(|e| e.into_inner()));
+                        *slot = Some(log);
+                    }
+                    self.write_to_screen(format!("\x1b[2mRegistro: {}\x1b[0m\r\n", path.display()));
+                }
+                Err(e) => self.write_to_screen(format!(
+                    "\x1b[31mNo se pudo crear el registro en {}: {e}\x1b[0m\r\n",
+                    dir.display()
+                )),
+            }
+        }
+        self.terminal = opts;
+    }
+
+    /// Exit code of the local shell once it has ended (waits a moment for
+    /// it to be reaped).
+    pub fn exit_code(&self) -> Option<u32> {
+        for _ in 0..25 {
+            if let Some(c) = self.resizer.exit_code() {
+                return Some(c);
+            }
+            thread::sleep(std::time::Duration::from_millis(10));
+        }
+        None
     }
 
     /// Current directory of the local shell.
@@ -472,12 +533,18 @@ impl Session {
                 let mut c = CommandBuilder::new(shell);
                 if !opts.args.is_empty() {
                     c.args(&opts.args);
-                } else if crate::profiles::is_login_shell_bin(shell) {
+                } else if !opts.no_login && crate::profiles::is_login_shell_bin(shell) {
                     c.arg("-l");
                 }
                 if !opts.env.iter().any(|(k, _)| k == "SHELL") {
                     c.env("SHELL", shell);
                 }
+                c
+            }
+            None if opts.no_login => {
+                let shell = crate::settings::effective_default_shell();
+                let mut c = CommandBuilder::new(&shell);
+                c.env("SHELL", &shell);
                 c
             }
             None => CommandBuilder::new_default_prog(),
@@ -517,12 +584,17 @@ impl Session {
         // Keep the child handle alive alongside the master.
         let resizer = Box::new(LocalPty {
             master: Some(pty.master),
-            child: Some(child),
+            child: std::sync::Mutex::new(Some(child)),
             closed,
         });
         let mut s = Self::from_streams(size, reader, writer, resizer);
         s.launch = Some(crate::profiles::Launch::Local(opts.clone()));
         s.pid = pid;
+        let startup = opts.startup_command.trim();
+        if !startup.is_empty() {
+            // The shell reads it once it is ready, as if typed.
+            s.write(format!("{startup}\r"));
+        }
         Ok(s)
     }
 
@@ -576,6 +648,14 @@ impl Session {
         let _ = self.to_backend.send(BackendMsg::Data(bytes));
     }
 
+    /// Script and terminal options, to open another tab like this one.
+    pub fn setup(&self) -> TabSetup {
+        TabSetup {
+            script: self.script.clone(),
+            terminal: self.terminal.clone(),
+        }
+    }
+
     /// Run a login script on this session's output from now on.
     pub fn set_login_script(&mut self, steps: Vec<crate::script::Step>) {
         if steps.is_empty() {
@@ -626,7 +706,7 @@ impl Drop for Session {
 
 struct LocalPty {
     master: Option<Box<dyn MasterPty + Send>>,
-    child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
+    child: std::sync::Mutex<Option<Box<dyn portable_pty::Child + Send + Sync>>>,
     /// Tells the reader thread the tab is gone.
     closed: Arc<std::sync::atomic::AtomicBool>,
 }
@@ -700,6 +780,11 @@ impl Resizer for LocalPty {
     fn foreground_pid(&self) -> Option<i32> {
         self.master.as_ref()?.process_group_leader()
     }
+
+    fn exit_code(&self) -> Option<u32> {
+        let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
+        child.as_mut()?.try_wait().ok().flatten().map(|s| s.exit_code())
+    }
 }
 
 impl Drop for LocalPty {
@@ -707,7 +792,7 @@ impl Drop for LocalPty {
         self.closed.store(true, std::sync::atomic::Ordering::Relaxed);
         // Close master first so the shell gets SIGHUP and can flush history.
         drop(self.master.take());
-        if let Some(mut child) = self.child.take() {
+        if let Some(mut child) = self.child.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             // Reap off the UI thread to prevent zombie processes without blocking.
             let _ = thread::Builder::new().name("rusty-reaper".into()).spawn(move || {
                 if child.try_wait().ok().flatten().is_none() {
@@ -818,11 +903,11 @@ fn run_zmodem(
     }
 }
 
-fn term_config() -> Config {
+fn term_config(opts: &crate::term_options::TermOptions) -> Config {
     use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle};
     let st = crate::settings::get();
     Config {
-        scrolling_history: st.scrollback,
+        scrolling_history: opts.scrollback_or(st.scrollback),
         default_cursor_style: CursorStyle {
             shape: match st.cursor {
                 crate::settings::CursorKind::Block => CursorShape::Block,
@@ -999,6 +1084,44 @@ mod tests {
             Some("/home/ana/Mis cosas")
         );
         assert_eq!(sniff_osc7(b"no osc here"), None);
+    }
+
+    #[test]
+    fn startup_command_exit_code_and_log() {
+        let dir = std::env::temp_dir().join(format!("rusty-session-log-{}", std::process::id()));
+        let opts = crate::profiles::LocalOpts {
+            shell: Some("/bin/sh".into()),
+            no_login: true,
+            startup_command: "echo HOLA-$((1+2)); exit 3".into(),
+            ..Default::default()
+        };
+        let mut s = Session::local_shell(GridSize { cols: 80, rows: 10 }, &opts).unwrap();
+        s.set_terminal(
+            crate::term_options::TermOptions {
+                log: true,
+                log_dir: dir.display().to_string(),
+                scrollback: 123,
+                ..Default::default()
+            },
+            "prueba",
+        );
+        let start = std::time::Instant::now();
+        loop {
+            match s.events.recv_timeout(std::time::Duration::from_secs(5)) {
+                Ok(SessionEvent::Exited) => break,
+                Ok(_) => {}
+                Err(e) => panic!("{e:?}"),
+            }
+            assert!(start.elapsed().as_secs() < 5);
+        }
+        assert_eq!(s.exit_code(), Some(3));
+        drop(s);
+        let logs: Vec<_> = std::fs::read_dir(&dir).unwrap().flatten().collect();
+        assert_eq!(logs.len(), 1);
+        let text = std::fs::read_to_string(logs[0].path()).unwrap();
+        assert!(text.contains("HOLA-3"), "{text:?}");
+        assert!(!text.contains('\x1b'), "{text:?}");
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

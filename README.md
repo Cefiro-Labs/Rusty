@@ -80,13 +80,31 @@ La barra lateral muestra tus perfiles en carpetas (que pueden anidarse) y, apart
 
 | Tipo | Campos |
 |---|---|
-| Local | shell, argumentos, carpeta inicial, variables de entorno |
+| Local | shell, argumentos, carpeta inicial, variables de entorno; arranque en su pestaña |
 | SSH | host (o alias de `~/.ssh/config`), puerto, usuario, autenticación, clave, ProxyJump, guardar contraseña |
 | Telnet | host, puerto |
 | Serie | dispositivo (`/dev/cu.*`, detectados automáticamente), baudios; puerto y texto en sus pestañas |
 
 Se guardan en `~/.config/rusty/profiles.toml`; los hosts del antiguo `config.toml` se
 importan la primera vez.
+
+### Local
+
+- **Arranque**: un comando que se escribe al abrir (`htop`, `tmux attach`…), shell de
+  inicio de sesión o no (`-l`), abrir en la carpeta de la pestaña actual y qué hacer al
+  terminar la shell: cerrar, cerrar solo si no hubo error o dejarla abierta para leer el
+  último mensaje (Intro o Esc la cierra).
+
+### Pestaña Terminal (Local, SSH, Telnet y serie)
+
+- **Tema** propio del perfil (por ejemplo, uno rojizo para producción), **fuente** y
+  **tamaño de letra**.
+- **Palabras resaltadas** en toda la salida (`error, warning…`, sin importar mayúsculas).
+- **Campana**: nada, sonido o destello.
+- **Historial** propio (líneas guardadas por encima de la pantalla).
+- Borrar envía **^H** en vez de DEL, para equipos antiguos.
+- **Registro**: guarda lo que se ve en un archivo de texto sin colores, uno por pestaña,
+  en `~/Documents/Rusty/Registros` o la carpeta que elijas.
 
 ### SSH
 

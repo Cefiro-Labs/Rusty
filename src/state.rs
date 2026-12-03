@@ -51,6 +51,8 @@ pub enum SavedPane {
         launch: Launch,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         script: Vec<crate::script::Step>,
+        #[serde(default, skip_serializing_if = "crate::term_options::TermOptions::is_default")]
+        terminal: crate::term_options::TermOptions,
     },
     Split {
         /// true = side by side.
@@ -118,6 +120,11 @@ mod tests {
             title: "t".into(),
             color: [1, 2, 3],
             launch,
+            terminal: crate::term_options::TermOptions {
+                font_family: "Menlo".into(),
+                bell: crate::term_options::Bell::Sound,
+                ..Default::default()
+            },
         };
         let s = SavedState {
             windows: vec![SavedWindow {

@@ -19,8 +19,9 @@ use crate::profiles::Launch;
 use crate::remote::{Input as RemoteInput, Mod, Remote};
 use crate::session::{GridSize, Session, SessionEvent};
 use crate::settings::RightClick;
+use crate::term_options::{Bell, TermOptions};
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{Theme, resolve, theme, to_hsla};
+use crate::theme::{Theme, resolve, to_hsla};
 
 const PADDING_X: f32 = 16.0;
 const PADDING_Y: f32 = 12.0;
@@ -79,6 +80,13 @@ pub struct TerminalView {
     remote_mods: Modifiers,
     /// Keys sent as key-down, to send their key-up.
     remote_keys: std::collections::HashSet<String>,
+    /// Highlighted words of the profile, and those on screen.
+    words: Option<RegexSearch>,
+    words_visible: Vec<Match>,
+    /// Visual bell: flash the pane until then.
+    flash_until: Option<std::time::Instant>,
+    /// The shell ended and the tab stays open until Intro or Esc.
+    exit_hold: bool,
     _focus_subs: Vec<Subscription>,
     _events: Task<()>,
 }
@@ -110,20 +118,21 @@ pub struct Metrics {
     pub line_h: Pixels,
 }
 
-pub fn metrics(window: &Window) -> Metrics {
+pub fn metrics(window: &Window, opts: &TermOptions) -> Metrics {
     let st = crate::settings::get();
+    let (family, font_size) = opts.font(&st);
     let ts = window.text_system();
-    let mut f = font(crate::settings::resolved_font_family(&st.font_family));
+    let mut f = font(family);
     f.weight = st.font_weight.to_gpui();
     let font_id = ts.resolve_font(&f);
-    let size = px(st.font_size);
+    let size = px(font_size);
     let cell_w = ts
         .advance(font_id, size, 'm')
         .map(|s| s.width)
-        .unwrap_or(px(st.font_size * 0.6));
+        .unwrap_or(px(font_size * 0.6));
     Metrics {
         cell_w,
-        line_h: px((st.font_size * st.line_height).round()),
+        line_h: px((font_size * st.line_height).round()),
     }
 }
 
@@ -182,6 +191,10 @@ impl TerminalView {
     pub fn new(session: Session, title: impl Into<SharedString>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let _ = window;
         let events = session.events.clone();
+        let words = session
+            .terminal
+            .highlight_pattern()
+            .and_then(|p| RegexSearch::new(&p).ok());
         // Not tied to a window: a terminal can move to another window.
         let task = cx.spawn(async move |this, cx| {
             while let Ok(first) = events.recv_async().await {
@@ -191,7 +204,8 @@ impl TerminalView {
                 let keep_going = this.update(cx, |view, cx| {
                     for ev in batch {
                         match ev {
-                            SessionEvent::Wakeup | SessionEvent::Bell => {}
+                            SessionEvent::Wakeup => {}
+                            SessionEvent::Bell => view.ring(cx),
                             SessionEvent::Title(t) => {
                                 view.title = t.into();
                                 cx.emit(TerminalEvent::TitleChanged);
@@ -200,7 +214,11 @@ impl TerminalView {
                             SessionEvent::Exited => {
                                 if !view.exited {
                                     view.exited = true;
-                                    cx.emit(TerminalEvent::Exited);
+                                    if view.keep_after_exit() {
+                                        view.exit_hold = true;
+                                    } else {
+                                        cx.emit(TerminalEvent::Exited);
+                                    }
                                 }
                             }
                         }
@@ -246,8 +264,55 @@ impl TerminalView {
             remote_buttons: 0,
             remote_mods: Modifiers::default(),
             remote_keys: Default::default(),
+            words,
+            words_visible: Vec::new(),
+            flash_until: None,
+            exit_hold: false,
             _events: task,
         }
+    }
+
+    /// Bell from the program: sound or a short flash, as the profile says.
+    fn ring(&mut self, cx: &mut Context<Self>) {
+        match self.session.terminal.bell {
+            Bell::Off => {}
+            Bell::Sound => crate::term_options::beep(),
+            Bell::Visual => {
+                let d = std::time::Duration::from_millis(150);
+                self.flash_until = Some(std::time::Instant::now() + d);
+                cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(d).await;
+                    let _ = this.update(cx, |v, cx| {
+                        v.flash_until = None;
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+        }
+    }
+
+    /// A local shell ended: whether its profile keeps the tab open. If so,
+    /// says how it ended and how to close it.
+    fn keep_after_exit(&self) -> bool {
+        let Some(Launch::Local(o)) = &self.session.launch else {
+            return false;
+        };
+        if o.on_exit == crate::profiles::OnExit::Close {
+            return false;
+        }
+        let code = self.session.exit_code();
+        if o.on_exit.closes(code) {
+            return false;
+        }
+        let how = match code {
+            Some(0) => "\x1b[2mEl proceso terminó".to_string(),
+            Some(c) => format!("\x1b[31mEl proceso terminó con el código {c}"),
+            None => "\x1b[2mEl proceso terminó".to_string(),
+        };
+        self.session
+            .write_to_screen(format!("\r\n{how}. Pulsa Intro o Esc para cerrar la pestaña.\x1b[0m\r\n"));
+        true
     }
 
     /// `rz` on the other side: ask which files to send.
@@ -734,6 +799,14 @@ impl TerminalView {
             return;
         }
         let k = &ev.keystroke;
+        if self.exit_hold && !k.modifiers.platform {
+            if matches!(k.key.as_str(), "enter" | "escape") {
+                self.exit_hold = false;
+                cx.emit(TerminalEvent::Exited);
+            }
+            cx.stop_propagation();
+            return;
+        }
         if k.modifiers.platform {
             match k.key.as_str() {
                 "v" if !k.modifiers.shift => self.paste(cx),
@@ -752,6 +825,7 @@ impl TerminalView {
             return;
         }
         if let Some(bytes) = keys::to_bytes(k, self.mode(), crate::settings::get().option_as_meta) {
+            let bytes = crate::term_options::backspace_bytes(bytes, self.session.terminal.backspace_ctrl_h);
             self.input(bytes);
             cx.stop_propagation();
         }
@@ -993,7 +1067,7 @@ impl TerminalView {
     }
 
     fn on_scroll(&mut self, ev: &ScrollWheelEvent, window: &mut Window, cx: &mut Context<Self>) {
-        let m = self.metrics.unwrap_or_else(|| metrics(window));
+        let m = self.metrics.unwrap_or_else(|| metrics(window, &self.session.terminal));
         let delta = ev.delta.pixel_delta(m.line_h);
         let dy: f32 = delta.y.into();
         let dx: f32 = delta.x.into();
@@ -1169,6 +1243,8 @@ struct Frame {
 
 #[derive(Default)]
 struct Highlights<'a> {
+    /// The profile's highlighted words.
+    words: &'a [Match],
     matches: &'a [Match],
     current: Option<&'a Match>,
     link: Option<&'a Link>,
@@ -1192,6 +1268,7 @@ fn snapshot(session: &Session, theme: &Theme, hl: Highlights) -> Frame {
     let offset = content.display_offset as i32;
     let selection = content.selection;
     let mut match_idx = 0usize;
+    let mut word_idx = 0usize;
 
     for ind in content.display_iter {
         let row = ind.point.line.0 + offset;
@@ -1211,6 +1288,15 @@ fn snapshot(session: &Session, theme: &Theme, hl: Highlights) -> Frame {
         }
         if selection.is_some_and(|s| s.contains(ind.point)) {
             bg = theme.selection;
+        }
+        if !hl.words.is_empty() {
+            while word_idx < hl.words.len() && *hl.words[word_idx].end() < ind.point {
+                word_idx += 1;
+            }
+            if hl.words.get(word_idx).is_some_and(|m| m.contains(&ind.point)) {
+                bg = theme.ansi[5];
+                fg = theme.background;
+            }
         }
         if !hl.matches.is_empty() {
             while match_idx < hl.matches.len() && *hl.matches[match_idx].end() < ind.point {
@@ -1269,19 +1355,22 @@ fn blend(a: Rgb, b: Rgb, t: f32) -> Rgb {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_frame(
     frame: Frame,
     origin: Point<Pixels>,
     m: Metrics,
     focused: bool,
     theme: &Theme,
+    opts: &TermOptions,
     window: &mut Window,
     cx: &mut App,
 ) {
     let st = crate::settings::get();
-    let mut base = font(crate::settings::resolved_font_family(&st.font_family));
+    let (family, font_size) = opts.font(&st);
+    let mut base = font(family);
     base.weight = st.font_weight.to_gpui();
-    let fsize = px(st.font_size);
+    let fsize = px(font_size);
 
     for (r, row) in frame.rows.iter().enumerate() {
         let y = origin.y + m.line_h * r as f32;
@@ -1424,7 +1513,9 @@ impl Render for TerminalView {
         if let Some(r) = self.active_remote() {
             return self.render_remote(r, cx).into_any_element();
         }
-        let th = theme();
+        let th = self.session.terminal.theme();
+        let own_theme = !self.session.terminal.theme.is_empty();
+        let flash = self.flash_until.is_some_and(|t| t > std::time::Instant::now());
         let entity = cx.entity();
         let focused = self.focus.is_focused(window);
         let focus = self.focus.clone();
@@ -1579,6 +1670,7 @@ impl Render for TerminalView {
                 CursorStyle::IBeam
             })
             .size_full()
+            .when(own_theme, |d| d.bg(to_hsla(th.background)))
             .px(px(PADDING_X))
             .py(px(PADDING_Y))
             .child(
@@ -1586,7 +1678,7 @@ impl Render for TerminalView {
                     {
                         let entity = entity.clone();
                         move |bounds, window, cx| {
-                            let m = metrics(window);
+                            let m = metrics(window, &entity.read(cx).session.terminal);
                             let cols = (f32::from(bounds.size.width) / f32::from(m.cell_w)).floor().max(2.0) as u16;
                             let rows = (f32::from(bounds.size.height) / f32::from(m.line_h)).floor().max(1.0) as u16;
                             let scale = window.scale_factor();
@@ -1604,7 +1696,24 @@ impl Render for TerminalView {
                                     f32::from(m.line_h) as u16,
                                 );
                                 // Matches currently on screen.
-                                let TerminalView { session, search, .. } = view;
+                                let TerminalView {
+                                    session,
+                                    search,
+                                    words,
+                                    words_visible,
+                                    ..
+                                } = view;
+                                words_visible.clear();
+                                if let Some(regex) = words.as_mut() {
+                                    let term = session.term.lock();
+                                    let off = term.grid().display_offset() as i32;
+                                    let top = GridPoint::new(Line(-off), Column(0));
+                                    let bottom =
+                                        GridPoint::new(Line(term.screen_lines() as i32 - 1 - off), term.last_column());
+                                    *words_visible = RegexIter::new(top, bottom, Direction::Right, &term, regex)
+                                        .take(MAX_VISIBLE_MATCHES)
+                                        .collect();
+                                }
                                 if let Some(s) = search.as_mut() {
                                     s.visible.clear();
                                     if let Some(regex) = s.regex.as_mut() {
@@ -1623,22 +1732,31 @@ impl Render for TerminalView {
                             });
                             let view = entity.read(cx);
                             let hl = Highlights {
+                                words: &view.words_visible,
                                 matches: view.search.as_ref().map(|s| s.visible.as_slice()).unwrap_or(&[]),
                                 current: view.search.as_ref().and_then(|s| s.current.as_ref()),
                                 link: view.hover_link.as_ref(),
                             };
-                            let mut frame = snapshot(&view.session, theme(), hl);
+                            let mut frame = snapshot(&view.session, th, hl);
                             frame.marked = view.marked.clone();
-                            (m, frame)
+                            (m, frame, view.session.terminal.clone())
                         }
                     },
-                    move |bounds, (m, frame), window, cx| {
+                    move |bounds, (m, frame, opts), window, cx| {
                         window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
-                        paint_frame(frame, bounds.origin, m, focused, theme(), window, cx);
+                        paint_frame(frame, bounds.origin, m, focused, th, &opts, window, cx);
                     },
                 )
                 .size_full(),
             )
+            .when(flash, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .bg(to_hsla(th.foreground).opacity(0.18)),
+                )
+            })
             .children(search_bar)
             .children(scroll_bottom_pill)
             .children(menu)
