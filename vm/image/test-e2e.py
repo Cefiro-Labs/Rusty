@@ -14,6 +14,7 @@ a WireGuard server and two web servers, then checks:
 - openconnect against ocserv (AnyConnect protocol) with password plus a TOTP
   code answered through the agent's prompt, and strongSwan (IKEv2, EAP and
   NAT traversal) against a second charon, both handing out the same subnet;
+- after a (simulated) wake-up, gw_kick renews the tunnels and they work;
 - openfortivpn starts and fails with a clear log against a server that is
   not a FortiGate.
 
@@ -425,6 +426,15 @@ PersistentKeepalive = 5
             ss_addr = agent.sh(f"ip -n rgw{idx['ipsec']} -4 -br addr show dev ipsec0")
             check("openconnect e IPsec a la vez con la misma subred",
                   "10.77.0." in oc_addr and "10.77.0." in ss_addr, oc_addr + ss_addr)
+
+        if with_ocserv:
+            kicked = agent.ok("gw_kick")["kicked"]
+            check("tras el reposo: openconnect se renueva", "oc" in kicked, kicked)
+            time.sleep(2)
+            g = wait_gateway(agent, "oc", lambda g: g["state"] == "up", 40)
+            ok, body = http_get("oc", "10.66.0.1")
+            check("tras el reposo: openconnect vuelve a funcionar", ok and "por-el-tunel" in body,
+                  f"{body}\n{gw_log(agent, 'oc')}")
 
         agent.ok("gw_up", id="forti", vpn={"type": "openfortivpn", "server": "203.0.113.2:443",
                                            "user": "alice", "password": "x"})

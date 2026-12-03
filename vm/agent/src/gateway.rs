@@ -495,11 +495,21 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
                 user,
                 password,
                 authgroup,
+                usergroup,
                 servercert,
                 cookie,
             } => {
-                let (argv, first) =
-                    clients::openconnect_argv(protocol, server, user, password, authgroup, servercert, cookie)?;
+                let opts = clients::Openconnect {
+                    protocol,
+                    server,
+                    user,
+                    password,
+                    authgroup,
+                    usergroup,
+                    servercert,
+                    cookie,
+                };
+                let (argv, first) = clients::openconnect_argv(&opts)?;
                 Ok((vec![], Some(spawn_client(index, id, &argv, first.as_deref(), client)?)))
             }
             Vpn::Openfortivpn {
@@ -586,6 +596,40 @@ pub fn log(id: &str) -> Result<Vec<String>, String> {
     let gws = gateways();
     let gw = gws.get(id).ok_or_else(|| format!("el gateway {id} no existe"))?;
     Ok(gw.log.lock().unwrap().iter().cloned().collect())
+}
+
+/// After the Mac sleeps or changes networks, NAT mappings and TCP sessions
+/// of the tunnels may be dead without the clients knowing yet:
+/// - WireGuard moves to a new UDP port, a fresh mapping in gvproxy's NAT
+///   (and the next packet handshakes again);
+/// - openconnect reconnects (SIGUSR2) and OpenVPN restarts (SIGUSR1);
+/// - IPsec relies on its short DPD and MOBIKE; openfortivpn exits when its
+///   tunnel dies, and is started again on the next connection.
+///
+/// Returns the gateways it touched.
+pub fn kick() -> Vec<String> {
+    let gws: Vec<(String, u32, &'static str, Option<u32>)> = gateways()
+        .iter()
+        .filter(|(_, g)| g.up)
+        .map(|(id, g)| (id.clone(), g.index, g.vpn, g.client))
+        .collect();
+    let mut done = vec![];
+    for (id, index, vpn, client) in gws {
+        let ok = match (vpn, client) {
+            ("wireguard", _) => run_in(index, &["wg", "set", "wg0", "listen-port", "0"], None).is_ok(),
+            ("openconnect", Some(pid)) => unsafe { libc::kill(pid as i32, libc::SIGUSR2) == 0 },
+            ("openvpn", Some(pid)) => unsafe { libc::kill(pid as i32, libc::SIGUSR1) == 0 },
+            _ => false,
+        };
+        if ok {
+            println!("[{id}] red del Mac cambiada o tras el reposo: túnel renovado");
+            if let Some(g) = gateways().get(&id) {
+                push_log(&g.log, "red del Mac cambiada o tras el reposo: túnel renovado");
+            }
+            done.push(id);
+        }
+    }
+    done
 }
 
 /// Answers the pending prompt of gateway `id`'s VPN client.

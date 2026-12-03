@@ -9,6 +9,7 @@
 //!   daemon if needed, brings the gateway up with its configuration from the
 //!   Keychain, waits for the tunnel (asking in the tab for the OTP codes or
 //!   push approvals the VPN wants) and returns a stream opened inside it.
+//! - [`console_session`]: the tab of "Conectar" in the Gateways menu.
 //! - [`states`]: tunnel states for the sidebar, polled in the background
 //!   while the daemon runs (never starts it).
 //! - [`run_daemon`]: entry point of `rusty --vmd`.
@@ -338,6 +339,9 @@ pub fn gateway_up(
             .and_then(|g| g["state"].as_str().map(str::to_string))
             .unwrap_or_else(|| "down (no existe)".into());
         if state == "up" {
+            // The daemon brings it down after this long without streams.
+            let idle_s = u64::from(gw.idle_minutes) * 60;
+            let _ = request(&json!({ "op": "vmd_idle", "id": id, "idle_s": idle_s }));
             return Ok(id);
         }
         if let Some(prompt) = g.as_ref().and_then(|g| g["prompt"].as_str()) {
@@ -398,22 +402,80 @@ fn forget_vm_copy(id: &str) {
     }
 }
 
+/// Starts the VM if needed and brings `gw` up, showing the progress and
+/// asking for OTP codes or push approvals in `tty`. Blocking: not from an
+/// async task.
+fn bring_up(gw: &Gateway, tty: &Tty) -> Result<String, String> {
+    let progress = |m: &str| tty.info(m);
+    let ask = |q: &Question| {
+        for line in &q.context {
+            tty.info(&format!("VPN «{}»: {line}", gw.name));
+        }
+        let prompt = format!("{} ", q.prompt.trim_end());
+        crate::ssh::runtime()
+            .handle()
+            .block_on(tty.read_line(&prompt, !q.secret))
+            .ok()
+    };
+    ensure_running(&progress)?;
+    gateway_up(gw, &progress, &ask)
+}
+
+/// A tab that connects the VM gateway `gw` with nothing behind it (Gateways
+/// menu): shows the progress, asks for OTP codes, and closes itself once the
+/// VPN is up.
+pub fn console_session(gw: Gateway) -> crate::session::Session {
+    use crate::session::{GridSize, LINK_CONNECTING, LINK_DOWN, LINK_UP, Resizer, Session, set_link};
+    struct NoResize;
+    impl Resizer for NoResize {
+        fn resize(&self, _: GridSize, _: u16, _: u16) {}
+    }
+    let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
+    let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
+    let session = Session::from_streams(
+        GridSize { cols: 80, rows: 24 },
+        Box::new(crate::ssh::ChanReader {
+            rx: screen_rx,
+            pending: Vec::new(),
+        }),
+        Box::new(crate::ssh::ChanWriter(keys_tx)),
+        Box::new(NoResize),
+    );
+    let link = session.link.clone();
+    std::thread::spawn(move || {
+        let tty = Tty::new(screen_tx, keys_rx.clone());
+        loop {
+            set_link(&link, LINK_CONNECTING);
+            match bring_up(&gw, &tty) {
+                Ok(_) => {
+                    set_link(&link, LINK_UP);
+                    tty.print(&format!(
+                        "\x1b[32mVPN «{}» conectada.\x1b[0m \x1b[2mEsta pestaña se cierra sola.\x1b[0m\n",
+                        gw.name
+                    ));
+                    std::thread::sleep(Duration::from_secs(2));
+                    break;
+                }
+                Err(e) => {
+                    set_link(&link, LINK_DOWN);
+                    tty.error(&e);
+                    tty.info(crate::session::RECONNECT_HINT);
+                    if !crate::session::wait_reconnect_choice(&keys_rx) {
+                        break;
+                    }
+                }
+            }
+        }
+        // Dropping the screen closes the tab.
+    });
+    session
+}
+
 /// A stream to `host:port` from inside the VM gateway `gw`.
 pub async fn connect(gw: &Gateway, host: &str, port: u16, tty: &Tty) -> Result<Box<dyn Stream>, String> {
     let (gw, host, tty2) = (gw.clone(), host.to_string(), tty.clone());
     let std_stream = tokio::task::spawn_blocking(move || -> Result<UnixStream, String> {
-        let progress = |m: &str| tty2.info(m);
-        let ask = |q: &Question| {
-            for line in &q.context {
-                tty2.info(&format!("VPN «{}»: {line}", gw.name));
-            }
-            let prompt = format!("{} ", q.prompt.trim_end());
-            tokio::runtime::Handle::current()
-                .block_on(tty2.read_line(&prompt, !q.secret))
-                .ok()
-        };
-        ensure_running(&progress)?;
-        let id = gateway_up(&gw, &progress, &ask)?;
+        let id = bring_up(&gw, &tty2)?;
         let mut s = UnixStream::connect(control()).map_err(|e| e.to_string())?;
         writeln!(
             s,

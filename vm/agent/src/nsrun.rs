@@ -4,7 +4,7 @@
 //! namespaces, so the client gets its own `/etc` (an overlay: the resolv.conf
 //! it writes stays in the gateway) and `/run` and everything it starts dies with it.
 //! The process forks: the child is PID 1 of the new PID namespace and execs
-//! the client; the parent waits, forwarding SIGTERM/SIGINT and the exit code.
+//! the client; the parent waits, forwarding signals and the exit code.
 //!
 //! `rusty-agent ovpn-up` is the OpenVPN `--up` hook: it writes the DNS servers
 //! pushed by the server (`foreign_option_N=dhcp-option DNS …`) to that private
@@ -72,8 +72,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     CHILD.store(pid, Ordering::Relaxed);
     unsafe {
-        libc::signal(libc::SIGTERM, forward_signal as *const () as libc::sighandler_t);
-        libc::signal(libc::SIGINT, forward_signal as *const () as libc::sighandler_t);
+        // SIGUSR1/SIGUSR2/SIGHUP: OpenVPN and openconnect restart on them (`gateway::kick`)
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGUSR1, libc::SIGUSR2, libc::SIGHUP] {
+            libc::signal(sig, forward_signal as *const () as libc::sighandler_t);
+        }
     }
     let mut status = 0;
     loop {

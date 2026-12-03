@@ -66,9 +66,10 @@ una respuesta `{"ok":true,…}` o `{"ok":false,"error":"…"}`:
 |---|---|
 | `{"op":"ping"}` | Versión del agente |
 | `{"op":"set_time","unix_ms":…}` | Pone en hora la VM (no tiene reloj propio) |
-| `{"op":"gw_up","id":"a","vpn":{"type":"wireguard","config":"…"}}` | Crea un gateway. Tipos: `wireguard`, `openvpn` (`config`, `files`), `openconnect` (`protocol`, `server`, `user`, `password`, `authgroup`, `servercert`, `cookie`), `openfortivpn` (`server`, `user`, `password`, `trusted_cert`), `ipsec` (`config` de swanctl, `files` en base64), `command` (`argv`), `none` (sin VPN, solo pruebas) |
+| `{"op":"gw_up","id":"a","vpn":{"type":"wireguard","config":"…"}}` | Crea un gateway. Tipos: `wireguard`, `openvpn` (`config`, `files`), `openconnect` (`protocol`, `server`, `user`, `password`, `authgroup`, `usergroup`, `servercert`, `cookie`), `openfortivpn` (`server`, `user`, `password`, `trusted_cert`), `ipsec` (`config` de swanctl, `files` en base64), `command` (`argv`), `none` (sin VPN, solo pruebas) |
 | `{"op":"gw_input","id":"a","text":"123456"}` | Responde a la pregunta pendiente del cliente VPN |
 | `{"op":"gw_down","id":"a"}` | Lo elimina |
+| `{"op":"gw_kick"}` | Tras dormir o cambiar de red el Mac: WireGuard cambia de puerto de origen, openconnect y OpenVPN reconectan |
 | `{"op":"gw_list"}` / `{"op":"gw_log","id":"a"}` | Estado y registro |
 | `{"op":"connect","gw":"a","host":"srv","port":22}` | Abre una conexión TCP desde el gateway; tras el `ok` la conexión pasa a ser una tubería de bytes |
 | `{"op":"exec","argv":[…]}` | Diagnóstico |

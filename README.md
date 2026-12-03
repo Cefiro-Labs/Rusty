@@ -147,6 +147,14 @@ subredes, y ninguna toca la red del Mac: ni rutas, ni DNS, ni interfaces nuevas.
   muestra el progreso. La barra lateral indica si está *conectando*, *conectada* o
   *caída*, y la etiqueta de la pestaña se pone roja si el túnel cae. Clic derecho ›
   **Desconectar la VPN**.
+- El menú **Gateways** lista las VPN con su estado para conectarlas (en una pestaña que
+  pide el OTP si hace falta y se cierra sola al conectar) o desconectarlas.
+- **Desconectar si no se usa**: en el gateway, el tiempo (15 min, 1 h, 4 h, 8 h o nunca)
+  tras el que la VPN se desconecta si no queda ninguna conexión abierta por ella. Vuelve a
+  conectar sola al abrir un perfil que la use.
+- Al despertar el Mac o cambiar de red (otra wifi, cable, hotspot), la VM se pone en hora
+  y renueva los túneles: WireGuard cambia de puerto y openconnect y OpenVPN reconectan
+  sin esperar a que caduquen. Un túnel muerto se detecta en unos 30 segundos.
 - **Kill switch**: las conexiones de un gateway VPN solo pueden salir por su túnel. Si el
   túnel cae, fallan en vez de salir por tu red normal. Los nombres se resuelven con el DNS
   que da la VPN.

@@ -216,6 +216,8 @@ pub struct GatewayDialog {
     protocol: &'static str,
     /// IPsec with a client certificate instead of EAP.
     cert: bool,
+    /// VPNs: minutes without connections before it disconnects (0: never).
+    idle_minutes: u32,
     /// IPsec CA and certificate (saved on Guardar).
     ipsec_files: crate::vmd::IpsecFiles,
     /// A VPN configuration imported in this session (saved on Guardar).
@@ -326,6 +328,7 @@ impl GatewayDialog {
             extra,
             protocol,
             cert,
+            idle_minutes: gw.idle_minutes,
             ipsec_files,
             imported: None,
             saved_config,
@@ -395,6 +398,7 @@ impl GatewayDialog {
             id: self.id.clone(),
             name: name.clone(),
             color: self.color.clone(),
+            idle_minutes: if self.kind.is_vpn() { self.idle_minutes } else { 0 },
             kind: self.kind.build(value, &fields),
         };
         let res = Store::load().and_then(|mut s| {
@@ -433,6 +437,45 @@ impl GatewayDialog {
 }
 
 impl GatewayDialog {
+    /// "Disconnect when unused" choices.
+    fn idle_field(&self, cx: &mut Context<Self>) -> Div {
+        let t = theme();
+        let mut choices = vec![0, 15, 60, 240, 480];
+        if !choices.contains(&self.idle_minutes) {
+            choices.push(self.idle_minutes);
+            choices.sort_unstable();
+        }
+        let chips = choices.into_iter().fold(div().flex().flex_wrap().gap(px(6.)), |d, m| {
+            let label = match m {
+                0 => "Nunca".to_string(),
+                m if m % 60 == 0 => format!("{} h", m / 60),
+                m => format!("{m} min"),
+            };
+            d.child(
+                crate::ui::chip(
+                    SharedString::from(format!("gw-idle-{m}")),
+                    label,
+                    self.idle_minutes == m,
+                )
+                .on_click(cx.listener(move |d, _, _, cx| {
+                    d.idle_minutes = m;
+                    cx.notify();
+                })),
+            )
+        });
+        field(
+            "Desconectar si no se usa",
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(chips)
+                .child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(
+                "Tiempo sin ninguna conexión abierta por la VPN. Vuelve a conectar sola al abrir un perfil que la use.",
+            )),
+        )
+    }
+
     /// What is missing for a server-and-credentials VPN, if anything.
     fn check_vpn(&self, server: &str, password: &str, v: &VpnFields) -> Option<String> {
         let has_password = !password.is_empty() || self.has_password;
@@ -904,6 +947,7 @@ impl Render for GatewayDialog {
                     .when(self.kind.is_vpn() && !self.kind.has_config(), |d| {
                         d.child(self.server_vpn_fields(cx))
                     })
+                    .when(self.kind.is_vpn(), |d| d.child(self.idle_field(cx)))
                     .child(field("Color", colors))
                     .child(
                         div()

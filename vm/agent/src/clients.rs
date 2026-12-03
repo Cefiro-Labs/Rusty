@@ -52,49 +52,59 @@ pub fn write_private(dir: &str, name: &str, body: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", path.display()))
 }
 
+/// What a gateway asks of openconnect (see `proto::Vpn::Openconnect`).
+pub struct Openconnect<'a> {
+    pub protocol: &'a str,
+    pub server: &'a str,
+    pub user: &'a str,
+    pub password: &'a str,
+    pub authgroup: &'a str,
+    pub usergroup: &'a str,
+    pub servercert: &'a str,
+    pub cookie: &'a str,
+}
+
 /// The openconnect command line and what to write first on its stdin.
-pub fn openconnect_argv(
-    protocol: &str,
-    server: &str,
-    user: &str,
-    password: &str,
-    authgroup: &str,
-    servercert: &str,
-    cookie: &str,
-) -> Result<(Vec<String>, Option<String>), String> {
-    if !OPENCONNECT_PROTOCOLS.contains(&protocol) {
-        return Err(format!("protocolo de openconnect desconocido: {protocol}"));
+pub fn openconnect_argv(o: &Openconnect) -> Result<(Vec<String>, Option<String>), String> {
+    if !OPENCONNECT_PROTOCOLS.contains(&o.protocol) {
+        return Err(format!("protocolo de openconnect desconocido: {}", o.protocol));
     }
-    if server.trim().is_empty() || server.starts_with('-') {
+    if o.server.trim().is_empty() || o.server.starts_with('-') {
         return Err("falta el servidor de la VPN".into());
     }
+    let agent = agent()?;
     let mut argv = vec![
         "openconnect".to_string(),
-        format!("--protocol={protocol}"),
+        format!("--protocol={}", o.protocol),
         "--interface=tun0".into(),
-        format!("--script={} vpnc-script", agent()?),
+        // Notice a dead tunnel in half a minute, not when the server says
+        "--force-dpd=30".into(),
+        format!("--script={agent} vpnc-script"),
     ];
     let mut stdin = None;
-    if !cookie.is_empty() {
+    if !o.cookie.is_empty() {
         argv.push("--cookie-on-stdin".into());
-        stdin = Some(cookie.to_string());
+        stdin = Some(o.cookie.to_string());
     } else {
-        if !user.is_empty() {
-            argv.push(format!("--user={user}"));
+        if !o.user.is_empty() {
+            argv.push(format!("--user={}", o.user));
         }
-        if !authgroup.is_empty() {
-            argv.push(format!("--authgroup={authgroup}"));
+        if !o.authgroup.is_empty() {
+            argv.push(format!("--authgroup={}", o.authgroup));
         }
-        if !password.is_empty() {
+        if !o.usergroup.is_empty() {
+            argv.push(format!("--usergroup={}", o.usergroup));
+        }
+        if !o.password.is_empty() {
             argv.push("--passwd-on-stdin".into());
-            stdin = Some(password.to_string());
+            stdin = Some(o.password.to_string());
         }
     }
-    if !servercert.is_empty() {
-        argv.push(format!("--servercert={servercert}"));
+    if !o.servercert.is_empty() {
+        argv.push(format!("--servercert={}", o.servercert));
     }
     argv.push("--".into());
-    argv.push(server.trim().to_string());
+    argv.push(o.server.trim().to_string());
     Ok((argv, stdin))
 }
 
@@ -430,19 +440,29 @@ mod tests {
 
     #[test]
     fn openconnect_command_lines() {
-        let (argv, stdin) = openconnect_argv("gp", "vpn.example", "ana", "s3cr", "", "", "").unwrap();
+        let oc = |protocol, server, user, password, servercert, cookie| Openconnect {
+            protocol,
+            server,
+            user,
+            password,
+            authgroup: "",
+            usergroup: "",
+            servercert,
+            cookie,
+        };
+        let (argv, stdin) = openconnect_argv(&oc("gp", "vpn.example", "ana", "s3cr", "", "")).unwrap();
         assert!(argv.contains(&"--protocol=gp".to_string()));
         assert!(argv.contains(&"--user=ana".to_string()));
         assert!(argv.contains(&"--passwd-on-stdin".to_string()));
         assert_eq!(argv.last().unwrap(), "vpn.example");
         assert_eq!(stdin.as_deref(), Some("s3cr"));
-        let (argv, stdin) = openconnect_argv("anyconnect", "vpn", "ana", "pw", "", "pin-sha256:x", "COOKIE").unwrap();
+        let (argv, stdin) = openconnect_argv(&oc("anyconnect", "vpn", "ana", "pw", "pin-sha256:x", "COOKIE")).unwrap();
         assert!(argv.contains(&"--cookie-on-stdin".to_string()));
         assert!(!argv.iter().any(|a| a.starts_with("--user")));
         assert!(argv.contains(&"--servercert=pin-sha256:x".to_string()));
         assert_eq!(stdin.as_deref(), Some("COOKIE"));
-        assert!(openconnect_argv("ssh", "vpn", "", "", "", "", "").is_err());
-        assert!(openconnect_argv("gp", "--script=x", "", "", "", "", "").is_err());
+        assert!(openconnect_argv(&oc("ssh", "vpn", "", "", "", "")).is_err());
+        assert!(openconnect_argv(&oc("gp", "--script=x", "", "", "", "")).is_err());
     }
 
     #[test]

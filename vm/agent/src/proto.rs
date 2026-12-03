@@ -28,6 +28,9 @@ pub enum Request {
     GwLog {
         id: String,
     },
+    /// The Mac woke up or changed networks: make every tunnel check itself
+    /// now instead of waiting for its timeouts.
+    GwKick,
     /// Answer the pending prompt of a gateway's VPN client (OTP, push…).
     GwInput {
         id: String,
@@ -71,6 +74,9 @@ pub enum Vpn {
         password: String,
         #[serde(default)]
         authgroup: String,
+        /// `--usergroup` (e.g. `portal` or `gateway` for GlobalProtect).
+        #[serde(default)]
+        usergroup: String,
         /// Pinned server certificate (`pin-sha256:…`) for servers whose
         /// certificate the system CAs do not trust.
         #[serde(default)]

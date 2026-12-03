@@ -25,6 +25,10 @@ use crate::ssh::Tty;
 /// overriding the one inherited from its folder.
 pub const DIRECT: &str = "direct";
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 /// How long a proxy gets to open the stream.
 const PROXY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -34,6 +38,10 @@ pub struct Gateway {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// VM gateways: minutes without connections before the VPN is brought
+    /// down (0: it stays up until the VM stops).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub idle_minutes: u32,
     #[serde(flatten)]
     pub kind: GatewayKind,
 }
@@ -146,6 +154,7 @@ impl Gateway {
             id: crate::profiles::new_id("gw"),
             name: String::new(),
             color: None,
+            idle_minutes: 0,
             kind: GatewayKind::Proxy {
                 proxy: Proxy {
                     kind: ProxyKind::Socks5,
@@ -161,6 +170,7 @@ impl Gateway {
             id: id.to_string(),
             name: id.to_string(),
             color: None,
+            idle_minutes: 0,
             kind: GatewayKind::Missing,
         }
     }
@@ -380,6 +390,7 @@ pub(crate) mod testing {
             id: "gwtest".into(),
             name: "Prueba".into(),
             color: None,
+            idle_minutes: 0,
             kind: super::GatewayKind::Proxy {
                 proxy: crate::proxy::Proxy {
                     kind: crate::proxy::ProxyKind::Socks5,
@@ -402,6 +413,7 @@ mod tests {
                 id: "gw1".into(),
                 name: "Cliente A".into(),
                 color: Some("green".into()),
+                idle_minutes: 0,
                 kind: GatewayKind::Proxy {
                     proxy: Proxy {
                         kind: ProxyKind::Socks5,
@@ -413,6 +425,7 @@ mod tests {
                 id: "gw2".into(),
                 name: "Bastión".into(),
                 color: None,
+                idle_minutes: 0,
                 kind: GatewayKind::Ssh {
                     jump: "ana@bastion:2222".into(),
                 },
@@ -421,6 +434,7 @@ mod tests {
                 id: "gw3".into(),
                 name: "Cliente GP".into(),
                 color: None,
+                idle_minutes: 30,
                 kind: GatewayKind::Openconnect {
                     protocol: "gp".into(),
                     server: "vpn.cliente.com".into(),
@@ -432,6 +446,7 @@ mod tests {
                 id: "gw4".into(),
                 name: "IKEv2".into(),
                 color: None,
+                idle_minutes: 0,
                 kind: GatewayKind::Ipsec {
                     server: "1.2.3.4".into(),
                     remote_id: String::new(),
@@ -443,6 +458,7 @@ mod tests {
                 id: "gw5".into(),
                 name: "Forti".into(),
                 color: None,
+                idle_minutes: 0,
                 kind: GatewayKind::Fortivpn {
                     server: "fw:10443".into(),
                     user: "ana".into(),
@@ -463,6 +479,10 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("cert = false"), "{text}");
+        assert!(
+            text.contains("idle_minutes = 30") && text.matches("idle_minutes").count() == 1,
+            "{text}"
+        );
         assert_eq!(gws[2].subtitle(), "GlobalProtect vpn.cliente.com en la VM");
         assert!(gws[2].kind.in_vm() && gws[3].kind.in_vm() && gws[4].kind.in_vm());
         assert!(gws[0].problem().is_none());

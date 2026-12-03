@@ -8,17 +8,20 @@
 //!
 //! - `{"op":"vmd_status"}`: version, image, CPUs, memory, uptime.
 //! - `{"op":"vmd_stop"}`: powers the VM off and exits.
+//! - `{"op":"vmd_idle","id":GW,"idle_s":N}`: brings gateway `GW` down once it
+//!   has had no `connect` stream open for `N` seconds (0: never).
 //!
 //! With no gateway up and no connection for [`DaemonConfig::idle_exit`], it
 //! powers off and exits on its own. Only one daemon runs per user (a lock).
+//! When the Mac wakes up or changes networks ([`Watch`]) it sets the VM's
+//! clock and asks the agent to renew every tunnel (`gw_kick`).
 
 use crate::bridge::{self, Dial};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
-#[cfg(target_os = "macos")]
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -50,6 +53,53 @@ fn now_secs() -> u64 {
 static LAST_USE: AtomicU64 = AtomicU64::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
 
+/// How a gateway is being used, for its idle disconnect.
+#[derive(Debug, Default, Clone, PartialEq)]
+struct Use {
+    /// Seconds without streams before it goes down; 0 = never.
+    idle_s: u64,
+    /// `connect` streams open through it now.
+    active: u32,
+    /// Last time a stream opened or closed (or the limit was set).
+    last: u64,
+}
+
+static USES: Mutex<BTreeMap<String, Use>> = Mutex::new(BTreeMap::new());
+
+fn uses() -> std::sync::MutexGuard<'static, BTreeMap<String, Use>> {
+    USES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Gateways idle for longer than their limit at `now`.
+fn idle_expired(uses: &BTreeMap<String, Use>, now: u64) -> Vec<String> {
+    uses.iter()
+        .filter(|(_, u)| u.idle_s > 0 && u.active == 0 && now.saturating_sub(u.last) >= u.idle_s)
+        .map(|(id, _)| id.clone())
+        .collect()
+}
+
+/// Counts a `connect` stream through `gw` while it lives.
+struct Stream(String);
+
+impl Stream {
+    fn open(gw: &str) -> Stream {
+        let mut u = uses();
+        let e = u.entry(gw.to_string()).or_default();
+        e.active += 1;
+        e.last = now_secs();
+        Stream(gw.to_string())
+    }
+}
+
+impl Drop for Stream {
+    fn drop(&mut self) {
+        if let Some(e) = uses().get_mut(&self.0) {
+            e.active = e.active.saturating_sub(1);
+            e.last = now_secs();
+        }
+    }
+}
+
 /// Serves the control socket: daemon requests here, everything else is piped
 /// to the agent.
 pub fn serve(
@@ -68,9 +118,8 @@ pub fn serve(
             let Ok(line) = bridge::read_line_unbuffered(&mut client) else {
                 return;
             };
-            let op = serde_json::from_str::<serde_json::Value>(&line)
-                .ok()
-                .and_then(|v| v["op"].as_str().map(String::from));
+            let req = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
+            let op = req["op"].as_str().map(String::from);
             // Status polling must not keep an idle VM alive.
             if !matches!(op.as_deref(), Some("vmd_status" | "gw_list" | "gw_log" | "ping")) {
                 LAST_USE.store(now_secs(), Ordering::Relaxed);
@@ -85,9 +134,20 @@ pub fn serve(
                     let _ = writeln!(client, r#"{{"ok":true}}"#);
                     STOP.store(true, Ordering::Relaxed);
                 }
+                Some("vmd_idle") => {
+                    let id = req["id"].as_str().unwrap_or_default().to_string();
+                    let idle_s = req["idle_s"].as_u64().unwrap_or(0);
+                    let mut u = uses();
+                    let e = u.entry(id).or_default();
+                    e.idle_s = idle_s;
+                    e.last = now_secs();
+                    let _ = writeln!(client, r#"{{"ok":true}}"#);
+                }
                 _ => match dial() {
                     Ok(mut agent) => {
                         if writeln!(agent, "{line}").is_ok() {
+                            let _stream = (op.as_deref() == Some("connect"))
+                                .then(|| Stream::open(req["gw"].as_str().unwrap_or_default()));
                             bridge::pipe(agent, client);
                         }
                     }
@@ -146,8 +206,85 @@ fn lock(base: &Path) -> Result<Option<std::fs::File>, String> {
 }
 
 fn log(msg: &str) {
-    let t = now_secs();
-    eprintln!("[{:02}:{:02}:{:02}] {msg}", (t / 3600) % 24, (t / 60) % 60, t % 60);
+    // Local time, like the rest of the Mac's logs.
+    let t = now_secs() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&t, &mut tm) };
+    eprintln!("[{:02}:{:02}:{:02}] {msg}", tm.tm_hour, tm.tm_min, tm.tm_sec);
+}
+
+/// The Mac's IPv4 addresses on real interfaces (Wi-Fi, Ethernet, mobile),
+/// to notice a network change. Interfaces that come and go on their own
+/// (AirDrop, VPN tunnels, bridges) are left out.
+pub fn network_signature() -> String {
+    let mut addrs: Vec<String> = vec![];
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 {
+        return String::new();
+    }
+    let mut cur = ifap;
+    while !cur.is_null() {
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+        if ifa.ifa_addr.is_null() || ifa.ifa_flags & libc::IFF_UP as libc::c_uint == 0 {
+            continue;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr(ifa.ifa_name) }.to_string_lossy();
+        let skip = [
+            "lo", "awdl", "llw", "utun", "bridge", "anpi", "ap", "gif", "stf", "vmenet", "veth", "docker",
+        ];
+        if skip.iter().any(|p| name.starts_with(p)) {
+            continue;
+        }
+        if unsafe { (*ifa.ifa_addr).sa_family } as i32 == libc::AF_INET {
+            let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+            let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+            addrs.push(format!("{name}={ip}"));
+        }
+    }
+    unsafe { libc::freeifaddrs(ifap) };
+    addrs.sort();
+    addrs.join(" ")
+}
+
+/// Notices the Mac waking up (the wall clock jumps ahead of the monotonic
+/// one, which stops while asleep) and network changes.
+pub(crate) struct Watch {
+    wall: std::time::SystemTime,
+    mono: Instant,
+    net: String,
+}
+
+impl Watch {
+    pub(crate) fn new() -> Watch {
+        Watch {
+            wall: std::time::SystemTime::now(),
+            mono: Instant::now(),
+            net: network_signature(),
+        }
+    }
+
+    /// What changed since the last call, if anything.
+    pub(crate) fn check(&mut self) -> Option<String> {
+        let (wall, mono) = (std::time::SystemTime::now(), Instant::now());
+        let slept = wall
+            .duration_since(self.wall)
+            .unwrap_or_default()
+            .saturating_sub(mono.duration_since(self.mono));
+        let net = network_signature();
+        let why = if slept > Duration::from_secs(10) {
+            Some(format!("el Mac ha dormido {} s", slept.as_secs()))
+        } else if net != self.net {
+            Some(format!(
+                "la red del Mac ha cambiado ({})",
+                if net.is_empty() { "sin red" } else { &net }
+            ))
+        } else {
+            None
+        };
+        (self.wall, self.mono, self.net) = (wall, mono, net);
+        why
+    }
 }
 
 /// Runs the daemon until it is stopped or idle. Never call it from the app's
@@ -238,8 +375,17 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
     }
 
     let mut last_tick = Instant::now();
+    let mut watch = Watch::new();
     while !STOP.load(Ordering::Relaxed) && machine.is_running() {
         std::thread::sleep(Duration::from_secs(2));
+        if let Some(why) = watch.check() {
+            // Right time first (TLS, TOTP), then let every tunnel renew itself.
+            set_time(&dial);
+            let kicked = bridge::request(&dial, &serde_json::json!({ "op": "gw_kick" }))
+                .map(|r| r["kicked"].as_array().map_or(0, Vec::len))
+                .unwrap_or(0);
+            log(&format!("{why}: hora puesta y {kicked} túneles renovados"));
+        }
         // After the Mac sleeps the guest clock is behind: TLS and TOTP need it right.
         if last_tick.elapsed() > Duration::from_secs(60) {
             set_time(&dial);
@@ -247,6 +393,12 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
             let gateways = bridge::request(&dial, &serde_json::json!({ "op": "gw_list" }))
                 .map(|r| r["gateways"].as_array().map_or(0, Vec::len))
                 .unwrap_or(0);
+            let expired = idle_expired(&uses(), now_secs());
+            for id in expired {
+                let _ = bridge::request(&dial, &serde_json::json!({ "op": "gw_down", "id": id }));
+                let mins = uses().remove(&id).map_or(0, |u| u.idle_s / 60);
+                log(&format!("{id}: {mins} min sin conexiones, desconectado"));
+            }
             let idle = now_secs().saturating_sub(LAST_USE.load(Ordering::Relaxed));
             if gateways == 0 && idle > cfg.idle_exit.as_secs() {
                 log(&format!("sin gateways ni conexiones durante {idle} s: apagando"));
@@ -278,6 +430,28 @@ mod tests {
     use super::*;
     use std::io::{BufRead, BufReader, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
+
+    #[test]
+    fn watch_sees_nothing_without_changes() {
+        let mut w = Watch::new();
+        assert!(!network_signature().contains("lo="));
+        assert_eq!(w.check(), None);
+        w.net = "en0=10.9.9.9".into();
+        assert!(w.check().unwrap().contains("red del Mac"));
+        w.wall -= Duration::from_secs(3600);
+        assert!(w.check().unwrap().contains("dormido"));
+    }
+
+    #[test]
+    fn idle_gateways_go_down_only_when_unused() {
+        let mut m = BTreeMap::new();
+        let u = |idle_s, active, last| Use { idle_s, active, last };
+        m.insert("never".to_string(), u(0, 0, 0));
+        m.insert("busy".to_string(), u(60, 1, 0));
+        m.insert("old".to_string(), u(60, 0, 100));
+        m.insert("fresh".to_string(), u(60, 0, 150));
+        assert_eq!(idle_expired(&m, 170), vec!["old".to_string()]);
+    }
 
     #[test]
     fn daemon_requests_and_lock() {
@@ -314,6 +488,15 @@ mod tests {
         assert_eq!(LAST_USE.load(Ordering::Relaxed), 0, "polling must not count as use");
         assert_eq!(ask(r#"{"op":"connect","gw":"a"}"#)["echo"]["op"], "connect");
         assert!(LAST_USE.load(Ordering::Relaxed) > 0);
+        assert_eq!(ask(r#"{"op":"vmd_idle","id":"a","idle_s":600}"#)["ok"], true);
+        for _ in 0..100 {
+            if uses()["a"].active == 0 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let a = uses()["a"].clone();
+        assert_eq!((a.idle_s, a.active), (600, 0), "the stream was counted and released");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
