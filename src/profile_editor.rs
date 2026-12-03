@@ -37,6 +37,10 @@ enum EditorTab {
     Network,
     /// SSH: port forwards, agent and X11.
     Forwards,
+    /// SSH: host keys, which keys, old algorithms.
+    Security,
+    /// SSH: reconnect, TERM, environment.
+    Session,
     /// Terminals: the login script.
     Login,
     /// Serial pages.
@@ -55,6 +59,8 @@ impl EditorTab {
             EditorTab::General => "General",
             EditorTab::Network => "Red",
             EditorTab::Forwards => "Redirecciones",
+            EditorTab::Security => "Seguridad",
+            EditorTab::Session => "Sesión",
             EditorTab::Login => "Inicio de sesión",
             EditorTab::Port => "Puerto",
             EditorTab::Text => "Texto",
@@ -69,12 +75,13 @@ impl EditorTab {
     fn for_kind(kind: KindTag) -> &'static [EditorTab] {
         use EditorTab::*;
         match kind {
-            KindTag::Ssh => &[General, Network, Forwards, Login],
+            KindTag::Ssh => &[General, Network, Security, Forwards, Session, Login],
             KindTag::Rdp => &[General, Display, Devices, Experience, Input],
             // The login script answers terminal output; VNC has none.
             KindTag::Vnc => &[General],
             KindTag::Serial => &[General, Port, Text, Login],
-            KindTag::Local | KindTag::Telnet => &[General, Login],
+            KindTag::Telnet => &[General, Text, Login],
+            KindTag::Local => &[General, Login],
         }
     }
 }
@@ -561,6 +568,10 @@ pub struct ProfileEditor {
     rdp_custom: bool,
     /// Serial port and text options.
     serial: crate::serial::SerialOptions,
+    ssh: crate::ssh::SshOptions,
+    telnet: crate::telnet::TelnetOptions,
+    /// TERM for SSH and Telnet.
+    term: Entity<TextInput>,
     rdp_w: Entity<TextInput>,
     rdp_h: Entity<TextInput>,
     rdp_folder: Entity<TextInput>,
@@ -647,6 +658,9 @@ impl ProfileEditor {
         let (mut fwds, mut agent_forward, mut x11, mut proxy) = (Vec::new(), false, false, Proxy::default());
         let mut rdp = crate::rdp_client::RdpOptions::default();
         let mut serial = crate::serial::SerialOptions::default();
+        let mut ssh = crate::ssh::SshOptions::default();
+        let mut telnet = crate::telnet::TelnetOptions::default();
+        let mut term = String::new();
         match &profile.kind {
             ProfileKind::Local {
                 shell: s,
@@ -677,7 +691,16 @@ impl ProfileEditor {
                 x11: xx,
                 proxy: pr,
                 shell: sh,
+                options,
             } => {
+                ssh = options.clone();
+                term = ssh.term.clone();
+                env = ssh
+                    .env
+                    .iter()
+                    .map(|(k, v)| quote_word(&format!("{k}={v}")))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 fwds = f.clone();
                 agent_forward = *ag;
                 x11 = *xx;
@@ -695,7 +718,13 @@ impl ProfileEditor {
                 jump = proxy_jump.clone();
                 save_password = *sp;
             }
-            ProfileKind::Telnet { host: h, port: p } => {
+            ProfileKind::Telnet {
+                host: h,
+                port: p,
+                options,
+            } => {
+                telnet = options.clone();
+                term = telnet.term.clone();
                 host = h.clone();
                 port = if *p == 23 { String::new() } else { p.to_string() };
             }
@@ -789,6 +818,9 @@ impl ProfileEditor {
             rdp_folder: mk("Ninguna (ej. ~/Compartido)", rdp.shared_folder.clone(), cx),
             rdp,
             serial,
+            ssh,
+            telnet,
+            term: mk("xterm-256color", term, cx),
             folder_picker: None,
             initial: String::new(),
             _subs: Vec::new(),
@@ -858,6 +890,7 @@ impl ProfileEditor {
             self.args.clone(),
             self.cwd.clone(),
             self.env.clone(),
+            self.term.clone(),
             self.host.clone(),
             self.port.clone(),
             self.user.clone(),
@@ -958,13 +991,7 @@ impl ProfileEditor {
         };
         let kind = match self.kind {
             KindTag::Local => {
-                let mut env = BTreeMap::new();
-                for pair in split_words(&self.text(&self.env, cx))? {
-                    let (k, v) = pair
-                        .split_once('=')
-                        .ok_or_else(|| format!("Variable sin «=»: «{pair}»"))?;
-                    env.insert(k.to_string(), v.to_string());
-                }
+                let env = parse_env(&self.text(&self.env, cx))?;
                 ProfileKind::Local {
                     shell: self.text(&self.shell, cx),
                     args: split_words(&self.text(&self.args, cx))?,
@@ -1008,6 +1035,11 @@ impl ProfileEditor {
                     x11: self.x11,
                     proxy,
                     shell: self.text(&self.ssh_shell, cx),
+                    options: crate::ssh::SshOptions {
+                        env: parse_env(&self.text(&self.env, cx))?,
+                        term: self.text(&self.term, cx),
+                        ..self.ssh.clone()
+                    },
                 }
             }
             KindTag::Telnet => {
@@ -1018,6 +1050,10 @@ impl ProfileEditor {
                 ProfileKind::Telnet {
                     host,
                     port: parse_port(self.text(&self.port, cx), 23)?,
+                    options: crate::telnet::TelnetOptions {
+                        term: self.text(&self.term, cx),
+                        ..self.telnet.clone()
+                    },
                 }
             }
             KindTag::Serial => {
@@ -1801,14 +1837,178 @@ impl ProfileEditor {
         page
     }
 
+    /// Chips that write the TERM input.
+    fn term_chips(&self, cx: &mut Context<Self>) -> Div {
+        let cur = self.term.read(cx).text().trim().to_string();
+        crate::ssh::TERM_NAMES.iter().enumerate().fold(div().flex().flex_wrap().gap(px(6.)), |d, (i, &name)| {
+            let input = self.term.clone();
+            let on = cur == name || (cur.is_empty() && i == 0);
+            d.child(crate::ui::chip(("term", i), name, on).on_click(cx.listener(move |_, _, _, cx| {
+                input.update(cx, |inp, cx| {
+                    inp.set_text(if i == 0 { "" } else { name });
+                    cx.notify();
+                });
+                cx.notify();
+            })))
+        })
+    }
+
+    fn render_ssh_page(&self, tab: EditorTab, col: Div, cx: &mut Context<Self>) -> Div {
+        use crate::ssh::{CONNECT_TIMEOUTS, HostKeyPolicy, KEEPALIVES, SshOptions};
+        let t = theme();
+        let o = &self.ssh;
+        let row = || div().flex().flex_wrap().gap(px(6.));
+        let hint = |text: &'static str| div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(text);
+        fn pick(
+            id: impl Into<ElementId>,
+            label: impl Into<SharedString>,
+            on: bool,
+            cx: &mut Context<ProfileEditor>,
+            f: impl Fn(&mut SshOptions) + 'static,
+        ) -> Stateful<Div> {
+            crate::ui::chip(id, label, on).on_click(cx.listener(move |ed, _, _, cx| {
+                f(&mut ed.ssh);
+                cx.notify();
+            }))
+        }
+        fn check(
+            id: &'static str,
+            on: bool,
+            label: &'static str,
+            cx: &mut Context<ProfileEditor>,
+            f: impl Fn(&mut SshOptions) + 'static,
+        ) -> Stateful<Div> {
+            checkbox(id, on, label).on_click(cx.listener(move |ed, _, _, cx| {
+                f(&mut ed.ssh);
+                cx.notify();
+            }))
+        }
+        match tab {
+            EditorTab::Network => {
+                let keep = KEEPALIVES.iter().copied().fold(row(), |d, s| {
+                    let label = if s == 0 { "No".to_string() } else { format!("{s} s") };
+                    d.child(pick(("ssh-keep", s as usize), label, o.keepalive_secs == s, cx, move |o| {
+                        o.keepalive_secs = s
+                    }))
+                });
+                let timeout = CONNECT_TIMEOUTS.iter().copied().fold(row(), |d, s| {
+                    d.child(pick(("ssh-timeout", s as usize), format!("{s} s"), o.connect_timeout_secs == s, cx, move |o| {
+                        o.connect_timeout_secs = s
+                    }))
+                });
+                col.child(field("Mantener viva la conexión cada", keep))
+                    .child(hint("Evita que un router o cortafuegos corte una sesión que lleva rato parada."))
+                    .child(field("Tiempo máximo para conectar", timeout))
+                    .child(check("ssh-compress", o.compression, "Comprimir (para conexiones lentas)", cx, |o| {
+                        o.compression = !o.compression
+                    }))
+            }
+            EditorTab::Security => {
+                let policy = HostKeyPolicy::ALL.iter().copied().enumerate().fold(row(), |d, (i, p)| {
+                    d.child(pick(("ssh-hostkey", i), p.label(), o.host_key == p, cx, move |o| o.host_key = p))
+                });
+                col.child(field("Claves de host nuevas", policy))
+                    .child(hint("Una clave que ha cambiado se rechaza siempre, como en OpenSSH."))
+                    .child(check(
+                        "ssh-idonly",
+                        o.identities_only,
+                        "Probar solo la clave privada elegida (no todas las del agente)",
+                        cx,
+                        |o| o.identities_only = !o.identities_only,
+                    ))
+                    .child(check(
+                        "ssh-legacy",
+                        o.legacy_algorithms,
+                        "Permitir algoritmos antiguos (SHA-1, CBC)",
+                        cx,
+                        |o| o.legacy_algorithms = !o.legacy_algorithms,
+                    ))
+                    .child(hint("Solo para equipos viejos que no conectan de otra forma: son menos seguros."))
+            }
+            EditorTab::Session => col
+                .child(check(
+                    "ssh-reconnect",
+                    o.auto_reconnect,
+                    "Reconectar solo si se corta la conexión",
+                    cx,
+                    |o| o.auto_reconnect = !o.auto_reconnect,
+                ))
+                .child(field(
+                    "Tipo de terminal (TERM)",
+                    div().flex().flex_col().gap(px(6.)).child(self.term_chips(cx)).child(self.term.clone()),
+                ))
+                .child(field("Variables de entorno remotas", self.env.clone()))
+                .child(hint("El servidor solo las acepta si su AcceptEnv lo permite (LANG y LC_* casi siempre)."))
+                .child(hint("Para abrir un programa en vez de la shell (htop, tmux attach…), escríbelo en «Shell» en General.")),
+            _ => col,
+        }
+    }
+
+    fn render_telnet_page(&self, col: Div, cx: &mut Context<Self>) -> Div {
+        use crate::telnet::{Enter, LocalEcho, TelnetOptions};
+        let t = theme();
+        let o = &self.telnet;
+        let row = || div().flex().flex_wrap().gap(px(6.));
+        let hint = |text: &'static str| div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(text);
+        fn pick(
+            id: impl Into<ElementId>,
+            label: impl Into<SharedString>,
+            on: bool,
+            cx: &mut Context<ProfileEditor>,
+            f: impl Fn(&mut TelnetOptions) + 'static,
+        ) -> Stateful<Div> {
+            crate::ui::chip(id, label, on).on_click(cx.listener(move |ed, _, _, cx| {
+                f(&mut ed.telnet);
+                cx.notify();
+            }))
+        }
+        let enter = Enter::ALL.iter().copied().enumerate().fold(row(), |d, (i, e)| {
+            d.child(pick(("tel-enter", i), e.label(), o.enter == e, cx, move |o| o.enter = e))
+        });
+        let echo = LocalEcho::ALL.iter().copied().enumerate().fold(row(), |d, (i, e)| {
+            d.child(pick(("tel-echo", i), e.label(), o.local_echo == e, cx, move |o| o.local_echo = e))
+        });
+        col.child(field("Intro envía", enter))
+            .child(hint("Cambia a CR+LF o LF si el equipo no reacciona a Intro o duplica líneas."))
+            .child(field("Eco local", echo))
+            .child(field(
+                "Tipo de terminal",
+                div().flex().flex_col().gap(px(6.)).child(self.term_chips(cx)).child(self.term.clone()),
+            ))
+            .child(crate::ui::divider())
+            .child(
+                checkbox("tel-raw", o.raw, "Modo crudo (TCP sin negociar opciones Telnet)").on_click(cx.listener(
+                    |ed, _, _, cx| {
+                        ed.telnet.raw = !ed.telnet.raw;
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(hint("Para puertos que no son Telnet, como la consola de un servidor de terminales."))
+            .child(
+                checkbox("tel-reconnect", o.auto_reconnect, "Reconectar solo si se corta la conexión").on_click(
+                    cx.listener(|ed, _, _, cx| {
+                        ed.telnet.auto_reconnect = !ed.telnet.auto_reconnect;
+                        cx.notify();
+                    }),
+                ),
+            )
+    }
+
     /// Everything except the General page.
     fn render_tab_page(&self, tab: EditorTab, cx: &mut Context<Self>) -> Div {
         let col = div().flex().flex_col().gap(px(12.));
         match tab {
             EditorTab::General => self.render_kind_fields(cx),
-            EditorTab::Network => col
-                .child(field("Saltar por (ProxyJump)", self.jump.clone()))
-                .child(field("Conectar a través de", self.render_proxy(cx))),
+            EditorTab::Network => self.render_ssh_page(
+                tab,
+                col.child(field("Saltar por (ProxyJump)", self.jump.clone()))
+                    .child(field("Conectar a través de", self.render_proxy(cx)))
+                    .child(crate::ui::divider()),
+                cx,
+            ),
+            EditorTab::Security | EditorTab::Session => self.render_ssh_page(tab, col, cx),
+            EditorTab::Text if self.kind == KindTag::Telnet => self.render_telnet_page(col, cx),
             EditorTab::Forwards => col
                 .child(field("Redirecciones de puertos", self.render_forwards(cx)))
                 .child(
@@ -1845,6 +2045,25 @@ impl ProfileEditor {
         let n = |b: bool| usize::from(b);
         match tab {
             EditorTab::General => 0,
+            EditorTab::Text if self.kind == KindTag::Telnet => {
+                let d = crate::telnet::TelnetOptions::default();
+                let o = &self.telnet;
+                n(o.enter != d.enter)
+                    + n(o.local_echo != d.local_echo)
+                    + n(!self.term.read(cx).text().trim().is_empty())
+                    + n(o.raw != d.raw)
+                    + n(o.auto_reconnect != d.auto_reconnect)
+            }
+            EditorTab::Security => {
+                let d = crate::ssh::SshOptions::default();
+                let o = &self.ssh;
+                n(o.host_key != d.host_key) + n(o.identities_only != d.identities_only) + n(o.legacy_algorithms != d.legacy_algorithms)
+            }
+            EditorTab::Session => {
+                n(self.ssh.auto_reconnect)
+                    + n(!self.term.read(cx).text().trim().is_empty())
+                    + n(!self.env.read(cx).text().trim().is_empty())
+            }
             EditorTab::Port | EditorTab::Text => {
                 let d = crate::serial::SerialOptions::default();
                 let s = &self.serial;
@@ -1867,7 +2086,13 @@ impl ProfileEditor {
                 }
             }
             EditorTab::Network => {
-                n(!self.jump.read(cx).text().trim().is_empty()) + n(self.proxy_kind != ProxyKind::None)
+                let d = crate::ssh::SshOptions::default();
+                let o = &self.ssh;
+                n(!self.jump.read(cx).text().trim().is_empty())
+                    + n(self.proxy_kind != ProxyKind::None)
+                    + n(o.keepalive_secs != d.keepalive_secs)
+                    + n(o.connect_timeout_secs != d.connect_timeout_secs)
+                    + n(o.compression != d.compression)
             }
             EditorTab::Forwards => self.forwards.len() + n(self.agent_forward) + n(self.x11),
             EditorTab::Login => self.script.len(),
@@ -2624,6 +2849,18 @@ impl Render for GroupDialog {
 
 /// Split a line into words like a shell would: whitespace separates, single
 /// and double quotes group, and a backslash takes the next character as is.
+/// "A=1 B='dos tres'" into a map.
+fn parse_env(line: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut env = BTreeMap::new();
+    for pair in split_words(line)? {
+        let (k, v) = pair
+            .split_once('=')
+            .ok_or_else(|| format!("Variable sin «=»: «{pair}»"))?;
+        env.insert(k.to_string(), v.to_string());
+    }
+    Ok(env)
+}
+
 fn split_words(line: &str) -> Result<Vec<String>, String> {
     let mut words = Vec::new();
     let mut word = String::new();

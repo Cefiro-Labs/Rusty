@@ -141,6 +141,44 @@ pub fn wait_reconnect_choice(keys: &flume::Receiver<Vec<u8>>) -> bool {
     }
 }
 
+/// Shown while a dropped connection comes back on its own.
+pub const AUTO_RECONNECT_HINT: &str = "Reconectando en 3 s… · Esc para no hacerlo.";
+
+/// Wait 3 s before reconnecting on its own. `true` = go ahead, `false` = the
+/// user pressed Esc (or the tab closed).
+pub async fn auto_reconnect_countdown(keys: &flume::Receiver<Vec<u8>>) -> bool {
+    while keys.try_recv().is_ok() {}
+    let wait = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            match keys.recv_async().await {
+                Ok(k) if reconnect_choice(&k) == Some(false) => return,
+                Ok(_) => {}
+                Err(_) => return,
+            }
+        }
+    })
+    .await;
+    wait.is_err()
+}
+
+/// Blocking version of [`auto_reconnect_countdown`], for thread-based sessions.
+pub fn auto_reconnect_countdown_blocking(keys: &flume::Receiver<Vec<u8>>) -> bool {
+    while keys.try_recv().is_ok() {}
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    loop {
+        let left = end.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        match keys.recv_timeout(left) {
+            Ok(k) if reconnect_choice(&k) == Some(false) => return false,
+            Ok(_) => {}
+            Err(flume::RecvTimeoutError::Timeout) => return true,
+            Err(flume::RecvTimeoutError::Disconnected) => return false,
+        }
+    }
+}
+
 /// Async version of [`wait_reconnect_choice`].
 pub async fn wait_reconnect_choice_async(keys: &flume::Receiver<Vec<u8>>) -> bool {
     while keys.try_recv().is_ok() {}

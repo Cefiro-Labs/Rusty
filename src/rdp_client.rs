@@ -413,19 +413,8 @@ pub fn connect_session(target: RdpTarget) -> Session {
             // A session that was working and dropped comes back on its own,
             // unless the user says no.
             if was_up && target.options.auto_reconnect {
-                tty.info("Reconectando en 3 s… · Esc para no hacerlo.");
-                while tty.keys.try_recv().is_ok() {}
-                let wait = tokio::time::timeout(Duration::from_secs(3), async {
-                    loop {
-                        match tty.keys.recv_async().await {
-                            Ok(k) if crate::session::reconnect_choice(&k) == Some(false) => return,
-                            Ok(_) => {}
-                            Err(_) => return,
-                        }
-                    }
-                })
-                .await;
-                if wait.is_err() {
+                tty.info(crate::session::AUTO_RECONNECT_HINT);
+                if crate::session::auto_reconnect_countdown(&tty.keys).await {
                     continue;
                 }
             }

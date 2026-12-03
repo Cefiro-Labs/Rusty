@@ -762,7 +762,9 @@ impl Workspace {
                 }
             }),
             Launch::Ssh(target) => crate::ssh::connect_session(target.clone()),
-            Launch::Telnet { host, port } => crate::telnet::connect_session(host.clone(), *port),
+            Launch::Telnet { host, port, options } => {
+                crate::telnet::connect_session(host.clone(), *port, options.clone())
+            }
             Launch::Serial { device, baud, options } => {
                 crate::serial::connect_session(device.clone(), *baud, options.clone())
             }

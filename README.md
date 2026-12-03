@@ -110,6 +110,19 @@ contra `~/.ssh/known_hosts`.
 - **Reenviar el agente** (`ForwardAgent`) y **X11** (`ForwardX11`; necesita XQuartz).
 - **Proxy**: SOCKS5 o HTTP CONNECT (`[usuario:clave@]host:puerto`) o un comando
   (`ProxyCommand`, con `%h %p %r`), también desde `~/.ssh/config`.
+- **Red**: keepalive (o ninguno), tiempo máximo para conectar y compresión zlib.
+- **Seguridad**: qué hacer con una clave de host nueva (preguntar, aceptarla o rechazarla),
+  probar solo la clave elegida (`IdentitiesOnly`) y permitir algoritmos antiguos (SHA-1,
+  CBC) para equipos viejos.
+- **Sesión**: reconectar sola si se corta, `TERM` y variables de entorno remotas (el
+  servidor debe aceptarlas con `AcceptEnv`). Para abrir un programa en vez de la shell,
+  escríbelo en «Shell».
+
+### Telnet
+
+Qué envía Intro (CR NUL, CR+LF, LF o CR), eco local (no, siempre o solo si el servidor no
+lo hace), el tipo de terminal que se anuncia, modo crudo (TCP sin negociar nada, para
+consolas de servidores de terminales) y reconectar sola si se corta.
 
 ### Serie
 

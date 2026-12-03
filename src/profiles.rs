@@ -102,11 +102,15 @@ pub enum ProfileKind {
         /// Optional remote shell (e.g. `zsh`, `bash`, `sh`, `fish`; empty = remote default).
         #[serde(default, skip_serializing_if = "is_empty")]
         shell: String,
+        #[serde(default)]
+        options: crate::ssh::SshOptions,
     },
     Telnet {
         host: String,
         #[serde(default = "default_telnet_port")]
         port: u16,
+        #[serde(default)]
+        options: crate::telnet::TelnetOptions,
     },
     Serial {
         device: String,
@@ -223,7 +227,12 @@ pub struct LocalOpts {
 pub enum Launch {
     Local(LocalOpts),
     Ssh(SshTarget),
-    Telnet { host: String, port: u16 },
+    Telnet {
+        host: String,
+        port: u16,
+        #[serde(default)]
+        options: crate::telnet::TelnetOptions,
+    },
     Serial {
         device: String,
         baud: u32,
@@ -259,7 +268,7 @@ impl Launch {
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| shell_short_name(&crate::settings::effective_default_shell())),
             Launch::Ssh(t) => t.label(),
-            Launch::Telnet { host, port } => format!("telnet {host}:{port}"),
+            Launch::Telnet { host, port, .. } => format!("telnet {host}:{port}"),
             Launch::Serial { device, .. } => device.trim_start_matches("/dev/").to_string(),
             Launch::Vnc(t) => t.label(),
             Launch::Rdp(t) => t.label(),
@@ -291,6 +300,7 @@ impl Profile {
                 x11: false,
                 proxy: Default::default(),
                 shell: String::new(),
+                options: Default::default(),
             },
         }
     }
@@ -345,7 +355,7 @@ impl Profile {
                 let p = if *port == 22 { String::new() } else { format!(":{port}") };
                 format!("{u}{host}{p}")
             }
-            ProfileKind::Telnet { host, port } => format!("telnet {host}:{port}"),
+            ProfileKind::Telnet { host, port, .. } => format!("telnet {host}:{port}"),
             ProfileKind::Serial { device, baud, options } => format!("{device} · {baud} · {}", options.frame()),
             ProfileKind::Vnc { host, port, user, .. } => {
                 let u = if user.is_empty() {
@@ -402,8 +412,10 @@ impl Profile {
                 x11,
                 proxy,
                 shell,
+                options,
             } => {
                 let mut t = SshTarget::resolve(host, ssh);
+                t.options = options.clone();
                 t.alias = Some(self.name.clone());
                 if !user.is_empty() {
                     t.user = user.clone();
@@ -432,9 +444,10 @@ impl Profile {
                 }
                 Launch::Ssh(t)
             }
-            ProfileKind::Telnet { host, port } => Launch::Telnet {
+            ProfileKind::Telnet { host, port, options } => Launch::Telnet {
                 host: host.clone(),
                 port: *port,
+                options: options.clone(),
             },
             ProfileKind::Serial { device, baud, options } => Launch::Serial {
                 device: device.clone(),
@@ -575,6 +588,7 @@ impl Store {
                     x11: false,
                     proxy: Default::default(),
                     shell: String::new(),
+                    options: Default::default(),
                 },
             });
         }
@@ -893,6 +907,12 @@ mod tests {
                         value: "p:3128".into(),
                     },
                     shell: "zsh".into(),
+                    options: crate::ssh::SshOptions {
+                        keepalive_secs: 60,
+                        auto_reconnect: true,
+                        env: [("EDITOR".to_string(), "vim".to_string())].into(),
+                        ..Default::default()
+                    },
                 },
             },
             Profile {
@@ -904,6 +924,11 @@ mod tests {
                 kind: ProfileKind::Telnet {
                     host: "192.168.1.1".into(),
                     port: 23,
+                    options: crate::telnet::TelnetOptions {
+                        enter: crate::telnet::Enter::CrLf,
+                        raw: true,
+                        ..Default::default()
+                    },
                 },
             },
             Profile {
@@ -959,6 +984,7 @@ host = "h"
             kind: ProfileKind::Telnet {
                 host: "h".into(),
                 port: 23,
+                options: Default::default(),
             },
         });
         s.remove_group(&g);
@@ -988,6 +1014,7 @@ host = "h"
                 x11: false,
                 proxy: Default::default(),
                 shell: "zsh".into(),
+                options: Default::default(),
             },
         };
         let Launch::Ssh(t) = p.launch(&SshConfig::default()) else {
@@ -1026,6 +1053,7 @@ host = "h"
             kind: ProfileKind::Telnet {
                 host: "h".into(),
                 port: 23,
+                options: Default::default(),
             },
         });
         s.remove_group(&eu);
