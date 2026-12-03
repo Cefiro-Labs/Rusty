@@ -4,7 +4,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 out=${OUT:-$here/../out}
-version=${GVPROXY_VERSION:-v0.8.7}
+version=${GVPROXY_VERSION:-v0.8.9}
 sha256=${GVPROXY_SHA256:-}
 mkdir -p "$out"
 url="https://github.com/containers/gvisor-tap-vsock/releases/download/$version/gvproxy-darwin"

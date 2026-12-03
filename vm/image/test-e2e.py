@@ -148,6 +148,8 @@ PersistentKeepalive = 5
             check("WireGuard: nombre resuelto con el DNS de la VPN", ok and "por-el-tunel" in body, body)
         else:
             print("SKIP DNS de la VPN (este busybox no trae dnsd)")
+        state = {g["id"]: g["state"] for g in agent.ok("gw_list")["gateways"]}["wg"]
+        check("estado del túnel: up tras el handshake", state == "up", state)
         ok, err = http_get("wg", "203.0.113.2")
         check("kill switch: ni siquiera el servidor VPN es accesible directo", not ok, err)
 
@@ -160,7 +162,15 @@ PersistentKeepalive = 5
         ok, err = http_get("directo", "198.18.0.1", 1024)
         check("aislamiento: un gateway no llega a los servicios de la VM", not ok, err)
 
+        roto = wg_conf.replace("203.0.113.2:51820", "192.0.2.1:51820")
+        agent.ok("gw_up", id="roto", vpn={"type": "wireguard", "config": roto})
+        state = {g["id"]: g["state"] for g in agent.ok("gw_list")["gateways"]}["roto"]
+        check("estado del túnel: sin handshake no está up", state.startswith("connecting"), state)
+        agent.ok("gw_down", id="roto")
+
         agent.sh("ip -n rgw0 link del wg0")
+        state = {g["id"]: g["state"] for g in agent.ok("gw_list")["gateways"]}["wg"]
+        check("estado del túnel: down sin wg0", state.startswith("down"), state)
         ok, err = http_get("wg", "203.0.113.2")
         check("kill switch: túnel caído, nada sale por el enlace", not ok, err)
         ok, err = http_get("wg", "10.66.0.1")

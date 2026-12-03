@@ -219,7 +219,9 @@ fn run(args: &[String]) -> Result<(), String> {
         eprintln!("rusty-vmm: la VM se ha detenido");
     }
     machine.stop();
-    let _ = std::fs::remove_file(&control);
+    for f in ["control.sock", "gvproxy.sock", "net.sock"] {
+        let _ = std::fs::remove_file(dir.join(f));
+    }
     Ok(())
 }
 

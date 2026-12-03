@@ -18,7 +18,7 @@ jobs:
       run:
         working-directory: vm
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Dependencias
         run: |
           sudo apt-get update -qq
@@ -31,7 +31,7 @@ jobs:
         run: image/build-all.sh
       - name: Prueba e2e en QEMU (WireGuard, kill switch, varios gateways)
         run: image/test-e2e.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: rusty-vm-image
           path: |

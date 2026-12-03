@@ -79,8 +79,31 @@ impl Gateway {
             {
                 "starting".into()
             }
+            None if self.vpn == "wireguard" => wireguard_state(self.index),
             _ => "up".into(),
         }
+    }
+}
+
+/// WireGuard has no connection: the tunnel counts as up while the last
+/// handshake with every peer is recent (they renew every 2 minutes).
+fn wireguard_state(index: u32) -> String {
+    let Ok(out) = run_in(index, &["wg", "show", "wg0", "latest-handshakes"], None) else {
+        return "down (no hay wg0)".into();
+    };
+    let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
+    handshake_state(&out, now)
+}
+
+fn handshake_state(latest_handshakes: &str, now: u64) -> String {
+    let times: Vec<u64> = latest_handshakes
+        .lines()
+        .filter_map(|l| l.split_whitespace().nth(1)?.parse().ok())
+        .collect();
+    match times.iter().min() {
+        None | Some(0) => "connecting (sin handshake)".into(),
+        Some(&t) if now.saturating_sub(t) > 180 => format!("down (último handshake hace {} s)", now - t),
+        Some(_) => "up".into(),
     }
 }
 
@@ -487,6 +510,14 @@ fn connect_marked(addr: SocketAddr) -> std::io::Result<TcpStream> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn handshake_states() {
+        assert_eq!(handshake_state("pk1\t0\n", 1000), "connecting (sin handshake)");
+        assert_eq!(handshake_state("pk1\t990\npk2\t950\n", 1000), "up");
+        assert!(handshake_state("pk1\t500\n", 1000).starts_with("down"));
+        assert_eq!(handshake_state("", 1000), "connecting (sin handshake)");
+    }
 
     #[test]
     fn link_addresses() {
