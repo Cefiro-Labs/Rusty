@@ -62,7 +62,6 @@ pub fn serve(
         if !same_user(&client) {
             continue;
         }
-        LAST_USE.store(now_secs(), Ordering::Relaxed);
         let (dial, status) = (dial.clone(), status.clone());
         std::thread::spawn(move || {
             let mut client = client;
@@ -72,6 +71,10 @@ pub fn serve(
             let op = serde_json::from_str::<serde_json::Value>(&line)
                 .ok()
                 .and_then(|v| v["op"].as_str().map(String::from));
+            // Status polling must not keep an idle VM alive.
+            if !matches!(op.as_deref(), Some("vmd_status" | "gw_list" | "gw_log" | "ping")) {
+                LAST_USE.store(now_secs(), Ordering::Relaxed);
+            }
             match op.as_deref() {
                 Some("vmd_status") => {
                     let mut v = status();
@@ -308,6 +311,8 @@ mod tests {
         };
         assert_eq!(ask(r#"{"op":"vmd_status"}"#)["cpus"], 2);
         assert_eq!(ask(r#"{"op":"gw_list"}"#)["echo"]["op"], "gw_list");
+        assert_eq!(LAST_USE.load(Ordering::Relaxed), 0, "polling must not count as use");
+        assert_eq!(ask(r#"{"op":"connect","gw":"a"}"#)["echo"]["op"], "connect");
         assert!(LAST_USE.load(Ordering::Relaxed) > 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
