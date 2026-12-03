@@ -38,9 +38,9 @@ use crate::ssh::Tty;
 /// built by `.github/workflows/vm-image.yml`).
 pub const IMAGE: ImageSpec = ImageSpec {
     repo: "Termibg22/rusty",
-    tag: "vm-v0.2.0",
-    kernel_sha256: "f77f562fd3082c81320774028306c7f455bfb400a2a75507e58e10611841122c",
-    rootfs_sha256: "931d4866237b32ab9503f2218a87aa9f12bacff245c162d9544ab829b5defe6f",
+    tag: "vm-v0.3.0",
+    kernel_sha256: "41c6fb639c450890d0a098339ff2ce94e9d9e114da3a1602397ccd7f8c2c6b19",
+    rootfs_sha256: "5091bfc75b39c76418f8f48fdfa8801375c1bdcabeb1c994347fd8be5bd3b9aa",
 };
 
 /// How long the first start may take (it may download the image).

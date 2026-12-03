@@ -162,7 +162,7 @@ subredes, y ninguna toca la red del Mac: ni rutas, ni DNS, ni interfaces nuevas.
   en marcha al cerrar Rusty mientras haya VPN conectadas; sin ellas se apaga sola a los
   diez minutos. **Ajustes › Gateways VPN** muestra su estado, permite apagarla, ver los
   registros y cambiar procesadores y memoria.
-- La primera vez Rusty descarga la imagen de la VM (unos 38 MB) de las *releases* del
+- La primera vez Rusty descarga la imagen de la VM (unos 39 MB) de las *releases* del
   repositorio y comprueba su SHA-256. Mientras el repositorio sea privado necesita un
   token: el de `gh auth login` o la variable `GITHUB_TOKEN`. También necesita `gvproxy`,
   que ya trae podman (`brew install podman`).
