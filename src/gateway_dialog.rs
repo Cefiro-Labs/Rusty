@@ -1,5 +1,9 @@
 //! Gateway editor sheet (name, type, address, color) and the chip row that
 //! profiles and folders use to choose their gateway.
+//!
+//! VPN gateways (WireGuard, OpenVPN in the micro-VM) take their configuration
+//! from a file or the clipboard; it goes to the Keychain, never to
+//! `profiles.toml`.
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -18,10 +22,24 @@ enum Kind {
     Http,
     Command,
     Ssh,
+    Wireguard,
+    Openvpn,
 }
 
 impl Kind {
-    const ALL: [Kind; 4] = [Kind::Socks5, Kind::Http, Kind::Command, Kind::Ssh];
+    const ALL: [Kind; 6] = [
+        Kind::Wireguard,
+        Kind::Openvpn,
+        Kind::Socks5,
+        Kind::Http,
+        Kind::Command,
+        Kind::Ssh,
+    ];
+
+    /// Runs in the gateway micro-VM, with a configuration file.
+    fn is_vpn(self) -> bool {
+        matches!(self, Kind::Wireguard | Kind::Openvpn)
+    }
 
     fn label(self) -> &'static str {
         match self {
@@ -29,6 +47,8 @@ impl Kind {
             Kind::Http => "HTTP CONNECT",
             Kind::Command => "Comando",
             Kind::Ssh => "Salto SSH",
+            Kind::Wireguard => "WireGuard",
+            Kind::Openvpn => "OpenVPN",
         }
     }
 
@@ -37,6 +57,8 @@ impl Kind {
             Kind::Socks5 | Kind::Http => "Dirección del proxy",
             Kind::Command => "Comando",
             Kind::Ssh => "Servidor SSH",
+            Kind::Wireguard => "Configuración",
+            Kind::Openvpn => "Usuario",
         }
     }
 
@@ -46,6 +68,8 @@ impl Kind {
             Kind::Http => "proxy.empresa.lan:3128",
             Kind::Command => "nc -X 5 -x 127.0.0.1:1080 %h %p",
             Kind::Ssh => "bastion, usuario@salto.empresa.com:22 o a,b",
+            Kind::Wireguard => "",
+            Kind::Openvpn => "Solo si el servidor pide usuario y contraseña",
         }
     }
 
@@ -55,6 +79,9 @@ impl Kind {
             Kind::Http => "El proxy debe permitir CONNECT al puerto de cada protocolo.",
             Kind::Command => "Debe conectar su entrada y salida con %h:%p (%r es el usuario).",
             Kind::Ssh => "Un alias de ~/.ssh/config o usuario@host[:puerto]. Abre un túnel por conexión, como ssh -J.",
+            Kind::Wireguard | Kind::Openvpn => {
+                "Se conecta dentro de la VM de gateways: no cambia las rutas ni el DNS del Mac, y si el túnel cae nada sale por la red normal."
+            }
         }
     }
 
@@ -69,6 +96,8 @@ impl Kind {
                 proxy.value.clone(),
             ),
             GatewayKind::Ssh { jump } => (Kind::Ssh, jump.clone()),
+            GatewayKind::Wireguard {} => (Kind::Wireguard, String::new()),
+            GatewayKind::Openvpn { user } => (Kind::Openvpn, user.clone()),
             GatewayKind::Missing => (Kind::Socks5, String::new()),
         }
     }
@@ -85,6 +114,8 @@ impl Kind {
             Kind::Http => proxy(ProxyKind::Http),
             Kind::Command => proxy(ProxyKind::Command),
             Kind::Ssh => GatewayKind::Ssh { jump: value },
+            Kind::Wireguard => GatewayKind::Wireguard {},
+            Kind::Openvpn => GatewayKind::Openvpn { user: value },
         }
     }
 }
@@ -97,6 +128,13 @@ pub struct GatewayDialog {
     color: Option<String>,
     name: Entity<TextInput>,
     value: Entity<TextInput>,
+    /// OpenVPN password; empty keeps the saved one.
+    password: Entity<TextInput>,
+    /// A VPN configuration imported in this session (saved on Guardar).
+    imported: Option<(Kind, String)>,
+    /// Summary of the configuration already in the Keychain.
+    saved_config: Option<String>,
+    has_password: bool,
     error: Option<String>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
@@ -126,9 +164,29 @@ impl GatewayDialog {
                 _ => {}
             }
         };
+        let (saved_config, has_password) = if gw.kind.in_vm() && is_existing {
+            (
+                crate::keychain::get(&crate::vmd::config_account(&gw.id)).map(|c| rusty_vmm::vpn::summary(&c)),
+                crate::keychain::get(&crate::vmd::password_account(&gw.id)).is_some(),
+            )
+        } else {
+            (None, false)
+        };
+        let password = cx.new(|cx| {
+            TextInput::new(
+                if has_password {
+                    "•••••• (guardada)"
+                } else {
+                    "Contraseña"
+                },
+                cx,
+            )
+            .masked()
+        });
         let subs = vec![
             cx.subscribe_in(&name, window, on_event),
             cx.subscribe_in(&value, window, on_event),
+            cx.subscribe_in(&password, window, on_event),
         ];
         name.read(cx).focus(window);
         Self {
@@ -139,6 +197,10 @@ impl GatewayDialog {
             color: gw.color,
             name,
             value,
+            password,
+            imported: None,
+            saved_config,
+            has_password,
             error: None,
             focus: cx.focus_handle(),
             _subs: subs,
@@ -153,10 +215,36 @@ impl GatewayDialog {
             cx.notify();
             return;
         }
-        if value.is_empty() {
+        if value.is_empty() && !self.kind.is_vpn() {
             self.error = Some(format!("Falta: {}.", self.kind.field().to_lowercase()));
             cx.notify();
             return;
+        }
+        let imported = self
+            .imported
+            .as_ref()
+            .filter(|(k, _)| *k == self.kind)
+            .map(|(_, c)| c.clone());
+        let password = self.password.read(cx).text().to_string();
+        if self.kind.is_vpn() {
+            let config = imported.clone().or_else(|| {
+                self.saved_config
+                    .as_ref()
+                    .and_then(|_| crate::keychain::get(&crate::vmd::config_account(&self.id)))
+            });
+            let Some(config) = config else {
+                self.error = Some("Importa la configuración de la VPN (archivo o portapapeles).".into());
+                cx.notify();
+                return;
+            };
+            if self.kind == Kind::Openvpn
+                && rusty_vmm::vpn::ovpn_needs_password(&config)
+                && (value.is_empty() || (password.is_empty() && !self.has_password))
+            {
+                self.error = Some("Este servidor OpenVPN pide usuario y contraseña.".into());
+                cx.notify();
+                return;
+            }
         }
         if name == DIRECT {
             self.error = Some(format!("«{DIRECT}» está reservado."));
@@ -173,9 +261,17 @@ impl GatewayDialog {
             if s.gateways.iter().any(|g| g.name == name && g.id != gw.id) {
                 return Err(format!("Ya existe un gateway «{name}»."));
             }
-            s.upsert_gateway(gw);
+            s.upsert_gateway(gw.clone());
             s.save()
         });
+        if res.is_ok() && self.kind.is_vpn() {
+            if let Some(c) = &imported {
+                crate::keychain::set(&crate::vmd::config_account(&gw.id), c);
+            }
+            if !password.is_empty() {
+                crate::keychain::set(&crate::vmd::password_account(&gw.id), &password);
+            }
+        }
         match res {
             Ok(()) => {
                 if let Some(ws) = self.workspace.upgrade() {
@@ -187,6 +283,79 @@ impl GatewayDialog {
             }
             Err(e) => {
                 self.error = Some(e);
+                cx.notify();
+            }
+        }
+    }
+}
+
+impl GatewayDialog {
+    /// Takes a VPN configuration (from a file in `dir`, or pasted).
+    fn take_config(&mut self, text: String, dir: Option<&std::path::Path>, cx: &mut Context<Self>) {
+        let wg = self.kind == Kind::Wireguard;
+        let result = rusty_vmm::vpn::validate(&text, wg).and_then(|()| {
+            if wg {
+                Ok((text.clone(), None))
+            } else {
+                rusty_vmm::vpn::inline_ovpn(&text, dir.unwrap_or(std::path::Path::new(".")))
+            }
+        });
+        match result {
+            Ok((config, creds)) => {
+                if let Some((user, pass)) = creds {
+                    self.value.update(cx, |i, cx| {
+                        i.set_text(user);
+                        cx.notify();
+                    });
+                    self.password.update(cx, |i, cx| {
+                        i.set_text(pass);
+                        cx.notify();
+                    });
+                }
+                self.imported = Some((self.kind, config));
+                self.error = None;
+            }
+            Err(e) => self.error = Some(format!("No se puede usar: {e}.")),
+        }
+        cx.notify();
+    }
+
+    fn import_file(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                if self.kind == Kind::Wireguard {
+                    "Importar .conf de WireGuard"
+                } else {
+                    "Importar .ovpn"
+                }
+                .into(),
+            ),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(p) = paths.first().cloned()
+            {
+                let read = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()));
+                let _ = this.update(cx, |d, cx| match read {
+                    Ok(text) => d.take_config(text, p.parent(), cx),
+                    Err(e) => {
+                        d.error = Some(e);
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn paste_config(&mut self, cx: &mut Context<Self>) {
+        match cx.read_from_clipboard().and_then(|c| c.text()) {
+            Some(text) => self.take_config(text, None, cx),
+            None => {
+                self.error = Some("El portapapeles no tiene texto.".into());
                 cx.notify();
             }
         }
@@ -217,6 +386,56 @@ fn field(label: impl Into<SharedString>, child: impl IntoElement) -> Div {
 impl Focusable for GatewayDialog {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus.clone()
+    }
+}
+
+impl GatewayDialog {
+    fn vpn_fields(&mut self, cx: &mut Context<Self>) -> Div {
+        let t = theme();
+        let summary = match &self.imported {
+            Some((k, c)) if *k == self.kind => Some(format!("Importada: {}", rusty_vmm::vpn::summary(c))),
+            _ => self.saved_config.clone().map(|s| format!("Guardada: {s}")),
+        };
+        let config = div()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(8.))
+                    .child(
+                        crate::ui::btn("gw-import", "Importar archivo…", crate::ui::ButtonKind::Ghost)
+                            .on_click(cx.listener(|d, _, _, cx| d.import_file(cx))),
+                    )
+                    .child(
+                        crate::ui::btn("gw-paste", "Pegar", crate::ui::ButtonKind::Ghost)
+                            .on_click(cx.listener(|d, _, _, cx| d.paste_config(cx))),
+                    ),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .text_color(to_hsla(if summary.is_some() { t.foreground } else { t.muted }))
+                    .child(summary.unwrap_or_else(|| "Sin configuración todavía.".into())),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(to_hsla(t.muted))
+                    .child(self.kind.hint()),
+            );
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(field("Configuración", config));
+        if self.kind == Kind::Openvpn {
+            col = col
+                .child(field("Usuario", self.value.clone()))
+                .child(field("Contraseña", self.password.clone()));
+        }
+        col
     }
 }
 
@@ -323,10 +542,13 @@ impl Render for GatewayDialog {
                     .gap(px(14.))
                     .child(field("Nombre", self.name.clone()))
                     .child(field("Tipo", kinds))
-                    .child(field(
-                        self.kind.field(),
-                        div().flex().flex_col().gap(px(6.)).child(self.value.clone()).child(hint),
-                    ))
+                    .when(!self.kind.is_vpn(), |d| {
+                        d.child(field(
+                            self.kind.field(),
+                            div().flex().flex_col().gap(px(6.)).child(self.value.clone()).child(hint),
+                        ))
+                    })
+                    .when(self.kind.is_vpn(), |d| d.child(self.vpn_fields(cx)))
                     .child(field("Color", colors))
                     .child(
                         div()

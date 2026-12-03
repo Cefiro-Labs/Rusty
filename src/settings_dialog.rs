@@ -14,6 +14,7 @@ pub enum Tab {
     Appearance,
     Typography,
     Behavior,
+    Gateways,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,8 +67,12 @@ pub struct SettingsDialog {
     fonts: Vec<String>,
     shells: Vec<String>,
     font_error: Option<String>,
+    /// Gateway VM: daemon status and number of gateways, `None` while it is off.
+    vm: Option<(serde_json::Value, usize)>,
+    vm_busy: bool,
     focus: FocusHandle,
     _sub: Subscription,
+    _vm_poll: Task<()>,
 }
 
 fn change(f: impl FnOnce(&mut Settings), cx: &mut App) {
@@ -213,6 +218,32 @@ impl SettingsDialog {
         let shells = crate::profiles::available_shells();
         let focus = cx.focus_handle();
         window.focus(&focus);
+        let vm_poll = cx.spawn(async move |this, cx| {
+            loop {
+                let ask = cx.background_executor().spawn(async {
+                    crate::vmd::status().map(|st| {
+                        let n = crate::vmd::request(&serde_json::json!({ "op": "gw_list" }))
+                            .ok()
+                            .and_then(|r| r["gateways"].as_array().map(Vec::len))
+                            .unwrap_or(0);
+                        (st, n)
+                    })
+                });
+                let vm = ask.await;
+                if this
+                    .update(cx, |d, cx| {
+                        if d.vm != vm {
+                            d.vm = vm;
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+            }
+        });
         Self {
             tab,
             theme_filter: ThemeFilter::All,
@@ -220,8 +251,11 @@ impl SettingsDialog {
             fonts,
             shells,
             font_error: None,
+            vm: None,
+            vm_busy: false,
             focus,
             _sub: sub,
+            _vm_poll: vm_poll,
         }
     }
 
@@ -963,6 +997,119 @@ impl SettingsDialog {
     }
 }
 
+impl SettingsDialog {
+    fn render_gateways(&self, st: &Settings, cx: &mut Context<Self>) -> Div {
+        let t = theme();
+        let status = match &self.vm {
+            Some((v, n)) => {
+                let mins = v["uptime_s"].as_u64().unwrap_or(0) / 60;
+                format!(
+                    "En marcha desde hace {} · {} gateway{} · imagen {} · {} CPU · {} MiB",
+                    if mins == 0 {
+                        "menos de un minuto".to_string()
+                    } else {
+                        format!("{mins} min")
+                    },
+                    n,
+                    if *n == 1 { "" } else { "s" },
+                    v["image"].as_str().unwrap_or("?"),
+                    v["cpus"],
+                    v["memory_mib"],
+                )
+            }
+            None => "Apagada. Arranca sola al conectar por un gateway WireGuard u OpenVPN.".to_string(),
+        };
+        let running = self.vm.is_some();
+        let cpus = stepper(
+            "vm-cpus",
+            st.vm_cpus.to_string(),
+            |cx| change(|s| s.vm_cpus = s.vm_cpus.saturating_sub(1).max(1), cx),
+            |cx| change(|s| s.vm_cpus = (s.vm_cpus + 1).min(8), cx),
+        );
+        let memory = stepper(
+            "vm-mem",
+            format!("{} MiB", st.vm_memory_mib),
+            |cx| change(|s| s.vm_memory_mib = s.vm_memory_mib.saturating_sub(256).max(256), cx),
+            |cx| change(|s| s.vm_memory_mib = (s.vm_memory_mib + 256).min(4096), cx),
+        );
+        let actions = div()
+            .flex()
+            .gap(px(8.))
+            .px(px(14.))
+            .py(px(11.))
+            .when(running, |d| {
+                d.child(
+                    ui::btn("vm-stop", "Apagar la VM", ButtonKind::Ghost).on_click(cx.listener(|d, _, _, cx| {
+                        d.vm_busy = true;
+                        cx.notify();
+                        cx.spawn(async move |this, cx| {
+                            let _ = cx.background_executor().spawn(async { crate::vmd::stop() }).await;
+                            let _ = this.update(cx, |d, cx| {
+                                d.vm_busy = false;
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    })),
+                )
+            })
+            .child(
+                ui::btn("vm-logs", "Ver registros", ButtonKind::Ghost).on_click(|_, _, _| {
+                    let _ = std::fs::create_dir_all(crate::vmd::logs_dir());
+                    let _ = std::process::Command::new("open").arg(crate::vmd::logs_dir()).spawn();
+                }),
+            );
+        div()
+            .w_full()
+            .min_w_0()
+            .p(px(22.))
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(
+                div().w_full().min_w_0().child(ui::section_heading("MICRO-VM DE GATEWAYS")).child(
+                    ui::card()
+                        .child(
+                            div()
+                                .px(px(14.))
+                                .py(px(11.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .text_size(px(13.))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(to_hsla(t.foreground))
+                                        .child(if self.vm_busy { "Apagando…" } else { "Estado" }),
+                                )
+                                .child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(status)),
+                        )
+                        .child(ui::divider())
+                        .child(actions),
+                ),
+            )
+            .child(
+                div().w_full().min_w_0().child(ui::section_heading("RECURSOS")).child(
+                    ui::card()
+                        .child(setting_row("Procesadores", Some("Se aplica la próxima vez que arranque la VM"), cpus))
+                        .child(ui::divider())
+                        .child(setting_row(
+                            "Memoria",
+                            Some("512 MiB bastan para varias VPN; se aplica al volver a arrancar"),
+                            memory,
+                        )),
+                ),
+            )
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(to_hsla(t.muted))
+                    .child("Cada VPN corre aislada dentro de la VM: no cambia las rutas ni el DNS del Mac, y si un túnel cae, sus conexiones fallan en vez de salir por tu red. La VM sigue en marcha al cerrar Rusty mientras haya VPN conectadas y se apaga sola diez minutos después de quedarse sin ellas."),
+            )
+    }
+}
+
 impl Focusable for SettingsDialog {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus.clone()
@@ -978,6 +1125,7 @@ impl Render for SettingsDialog {
             Tab::Appearance => self.render_appearance(&st, cx),
             Tab::Typography => self.render_typography(&st, cx),
             Tab::Behavior => self.render_behavior(&st),
+            Tab::Gateways => self.render_gateways(&st, cx),
         };
 
         let nav_item = |id: &'static str, tab: Tab, icon_name: &'static str, label: &'static str| {
@@ -1068,6 +1216,7 @@ impl Render for SettingsDialog {
                             .child(nav_item("nav-app", Tab::Appearance, "palette", "Apariencia"))
                             .child(nav_item("nav-typ", Tab::Typography, "type", "Tipografía"))
                             .child(nav_item("nav-beh", Tab::Behavior, "sliders", "Comportamiento"))
+                            .child(nav_item("nav-gw", Tab::Gateways, "gateway", "Gateways VPN"))
                             .child(div().flex_1())
                             .child(
                                 div()

@@ -138,6 +138,7 @@ pub struct Sidebar {
     watch_sig: WatchStamp,
     _sub: Subscription,
     _watch: Task<()>,
+    _tunnels: Task<()>,
 }
 
 /// Subsequence match; lower score is better. None = no match.
@@ -193,6 +194,20 @@ impl Sidebar {
             }
             cx.notify();
         });
+        // VPN tunnel states change on their own: redraw when they do.
+        let tunnels = cx.spawn(async move |this, cx| {
+            let mut seen = crate::vmd::generation();
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                let now = crate::vmd::generation();
+                if now != seen {
+                    seen = now;
+                    if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        break;
+                    }
+                }
+            }
+        });
         let watch = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(AUTO_RELOAD_INTERVAL).await;
@@ -238,6 +253,7 @@ impl Sidebar {
             watch_sig: Vec::new(),
             _sub: sub,
             _watch: watch,
+            _tunnels: tunnels,
         };
         s.reload();
         s
@@ -751,21 +767,30 @@ impl Sidebar {
             ContextTarget::Gateway(g) => {
                 let g = *g;
                 let (w1, w2) = (weak.clone(), weak.clone());
-                let (g1, g2) = (g.clone(), g);
-                vec![
-                    MenuEntry::item("Editar gateway…", move |window, cx| {
-                        let g = g1.clone();
-                        let _ = w1.update(cx, |sb, cx| {
-                            sb.with_ws(cx, |ws, cx| ws.gateway_dialog(Some(g), window, cx))
-                        });
-                    }),
+                let in_vm = g.kind.in_vm();
+                let connected = in_vm && crate::vmd::state(&g.id) != crate::vmd::TunnelState::Off;
+                let (g1, g2, g3) = (g.clone(), g.clone(), g);
+                let mut entries = vec![MenuEntry::item("Editar gateway…", move |window, cx| {
+                    let g = g1.clone();
+                    let _ = w1.update(cx, |sb, cx| {
+                        sb.with_ws(cx, |ws, cx| ws.gateway_dialog(Some(g), window, cx))
+                    });
+                })];
+                if connected {
+                    entries.push(MenuEntry::item("Desconectar la VPN", move |_, _| {
+                        let g = g3.clone();
+                        std::thread::spawn(move || crate::vmd::disconnect(&g));
+                    }));
+                }
+                entries.extend([
                     MenuEntry::Separator,
                     MenuEntry::item("Borrar gateway…", move |window, cx| {
                         let g = g2.clone();
                         let _ = w2.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.delete_gateway(g, window, cx)));
                     })
                     .danger(),
-                ]
+                ]);
+                entries
             }
             ContextTarget::Root => {
                 let (w1, w2, w3, w4) = (weak.clone(), weak.clone(), weak.clone(), weak.clone());
@@ -875,7 +900,19 @@ impl Sidebar {
         let t = theme();
         let color = g.color.as_deref().map(color_by_name).unwrap_or(t.accent);
         let (edit, menu) = (g.clone(), g.clone());
-        let subtitle = g.subtitle();
+        let mut subtitle = g.subtitle();
+        // VPN gateways: the tunnel's state, with a dot.
+        let tunnel = g.kind.in_vm().then(|| crate::vmd::state(&g.id));
+        let dot = tunnel.as_ref().map(|st| {
+            let (c, label) = match st {
+                crate::vmd::TunnelState::Up => (t.ansi[2], "conectada"),
+                crate::vmd::TunnelState::Connecting => (t.ansi[3], "conectando"),
+                crate::vmd::TunnelState::Down(_) => (t.ansi[1], "caída"),
+                crate::vmd::TunnelState::Off => (t.muted, "desconectada"),
+            };
+            subtitle = format!("{} · {label}", g.kind.label());
+            div().flex_none().size(px(7.)).rounded_full().bg(to_hsla(c))
+        });
         div()
             .id(("gateway", i))
             .flex_none()
@@ -918,6 +955,7 @@ impl Sidebar {
                             .child(subtitle),
                     ),
             )
+            .when_some(dot, |d, dot| d.child(dot))
             .on_click(cx.listener(move |sb, ev: &ClickEvent, window, cx| {
                 cx.stop_propagation();
                 sb.menu = None;

@@ -31,6 +31,7 @@ mod terminal_view;
 mod text_input;
 mod theme;
 mod ui;
+mod vmd;
 mod vnc_client;
 mod workspace;
 mod x11;
@@ -60,6 +61,10 @@ fn load_system_mono_fonts(cx: &App) {
 
 fn main() {
     settings::load();
+    // `rusty --vmd`: the background process that owns the gateway micro-VM.
+    if std::env::args().nth(1).as_deref() == Some("--vmd") {
+        vmd::run_daemon();
+    }
     Application::new().with_assets(icons::Assets).run(|cx: &mut App| {
         load_system_mono_fonts(cx);
         workspace::bind_keys(cx);

@@ -6,9 +6,15 @@ on:
   push:
     branches: [main]
     paths: ["vm/**", ".github/workflows/vm-image.yml"]
+    # A tag vm-vX.Y.Z publishes the image as a release; Rusty pins its hashes
+    # (src/vmd.rs, IMAGE) and downloads it from there.
+    tags: ["vm-v*"]
   pull_request:
     paths: ["vm/**", ".github/workflows/vm-image.yml"]
   workflow_dispatch:
+
+permissions:
+  contents: write
 
 jobs:
   image:
@@ -39,3 +45,11 @@ jobs:
             vm/out/rootfs.erofs
             vm/out/SHA256SUMS
             vm/out/rootfs-packages.txt
+      - name: Publicar la release
+        if: startsWith(github.ref, 'refs/tags/vm-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" out/Image out/rootfs.erofs out/SHA256SUMS out/rootfs-packages.txt \
+            --prerelease --title "Imagen de la VM de gateways $GITHUB_REF_NAME" \
+            --notes "Kernel e imagen raíz de la micro-VM de gateways, construidos por CI desde $GITHUB_SHA. Rusty comprueba estos SHA-256 antes de usarlos: $(cat out/SHA256SUMS | tr '\n' ' ')"

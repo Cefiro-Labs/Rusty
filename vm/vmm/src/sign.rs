@@ -1,8 +1,9 @@
 //! Virtualization.framework refuses to run unless the process carries the
 //! `com.apple.security.virtualization` entitlement. A `cargo build` binary
-//! doesn't, so on first run `rusty-vmm` copies itself to
-//! `~/Library/Application Support/Rusty/bin`, signs the copy ad hoc with the
-//! entitlement and re-executes it. Rusty.app will carry the entitlement itself.
+//! doesn't, so the first time the program copies itself to
+//! `~/Library/Application Support/Rusty/bin/<name>`, signs the copy ad hoc
+//! with the entitlement and re-executes it. Rusty.app (scripts/bundle.sh)
+//! carries the entitlement itself and runs directly.
 
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -36,20 +37,20 @@ fn signed_copy_dir() -> Result<PathBuf, String> {
 
 /// Returns if this process may use Virtualization.framework; otherwise
 /// replaces it with a signed copy (never returns in that case).
-pub fn ensure_entitled() -> Result<(), String> {
+pub fn ensure_entitled(name: &str) -> Result<(), String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     if has_entitlement(&exe) {
         return Ok(());
     }
-    if std::env::var_os("RUSTY_VMM_RESIGNED").is_some() {
+    if std::env::var_os("RUSTY_VM_RESIGNED").is_some() {
         return Err("la copia firmada sigue sin el permiso de virtualización".into());
     }
     let dir = signed_copy_dir()?;
     std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let copy = dir.join("rusty-vmm");
-    let plist = dir.join("rusty-vmm.entitlements");
+    let copy = dir.join(name);
+    let plist = dir.join("virtualization.entitlements");
     std::fs::write(&plist, PLIST).map_err(|e| e.to_string())?;
-    let tmp = dir.join("rusty-vmm.new");
+    let tmp = dir.join(format!("{name}.new"));
     std::fs::copy(&exe, &tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
     let out = Command::new("codesign")
         .args(["--force", "--sign", "-", "--entitlements"])
@@ -70,7 +71,7 @@ pub fn ensure_entitled() -> Result<(), String> {
     );
     let err = Command::new(&copy)
         .args(std::env::args_os().skip(1))
-        .env("RUSTY_VMM_RESIGNED", "1")
+        .env("RUSTY_VM_RESIGNED", "1")
         .exec();
     Err(format!("no se puede ejecutar {}: {err}", copy.display()))
 }
