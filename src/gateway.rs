@@ -2,7 +2,8 @@
 //!
 //! A gateway is a named exit point shared by many profiles: a proxy (SOCKS5,
 //! HTTP CONNECT or a command), an SSH server used as a jump host, or a VPN
-//! (WireGuard, OpenVPN) that runs isolated inside the gateway micro-VM
+//! (WireGuard, OpenVPN, openconnect for Cisco/GlobalProtect/Ivanti/Fortinet,
+//! openfortivpn, IPsec IKEv2) that runs isolated inside the gateway micro-VM
 //! (`vmd`), so it never changes the Mac's routes or DNS. Profiles
 //! and folders pick one (folders pass it down to what they contain), and every
 //! network backend (SSH, Telnet, VNC, RDP) asks [`connect`] for its stream
@@ -24,6 +25,10 @@ use crate::ssh::Tty;
 /// overriding the one inherited from its folder.
 pub const DIRECT: &str = "direct";
 
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 /// How long a proxy gets to open the stream.
 const PROXY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
@@ -33,6 +38,10 @@ pub struct Gateway {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// VM gateways: minutes without connections before the VPN is brought
+    /// down (0: it stays up until the VM stops).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub idle_minutes: u32,
     #[serde(flatten)]
     pub kind: GatewayKind,
 }
@@ -61,6 +70,43 @@ pub enum GatewayKind {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         user: String,
     },
+    /// openconnect inside the micro-VM: Cisco AnyConnect, GlobalProtect,
+    /// Ivanti/Pulse, Juniper, Fortinet, F5 or Array (`protocol` as openconnect
+    /// names it). The password is in the Keychain; OTP codes are asked for in
+    /// the tab that connects.
+    Openconnect {
+        #[serde(default)]
+        protocol: String,
+        #[serde(default)]
+        server: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        user: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        authgroup: String,
+    },
+    /// openfortivpn (FortiGate SSL VPN) inside the micro-VM.
+    Fortivpn {
+        #[serde(default)]
+        server: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        user: String,
+        /// SHA-256 digests of server certificates to trust.
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        trusted_cert: String,
+    },
+    /// IPsec IKEv2 (strongSwan) inside the micro-VM. With `cert`, `user` is
+    /// the identity of a PKCS#12 certificate kept in the Keychain; otherwise
+    /// it is the EAP user.
+    Ipsec {
+        #[serde(default)]
+        server: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        remote_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        user: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        cert: bool,
+    },
     /// Named by a profile but no longer defined. Connecting fails instead of
     /// silently going direct.
     Missing,
@@ -69,7 +115,14 @@ pub enum GatewayKind {
 impl GatewayKind {
     /// Whether it runs inside the gateway micro-VM.
     pub fn in_vm(&self) -> bool {
-        matches!(self, GatewayKind::Wireguard {} | GatewayKind::Openvpn { .. })
+        matches!(
+            self,
+            GatewayKind::Wireguard {}
+                | GatewayKind::Openvpn { .. }
+                | GatewayKind::Openconnect { .. }
+                | GatewayKind::Fortivpn { .. }
+                | GatewayKind::Ipsec { .. }
+        )
     }
 
     pub fn label(&self) -> &'static str {
@@ -83,6 +136,12 @@ impl GatewayKind {
             GatewayKind::Ssh { .. } => "SSH",
             GatewayKind::Wireguard {} => "WireGuard",
             GatewayKind::Openvpn { .. } => "OpenVPN",
+            GatewayKind::Openconnect { protocol, .. } => rusty_vmm::vpn::OPENCONNECT_PROTOCOLS
+                .iter()
+                .find(|(p, _)| p == protocol)
+                .map_or("openconnect", |(_, l)| l),
+            GatewayKind::Fortivpn { .. } => "FortiGate",
+            GatewayKind::Ipsec { .. } => "IPsec",
             GatewayKind::Missing => "No existe",
         }
     }
@@ -95,6 +154,7 @@ impl Gateway {
             id: crate::profiles::new_id("gw"),
             name: String::new(),
             color: None,
+            idle_minutes: 0,
             kind: GatewayKind::Proxy {
                 proxy: Proxy {
                     kind: ProxyKind::Socks5,
@@ -110,6 +170,7 @@ impl Gateway {
             id: id.to_string(),
             name: id.to_string(),
             color: None,
+            idle_minutes: 0,
             kind: GatewayKind::Missing,
         }
     }
@@ -125,6 +186,9 @@ impl Gateway {
             }
             GatewayKind::Ssh { jump } => format!("SSH {jump}"),
             GatewayKind::Wireguard {} | GatewayKind::Openvpn { .. } => format!("{} en la VM", self.kind.label()),
+            GatewayKind::Openconnect { server, .. }
+            | GatewayKind::Fortivpn { server, .. }
+            | GatewayKind::Ipsec { server, .. } => format!("{} {server} en la VM", self.kind.label()),
             GatewayKind::Missing => "gateway eliminado".into(),
         }
     }
@@ -140,6 +204,13 @@ impl Gateway {
             }
             GatewayKind::Ssh { jump } if jump.trim().is_empty() => {
                 Some(format!("El gateway «{}» no tiene servidor SSH.", self.name))
+            }
+            GatewayKind::Openconnect { server, .. }
+            | GatewayKind::Fortivpn { server, .. }
+            | GatewayKind::Ipsec { server, .. }
+                if server.trim().is_empty() =>
+            {
+                Some(format!("El gateway «{}» no tiene servidor VPN.", self.name))
             }
             GatewayKind::Missing => Some(format!(
                 "El gateway «{}» ya no existe. Elige otro en el perfil o en su carpeta.",
@@ -201,8 +272,9 @@ pub async fn connect(gw: &Gateway, host: &str, port: u16, user: &str, tty: &Tty)
         GatewayKind::Ssh { jump } => crate::ssh::open_tunnel(jump, host, port, tty)
             .await
             .map_err(|e| format!("gateway «{}»: {e:#}", gw.name)),
-        GatewayKind::Wireguard {} | GatewayKind::Openvpn { .. } => crate::vmd::connect(gw, host, port, tty).await,
         GatewayKind::Missing => Err(gw.problem().unwrap_or_default()),
+        // The VPNs of the micro-VM
+        _ => crate::vmd::connect(gw, host, port, tty).await,
     }
 }
 
@@ -318,6 +390,7 @@ pub(crate) mod testing {
             id: "gwtest".into(),
             name: "Prueba".into(),
             color: None,
+            idle_minutes: 0,
             kind: super::GatewayKind::Proxy {
                 proxy: crate::proxy::Proxy {
                     kind: crate::proxy::ProxyKind::Socks5,
@@ -340,6 +413,7 @@ mod tests {
                 id: "gw1".into(),
                 name: "Cliente A".into(),
                 color: Some("green".into()),
+                idle_minutes: 0,
                 kind: GatewayKind::Proxy {
                     proxy: Proxy {
                         kind: ProxyKind::Socks5,
@@ -351,8 +425,44 @@ mod tests {
                 id: "gw2".into(),
                 name: "Bastión".into(),
                 color: None,
+                idle_minutes: 0,
                 kind: GatewayKind::Ssh {
                     jump: "ana@bastion:2222".into(),
+                },
+            },
+            Gateway {
+                id: "gw3".into(),
+                name: "Cliente GP".into(),
+                color: None,
+                idle_minutes: 30,
+                kind: GatewayKind::Openconnect {
+                    protocol: "gp".into(),
+                    server: "vpn.cliente.com".into(),
+                    user: "ana".into(),
+                    authgroup: String::new(),
+                },
+            },
+            Gateway {
+                id: "gw4".into(),
+                name: "IKEv2".into(),
+                color: None,
+                idle_minutes: 0,
+                kind: GatewayKind::Ipsec {
+                    server: "1.2.3.4".into(),
+                    remote_id: String::new(),
+                    user: "ana".into(),
+                    cert: false,
+                },
+            },
+            Gateway {
+                id: "gw5".into(),
+                name: "Forti".into(),
+                color: None,
+                idle_minutes: 0,
+                kind: GatewayKind::Fortivpn {
+                    server: "fw:10443".into(),
+                    user: "ana".into(),
+                    trusted_cert: String::new(),
                 },
             },
         ];
@@ -364,6 +474,17 @@ mod tests {
         let back: W = toml::from_str(&text).unwrap();
         assert_eq!(back.gateways, gws, "{text}");
         assert_eq!(gws[0].subtitle(), "SOCKS5 127.0.0.1:1080");
+        assert!(
+            text.contains("type = \"openconnect\"") && !text.contains("authgroup"),
+            "{text}"
+        );
+        assert!(!text.contains("cert = false"), "{text}");
+        assert!(
+            text.contains("idle_minutes = 30") && text.matches("idle_minutes").count() == 1,
+            "{text}"
+        );
+        assert_eq!(gws[2].subtitle(), "GlobalProtect vpn.cliente.com en la VM");
+        assert!(gws[2].kind.in_vm() && gws[3].kind.in_vm() && gws[4].kind.in_vm());
         assert!(gws[0].problem().is_none());
         assert!(Gateway::missing("x").problem().is_some());
 

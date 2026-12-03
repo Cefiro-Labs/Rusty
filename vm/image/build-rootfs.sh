@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Builds the root filesystem of the gateway micro-VM: a read-only EROFS image
 # with rusty-agent as /sbin/rusty-agent (the kernel runs it as init) and the
-# arm64 tools it drives: iproute2, nftables, wireguard-tools, openvpn and a
-# static busybox for diagnostics.
+# arm64 tools it drives: iproute2, nftables, the VPN clients (wireguard-tools,
+# openvpn, openconnect, openfortivpn, strongSwan) and a static busybox.
 #
 # Packages come from Ubuntu's arm64 archive (ports.ubuntu.com) and are only
 # unpacked, never configured, so no arm64 code runs on the build host. Needs
@@ -13,6 +13,8 @@
 #   OUT      output directory (default: vm/out)
 #   SUITE    Ubuntu release (default: noble)
 #   MIRROR   default http://ports.ubuntu.com/ubuntu-ports
+#   EXTRA_PACKAGES  more packages (the e2e test adds its VPN servers)
+#   NAME     output file name (default: rootfs.erofs)
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -20,7 +22,9 @@ out=${OUT:-$here/../out}
 suite=${SUITE:-noble}
 mirror=${MIRROR:-http://ports.ubuntu.com/ubuntu-ports}
 keyring=/usr/share/keyrings/ubuntu-archive-keyring.gpg
-packages=(iproute2 nftables wireguard-tools openvpn busybox-static)
+packages=(iproute2 nftables wireguard-tools openvpn openconnect openfortivpn ppp
+    strongswan-charon strongswan-swanctl libstrongswan-standard-plugins libcharon-extra-plugins libcharon-extauth-plugins ca-certificates busybox-static ${EXTRA_PACKAGES:-})
+name=${NAME:-rootfs.erofs}
 
 [ -n "${AGENT:-}" ] && [ -f "$AGENT" ] || { echo "Define AGENT con la ruta de rusty-agent (aarch64 musl)" >&2; exit 1; }
 [ -f "$keyring" ] || { echo "Falta $keyring (paquete ubuntu-keyring)" >&2; exit 1; }
@@ -46,10 +50,17 @@ apt_opts=(-o "Dir=$apt_root" -o "Dir::State::status=$apt_root/var/lib/dpkg/statu
 apt-get "${apt_opts[@]}" update -qq
 # With an empty dpkg status every dependency is downloaded too.
 apt-get "${apt_opts[@]}" install -y -qq --download-only "${packages[@]}" >/dev/null
+# Dependencies only needed by a full system (systemd, PAM, TPM, user
+# management): never run in the VM, so they are not unpacked. The library
+# check below fails the build if a client still needs one of them.
+skip='^(systemd|systemd-dev|udev|tpm-udev|libsystemd-shared|adduser|passwd|libsemanage.*|libpam-modules|libpam-modules-bin|libpam-runtime|procps|libproc2-0|libcryptsetup12|libdevmapper.*|libfdisk1|libkmod2|libapparmor1|libargon2-1|debconf|init-system-helpers|mount)$'
+: > "$out/${name%.erofs}-packages.txt"
 for deb in "$apt_root"/var/cache/apt/archives/*.deb; do
+    pkg=$(dpkg-deb -f "$deb" Package)
+    if [[ $pkg =~ $skip ]]; then continue; fi
     dpkg-deb -x "$deb" "$rootfs"
+    basename "$deb" >> "$out/${name%.erofs}-packages.txt"
 done
-ls "$apt_root"/var/cache/apt/archives/*.deb | sed 's|.*/||' > "$out/rootfs-packages.txt"
 
 cd "$rootfs"
 # Ubuntu is usr-merged: /bin, /sbin and /lib are links into /usr.
@@ -62,11 +73,43 @@ for d in bin sbin lib; do
     ln -sfn "usr/$d" "$d"
 done
 rm -rf usr/share/{doc,man,info,locale,lintian,bug,bash-completion} etc/init.d etc/systemd usr/lib/systemd var
+# glibc's iconv modules (20 MB): UTF-8 and Latin-1 are built in, nothing here needs more
+rm -rf usr/lib/*/gconv
 # busybox applets that no package provides (sh, ps, ping…)
 for applet in $(busybox --list 2>/dev/null || true); do
     [ -e "usr/bin/$applet" ] || [ -e "usr/sbin/$applet" ] || ln -s busybox "usr/bin/$applet"
 done
 [ -e usr/bin/sh ] || ln -s busybox usr/bin/sh
+
+# Every library the VPN clients and tools link must be in the image.
+missing=0
+libdirs=(usr/lib/aarch64-linux-gnu usr/lib usr/lib/ipsec usr/lib/aarch64-linux-gnu/libproxy)
+bins=()
+for tool in ip nft wg openvpn openconnect openfortivpn pppd swanctl ${EXTRA_PACKAGES:+ocserv}; do
+    for d in usr/sbin usr/bin; do [ -e "$d/$tool" ] && bins+=("$d/$tool") && continue 2; done
+    echo "Falta $tool en la imagen" >&2
+    missing=1
+done
+# Follow DT_NEEDED from the tools through every library they load.
+queue=("${bins[@]}" usr/lib/ipsec/charon usr/lib/ipsec/plugins/*.so)
+declare -A seen
+while [ ${#queue[@]} -gt 0 ]; do
+    bin=${queue[0]}
+    queue=("${queue[@]:1}")
+    for lib in $(readelf -d "$bin" | sed -n 's/.*Shared library: \[\(.*\)\]/\1/p'); do
+        [ -n "${seen[$lib]:-}" ] && continue
+        seen[$lib]=1
+        found=
+        for d in "${libdirs[@]}"; do [ -e "$d/$lib" ] && found="$d/$lib" && break; done
+        if [ -n "$found" ]; then
+            queue+=("$found")
+        else
+            echo "$bin necesita $lib, que no está en la imagen" >&2
+            missing=1
+        fi
+    done
+done
+[ "$missing" = 0 ] || exit 1
 
 install -m 0755 "$agent" usr/sbin/rusty-agent
 mkdir -p proc sys dev run tmp var mnt root etc/openvpn
@@ -82,8 +125,14 @@ printf 'hosts: files dns\n' > etc/nsswitch.conf
 printf '127.0.0.1 localhost rusty-gw\n' > etc/hosts
 : > etc/resolv.conf
 echo "rusty-gw $(date -u +%Y-%m-%d)" > etc/rusty-release
+# ca-certificates builds its bundle in postinst, which never runs here.
+mkdir -p etc/ssl/certs usr/lib/ssl
+cat usr/share/ca-certificates/mozilla/*.crt > etc/ssl/certs/ca-certificates.crt
+ln -sfn /etc/ssl/certs/ca-certificates.crt usr/lib/ssl/cert.pem
+[ -e usr/lib/ssl/certs ] || ln -sfn /etc/ssl/certs usr/lib/ssl/certs
 
 cd "$out"
-rm -f rootfs.erofs
-mkfs.erofs -zlz4hc --all-root -T0 rootfs.erofs "$rootfs" >/dev/null
-echo "Rootfs: $out/rootfs.erofs ($(du -h rootfs.erofs | cut -f1)), $(wc -l < rootfs-packages.txt) paquetes"
+rm -f "$name"
+# LZMA in 64 KiB clusters: half the size of LZ4 (ICU's data alone is 30 MB)
+mkfs.erofs -zlzma -C65536 --all-root -T0 "$name" "$rootfs" >/dev/null
+echo "Rootfs: $out/$name ($(du -h "$name" | cut -f1)), $(wc -l < "${name%.erofs}-packages.txt") paquetes"

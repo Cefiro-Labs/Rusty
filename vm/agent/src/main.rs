@@ -8,7 +8,11 @@
 //! - `serve --listen tcp:ADDR|vsock:PORT`: only the control server (tests).
 //! - `nsrun NETNS -- ARGV…`: runs a VPN client inside a gateway (`nsrun`).
 //! - `ovpn-up`: OpenVPN `--up` hook that writes the pushed DNS servers.
+//! - `vpnc-script`, `ipsec-run DIR`, `ipsec-updown`: openconnect's script and
+//!   strongSwan's runner and updown hook (`clients`).
 
+#[cfg(target_os = "linux")]
+mod clients;
 #[cfg(target_os = "linux")]
 mod dns;
 #[cfg(target_os = "linux")]
@@ -37,15 +41,19 @@ fn main() -> ExitCode {
 #[cfg(target_os = "linux")]
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // Subcommands first: `ipsec-run` is PID 1 of its gateway's PID namespace.
     let result = match args.first().map(String::as_str) {
-        _ if std::process::id() == 1 => init::run_as_init(),
         Some("serve") => serve(&args[1..]),
         Some("nsrun") => nsrun::run(&args[1..]),
         Some("ovpn-up") => nsrun::ovpn_up(),
+        Some("vpnc-script") => clients::vpnc_script(),
+        Some("ipsec-run") => clients::ipsec_run(&args[1..]),
+        Some("ipsec-updown") => clients::ipsec_updown(),
         Some("--version") => {
             println!("rusty-agent {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
+        _ if std::process::id() == 1 => init::run_as_init(),
         _ => Err("uso: rusty-agent serve --listen tcp:ADDR|vsock:PUERTO | nsrun NETNS -- ORDEN…".into()),
     };
     match result {

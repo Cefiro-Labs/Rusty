@@ -40,10 +40,21 @@ vm/
   que intente salir por `eth0`. Si el túnel cae, la conexión falla en vez de
   salir por la red normal.
 - **DNS**: el agente resuelve los nombres con los servidores de la VPN
-  (`DNS =` de WireGuard, `dhcp-option DNS` de OpenVPN), a través del túnel.
-- **WireGuard** lo configura el propio agente (config estilo wg-quick).
-  **OpenVPN** y cualquier otro cliente se ejecutan con `rusty-agent nsrun`, en
-  namespaces de red, montaje y PID propios, con un `/etc` privado.
+  (`DNS =` de WireGuard, `dhcp-option DNS` de OpenVPN, los que da el servidor
+  en openconnect, openfortivpn e IPsec), a través del túnel.
+- **WireGuard** lo configura el propio agente (config estilo wg-quick). El
+  resto de clientes se ejecutan con `rusty-agent nsrun`, en namespaces de red,
+  montaje y PID propios, con `/etc` y `/run` privados:
+  - **OpenVPN**, con el hook `rusty-agent ovpn-up`.
+  - **openconnect** (AnyConnect, GlobalProtect, Ivanti/Pulse, Fortinet, F5,
+    Array), con `rusty-agent vpnc-script` en lugar de vpnc-scripts.
+  - **openfortivpn** con pppd.
+  - **strongSwan** (IKEv2): `rusty-agent ipsec-run` crea la interfaz XFRM
+    `ipsec0`, arranca un charon propio y carga el `swanctl.conf`; su hook
+    `ipsec-updown` enruta los selectores remotos por `ipsec0`.
+- **Preguntas del cliente**: si un cliente deja una línea a medias que acaba
+  en `:` o `?` y espera (contraseña, código OTP, «push»), `gw_list` la muestra
+  como `prompt` y `gw_input` le envía la respuesta.
 - La raíz es una imagen EROFS de solo lectura; nada persiste entre arranques.
 
 ## Protocolo de control
@@ -55,8 +66,10 @@ una respuesta `{"ok":true,…}` o `{"ok":false,"error":"…"}`:
 |---|---|
 | `{"op":"ping"}` | Versión del agente |
 | `{"op":"set_time","unix_ms":…}` | Pone en hora la VM (no tiene reloj propio) |
-| `{"op":"gw_up","id":"a","vpn":{"type":"wireguard","config":"…"}}` | Crea un gateway. Tipos: `wireguard`, `openvpn` (`config`, `files`), `command` (`argv`), `none` (sin VPN, solo pruebas) |
+| `{"op":"gw_up","id":"a","vpn":{"type":"wireguard","config":"…"}}` | Crea un gateway. Tipos: `wireguard`, `openvpn` (`config`, `files`), `openconnect` (`protocol`, `server`, `user`, `password`, `authgroup`, `usergroup`, `servercert`, `cookie`), `openfortivpn` (`server`, `user`, `password`, `trusted_cert`), `ipsec` (`config` de swanctl, `files` en base64), `command` (`argv`), `none` (sin VPN, solo pruebas) |
+| `{"op":"gw_input","id":"a","text":"123456"}` | Responde a la pregunta pendiente del cliente VPN |
 | `{"op":"gw_down","id":"a"}` | Lo elimina |
+| `{"op":"gw_kick"}` | Tras dormir o cambiar de red el Mac: WireGuard cambia de puerto de origen, openconnect y OpenVPN reconectan |
 | `{"op":"gw_list"}` / `{"op":"gw_log","id":"a"}` | Estado y registro |
 | `{"op":"connect","gw":"a","host":"srv","port":22}` | Abre una conexión TCP desde el gateway; tras el `ok` la conexión pasa a ser una tubería de bytes |
 | `{"op":"exec","argv":[…]}` | Diagnóstico |
@@ -72,7 +85,9 @@ sudo apt-get install gcc-aarch64-linux-gnu make flex bison bc libssl-dev \
     erofs-utils busybox-static qemu-system-arm linux-source-6.8.0
 rustup target add aarch64-unknown-linux-musl
 vm/image/build-all.sh          # → vm/out/Image, vm/out/rootfs.erofs
-vm/image/test-e2e.py           # arranca la VM en QEMU y prueba túnel, kill switch y aislamiento
+AGENT=vm/target/aarch64-unknown-linux-musl/release/rusty-agent NAME=rootfs-test.erofs \
+    EXTRA_PACKAGES=ocserv vm/image/build-rootfs.sh   # variante con ocserv para la prueba
+vm/image/test-e2e.py           # arranca la VM en QEMU y prueba los túneles, el kill switch y el aislamiento
 vm/image/run-qemu.sh           # consola de la VM; el agente queda en 127.0.0.1:10240
 ```
 

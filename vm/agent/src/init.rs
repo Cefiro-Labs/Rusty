@@ -82,6 +82,8 @@ fn setup() -> Result<(), String> {
     for dir in ["/run/etc", "/run/etc-work", "/var/lib/rusty", "/var/log", "/var/tmp"] {
         std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
     }
+    // charon and pppd write pid files and sockets in /var/run
+    let _ = std::os::unix::fs::symlink("/run", "/var/run");
     mount(
         "overlay",
         "/etc",

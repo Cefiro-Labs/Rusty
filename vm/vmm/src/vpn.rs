@@ -6,6 +6,11 @@
 //!   are inlined when importing, so the configuration is self-contained and
 //!   can live in the Keychain. `auth-user-pass` is answered with the user and
 //!   password Rusty keeps, through a file only the gateway sees.
+//! - openconnect (Cisco AnyConnect, GlobalProtect, Ivanti/Pulse, Fortinet…)
+//!   and openfortivpn: server, user and password; the client asks for OTP
+//!   codes while connecting.
+//! - IPsec (IKEv2): server, identities and EAP password or a PKCS#12
+//!   certificate, turned into a swanctl.conf for the gateway's own charon.
 
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -91,6 +96,204 @@ pub fn openvpn_request(config: &str, user: &str, password: &str) -> Result<Value
         "config": config,
         "files": { "auth.txt": format!("{user}\n{password}\n") },
     }))
+}
+
+/// openconnect protocols, as openconnect names them, with their labels.
+pub const OPENCONNECT_PROTOCOLS: &[(&str, &str)] = &[
+    ("anyconnect", "Cisco AnyConnect"),
+    ("gp", "GlobalProtect"),
+    ("pulse", "Ivanti / Pulse"),
+    ("nc", "Juniper"),
+    ("fortinet", "Fortinet"),
+    ("f5", "F5"),
+    ("array", "Array"),
+];
+
+fn one_line(what: &str, v: &str) -> Result<(), String> {
+    if v.contains(['\n', '\r']) {
+        Err(format!("{what} no puede tener saltos de línea"))
+    } else {
+        Ok(())
+    }
+}
+
+/// The `vpn` object of a `gw_up` request for openconnect.
+pub fn openconnect_request(
+    protocol: &str,
+    server: &str,
+    user: &str,
+    password: &str,
+    authgroup: &str,
+) -> Result<Value, String> {
+    if !OPENCONNECT_PROTOCOLS.iter().any(|(p, _)| *p == protocol) {
+        return Err(format!("protocolo desconocido: {protocol}"));
+    }
+    if server.trim().is_empty() {
+        return Err("falta el servidor de la VPN".into());
+    }
+    for (what, v) in [
+        ("el servidor", server),
+        ("el usuario", user),
+        ("la contraseña", password),
+        ("el grupo", authgroup),
+    ] {
+        one_line(what, v)?;
+    }
+    Ok(json!({
+        "type": "openconnect",
+        "protocol": protocol,
+        "server": server.trim(),
+        "user": user.trim(),
+        "password": password,
+        "authgroup": authgroup.trim(),
+    }))
+}
+
+/// The `vpn` object of a `gw_up` request for openfortivpn. `trusted_cert`
+/// holds SHA-256 digests of server certificates, separated by commas or spaces.
+pub fn openfortivpn_request(server: &str, user: &str, password: &str, trusted_cert: &str) -> Result<Value, String> {
+    if server.trim().is_empty() {
+        return Err("falta el servidor de la VPN".into());
+    }
+    for (what, v) in [
+        ("el servidor", server),
+        ("el usuario", user),
+        ("la contraseña", password),
+    ] {
+        one_line(what, v)?;
+    }
+    let certs: Vec<&str> = trusted_cert
+        .split([',', ' ', '\n'])
+        .map(str::trim)
+        .filter(|c| !c.is_empty())
+        .collect();
+    if let Some(bad) = certs
+        .iter()
+        .find(|c| !c.chars().all(|ch| ch.is_ascii_hexdigit() || ch == ':'))
+    {
+        return Err(format!("huella de certificado no válida: {bad}"));
+    }
+    Ok(json!({
+        "type": "openfortivpn",
+        "server": server.trim(),
+        "user": user.trim(),
+        "password": password,
+        "trusted_cert": certs,
+    }))
+}
+
+/// How an IPsec gateway proves who it is.
+pub enum IpsecAuth<'a> {
+    /// EAP (MSCHAPv2 and the other methods charon negotiates) with a user and password.
+    Eap { user: &'a str, password: &'a str },
+    /// A client certificate and key in a PKCS#12 file; `id` is the identity
+    /// in the certificate (its subject or an e-mail/DNS name in it).
+    Certificate {
+        id: &'a str,
+        p12: &'a [u8],
+        password: &'a str,
+    },
+}
+
+/// A swanctl.conf string value, quoted.
+fn swan_str(what: &str, v: &str) -> Result<String, String> {
+    one_line(what, v)?;
+    Ok(format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")))
+}
+
+/// XFRM interface id of the gateway's `ipsec0` (the agent's IPSEC_IF_ID).
+const IPSEC_IF_ID: u32 = 0x52;
+
+/// The `vpn` object of a `gw_up` request for IKEv2: a swanctl.conf that
+/// routes everything through the gateway's `ipsec0`, plus its files.
+/// `remote_id` defaults to the server name; `ca_pem` replaces the system CAs.
+pub fn ipsec_request(server: &str, remote_id: &str, auth: &IpsecAuth, ca_pem: Option<&str>) -> Result<Value, String> {
+    use base64::Engine;
+    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+    let server = server.trim();
+    if server.is_empty() {
+        return Err("falta el servidor de la VPN".into());
+    }
+    let remote_id = if remote_id.trim().is_empty() {
+        server
+    } else {
+        remote_id.trim()
+    };
+    let mut files = serde_json::Map::new();
+    let (local, secrets) = match auth {
+        IpsecAuth::Eap { user, password } => {
+            if user.trim().is_empty() {
+                return Err("falta el usuario".into());
+            }
+            let user = swan_str("el usuario", user.trim())?;
+            (
+                format!("      auth = eap\n      eap_id = {user}\n"),
+                format!(
+                    "  eap-rusty {{\n    id = {user}\n    secret = {}\n  }}\n",
+                    swan_str("la contraseña", password)?
+                ),
+            )
+        }
+        IpsecAuth::Certificate { id, p12, password } => {
+            if p12.is_empty() {
+                return Err("falta el certificado (.p12)".into());
+            }
+            files.insert("pkcs12/client.p12".into(), b64(p12).into());
+            let id_line = if id.trim().is_empty() {
+                String::new()
+            } else {
+                format!("      id = {}\n", swan_str("la identidad", id.trim())?)
+            };
+            (
+                format!("      auth = pubkey\n{id_line}"),
+                format!(
+                    "  pkcs12-rusty {{\n    file = client.p12\n    secret = {}\n  }}\n",
+                    swan_str("la contraseña del certificado", password)?
+                ),
+            )
+        }
+    };
+    if let Some(ca) = ca_pem.filter(|c| !c.trim().is_empty()) {
+        if !ca.contains("BEGIN CERTIFICATE") {
+            return Err("la CA no es un certificado PEM".into());
+        }
+        files.insert("x509ca/ca.pem".into(), b64(ca.as_bytes()).into());
+    }
+    let config = format!(
+        "connections {{
+  rusty {{
+    version = 2
+    remote_addrs = {server}
+    vips = 0.0.0.0
+    if_id_in = {IPSEC_IF_ID}
+    if_id_out = {IPSEC_IF_ID}
+    dpd_delay = 30s
+    local {{
+{local}    }}
+    remote {{
+      auth = pubkey
+      id = {remote_id}
+    }}
+    children {{
+      rusty {{
+        remote_ts = 0.0.0.0/0
+        if_id_in = {IPSEC_IF_ID}
+        if_id_out = {IPSEC_IF_ID}
+        set_mark_out = 0/0x1
+        updown = /usr/sbin/rusty-agent ipsec-updown
+        start_action = start
+        dpd_action = restart
+      }}
+    }}
+  }}
+}}
+secrets {{
+{secrets}}}
+",
+        server = swan_str("el servidor", server)?,
+        remote_id = swan_str("la identidad del servidor", remote_id)?,
+    );
+    Ok(json!({ "type": "ipsec", "config": config, "files": files }))
 }
 
 pub fn wireguard_request(config: &str) -> Value {
@@ -182,6 +385,87 @@ mod tests {
         assert!(openvpn_request("remote a 1\nauth-user-pass\n", "", "").is_err());
         let r = openvpn_request("remote a 1\n", "", "").unwrap();
         assert!(r.get("files").is_none());
+    }
+
+    #[test]
+    fn openconnect_and_forti_requests() {
+        let r = openconnect_request("gp", " vpn.example ", "ana", "pw", "").unwrap();
+        assert_eq!(r["server"], "vpn.example");
+        assert_eq!(r["protocol"], "gp");
+        assert!(openconnect_request("ssh", "vpn", "", "", "").is_err());
+        assert!(openconnect_request("gp", "", "", "", "").is_err());
+        assert!(openconnect_request("gp", "vpn", "ana\n--script=x", "", "").is_err());
+        let r = openfortivpn_request("fw:10443", "ana", "pw", "ab12cd, EF34").unwrap();
+        assert_eq!(r["trusted_cert"], json!(["ab12cd", "EF34"]));
+        assert!(openfortivpn_request("fw", "", "", "zz").is_err());
+    }
+
+    #[test]
+    fn ipsec_swanctl() {
+        let r = ipsec_request(
+            "vpn.example",
+            "",
+            &IpsecAuth::Eap {
+                user: "bob",
+                password: "a\"b\\c",
+            },
+            None,
+        )
+        .unwrap();
+        let c = r["config"].as_str().unwrap();
+        assert!(c.contains("remote_addrs = \"vpn.example\""));
+        assert!(c.contains("id = \"vpn.example\""), "remote id defaults to the server");
+        assert!(c.contains("eap_id = \"bob\""));
+        assert!(c.contains("secret = \"a\\\"b\\\\c\""), "{c}");
+        assert!(c.contains("if_id_out = 82"));
+        assert_eq!(c.matches('{').count(), c.matches('}').count());
+        assert_eq!(r["files"], json!({}));
+        let r = ipsec_request(
+            "1.2.3.4",
+            "vpn.corp",
+            &IpsecAuth::Certificate {
+                id: "ana@corp",
+                p12: b"P12",
+                password: "x",
+            },
+            Some("-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----\n"),
+        )
+        .unwrap();
+        let c = r["config"].as_str().unwrap();
+        assert!(c.contains("auth = pubkey\n      id = \"ana@corp\""));
+        assert!(c.contains("file = client.p12"));
+        assert_eq!(r["files"]["pkcs12/client.p12"], "UDEy");
+        assert!(r["files"]["x509ca/ca.pem"].is_string());
+        assert!(ipsec_request("vpn", "", &IpsecAuth::Eap { user: "", password: "" }, None).is_err());
+        assert!(
+            ipsec_request(
+                "vpn",
+                "",
+                &IpsecAuth::Eap {
+                    user: "a",
+                    password: ""
+                },
+                Some("nope")
+            )
+            .is_err()
+        );
+    }
+
+    /// The e2e test in QEMU connects with a copy of this configuration.
+    #[test]
+    fn e2e_test_uses_the_generated_swanctl() {
+        let test = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../image/test-e2e.py")).unwrap();
+        let copy = test
+            .split_once("SWANCTL_CLIENT = \"\"\"")
+            .and_then(|(_, rest)| rest.split_once("\"\"\""))
+            .unwrap()
+            .0;
+        let auth = IpsecAuth::Eap {
+            user: "bob",
+            password: "clave-ipsec",
+        };
+        let r = ipsec_request("203.0.113.2", "vpn.test", &auth, None).unwrap();
+        assert_eq!(copy, r["config"].as_str().unwrap());
     }
 
     #[test]

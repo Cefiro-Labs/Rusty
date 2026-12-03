@@ -50,6 +50,20 @@ actions!(
     ]
 );
 
+/// Gateways menu: connect a VM gateway in a tab of its own.
+#[derive(Clone, PartialEq, Debug, gpui::Action)]
+#[action(namespace = rusty, no_json)]
+pub struct ConnectGateway {
+    pub id: String,
+}
+
+/// Gateways menu: bring a VM gateway down.
+#[derive(Clone, PartialEq, Debug, gpui::Action)]
+#[action(namespace = rusty, no_json)]
+pub struct DisconnectGateway {
+    pub id: String,
+}
+
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("cmd-t", NewTab, None),
@@ -799,7 +813,19 @@ impl Workspace {
             Launch::Vnc(t) => crate::vnc_client::connect_session(t.clone()),
             Launch::Rdp(t) => crate::rdp_client::connect_session(t.clone()),
         };
-        let mut session = session;
+        self.add_terminal(session, title, color, setup, window, cx)
+    }
+
+    /// The pane of an already started session.
+    fn add_terminal(
+        &mut self,
+        mut session: Session,
+        title: String,
+        color: Rgb,
+        setup: crate::session::TabSetup,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalView> {
         // The log first: it picks up what was printed before the script takes it.
         session.set_terminal(setup.terminal, &title);
         session.set_login_script(setup.script);
@@ -889,6 +915,10 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let term = self.make_terminal(launch, title, color, setup, window, cx);
+        self.push_tab(term, window, cx);
+    }
+
+    fn push_tab(&mut self, term: Entity<TerminalView>, window: &mut Window, cx: &mut Context<Self>) {
         window.focus(&term.read(cx).focus_handle(cx).clone());
         self.tabs.push(Tab {
             root: Pane::Leaf(term.clone()),
@@ -975,6 +1005,22 @@ impl Workspace {
         let this = cx.entity().downgrade();
         let d = cx.new(|cx| crate::gateway_dialog::GatewayDialog::new(this, gateway, window, cx));
         self.open_modal(d.into(), cx);
+    }
+
+    /// Gateways menu: a tab that connects the VPN `id` (and asks for its OTP).
+    fn connect_gateway(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(gw) = Store::load()
+            .ok()
+            .and_then(|s| s.gateways.into_iter().find(|g| g.id == id))
+            .filter(|g| g.kind.in_vm())
+        else {
+            return;
+        };
+        let color = gw.color.as_deref().map(color_by_name).unwrap_or(theme().muted);
+        let title = format!("VPN {}", gw.name);
+        let session = crate::vmd::console_session(gw);
+        let term = self.add_terminal(session, title, color, Default::default(), window, cx);
+        self.push_tab(term, window, cx);
     }
 
     pub fn delete_gateway(&mut self, g: crate::gateway::Gateway, window: &mut Window, cx: &mut Context<Self>) {
@@ -2511,6 +2557,11 @@ impl Render for Workspace {
                 ws.open_tab(launch, window, cx)
             }))
             .on_action(cx.listener(|_, _: &NewWindow, _, cx| cx.defer(|cx| open_window(Initial::Default, cx))))
+            .on_action(cx.listener(|ws, a: &ConnectGateway, window, cx| {
+                if ws.modal.is_none() {
+                    ws.connect_gateway(&a.id, window, cx)
+                }
+            }))
             .on_action(|_: &Minimize, window, _| window.minimize_window())
             .on_action(|_: &Zoom, window, _| window.zoom_window())
             .on_action(|_: &About, window, cx| {

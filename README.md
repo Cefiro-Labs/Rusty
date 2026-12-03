@@ -117,9 +117,10 @@ para SFTP), Telnet, VNC y RDP.
 - Si el perfil SSH tiene además su propio proxy o `ProxyCommand`, manda el gateway.
 - VNC no cifra: desde el gateway hasta el servidor el tráfico va en claro.
 
-#### Gateways VPN (WireGuard y OpenVPN)
+#### Gateways VPN
 
-Un gateway también puede ser una **VPN WireGuard** u **OpenVPN** que Rusty conecta dentro
+Un gateway también puede ser una **VPN** (WireGuard, OpenVPN, Cisco AnyConnect,
+GlobalProtect, Ivanti/Pulse, Fortinet, F5, Array o IPsec IKEv2) que Rusty conecta dentro
 de una pequeña máquina virtual Linux propia (Virtualization.framework, solo Mac con Apple
 silicon). Así puedes tener a la vez las VPN de varios clientes, aunque usen las mismas
 subredes, y ninguna toca la red del Mac: ni rutas, ni DNS, ni interfaces nuevas.
@@ -128,12 +129,32 @@ subredes, y ninguna toca la red del Mac: ni rutas, ni DNS, ni interfaces nuevas.
   `.ovpn`) o **Pegar**. Los archivos que el `.ovpn` menciona (`ca`, `cert`, `key`,
   `tls-auth`…) se incorporan al importarlo. Si el servidor OpenVPN pide usuario y
   contraseña, se escriben en el gateway.
-- La configuración y la contraseña se guardan en el **Llavero** (`gateway:<id>`), nunca
-  en `profiles.toml`.
+- *Cisco · GlobalProtect · Ivanti…* (openconnect): elige el protocolo (Cisco AnyConnect,
+  GlobalProtect, Ivanti/Pulse, Juniper, Fortinet, F5 o Array) y escribe el servidor, el
+  usuario y la contraseña; el grupo es opcional. Lo que falte se pregunta al conectar.
+- *FortiGate* (openfortivpn): servidor (`vpn.empresa.com:10443`), usuario y contraseña. Si
+  el certificado del FortiGate no es de una CA reconocida, pega su huella SHA-256 en
+  *Certificado de confianza* (openfortivpn la muestra en el registro al rechazarlo).
+- *IPsec IKEv2* (strongSwan): servidor, identidad del servidor (si no es su nombre) y
+  usuario y contraseña EAP, o un certificado de cliente `.p12` con su contraseña. El
+  certificado del servidor se comprueba con las CA del sistema o con una CA que importes.
+- **OTP y push**: si la VPN pide un código de un solo uso, un segundo factor o confirmar
+  un *push*, la pregunta aparece en la pestaña que está conectando: escribe el código (o
+  `push`, según lo que pida el servidor) e Intro. Ctrl-C cancela la conexión.
+- La configuración, las contraseñas y los certificados se guardan en el **Llavero**
+  (`gateway:<id>`), nunca en `profiles.toml`.
 - La VPN se conecta sola la primera vez que abres un perfil que sale por ella; la pestaña
   muestra el progreso. La barra lateral indica si está *conectando*, *conectada* o
   *caída*, y la etiqueta de la pestaña se pone roja si el túnel cae. Clic derecho ›
   **Desconectar la VPN**.
+- El menú **Gateways** lista las VPN con su estado para conectarlas (en una pestaña que
+  pide el OTP si hace falta y se cierra sola al conectar) o desconectarlas.
+- **Desconectar si no se usa**: en el gateway, el tiempo (15 min, 1 h, 4 h, 8 h o nunca)
+  tras el que la VPN se desconecta si no queda ninguna conexión abierta por ella. Vuelve a
+  conectar sola al abrir un perfil que la use.
+- Al despertar el Mac o cambiar de red (otra wifi, cable, hotspot), la VM se pone en hora
+  y renueva los túneles: WireGuard cambia de puerto y openconnect y OpenVPN reconectan
+  sin esperar a que caduquen. Un túnel muerto se detecta en unos 30 segundos.
 - **Kill switch**: las conexiones de un gateway VPN solo pueden salir por su túnel. Si el
   túnel cae, fallan en vez de salir por tu red normal. Los nombres se resuelven con el DNS
   que da la VPN.
@@ -141,7 +162,7 @@ subredes, y ninguna toca la red del Mac: ni rutas, ni DNS, ni interfaces nuevas.
   en marcha al cerrar Rusty mientras haya VPN conectadas; sin ellas se apaga sola a los
   diez minutos. **Ajustes › Gateways VPN** muestra su estado, permite apagarla, ver los
   registros y cambiar procesadores y memoria.
-- La primera vez Rusty descarga la imagen de la VM (unos 28 MB) de las *releases* del
+- La primera vez Rusty descarga la imagen de la VM (unos 39 MB) de las *releases* del
   repositorio y comprueba su SHA-256. Mientras el repositorio sea privado necesita un
   token: el de `gh auth login` o la variable `GITHUB_TOKEN`. También necesita `gvproxy`,
   que ya trae podman (`brew install podman`).
