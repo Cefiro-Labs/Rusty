@@ -1,0 +1,102 @@
+# VM de gateways (Fase 0: prototipo)
+
+Micro-VM Linux que Rusty arrancará con Virtualization.framework para conectar
+varias VPN de clientes a la vez sin tocar la red del Mac. Cada gateway vive en
+su propio *network namespace* dentro de la VM; la única salida del tráfico del
+usuario es el túnel de su VPN (kill switch), y el Mac nunca ve rutas, DNS ni
+interfaces de las VPN.
+
+Este directorio es un workspace de Cargo aparte: `cargo build` en la raíz del
+repositorio no lo compila.
+
+```
+vm/
+├── agent/   rusty-agent: PID 1 de la VM (Linux, binario estático musl)
+├── vmm/     rusty-vmm: lanza la VM en macOS y expone el agente (vsock → Unix/SOCKS5)
+└── image/   kernel, rootfs, QEMU y test e2e
+```
+
+## Cómo funciona
+
+```
+ Mac                                   VM (Linux arm64, ~1 s en arrancar)
+ ───                                   ──────────────────────────────────
+ Rusty ──SOCKS5──► rusty-vmm ──vsock──► rusty-agent
+                       │                  │  connect{gw, host, port}
+                       │                  ▼
+                       │               netns rgw0 ── wg0 ══ túnel ══► red del cliente A
+                       │               netns rgw1 ── tun0 ═ túnel ══► red del cliente B
+                       │                  │ (solo el tráfico cifrado de la VPN sale)
+                       ▼                  ▼
+                   gvproxy ◄── eth0 (NAT 198.18.0.0/15) ── virtio-net
+                 (sockets normales del usuario: el Mac no cambia sus rutas)
+```
+
+- **Gateway `i`** = namespace `rgw<i>` unido a la VM por un par veth
+  (198.18.0.0 + 4i, /30). La VM hace NAT hacia `eth0`; los gateways no se ven
+  entre sí ni ven los servicios de la VM.
+- **Kill switch**: el agente crea las conexiones del usuario dentro del
+  namespace con la marca `0x1`; una regla nftables rechaza todo paquete marcado
+  que intente salir por `eth0`. Si el túnel cae, la conexión falla en vez de
+  salir por la red normal.
+- **DNS**: el agente resuelve los nombres con los servidores de la VPN
+  (`DNS =` de WireGuard, `dhcp-option DNS` de OpenVPN), a través del túnel.
+- **WireGuard** lo configura el propio agente (config estilo wg-quick).
+  **OpenVPN** y cualquier otro cliente se ejecutan con `rusty-agent nsrun`, en
+  namespaces de red, montaje y PID propios, con un `/etc` privado.
+- La raíz es una imagen EROFS de solo lectura; nada persiste entre arranques.
+
+## Protocolo de control
+
+JSON por líneas en el puerto vsock 1024 (TCP con QEMU). Cada petición recibe
+una respuesta `{"ok":true,…}` o `{"ok":false,"error":"…"}`:
+
+| Petición | Qué hace |
+|---|---|
+| `{"op":"ping"}` | Versión del agente |
+| `{"op":"set_time","unix_ms":…}` | Pone en hora la VM (no tiene reloj propio) |
+| `{"op":"gw_up","id":"a","vpn":{"type":"wireguard","config":"…"}}` | Crea un gateway. Tipos: `wireguard`, `openvpn` (`config`, `files`), `command` (`argv`), `none` (sin VPN, solo pruebas) |
+| `{"op":"gw_down","id":"a"}` | Lo elimina |
+| `{"op":"gw_list"}` / `{"op":"gw_log","id":"a"}` | Estado y registro |
+| `{"op":"connect","gw":"a","host":"srv","port":22}` | Abre una conexión TCP desde el gateway; tras el `ok` la conexión pasa a ser una tubería de bytes |
+| `{"op":"exec","argv":[…]}` | Diagnóstico |
+| `{"op":"poweroff"}` | Apaga la VM |
+
+## Construir la imagen (Linux)
+
+Lo hace el workflow `.github/workflows/vm-image.yml` en cada cambio de `vm/`
+(artefacto `rusty-vm-image`). A mano, en Ubuntu 24.04:
+
+```bash
+sudo apt-get install gcc-aarch64-linux-gnu make flex bison bc libssl-dev \
+    erofs-utils busybox-static qemu-system-arm linux-source-6.8.0
+rustup target add aarch64-unknown-linux-musl
+vm/image/build-all.sh          # → vm/out/Image, vm/out/rootfs.erofs
+vm/image/test-e2e.py           # arranca la VM en QEMU y prueba túnel, kill switch y aislamiento
+vm/image/run-qemu.sh           # consola de la VM; el agente queda en 127.0.0.1:10240
+```
+
+El kernel es el 6.8 de Ubuntu (`linux-source`) con una configuración mínima
+(`image/kernel.config`, todo integrado, sin módulos ni initramfs). Los paquetes
+del rootfs se descargan de `ports.ubuntu.com` (arm64) y solo se desempaquetan.
+
+## Probar en el Mac (Apple silicon)
+
+```bash
+cd vm
+# copia aquí Image y rootfs.erofs (artefacto de CI) en out/
+image/fetch-gvproxy.sh         # o usa el gvproxy de podman
+cargo run --release -p rusty-vmm -- run --up casa=wireguard:/ruta/wg0.conf --socks casa=127.0.0.1:1080
+```
+
+La primera vez `rusty-vmm` se copia a `~/Library/Application Support/Rusty/bin`
+y se firma con el permiso `com.apple.security.virtualization`. Con la VM en
+marcha, en Rusty basta un gateway SOCKS5 a `127.0.0.1:1080` para que un perfil
+salga por esa VPN. Otra terminal puede hablar con el agente:
+
+```bash
+cargo run -p rusty-vmm -- ctl '{"op":"gw_list"}'
+```
+
+Sockets y registros quedan en `/tmp/rusty-vm-<uid>/` (`control.sock`,
+`gvproxy.log`).

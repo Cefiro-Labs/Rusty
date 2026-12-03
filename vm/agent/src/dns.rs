@@ -1,0 +1,226 @@
+//! Minimal DNS stub resolver for gateways.
+//!
+//! The libc resolver reads the VM-wide `/etc/resolv.conf`, which points at the
+//! uplink. A gateway must instead ask the DNS servers its VPN provides, through
+//! the tunnel, so names are resolved here with plain UDP queries sent from the
+//! gateway's namespace (with the kill-switch mark, like any user traffic).
+
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::time::Duration;
+
+const TYPE_A: u16 = 1;
+const TYPE_AAAA: u16 = 28;
+
+/// Builds a recursive query for `name` (`qtype` A or AAAA).
+pub fn build_query(id: u16, name: &str, qtype: u16) -> Result<Vec<u8>, String> {
+    let mut q = Vec::with_capacity(32 + name.len());
+    q.extend_from_slice(&id.to_be_bytes());
+    q.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]); // RD, 1 question
+    for label in name.trim_end_matches('.').split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(format!("nombre no válido: {name}"));
+        }
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.push(0);
+    q.extend_from_slice(&qtype.to_be_bytes());
+    q.extend_from_slice(&1u16.to_be_bytes()); // IN
+    Ok(q)
+}
+
+fn skip_name(msg: &[u8], mut pos: usize) -> Option<usize> {
+    loop {
+        let len = *msg.get(pos)? as usize;
+        if len == 0 {
+            return Some(pos + 1);
+        }
+        if len & 0xC0 == 0xC0 {
+            return Some(pos + 2);
+        }
+        pos += 1 + len;
+    }
+}
+
+fn u16_at(msg: &[u8], pos: usize) -> Option<u16> {
+    Some(u16::from_be_bytes([*msg.get(pos)?, *msg.get(pos + 1)?]))
+}
+
+/// Parses a reply to query `id`: the addresses it carries, or the DNS error.
+pub fn parse_reply(id: u16, msg: &[u8]) -> Result<Vec<IpAddr>, String> {
+    if msg.len() < 12 || u16_at(msg, 0) != Some(id) || msg[2] & 0x80 == 0 {
+        return Err("respuesta DNS no válida".into());
+    }
+    match msg[3] & 0x0F {
+        0 => {}
+        3 => return Err("el nombre no existe (NXDOMAIN)".into()),
+        rcode => return Err(format!("error DNS (rcode {rcode})")),
+    }
+    let bad = || "respuesta DNS truncada".to_string();
+    let qd = u16_at(msg, 4).ok_or_else(bad)?;
+    let an = u16_at(msg, 6).ok_or_else(bad)?;
+    let mut pos = 12;
+    for _ in 0..qd {
+        pos = skip_name(msg, pos).ok_or_else(bad)? + 4;
+    }
+    let mut out = Vec::new();
+    for _ in 0..an {
+        pos = skip_name(msg, pos).ok_or_else(bad)?;
+        let rtype = u16_at(msg, pos).ok_or_else(bad)?;
+        let rdlen = u16_at(msg, pos + 8).ok_or_else(bad)? as usize;
+        let data = msg.get(pos + 10..pos + 10 + rdlen).ok_or_else(bad)?;
+        match (rtype, rdlen) {
+            (TYPE_A, 4) => out.push(IpAddr::V4(Ipv4Addr::new(data[0], data[1], data[2], data[3]))),
+            (TYPE_AAAA, 16) => {
+                let b: [u8; 16] = data.try_into().unwrap();
+                out.push(IpAddr::V6(Ipv6Addr::from(b)));
+            }
+            _ => {} // CNAMEs and others: the addresses follow
+        }
+        pos += 10 + rdlen;
+    }
+    Ok(out)
+}
+
+/// Parses the `nameserver` lines of a resolv.conf.
+pub fn nameservers(resolv_conf: &str) -> Vec<IpAddr> {
+    resolv_conf
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("nameserver"))
+        .filter_map(|rest| rest.trim().split('%').next()?.parse().ok())
+        .collect()
+}
+
+/// Resolves `host` asking `servers` in order; `mark` is applied to the query
+/// sockets. Must be called from a thread already inside the gateway namespace.
+pub fn resolve(host: &str, servers: &[IpAddr], mark: u32) -> Result<Vec<IpAddr>, String> {
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![ip]);
+    }
+    if servers.is_empty() {
+        return Err(format!("no se puede resolver {host}: la VPN no ha dado servidores DNS"));
+    }
+    let mut last = String::new();
+    for &server in servers {
+        for qtype in [TYPE_A, TYPE_AAAA] {
+            match query(host, server, qtype, mark) {
+                Ok(addrs) if !addrs.is_empty() => return Ok(addrs),
+                Ok(_) => last = format!("{host} no tiene direcciones"),
+                Err(e) => {
+                    last = e;
+                    if last.contains("NXDOMAIN") {
+                        return Err(format!("{host}: {last}"));
+                    }
+                }
+            }
+        }
+    }
+    Err(format!("no se puede resolver {host}: {last}"))
+}
+
+fn query(host: &str, server: IpAddr, qtype: u16, mark: u32) -> Result<Vec<IpAddr>, String> {
+    use socket2::{Domain, Socket, Type};
+    let addr = SocketAddr::new(server, 53);
+    let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, None).map_err(|e| e.to_string())?;
+    sock.set_mark(mark).map_err(|e| e.to_string())?;
+    sock.connect(&addr.into()).map_err(|e| format!("DNS {server}: {e}"))?;
+    let sock: std::net::UdpSocket = sock.into();
+    let id = std::time::UNIX_EPOCH.elapsed().map_or(7, |d| d.subsec_nanos() as u16) ^ qtype;
+    let q = build_query(id, host, qtype)?;
+    let mut buf = [0u8; 1500];
+    for timeout in [1, 2, 3] {
+        sock.set_read_timeout(Some(Duration::from_secs(timeout))).ok();
+        sock.send(&q).map_err(|e| format!("DNS {server}: {e}"))?;
+        loop {
+            match sock.recv(&mut buf) {
+                Ok(n) => match parse_reply(id, &buf[..n]) {
+                    Err(e) if e == "respuesta DNS no válida" => continue,
+                    r => return r,
+                },
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
+                Err(e) => return Err(format!("DNS {server}: {e}")),
+            }
+        }
+    }
+    Err(format!("el servidor DNS {server} no responde"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn query_layout() {
+        let q = build_query(0x1234, "ab.c", TYPE_A).unwrap();
+        assert_eq!(
+            q,
+            [
+                0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 2, b'a', b'b', 1, b'c', 0, 0, 1, 0, 1
+            ]
+        );
+        assert!(build_query(1, "a..b", TYPE_A).is_err());
+    }
+
+    #[test]
+    fn parses_answers_with_cname_and_compression() {
+        let mut m = build_query(7, "www.x.org", TYPE_A).unwrap();
+        m[2] = 0x81;
+        m[3] = 0x80;
+        m[7] = 2; // two answers
+        // CNAME www.x.org -> x.org (compressed pointers)
+        m.extend_from_slice(&[0xC0, 12, 0, 5, 0, 1, 0, 0, 0, 60, 0, 2, 0xC0, 16]);
+        // A x.org -> 10.1.2.3
+        m.extend_from_slice(&[0xC0, 16, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 10, 1, 2, 3]);
+        assert_eq!(
+            parse_reply(7, &m).unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(10, 1, 2, 3))]
+        );
+        assert!(parse_reply(8, &m).is_err());
+        m[3] = 0x83;
+        assert!(parse_reply(7, &m).unwrap_err().contains("NXDOMAIN"));
+    }
+
+    #[test]
+    fn reads_resolv_conf() {
+        let s = "# x\nnameserver 10.0.0.1\nsearch corp\nnameserver fe80::1%eth0\n nameserver  9.9.9.9 \n";
+        assert_eq!(
+            nameservers(s),
+            vec![
+                "10.0.0.1".parse::<IpAddr>().unwrap(),
+                "fe80::1".parse().unwrap(),
+                "9.9.9.9".parse().unwrap()
+            ]
+        );
+    }
+
+    /// Answers with a real UDP server on localhost.
+    #[test]
+    fn resolves_against_local_server() {
+        let srv = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 512];
+            let (n, from) = srv.recv_from(&mut buf).unwrap();
+            let mut r = buf[..n].to_vec();
+            r[2] |= 0x80;
+            r[7] = 1;
+            r.extend_from_slice(&[0xC0, 12, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 192, 0, 2, 9]);
+            srv.send_to(&r, from).unwrap();
+        });
+        // `query` always uses port 53; exercise the same code path manually.
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.connect(("127.0.0.1", port)).unwrap();
+        sock.send(&build_query(99, "host.example", TYPE_A).unwrap()).unwrap();
+        let mut buf = [0u8; 512];
+        let n = sock.recv(&mut buf).unwrap();
+        assert_eq!(
+            parse_reply(99, &buf[..n]).unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 9))]
+        );
+        assert_eq!(
+            resolve("192.0.2.1", &[], 1).unwrap(),
+            vec![IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1))]
+        );
+        assert!(resolve("host.example", &[], 1).unwrap_err().contains("DNS"));
+    }
+}

@@ -114,3 +114,18 @@ antiguo). SSH usa `~/.ssh/config` y `~/.ssh/known_hosts`.
 - Tests unitarios en un `mod tests` al final de cada módulo; los e2e levantan servidores
   reales en localhost en vez de usar mocks.
 - Formato con `cargo fmt` antes de hacer commit.
+
+## VM de gateways (`vm/`)
+
+Prototipo (Fase 0) de la micro-VM Linux que aislará las VPN; workspace de Cargo
+aparte, la compilación de la app no lo toca. Detalles en `vm/README.md`.
+
+```bash
+cd vm && cargo test                    # tests del agente y de rusty-vmm (Linux o macOS)
+vm/image/build-all.sh                  # kernel + rootfs (solo Linux)
+vm/image/test-e2e.py                   # e2e en QEMU
+```
+
+- `vm/agent` solo compila para Linux (corre dentro de la VM); `vm/vmm` ejecuta la VM solo en
+  macOS, pero su puente SOCKS/control se prueba también en Linux.
+- Los mensajes al usuario van en español, igual que en la app.
