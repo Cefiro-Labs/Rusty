@@ -663,14 +663,22 @@ mod tests {
     /// picture arrives.
     #[test]
     fn through_gateway() {
-        let (w, h) = (32u16, 24u16);
+        // The same gradient as `against_rustvncserver`, so the picture takes
+        // the same encodings as a direct connection.
+        let (w, h) = (320u16, 200u16);
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
             .unwrap()
             .port();
         let (server, _events) = VncServer::new(w, h, "prueba".into(), None);
-        let rgba = [10u8, 200, 30, 255].repeat(w as usize * h as usize);
+        let mut rgba = vec![0u8; w as usize * h as usize * 4];
+        for y in 0..h as usize {
+            for x in 0..w as usize {
+                let o = (y * w as usize + x) * 4;
+                rgba[o..o + 4].copy_from_slice(&[x as u8, y as u8, 200, 255]);
+            }
+        }
         let server = std::sync::Arc::new(server);
         let srv = server.clone();
         runtime().block_on(async { srv.framebuffer().update_cropped(&rgba, 0, 0, w, h).await.unwrap() });
@@ -692,7 +700,9 @@ mod tests {
         loop {
             {
                 let sc = r.screen.lock().unwrap();
-                if r.is_active() && sc.width == w as u32 && sc.bgra[..4] == [30, 200, 10, 255] {
+                let o = (20 * w as usize + 10) * 4;
+                // BGRA, opaque.
+                if r.is_active() && sc.width == w as u32 && sc.bgra[o..o + 4] == [200, 20, 10, 255] {
                     break;
                 }
             }
