@@ -35,8 +35,8 @@ use crate::ssh::Tty;
 pub const IMAGE: ImageSpec = ImageSpec {
     repo: "Termibg22/rusty",
     tag: "vm-v0.2.0",
-    kernel_sha256: "",
-    rootfs_sha256: "",
+    kernel_sha256: "f77f562fd3082c81320774028306c7f455bfb400a2a75507e58e10611841122c",
+    rootfs_sha256: "931d4866237b32ab9503f2218a87aa9f12bacff245c162d9544ab829b5defe6f",
 };
 
 /// How long the first start may take (it may download the image).
