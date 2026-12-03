@@ -25,9 +25,9 @@ pub struct ImageSpec {
 
 /// gvproxy release used when none is installed (podman ships one).
 pub const GVPROXY_VERSION: &str = "v0.8.9";
-/// SHA-256 of that release's `gvproxy-darwin`; empty = not pinned yet, so
-/// only an installed gvproxy is used.
-pub const GVPROXY_SHA256: &str = "";
+/// SHA-256 of that release's `gvproxy-darwin` (podman ships its own build,
+/// with another hash; installed copies are trusted as they are).
+pub const GVPROXY_SHA256: &str = "c6f7b4bc7f21bf810b5cf54e04d979b014c5d96472a03a9e97fe62a00940067c";
 
 pub fn sha256_file(path: &Path) -> std::io::Result<String> {
     let mut f = std::fs::File::open(path)?;
