@@ -132,6 +132,7 @@ vm/image/test-e2e.py                   # e2e en QEMU
 - `vm/agent` solo compila para Linux (corre dentro de la VM); `vm/vmm` ejecuta la VM solo en
   macOS, pero su puente, el daemon, la descarga de la imagen y la importación de `.conf`/`.ovpn`
   se prueban también en Linux.
-- Cambiar el agente o la imagen: etiqueta `vm-vX.Y.Z` → el CI publica la release → fija
-  la etiqueta y los SHA-256 en `IMAGE` de `src/vmd.rs`.
+- Cambiar el agente o la imagen: sube la versión de `vm/Cargo.toml` → el primer CI de esa
+  versión publica la release `vm-vX.Y.Z` → fija la etiqueta y los SHA-256 en `IMAGE` de
+  `src/vmd.rs`.
 - Los mensajes al usuario van en español, igual que en la app.
