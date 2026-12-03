@@ -226,7 +226,7 @@ dependencies = [
 
 [[package]]
 name = "rusty-agent"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64",
  "libc",
@@ -240,6 +240,7 @@ dependencies = [
 name = "rusty-vmm"
 version = "0.2.0"
 dependencies = [
+ "base64",
  "block2",
  "dispatch2",
  "libc",

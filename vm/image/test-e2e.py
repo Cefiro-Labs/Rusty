@@ -197,22 +197,22 @@ secrets {
 }
 """
 
-# What Rusty generates for an IKEv2 + EAP gateway (vm/vmm/src/vpn.rs).
+# What Rusty generates for an IKEv2 + EAP gateway (ipsec_request in vm/vmm/src/vpn.rs).
 SWANCTL_CLIENT = """connections {
   rusty {
     version = 2
-    remote_addrs = 203.0.113.2
+    remote_addrs = "203.0.113.2"
     vips = 0.0.0.0
     if_id_in = 82
     if_id_out = 82
     dpd_delay = 30s
     local {
-      auth = eap-mschapv2
-      eap_id = bob
+      auth = eap
+      eap_id = "bob"
     }
     remote {
       auth = pubkey
-      id = vpn.test
+      id = "vpn.test"
     }
     children {
       rusty {
@@ -229,7 +229,7 @@ SWANCTL_CLIENT = """connections {
 }
 secrets {
   eap-rusty {
-    id = bob
+    id = "bob"
     secret = "clave-ipsec"
   }
 }

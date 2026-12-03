@@ -1,4 +1,5 @@
-//! Gateways that run inside the gateway micro-VM (WireGuard, OpenVPN).
+//! Gateways that run inside the gateway micro-VM (WireGuard, OpenVPN,
+//! openconnect, openfortivpn, IPsec).
 //!
 //! The VM is owned by a separate background process, `rusty --vmd` (the
 //! daemon of `vm/vmm`), so closing Rusty does not cut the tunnels. This module
@@ -6,13 +7,15 @@
 //!
 //! - [`connect`]: what `gateway::connect` calls for a VM gateway. Starts the
 //!   daemon if needed, brings the gateway up with its configuration from the
-//!   Keychain, waits for the tunnel and returns a stream opened inside it.
+//!   Keychain, waits for the tunnel (asking in the tab for the OTP codes or
+//!   push approvals the VPN wants) and returns a stream opened inside it.
 //! - [`states`]: tunnel states for the sidebar, polled in the background
 //!   while the daemon runs (never starts it).
 //! - [`run_daemon`]: entry point of `rusty --vmd`.
 //!
 //! Configurations and passwords never touch `profiles.toml`: they are in the
-//! Keychain under `gateway:<id>` and `gateway:<id>:password`.
+//! Keychain under `gateway:<id>` (WireGuard/OpenVPN configuration, or the
+//! IPsec CA and certificate) and `gateway:<id>:password`.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
@@ -162,19 +165,83 @@ pub fn ensure_running(progress: &dyn Fn(&str)) -> Result<(), String> {
     }
 }
 
+/// What an IPsec gateway keeps in the Keychain besides its password: the
+/// CA that signs the server certificate and the client certificate (PKCS#12,
+/// base64), both optional.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct IpsecFiles {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ca: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub p12: String,
+}
+
+impl IpsecFiles {
+    pub fn load(id: &str) -> IpsecFiles {
+        crate::keychain::get(&config_account(id))
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, id: &str) {
+        if self.ca.is_empty() && self.p12.is_empty() {
+            crate::keychain::forget(&config_account(id));
+        } else if let Ok(s) = serde_json::to_string(self) {
+            crate::keychain::set(&config_account(id), &s);
+        }
+    }
+}
+
 /// The `gw_up` request for a gateway, from its Keychain entries.
 fn vpn_request(gw: &Gateway) -> Result<Value, String> {
-    let config = crate::keychain::get(&config_account(&gw.id)).ok_or_else(|| {
-        format!(
-            "el gateway «{}» no tiene configuración: impórtala en el gateway",
-            gw.name
-        )
-    })?;
+    let password = || crate::keychain::get(&password_account(&gw.id)).unwrap_or_default();
+    let config = || {
+        crate::keychain::get(&config_account(&gw.id)).ok_or_else(|| {
+            format!(
+                "el gateway «{}» no tiene configuración: impórtala en el gateway",
+                gw.name
+            )
+        })
+    };
     match &gw.kind {
-        GatewayKind::Wireguard {} => Ok(vpn::wireguard_request(&config)),
-        GatewayKind::Openvpn { user } => {
-            let password = crate::keychain::get(&password_account(&gw.id)).unwrap_or_default();
-            vpn::openvpn_request(&config, user, &password)
+        GatewayKind::Wireguard {} => Ok(vpn::wireguard_request(&config()?)),
+        GatewayKind::Openvpn { user } => vpn::openvpn_request(&config()?, user, &password()),
+        GatewayKind::Openconnect {
+            protocol,
+            server,
+            user,
+            authgroup,
+        } => vpn::openconnect_request(protocol, server, user, &password(), authgroup),
+        GatewayKind::Fortivpn {
+            server,
+            user,
+            trusted_cert,
+        } => vpn::openfortivpn_request(server, user, &password(), trusted_cert),
+        GatewayKind::Ipsec {
+            server,
+            remote_id,
+            user,
+            cert,
+        } => {
+            use base64::Engine;
+            let files = IpsecFiles::load(&gw.id);
+            let password = password();
+            let p12 = base64::engine::general_purpose::STANDARD
+                .decode(files.p12.as_bytes())
+                .unwrap_or_default();
+            let auth = if *cert {
+                vpn::IpsecAuth::Certificate {
+                    id: user,
+                    p12: &p12,
+                    password: &password,
+                }
+            } else {
+                vpn::IpsecAuth::Eap {
+                    user,
+                    password: &password,
+                }
+            };
+            vpn::ipsec_request(server, remote_id, &auth, Some(&files.ca))
         }
         _ => Err("no es un gateway de la VM".into()),
     }
@@ -193,9 +260,58 @@ fn vm_gateways() -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// What the VPN client asks the user while connecting, and the lines it
+/// logged just before (they usually explain it: "Enter your OTP code").
+pub struct Question {
+    pub prompt: String,
+    pub context: Vec<String>,
+    /// Whether the answer should not be echoed (passwords).
+    pub secret: bool,
+}
+
+impl Question {
+    fn new(prompt: &str, log: &[String]) -> Question {
+        let lower = prompt.to_lowercase();
+        let secret = ["password", "passcode", "contraseña", "pin"]
+            .iter()
+            .any(|w| lower.contains(w));
+        // The last few log lines that are not the client echoing old answers.
+        let context = log
+            .iter()
+            .rev()
+            .filter(|l| !l.ends_with("(respondido)") && !l.trim().is_empty())
+            .take(2)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        Question {
+            prompt: prompt.to_string(),
+            context,
+            secret,
+        }
+    }
+}
+
+fn gateway_log(id: &str) -> Vec<String> {
+    request(&json!({ "op": "gw_log", "id": id }))
+        .ok()
+        .and_then(|r| r["lines"].as_array().cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|v| v.as_str().map(str::to_string))
+        .collect()
+}
+
 /// Brings `gw` up in the VM (replacing an outdated copy) and waits until its
-/// tunnel is up. Returns its name in the VM.
-pub fn gateway_up(gw: &Gateway, progress: &dyn Fn(&str)) -> Result<String, String> {
+/// tunnel is up, answering the client's questions (OTP, push…) with `ask`
+/// (`None` cancels). Returns its name in the VM.
+pub fn gateway_up(
+    gw: &Gateway,
+    progress: &dyn Fn(&str),
+    ask: &dyn Fn(&Question) -> Option<String>,
+) -> Result<String, String> {
     let req = vpn_request(gw)?;
     let id = vm_id(gw, &req);
     let prefix = format!("{}.", gw.id);
@@ -213,23 +329,34 @@ pub fn gateway_up(gw: &Gateway, progress: &dyn Fn(&str)) -> Result<String, Strin
         progress(&format!("Conectando la VPN «{}»…", gw.name));
         request(&json!({ "op": "gw_up", "id": id, "vpn": req }))?;
     }
-    let start = Instant::now();
+    let mut start = Instant::now();
     let mut last = String::new();
     loop {
-        let state = vm_gateways()
-            .into_iter()
-            .find(|g| g["id"] == id.as_str())
+        let g = vm_gateways().into_iter().find(|g| g["id"] == id.as_str());
+        let state = g
+            .as_ref()
             .and_then(|g| g["state"].as_str().map(str::to_string))
             .unwrap_or_else(|| "down (no existe)".into());
         if state == "up" {
             return Ok(id);
         }
+        if let Some(prompt) = g.as_ref().and_then(|g| g["prompt"].as_str()) {
+            let q = Question::new(prompt, &gateway_log(&id));
+            match ask(&q) {
+                Some(answer) => {
+                    request(&json!({ "op": "gw_input", "id": id, "text": answer }))?;
+                    start = Instant::now(); // the user's time does not count
+                    continue;
+                }
+                None => {
+                    let _ = request(&json!({ "op": "gw_down", "id": id }));
+                    return Err(format!("conexión a la VPN «{}» cancelada", gw.name));
+                }
+            }
+        }
         if state.starts_with("down") || start.elapsed() > TUNNEL_TIMEOUT {
-            let log = request(&json!({ "op": "gw_log", "id": id }))
-                .ok()
-                .and_then(|r| r["lines"].as_array().cloned())
-                .unwrap_or_default();
-            let tail: Vec<&str> = log.iter().rev().take(4).filter_map(Value::as_str).collect();
+            let log = gateway_log(&id);
+            let tail: Vec<&str> = log.iter().rev().take(4).map(String::as_str).collect();
             let why = if state.starts_with("down") {
                 state
             } else {
@@ -276,8 +403,17 @@ pub async fn connect(gw: &Gateway, host: &str, port: u16, tty: &Tty) -> Result<B
     let (gw, host, tty2) = (gw.clone(), host.to_string(), tty.clone());
     let std_stream = tokio::task::spawn_blocking(move || -> Result<UnixStream, String> {
         let progress = |m: &str| tty2.info(m);
+        let ask = |q: &Question| {
+            for line in &q.context {
+                tty2.info(&format!("VPN «{}»: {line}", gw.name));
+            }
+            let prompt = format!("{} ", q.prompt.trim_end());
+            tokio::runtime::Handle::current()
+                .block_on(tty2.read_line(&prompt, !q.secret))
+                .ok()
+        };
         ensure_running(&progress)?;
-        let id = gateway_up(&gw, &progress)?;
+        let id = gateway_up(&gw, &progress, &ask)?;
         let mut s = UnixStream::connect(control()).map_err(|e| e.to_string())?;
         writeln!(
             s,

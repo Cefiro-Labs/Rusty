@@ -1,9 +1,11 @@
 //! Gateway editor sheet (name, type, address, color) and the chip row that
 //! profiles and folders use to choose their gateway.
 //!
-//! VPN gateways (WireGuard, OpenVPN in the micro-VM) take their configuration
-//! from a file or the clipboard; it goes to the Keychain, never to
-//! `profiles.toml`.
+//! VPN gateways run in the micro-VM. WireGuard and OpenVPN take their
+//! configuration from a file or the clipboard; openconnect (Cisco,
+//! GlobalProtect, Ivanti, Fortinet…), FortiGate (openfortivpn) and IPsec are
+//! a server and credentials. Configurations, passwords and certificates go
+//! to the Keychain, never to `profiles.toml`.
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -24,20 +26,34 @@ enum Kind {
     Ssh,
     Wireguard,
     Openvpn,
+    Openconnect,
+    Fortivpn,
+    Ipsec,
 }
 
 impl Kind {
-    const ALL: [Kind; 6] = [
+    const ALL: [Kind; 9] = [
         Kind::Wireguard,
         Kind::Openvpn,
+        Kind::Openconnect,
+        Kind::Fortivpn,
+        Kind::Ipsec,
         Kind::Socks5,
         Kind::Http,
         Kind::Command,
         Kind::Ssh,
     ];
 
-    /// Runs in the gateway micro-VM, with a configuration file.
+    /// Runs in the gateway micro-VM.
     fn is_vpn(self) -> bool {
+        matches!(
+            self,
+            Kind::Wireguard | Kind::Openvpn | Kind::Openconnect | Kind::Fortivpn | Kind::Ipsec
+        )
+    }
+
+    /// Takes a configuration file (WireGuard, OpenVPN).
+    fn has_config(self) -> bool {
         matches!(self, Kind::Wireguard | Kind::Openvpn)
     }
 
@@ -49,6 +65,9 @@ impl Kind {
             Kind::Ssh => "Salto SSH",
             Kind::Wireguard => "WireGuard",
             Kind::Openvpn => "OpenVPN",
+            Kind::Openconnect => "Cisco · GlobalProtect · Ivanti…",
+            Kind::Fortivpn => "FortiGate",
+            Kind::Ipsec => "IPsec IKEv2",
         }
     }
 
@@ -59,6 +78,7 @@ impl Kind {
             Kind::Ssh => "Servidor SSH",
             Kind::Wireguard => "Configuración",
             Kind::Openvpn => "Usuario",
+            Kind::Openconnect | Kind::Fortivpn | Kind::Ipsec => "Servidor",
         }
     }
 
@@ -70,6 +90,9 @@ impl Kind {
             Kind::Ssh => "bastion, usuario@salto.empresa.com:22 o a,b",
             Kind::Wireguard => "",
             Kind::Openvpn => "Solo si el servidor pide usuario y contraseña",
+            Kind::Openconnect => "vpn.empresa.com o vpn.empresa.com/grupo",
+            Kind::Fortivpn => "vpn.empresa.com:10443",
+            Kind::Ipsec => "vpn.empresa.com o 203.0.113.5",
         }
     }
 
@@ -79,7 +102,7 @@ impl Kind {
             Kind::Http => "El proxy debe permitir CONNECT al puerto de cada protocolo.",
             Kind::Command => "Debe conectar su entrada y salida con %h:%p (%r es el usuario).",
             Kind::Ssh => "Un alias de ~/.ssh/config o usuario@host[:puerto]. Abre un túnel por conexión, como ssh -J.",
-            Kind::Wireguard | Kind::Openvpn => {
+            Kind::Wireguard | Kind::Openvpn | Kind::Openconnect | Kind::Fortivpn | Kind::Ipsec => {
                 "Se conecta dentro de la VM de gateways: no cambia las rutas ni el DNS del Mac, y si el túnel cae nada sale por la red normal."
             }
         }
@@ -98,11 +121,15 @@ impl Kind {
             GatewayKind::Ssh { jump } => (Kind::Ssh, jump.clone()),
             GatewayKind::Wireguard {} => (Kind::Wireguard, String::new()),
             GatewayKind::Openvpn { user } => (Kind::Openvpn, user.clone()),
+            GatewayKind::Openconnect { server, .. } => (Kind::Openconnect, server.clone()),
+            GatewayKind::Fortivpn { server, .. } => (Kind::Fortivpn, server.clone()),
+            GatewayKind::Ipsec { server, .. } => (Kind::Ipsec, server.clone()),
             GatewayKind::Missing => (Kind::Socks5, String::new()),
         }
     }
 
-    fn build(self, value: String) -> GatewayKind {
+    /// The model of a gateway of this kind. `v` holds the VPN fields.
+    fn build(self, value: String, v: &VpnFields) -> GatewayKind {
         let proxy = |kind| GatewayKind::Proxy {
             proxy: Proxy {
                 kind,
@@ -116,8 +143,58 @@ impl Kind {
             Kind::Ssh => GatewayKind::Ssh { jump: value },
             Kind::Wireguard => GatewayKind::Wireguard {},
             Kind::Openvpn => GatewayKind::Openvpn { user: value },
+            Kind::Openconnect => GatewayKind::Openconnect {
+                protocol: v.protocol.to_string(),
+                server: value,
+                user: v.user.clone(),
+                authgroup: v.extra.clone(),
+            },
+            Kind::Fortivpn => GatewayKind::Fortivpn {
+                server: value,
+                user: v.user.clone(),
+                trusted_cert: v.extra.clone(),
+            },
+            Kind::Ipsec => GatewayKind::Ipsec {
+                server: value,
+                remote_id: v.extra.clone(),
+                user: v.user.clone(),
+                cert: v.cert,
+            },
         }
     }
+
+    /// Label and placeholder of the user field.
+    fn user_field(self, cert: bool) -> (&'static str, &'static str) {
+        match self {
+            Kind::Ipsec if cert => (
+                "Identidad del certificado",
+                "ana@empresa.com (vacío: la del certificado)",
+            ),
+            Kind::Ipsec => ("Usuario", "Usuario EAP"),
+            _ => ("Usuario", "Vacío: se pregunta al conectar"),
+        }
+    }
+
+    /// Label and placeholder of the third field, if the kind has one.
+    fn extra_field(self) -> Option<(&'static str, &'static str)> {
+        match self {
+            Kind::Openconnect => Some(("Grupo (opcional)", "El grupo o perfil que elegirías en el cliente")),
+            Kind::Fortivpn => Some((
+                "Certificado de confianza (opcional)",
+                "Huella SHA-256 que muestra openfortivpn si el certificado no es de una CA",
+            )),
+            Kind::Ipsec => Some(("Identidad del servidor (opcional)", "Vacío: el nombre del servidor")),
+            _ => None,
+        }
+    }
+}
+
+/// The fields of the server-and-credentials VPNs, read when saving.
+struct VpnFields {
+    protocol: &'static str,
+    user: String,
+    extra: String,
+    cert: bool,
 }
 
 pub struct GatewayDialog {
@@ -128,8 +205,19 @@ pub struct GatewayDialog {
     color: Option<String>,
     name: Entity<TextInput>,
     value: Entity<TextInput>,
-    /// OpenVPN password; empty keeps the saved one.
+    /// VPN password (the certificate's for IPsec with a certificate); empty
+    /// keeps the saved one.
     password: Entity<TextInput>,
+    /// User of openconnect, FortiGate and IPsec.
+    user: Entity<TextInput>,
+    /// Group (openconnect), trusted certificate (FortiGate) or server identity (IPsec).
+    extra: Entity<TextInput>,
+    /// openconnect protocol.
+    protocol: &'static str,
+    /// IPsec with a client certificate instead of EAP.
+    cert: bool,
+    /// IPsec CA and certificate (saved on Guardar).
+    ipsec_files: crate::vmd::IpsecFiles,
     /// A VPN configuration imported in this session (saved on Guardar).
     imported: Option<(Kind, String)>,
     /// Summary of the configuration already in the Keychain.
@@ -166,7 +254,10 @@ impl GatewayDialog {
         };
         let (saved_config, has_password) = if gw.kind.in_vm() && is_existing {
             (
-                crate::keychain::get(&crate::vmd::config_account(&gw.id)).map(|c| rusty_vmm::vpn::summary(&c)),
+                matches!(gw.kind, GatewayKind::Wireguard {} | GatewayKind::Openvpn { .. })
+                    .then(|| crate::keychain::get(&crate::vmd::config_account(&gw.id)))
+                    .flatten()
+                    .map(|c| rusty_vmm::vpn::summary(&c)),
                 crate::keychain::get(&crate::vmd::password_account(&gw.id)).is_some(),
             )
         } else {
@@ -183,10 +274,43 @@ impl GatewayDialog {
             )
             .masked()
         });
+        let (protocol, user, extra, cert) = match &gw.kind {
+            GatewayKind::Openconnect {
+                protocol,
+                user,
+                authgroup,
+                ..
+            } => (
+                rusty_vmm::vpn::OPENCONNECT_PROTOCOLS
+                    .iter()
+                    .find(|(p, _)| p == protocol)
+                    .map_or("anyconnect", |(p, _)| *p),
+                user.clone(),
+                authgroup.clone(),
+                false,
+            ),
+            GatewayKind::Fortivpn { user, trusted_cert, .. } => {
+                ("anyconnect", user.clone(), trusted_cert.clone(), false)
+            }
+            GatewayKind::Ipsec {
+                remote_id, user, cert, ..
+            } => ("anyconnect", user.clone(), remote_id.clone(), *cert),
+            _ => ("anyconnect", String::new(), String::new(), false),
+        };
+        let user_hint = kind.user_field(cert).1;
+        let user = cx.new(|cx| TextInput::new(user_hint, cx).with_text(user));
+        let extra = cx.new(|cx| TextInput::new(kind.extra_field().map_or("", |(_, p)| p), cx).with_text(extra));
+        let ipsec_files = if matches!(gw.kind, GatewayKind::Ipsec { .. }) && is_existing {
+            crate::vmd::IpsecFiles::load(&gw.id)
+        } else {
+            Default::default()
+        };
         let subs = vec![
             cx.subscribe_in(&name, window, on_event),
             cx.subscribe_in(&value, window, on_event),
             cx.subscribe_in(&password, window, on_event),
+            cx.subscribe_in(&user, window, on_event),
+            cx.subscribe_in(&extra, window, on_event),
         ];
         name.read(cx).focus(window);
         Self {
@@ -198,6 +322,11 @@ impl GatewayDialog {
             name,
             value,
             password,
+            user,
+            extra,
+            protocol,
+            cert,
+            ipsec_files,
             imported: None,
             saved_config,
             has_password,
@@ -215,7 +344,7 @@ impl GatewayDialog {
             cx.notify();
             return;
         }
-        if value.is_empty() && !self.kind.is_vpn() {
+        if value.is_empty() && (!self.kind.is_vpn() || !self.kind.has_config()) {
             self.error = Some(format!("Falta: {}.", self.kind.field().to_lowercase()));
             cx.notify();
             return;
@@ -226,7 +355,18 @@ impl GatewayDialog {
             .filter(|(k, _)| *k == self.kind)
             .map(|(_, c)| c.clone());
         let password = self.password.read(cx).text().to_string();
-        if self.kind.is_vpn() {
+        let fields = VpnFields {
+            protocol: self.protocol,
+            user: self.user.read(cx).text().trim().to_string(),
+            extra: self.extra.read(cx).text().trim().to_string(),
+            cert: self.cert,
+        };
+        if let Some(e) = self.check_vpn(&value, &password, &fields) {
+            self.error = Some(e);
+            cx.notify();
+            return;
+        }
+        if self.kind.has_config() {
             let config = imported.clone().or_else(|| {
                 self.saved_config
                     .as_ref()
@@ -255,7 +395,7 @@ impl GatewayDialog {
             id: self.id.clone(),
             name: name.clone(),
             color: self.color.clone(),
-            kind: self.kind.build(value),
+            kind: self.kind.build(value, &fields),
         };
         let res = Store::load().and_then(|mut s| {
             if s.gateways.iter().any(|g| g.name == name && g.id != gw.id) {
@@ -267,6 +407,9 @@ impl GatewayDialog {
         if res.is_ok() && self.kind.is_vpn() {
             if let Some(c) = &imported {
                 crate::keychain::set(&crate::vmd::config_account(&gw.id), c);
+            }
+            if self.kind == Kind::Ipsec {
+                self.ipsec_files.save(&gw.id);
             }
             if !password.is_empty() {
                 crate::keychain::set(&crate::vmd::password_account(&gw.id), &password);
@@ -290,6 +433,206 @@ impl GatewayDialog {
 }
 
 impl GatewayDialog {
+    /// What is missing for a server-and-credentials VPN, if anything.
+    fn check_vpn(&self, server: &str, password: &str, v: &VpnFields) -> Option<String> {
+        let has_password = !password.is_empty() || self.has_password;
+        let r = match self.kind {
+            Kind::Openconnect => {
+                rusty_vmm::vpn::openconnect_request(v.protocol, server, &v.user, password, &v.extra).map(drop)
+            }
+            Kind::Fortivpn => rusty_vmm::vpn::openfortivpn_request(server, &v.user, password, &v.extra).map(drop),
+            Kind::Ipsec if v.cert && self.ipsec_files.p12.is_empty() => Err("importa el certificado (.p12)".into()),
+            Kind::Ipsec if !v.cert && v.user.is_empty() => Err("escribe el usuario".into()),
+            Kind::Ipsec if !v.cert && !has_password => {
+                Err("escribe la contraseña (IPsec no la pregunta al conectar)".into())
+            }
+            Kind::Ipsec => {
+                let auth = rusty_vmm::vpn::IpsecAuth::Eap {
+                    user: if v.user.is_empty() { "x" } else { &v.user },
+                    password,
+                };
+                rusty_vmm::vpn::ipsec_request(server, &v.extra, &auth, None).map(drop)
+            }
+            _ => Ok(()),
+        };
+        r.err().map(|e| {
+            let mut e = e;
+            if let Some(c) = e.get_mut(0..1) {
+                c.make_ascii_uppercase();
+            }
+            format!("{e}.")
+        })
+    }
+
+    /// Reads a CA (.pem/.crt) or a client certificate (.p12) for IPsec.
+    fn import_ipsec_file(&mut self, p12: bool, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(
+                if p12 {
+                    "Importar certificado (.p12)"
+                } else {
+                    "Importar CA (.pem o .crt)"
+                }
+                .into(),
+            ),
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(p) = paths.first().cloned()
+            {
+                let read = std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display()));
+                let _ = this.update(cx, |d, cx| {
+                    match read {
+                        Ok(bytes) if p12 => {
+                            use base64::Engine;
+                            d.ipsec_files.p12 = base64::engine::general_purpose::STANDARD.encode(bytes);
+                            d.error = None;
+                        }
+                        Ok(bytes) => match String::from_utf8(bytes) {
+                            Ok(pem) if pem.contains("BEGIN CERTIFICATE") => {
+                                d.ipsec_files.ca = pem;
+                                d.error = None;
+                            }
+                            _ => d.error = Some("La CA debe ser un certificado PEM (.pem o .crt en texto).".into()),
+                        },
+                        Err(e) => d.error = Some(e),
+                    }
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Fields of openconnect, FortiGate and IPsec.
+    fn server_vpn_fields(&mut self, cx: &mut Context<Self>) -> Div {
+        let t = theme();
+        let mut col = div().flex().flex_col().gap(px(14.));
+        if self.kind == Kind::Openconnect {
+            let protocols = rusty_vmm::vpn::OPENCONNECT_PROTOCOLS.iter().fold(
+                div().flex().flex_wrap().gap(px(6.)),
+                |d, (p, label)| {
+                    let p: &'static str = p;
+                    d.child(
+                        crate::ui::chip(SharedString::from(format!("gwp-{p}")), *label, self.protocol == p).on_click(
+                            cx.listener(move |d, _, _, cx| {
+                                d.protocol = p;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                },
+            );
+            col = col.child(field("Protocolo", protocols));
+        }
+        col = col.child(field(
+            "Servidor",
+            div().flex().flex_col().gap(px(6.)).child(self.value.clone()).child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(to_hsla(t.muted))
+                    .child(self.kind.hint()),
+            ),
+        ));
+        if self.kind == Kind::Ipsec {
+            let auth = div()
+                .flex()
+                .gap(px(6.))
+                .child(
+                    crate::ui::chip("gw-ipsec-eap", "Usuario y contraseña (EAP)", !self.cert).on_click(cx.listener(
+                        |d, _, _, cx| {
+                            d.cert = false;
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    crate::ui::chip("gw-ipsec-cert", "Certificado", self.cert).on_click(cx.listener(|d, _, _, cx| {
+                        d.cert = true;
+                        cx.notify();
+                    })),
+                );
+            col = col.child(field("Autenticación", auth));
+        }
+        let (user_label, _) = self.kind.user_field(self.cert);
+        col = col.child(field(user_label, self.user.clone()));
+        let password_label = if self.kind == Kind::Ipsec && self.cert {
+            "Contraseña del certificado"
+        } else {
+            "Contraseña"
+        };
+        col = col.child(field(password_label, self.password.clone()));
+        if self.kind == Kind::Ipsec {
+            let files = &self.ipsec_files;
+            let mut certs = div().flex().flex_col().gap(px(6.));
+            if self.cert {
+                certs =
+                    certs.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                crate::ui::btn("gw-p12", "Importar certificado (.p12)…", crate::ui::ButtonKind::Ghost)
+                                    .on_click(cx.listener(|d, _, _, cx| d.import_ipsec_file(true, cx))),
+                            )
+                            .child(div().text_size(px(12.)).text_color(to_hsla(t.muted)).child(
+                                if files.p12.is_empty() {
+                                    "Sin certificado"
+                                } else {
+                                    "Certificado guardado"
+                                },
+                            )),
+                    );
+            }
+            certs = certs.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(
+                        crate::ui::btn("gw-ca", "Importar CA…", crate::ui::ButtonKind::Ghost)
+                            .on_click(cx.listener(|d, _, _, cx| d.import_ipsec_file(false, cx))),
+                    )
+                    .when(!files.ca.is_empty(), |d| {
+                        d.child(
+                            crate::ui::btn("gw-ca-clear", "Usar las CA del sistema", crate::ui::ButtonKind::Ghost)
+                                .on_click(cx.listener(|d, _, _, cx| {
+                                    d.ipsec_files.ca.clear();
+                                    cx.notify();
+                                })),
+                        )
+                    })
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(to_hsla(t.muted))
+                            .child(if files.ca.is_empty() {
+                                "CA del sistema"
+                            } else {
+                                "CA propia"
+                            }),
+                    ),
+            );
+            col = col.child(field("Certificados", certs));
+        }
+        if let Some((label, _)) = self.kind.extra_field() {
+            col = col.child(field(label, self.extra.clone()));
+        }
+        if matches!(self.kind, Kind::Openconnect | Kind::Fortivpn) {
+            col = col.child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(to_hsla(t.muted))
+                    .child("Los códigos OTP y las aprobaciones push se piden en la pestaña al conectar."),
+            );
+        }
+        col
+    }
+
     /// Takes a VPN configuration (from a file in `dir`, or pasted).
     fn take_config(&mut self, text: String, dir: Option<&std::path::Path>, cx: &mut Context<Self>) {
         let wg = self.kind == Kind::Wireguard;
@@ -457,6 +800,15 @@ impl Render for GatewayDialog {
                             i.set_placeholder(k.placeholder());
                             cx.notify();
                         });
+                        let user_hint = k.user_field(d.cert).1;
+                        d.user.update(cx, |i, cx| {
+                            i.set_placeholder(user_hint);
+                            cx.notify();
+                        });
+                        d.extra.update(cx, |i, cx| {
+                            i.set_placeholder(k.extra_field().map_or("", |(_, p)| p));
+                            cx.notify();
+                        });
                         cx.notify();
                     })),
                 )
@@ -548,7 +900,10 @@ impl Render for GatewayDialog {
                             div().flex().flex_col().gap(px(6.)).child(self.value.clone()).child(hint),
                         ))
                     })
-                    .when(self.kind.is_vpn(), |d| d.child(self.vpn_fields(cx)))
+                    .when(self.kind.has_config(), |d| d.child(self.vpn_fields(cx)))
+                    .when(self.kind.is_vpn() && !self.kind.has_config(), |d| {
+                        d.child(self.server_vpn_fields(cx))
+                    })
                     .child(field("Color", colors))
                     .child(
                         div()
