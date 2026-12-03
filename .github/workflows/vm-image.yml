@@ -1,0 +1,41 @@
+# Builds and tests the gateway micro-VM image (vm/). Only runs when vm/
+# changes; the app itself is built on macOS by hand.
+name: VM de gateways
+
+on:
+  push:
+    branches: [main]
+    paths: ["vm/**", ".github/workflows/vm-image.yml"]
+  pull_request:
+    paths: ["vm/**", ".github/workflows/vm-image.yml"]
+  workflow_dispatch:
+
+jobs:
+  image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: vm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Dependencias
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu make flex bison bc libssl-dev \
+            erofs-utils busybox-static qemu-system-arm linux-source-6.8.0
+          rustup target add aarch64-unknown-linux-musl
+      - name: Tests del agente y de rusty-vmm
+        run: cargo test
+      - name: Construir la imagen
+        run: image/build-all.sh
+      - name: Prueba e2e en QEMU (WireGuard, kill switch, varios gateways)
+        run: image/test-e2e.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rusty-vm-image
+          path: |
+            vm/out/Image
+            vm/out/rootfs.erofs
+            vm/out/SHA256SUMS
+            vm/out/rootfs-packages.txt

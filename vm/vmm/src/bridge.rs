@@ -1,0 +1,310 @@
+//! Host side of the agent's control protocol, independent of how the VM is
+//! reached: a [`Dial`] opens a fresh byte stream to the agent (a vsock
+//! connection with Virtualization.framework, anything in tests).
+//!
+//! - [`request`]: one request, one JSON reply.
+//! - [`serve_control`]: a Unix socket whose connections are piped to the agent,
+//!   so other processes (Rusty, `rusty-vmm ctl`) can talk to it.
+//! - [`serve_socks`]: a local SOCKS5 server whose connections leave through a
+//!   gateway; this is how Rusty's existing SOCKS5 gateways reach the VM.
+
+use serde_json::Value;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::Arc;
+
+pub type Dial = Arc<dyn Fn() -> io::Result<UnixStream> + Send + Sync>;
+
+/// Reads one line without buffering past it (the rest of the stream may be
+/// a raw pipe).
+fn read_line_unbuffered(s: &mut impl Read) -> io::Result<String> {
+    let mut line = Vec::new();
+    let mut b = [0u8; 1];
+    loop {
+        if s.read(&mut b)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "el agente cerró la conexión",
+            ));
+        }
+        if b[0] == b'\n' {
+            return String::from_utf8(line).map_err(|_| io::Error::other("respuesta no UTF-8"));
+        }
+        line.push(b[0]);
+        if line.len() > 1 << 20 {
+            return Err(io::Error::other("respuesta demasiado larga"));
+        }
+    }
+}
+
+/// Sends `req` on a new connection and returns the agent's reply; an
+/// `{"ok":false}` reply becomes an error.
+pub fn request(dial: &Dial, req: &Value) -> io::Result<Value> {
+    let mut s = dial()?;
+    writeln!(s, "{req}")?;
+    let reply: Value = serde_json::from_str(&read_line_unbuffered(&mut s)?).map_err(io::Error::other)?;
+    if reply["ok"] == true {
+        Ok(reply)
+    } else {
+        Err(io::Error::other(
+            reply["error"].as_str().unwrap_or("error desconocido").to_string(),
+        ))
+    }
+}
+
+/// Copies both directions until both sides finish.
+pub fn pipe(a: UnixStream, b: impl Into<Duplex>) {
+    let b = b.into();
+    let (Ok(mut a2), Ok(mut b2)) = (a.try_clone(), b.try_clone()) else {
+        return;
+    };
+    let (mut a, mut b) = (a, b);
+    let t = std::thread::spawn(move || {
+        let _ = io::copy(&mut a2, &mut b2);
+        b2.shutdown_write();
+    });
+    let _ = io::copy(&mut b, &mut a);
+    let _ = a.shutdown(Shutdown::Write);
+    let _ = t.join();
+}
+
+/// The client side of a pipe: a Unix or a TCP stream.
+pub enum Duplex {
+    Unix(UnixStream),
+    Tcp(TcpStream),
+}
+
+impl From<UnixStream> for Duplex {
+    fn from(s: UnixStream) -> Self {
+        Duplex::Unix(s)
+    }
+}
+
+impl From<TcpStream> for Duplex {
+    fn from(s: TcpStream) -> Self {
+        Duplex::Tcp(s)
+    }
+}
+
+impl Duplex {
+    fn try_clone(&self) -> io::Result<Duplex> {
+        Ok(match self {
+            Duplex::Unix(s) => Duplex::Unix(s.try_clone()?),
+            Duplex::Tcp(s) => Duplex::Tcp(s.try_clone()?),
+        })
+    }
+    fn shutdown_write(&self) {
+        let _ = match self {
+            Duplex::Unix(s) => s.shutdown(Shutdown::Write),
+            Duplex::Tcp(s) => s.shutdown(Shutdown::Write),
+        };
+    }
+}
+
+impl Read for Duplex {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Duplex::Unix(s) => s.read(buf),
+            Duplex::Tcp(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Duplex {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Duplex::Unix(s) => s.write(buf),
+            Duplex::Tcp(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Pipes every connection of `listener` to a new agent connection.
+pub fn serve_control(listener: UnixListener, dial: Dial) {
+    for client in listener.incoming().flatten() {
+        let dial = dial.clone();
+        std::thread::spawn(move || match dial() {
+            Ok(agent) => pipe(agent, client),
+            Err(e) => eprintln!("rusty-vmm: no se puede conectar con el agente: {e}"),
+        });
+    }
+}
+
+/// SOCKS5 (no authentication, CONNECT only) through gateway `gw`.
+pub fn serve_socks(listener: TcpListener, gw: String, dial: Dial) {
+    for client in listener.incoming().flatten() {
+        let (dial, gw) = (dial.clone(), gw.clone());
+        std::thread::spawn(move || {
+            if let Err(e) = socks_client(client, &gw, &dial) {
+                eprintln!("rusty-vmm: SOCKS [{gw}]: {e}");
+            }
+        });
+    }
+}
+
+/// Reads a SOCKS5 greeting and CONNECT request; returns (host, port).
+pub fn socks_handshake(s: &mut (impl Read + Write)) -> io::Result<(String, u16)> {
+    let mut head = [0u8; 2];
+    s.read_exact(&mut head)?;
+    if head[0] != 5 {
+        return Err(io::Error::other("no es SOCKS5"));
+    }
+    let mut methods = vec![0u8; head[1] as usize];
+    s.read_exact(&mut methods)?;
+    if !methods.contains(&0) {
+        s.write_all(&[5, 0xFF])?;
+        return Err(io::Error::other("el cliente exige autenticación"));
+    }
+    s.write_all(&[5, 0])?;
+    let mut req = [0u8; 4];
+    s.read_exact(&mut req)?;
+    if req[1] != 1 {
+        s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0])?;
+        return Err(io::Error::other("solo se admite CONNECT"));
+    }
+    let host = match req[3] {
+        1 => {
+            let mut a = [0u8; 4];
+            s.read_exact(&mut a)?;
+            std::net::Ipv4Addr::from(a).to_string()
+        }
+        3 => {
+            let mut len = [0u8; 1];
+            s.read_exact(&mut len)?;
+            let mut name = vec![0u8; len[0] as usize];
+            s.read_exact(&mut name)?;
+            String::from_utf8(name).map_err(|_| io::Error::other("nombre no válido"))?
+        }
+        4 => {
+            let mut a = [0u8; 16];
+            s.read_exact(&mut a)?;
+            std::net::Ipv6Addr::from(a).to_string()
+        }
+        _ => return Err(io::Error::other("tipo de dirección desconocido")),
+    };
+    let mut port = [0u8; 2];
+    s.read_exact(&mut port)?;
+    Ok((host, u16::from_be_bytes(port)))
+}
+
+fn socks_client(mut client: TcpStream, gw: &str, dial: &Dial) -> io::Result<()> {
+    let (host, port) = socks_handshake(&mut client)?;
+    let mut agent = dial()?;
+    let req = serde_json::json!({ "op": "connect", "gw": gw, "host": host, "port": port });
+    writeln!(agent, "{req}")?;
+    let reply: Value = serde_json::from_str(&read_line_unbuffered(&mut agent)?).map_err(io::Error::other)?;
+    if reply["ok"] != true {
+        let _ = client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]); // host unreachable
+        let err = reply["error"].as_str().unwrap_or("error desconocido");
+        return Err(io::Error::other(format!("{host}:{port}: {err}")));
+    }
+    client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
+    let _ = client.set_nodelay(true);
+    pipe(agent, client);
+    Ok(())
+}
+
+/// Sends one request line to a control socket and prints the reply.
+pub fn ctl(path: &str, line: &str) -> io::Result<String> {
+    let mut s = UnixStream::connect(path).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
+    writeln!(s, "{}", line.trim())?;
+    let mut reply = String::new();
+    BufReader::new(s).read_line(&mut reply)?;
+    Ok(reply)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A fake agent: answers `connect` with ok and then echoes, anything
+    /// else with an error.
+    fn fake_agent() -> Dial {
+        Arc::new(|| {
+            let (ours, theirs) = UnixStream::pair()?;
+            std::thread::spawn(move || {
+                let mut s = theirs;
+                let line = read_line_unbuffered(&mut s).unwrap();
+                let v: Value = serde_json::from_str(&line).unwrap();
+                if v["op"] == "connect" && v["gw"] == "wg" {
+                    writeln!(s, r#"{{"ok":true}}"#).unwrap();
+                    let mut w = s.try_clone().unwrap();
+                    let _ = io::copy(&mut s, &mut w);
+                } else {
+                    writeln!(
+                        s,
+                        r#"{{"ok":false,"error":"el gateway {} no existe"}}"#,
+                        v["gw"].as_str().unwrap_or("")
+                    )
+                    .unwrap();
+                }
+            });
+            Ok(ours)
+        })
+    }
+
+    fn socks_server(gw: &str) -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let gw = gw.to_string();
+        std::thread::spawn(move || serve_socks(l, gw, fake_agent()));
+        port
+    }
+
+    fn socks_connect(port: u16, host: &str) -> (TcpStream, u8) {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.write_all(&[5, 1, 0]).unwrap();
+        let mut r = [0u8; 2];
+        s.read_exact(&mut r).unwrap();
+        assert_eq!(r, [5, 0]);
+        let mut req = vec![5, 1, 0, 3, host.len() as u8];
+        req.extend_from_slice(host.as_bytes());
+        req.extend_from_slice(&22u16.to_be_bytes());
+        s.write_all(&req).unwrap();
+        let mut rep = [0u8; 10];
+        s.read_exact(&mut rep).unwrap();
+        (s, rep[1])
+    }
+
+    #[test]
+    fn socks_through_agent() {
+        let port = socks_server("wg");
+        let (mut s, code) = socks_connect(port, "srv.corp");
+        assert_eq!(code, 0);
+        s.write_all(b"hola").unwrap();
+        let mut buf = [0u8; 4];
+        s.read_exact(&mut buf).unwrap();
+        assert_eq!(&buf, b"hola");
+    }
+
+    #[test]
+    fn socks_failure_is_reported() {
+        let port = socks_server("nada");
+        let (_s, code) = socks_connect(port, "srv.corp");
+        assert_eq!(code, 4);
+    }
+
+    #[test]
+    fn request_errors() {
+        let dial = fake_agent();
+        let e = request(&dial, &serde_json::json!({"op":"connect","gw":"x"})).unwrap_err();
+        assert!(e.to_string().contains("no existe"));
+    }
+
+    #[test]
+    fn control_socket() {
+        let dir = std::env::temp_dir().join(format!("rusty-vmm-test-{}", std::process::id()));
+        let _ = std::fs::create_dir(&dir);
+        let path = dir.join("c.sock");
+        let _ = std::fs::remove_file(&path);
+        let l = UnixListener::bind(&path).unwrap();
+        std::thread::spawn(move || serve_control(l, fake_agent()));
+        let reply = ctl(path.to_str().unwrap(), r#"{"op":"connect","gw":"otro"}"#).unwrap();
+        assert!(reply.contains("no existe"), "{reply}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
