@@ -2,7 +2,7 @@
 //!
 //! Joins the gateway's network namespace and creates private mount and PID
 //! namespaces, so the client gets its own `/etc` (an overlay: the resolv.conf
-//! it writes stays in the gateway) and everything it starts dies with it.
+//! it writes stays in the gateway) and `/run` and everything it starts dies with it.
 //! The process forks: the child is PID 1 of the new PID namespace and execs
 //! the client; the parent waits, forwarding SIGTERM/SIGINT and the exit code.
 //!
@@ -37,6 +37,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     // Mounts made from now on must not propagate back to the VM.
     mount("none", "/", "", libc::MS_REC | libc::MS_PRIVATE, None)?;
     private_etc()?;
+    // Pid files and control sockets (pppd, charon) must not clash between gateways.
+    mount(
+        "tmpfs",
+        "/run",
+        "tmpfs",
+        libc::MS_NOSUID | libc::MS_NODEV,
+        Some("mode=0755,size=8m"),
+    )?;
 
     let pid = unsafe { libc::fork() };
     if pid < 0 {

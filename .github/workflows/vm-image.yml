@@ -35,8 +35,12 @@ jobs:
         run: cargo test
       - name: Construir la imagen
         run: image/build-all.sh
-      - name: Prueba e2e en QEMU (WireGuard, kill switch, varios gateways)
-        run: image/test-e2e.py
+      - name: Imagen de prueba con los servidores VPN (ocserv)
+        run: |
+          AGENT=target/aarch64-unknown-linux-musl/release/rusty-agent OUT=out NAME=rootfs-test.erofs \
+            EXTRA_PACKAGES=ocserv image/build-rootfs.sh
+      - name: Prueba e2e en QEMU (WireGuard, openconnect con OTP, IPsec, kill switch, varios gateways)
+        run: OUT=out image/test-e2e.py
       - uses: actions/upload-artifact@v5
         with:
           name: rusty-vm-image

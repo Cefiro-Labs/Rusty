@@ -96,6 +96,7 @@ fn dispatch(req: Request) -> String {
         Request::GwLog { id } => {
             gateway::log(&id).map_or_else(proto::err, |l| proto::ok(serde_json::json!({ "lines": l })))
         }
+        Request::GwInput { id, text } => done(gateway::input(&id, &text)),
         Request::Exec { argv } => exec(&argv),
         Request::Poweroff => {
             println!("rusty-agent: apagando");

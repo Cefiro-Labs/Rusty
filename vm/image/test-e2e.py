@@ -10,20 +10,37 @@ a WireGuard server and two web servers, then checks:
 - the kill switch: the gateway can never reach the internet directly, not
   even the VPN server's own address, and nothing leaks once the tunnel drops;
 - several gateways at once, each isolated from the others;
-- a `command` VPN runs in its own namespaces with a private resolv.conf.
+- a `command` VPN runs in its own namespaces with a private resolv.conf;
+- openconnect against ocserv (AnyConnect protocol) with password plus a TOTP
+  code answered through the agent's prompt, and strongSwan (IKEv2, EAP and
+  NAT traversal) against a second charon, both handing out the same subnet;
+- openfortivpn starts and fails with a clear log against a server that is
+  not a FortiGate.
+
+The ocserv server is not part of the shipped image: the test boots a variant
+built with EXTRA_PACKAGES=ocserv (ROOTFS, default $OUT/rootfs-test.erofs, or
+the plain image, skipping the openconnect checks, when there is none).
+Certificates come from the host's openssl.
 
 Usage: OUT=/path/to/out ./test-e2e.py
 """
 
+import base64
+import hashlib
+import hmac
 import json
 import os
 import socket
+import struct
+import tempfile
 import subprocess
 import sys
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 PORT = int(os.environ.get("PORT", "10240"))
+OUT = os.environ.get("OUT", os.path.join(HERE, "..", "out"))
+OTP_SECRET = bytes.fromhex("3132333435363738393031323334353637383930")
 
 
 class Agent:
@@ -52,6 +69,171 @@ class Agent:
         if r["status"] != 0:
             raise RuntimeError(f"script failed ({r['status']}):\n{script}\n{r['stdout']}{r['stderr']}")
         return r["stdout"]
+
+
+def totp(secret, t=None):
+    counter = int((time.time() if t is None else t) // 30)
+    mac = hmac.new(secret, struct.pack(">Q", counter), hashlib.sha1).digest()
+    off = mac[-1] & 0x0F
+    return "%06d" % ((struct.unpack(">I", mac[off:off + 4])[0] & 0x7FFFFFFF) % 1000000)
+
+
+def make_certs():
+    """A test CA and a server certificate for vpn.test / 203.0.113.2."""
+    d = tempfile.mkdtemp()
+
+    def ossl(*args):
+        subprocess.run(["openssl", *args], cwd=d, check=True, capture_output=True)
+
+    ossl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem",
+         "-days", "2", "-subj", "/CN=Rusty test CA")
+    ossl("req", "-newkey", "rsa:2048", "-nodes", "-keyout", "server.key", "-out", "server.csr",
+         "-subj", "/CN=vpn.test")
+    with open(os.path.join(d, "ext"), "w") as f:
+        f.write("subjectAltName=DNS:vpn.test,IP:203.0.113.2\nextendedKeyUsage=serverAuth\n")
+    ossl("x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial",
+         "-out", "server.pem", "-days", "2", "-extfile", "ext")
+    der = subprocess.run(f"openssl x509 -in {d}/server.pem -pubkey -noout | openssl pkey -pubin -outform der",
+                         shell=True, check=True, capture_output=True).stdout
+    pin = "pin-sha256:" + base64.b64encode(hashlib.sha256(der).digest()).decode()
+    files = {n: open(os.path.join(d, n)).read() for n in ("ca.pem", "server.pem", "server.key")}
+    pw_hash = subprocess.run(["openssl", "passwd", "-6", "secreto"], check=True, capture_output=True,
+                             text=True).stdout.strip()
+    return files, pin, pw_hash
+
+
+def put(agent, path, content):
+    b64 = base64.b64encode(content.encode()).decode()
+    agent.sh(f"mkdir -p $(dirname {path}); echo {b64} | base64 -d > {path}")
+
+
+def wait_gateway(agent, gw, until, timeout=40):
+    """Polls gw_list until `until(gateway)` holds; returns the gateway."""
+    start = time.time()
+    g = None
+    while time.time() - start < timeout:
+        g = {x["id"]: x for x in agent.ok("gw_list")["gateways"]}.get(gw)
+        if g and until(g):
+            return g
+        time.sleep(0.5)
+    return g
+
+
+def gw_log(agent, gw):
+    return "\n".join(agent.ok("gw_log", id=gw)["lines"][-15:])
+
+
+OCSERV_CONF = """auth = "plain[passwd=/tmp/oc/passwd,otp=/tmp/oc/otp]"
+tcp-port = 443
+udp-port = 443
+run-as-user = nobody
+run-as-group = nogroup
+socket-file = /tmp/oc/ocserv.sock
+pid-file = /tmp/oc/ocserv.pid
+server-cert = /tmp/oc/server.pem
+server-key = /tmp/oc/server.key
+isolate-workers = false
+max-clients = 8
+keepalive = 30
+dpd = 60
+try-mtu-discovery = false
+device = vpns
+ipv4-network = 10.77.0.0/24
+dns = 10.66.0.1
+route = default
+cisco-client-compat = true
+use-occtl = false
+"""
+
+SWAN_SERVER_CONF = """include /etc/strongswan.d/*.conf
+charon {
+  load = random nonce openssl aes sha1 sha2 hmac gmp pem pkcs1 pkcs8 x509 revocation constraints pubkey kernel-netlink socket-default vici updown attr eap-identity eap-mschapv2
+  plugins {
+    vici {
+      socket = unix:///tmp/ss/charon.vici
+    }
+  }
+  filelog {
+    /tmp/ss/log {
+      default = 1
+    }
+  }
+}
+"""
+
+SWANCTL_SERVER = """connections {
+  srv {
+    local_addrs = 203.0.113.2
+    pools = pool4
+    send_certreq = no
+    local {
+      auth = pubkey
+      certs = server.pem
+      id = vpn.test
+    }
+    remote {
+      auth = eap-mschapv2
+      eap_id = %any
+    }
+    children {
+      net {
+        local_ts = 0.0.0.0/0
+      }
+    }
+  }
+}
+pools {
+  pool4 {
+    # same /24 as ocserv's clients (both servers share the fake internet here)
+    addrs = 10.77.0.200-10.77.0.220
+    dns = 10.66.0.1
+  }
+}
+secrets {
+  eap-bob {
+    id = bob
+    secret = "clave-ipsec"
+  }
+}
+"""
+
+# What Rusty generates for an IKEv2 + EAP gateway (vm/vmm/src/vpn.rs).
+SWANCTL_CLIENT = """connections {
+  rusty {
+    version = 2
+    remote_addrs = 203.0.113.2
+    vips = 0.0.0.0
+    if_id_in = 82
+    if_id_out = 82
+    dpd_delay = 30s
+    local {
+      auth = eap-mschapv2
+      eap_id = bob
+    }
+    remote {
+      auth = pubkey
+      id = vpn.test
+    }
+    children {
+      rusty {
+        remote_ts = 0.0.0.0/0
+        if_id_in = 82
+        if_id_out = 82
+        set_mark_out = 0/0x1
+        updown = /usr/sbin/rusty-agent ipsec-updown
+        start_action = start
+        dpd_action = restart
+      }
+    }
+  }
+}
+secrets {
+  eap-rusty {
+    id = bob
+    secret = "clave-ipsec"
+  }
+}
+"""
 
 
 def http_get(gw, host, port=80, path="/"):
@@ -98,6 +280,10 @@ cat s.pub; cat c.key
 
 def main():
     env = dict(os.environ, PORT=str(PORT))
+    test_rootfs = os.environ.get("ROOTFS", os.path.join(OUT, "rootfs-test.erofs"))
+    with_ocserv = os.path.exists(test_rootfs)
+    if with_ocserv:
+        env["ROOTFS"] = test_rootfs
     qemu = subprocess.Popen([os.path.join(HERE, "run-qemu.sh")], env=env, stdin=subprocess.DEVNULL,
                             stdout=open("/tmp/rusty-vm-console.log", "w"), stderr=subprocess.STDOUT)
     failures = []
@@ -185,7 +371,70 @@ PersistentKeepalive = 5
         root_resolv = agent.sh("cat /etc/resolv.conf")
         check("el resolv.conf de la VM no cambia", "10.66.0.1" not in root_resolv, root_resolv)
 
-        for gw in ["wg", "directo", "cmd"]:
+        certs, pin, pw_hash = make_certs()
+        if with_ocserv:
+            put(agent, "/tmp/oc/ocserv.conf", OCSERV_CONF)
+            for name in ("server.pem", "server.key"):
+                put(agent, f"/tmp/oc/{name}", certs[name])
+            put(agent, "/tmp/oc/passwd", f"alice:*:{pw_hash}\n")
+            put(agent, "/tmp/oc/otp", f"HOTP/T30/6 alice - {OTP_SECRET.hex()}\n")
+            agent.sh("ip netns exec inet ocserv -c /tmp/oc/ocserv.conf > /tmp/oc/log 2>&1; sleep 1; "
+                     "cat /tmp/oc/log; ip netns exec inet busybox netstat -ltn")
+            agent.ok("gw_up", id="oc", vpn={"type": "openconnect", "protocol": "anyconnect",
+                                            "server": "203.0.113.2", "user": "alice", "password": "secreto",
+                                            "servercert": pin})
+            g = wait_gateway(agent, "oc", lambda g: g.get("prompt") or g["state"] != "starting")
+            check("openconnect: pide el código OTP", bool(g and g.get("prompt")), f"{g}\n{gw_log(agent, 'oc')}")
+            if g and g.get("prompt"):
+                agent.ok("gw_input", id="oc", text=totp(OTP_SECRET))
+            g = wait_gateway(agent, "oc", lambda g: g["state"] != "starting")
+            check("openconnect: túnel activo tras el OTP", bool(g) and g["state"] == "up",
+                  f"{g}\n{gw_log(agent, 'oc')}")
+            ok, body = http_get("oc", "10.66.0.1")
+            check("openconnect: web privada por el túnel", ok and "por-el-tunel" in body, body)
+            check("openconnect: DNS de la VPN", bool(g) and g["dns"] == ["10.66.0.1"], g)
+            ok, err = http_get("oc", "203.0.113.2")
+            check("openconnect: kill switch, el servidor VPN no es accesible directo", not ok, err)
+        else:
+            print("SKIP openconnect (no hay imagen de prueba con ocserv)")
+
+        print("… servidor strongSwan")
+        put(agent, "/tmp/ss/strongswan.conf", SWAN_SERVER_CONF)
+        put(agent, "/tmp/ss/swanctl/swanctl.conf", SWANCTL_SERVER)
+        put(agent, "/tmp/ss/swanctl/x509/server.pem", certs["server.pem"])
+        put(agent, "/tmp/ss/swanctl/private/server.key", certs["server.key"])
+        agent.sh("STRONGSWAN_CONF=/tmp/ss/strongswan.conf busybox start-stop-daemon -S -b -m -p /tmp/ss/nsrun.pid -x /usr/sbin/rusty-agent "
+                 "-- nsrun /run/netns/inet -- /usr/lib/ipsec/charon; "
+                 "for i in $(seq 50); do [ -S /tmp/ss/charon.vici ] && break; sleep 0.2; done; "
+                 "SWANCTL_DIR=/tmp/ss/swanctl STRONGSWAN_CONF=/tmp/ss/strongswan.conf "
+                 "swanctl --load-all --uri unix:///tmp/ss/charon.vici || { sleep 1; cat /tmp/ss/log; exit 1; }")
+        print("… gateway IPsec")
+        files = {"x509ca/ca.pem": base64.b64encode(certs["ca.pem"].encode()).decode()}
+        agent.ok("gw_up", id="ipsec", vpn={"type": "ipsec", "config": SWANCTL_CLIENT, "files": files})
+        g = wait_gateway(agent, "ipsec", lambda g: g["state"] != "starting")
+        check("IPsec: túnel activo (IKEv2, EAP, NAT-T)", bool(g) and g["state"] == "up",
+              f"{g}\n{gw_log(agent, 'ipsec')}\n{agent.sh('tail -20 /tmp/ss/log')}")
+        ok, body = http_get("ipsec", "10.66.0.1")
+        check("IPsec: web privada por el túnel", ok and "por-el-tunel" in body, body)
+        check("IPsec: DNS de la VPN", bool(g) and g["dns"] == ["10.66.0.1"], g)
+        ok, err = http_get("ipsec", "203.0.113.2")
+        check("IPsec: kill switch, el servidor VPN no es accesible directo", not ok, err)
+        if with_ocserv:
+            idx = {x["id"]: x["index"] for x in agent.ok("gw_list")["gateways"]}
+            oc_addr = agent.sh(f"ip -n rgw{idx['oc']} -4 -br addr show dev tun0")
+            ss_addr = agent.sh(f"ip -n rgw{idx['ipsec']} -4 -br addr show dev ipsec0")
+            check("openconnect e IPsec a la vez con la misma subred",
+                  "10.77.0." in oc_addr and "10.77.0." in ss_addr, oc_addr + ss_addr)
+
+        agent.ok("gw_up", id="forti", vpn={"type": "openfortivpn", "server": "203.0.113.2:443",
+                                           "user": "alice", "password": "x"})
+        g = wait_gateway(agent, "forti", lambda g: g["state"].startswith("down"))
+        log = gw_log(agent, "forti")
+        check("openfortivpn: falla con un error claro ante un servidor que no es Fortinet",
+              bool(g) and g["state"].startswith("down") and "ERROR" in log, f"{g}\n{log}")
+
+        gws = [g["id"] for g in agent.ok("gw_list")["gateways"]]
+        for gw in gws:
             agent.ok("gw_down", id=gw)
         left = agent.sh("ip netns list; ip -br link | grep rgw || true")
         check("gw_down limpia namespaces y veth", "rgw" not in left, left)

@@ -28,6 +28,11 @@ pub enum Request {
     GwLog {
         id: String,
     },
+    /// Answer the pending prompt of a gateway's VPN client (OTP, push…).
+    GwInput {
+        id: String,
+        text: String,
+    },
     /// Open a TCP connection from inside gateway `gw`; on success the control
     /// connection turns into a raw pipe.
     Connect {
@@ -55,6 +60,45 @@ pub enum Vpn {
         #[serde(default)]
         files: BTreeMap<String, String>,
     },
+    /// openconnect: Cisco AnyConnect, GlobalProtect, Ivanti/Pulse,
+    /// Fortinet, F5 and Array (`protocol` as openconnect names them).
+    Openconnect {
+        protocol: String,
+        server: String,
+        #[serde(default)]
+        user: String,
+        #[serde(default)]
+        password: String,
+        #[serde(default)]
+        authgroup: String,
+        /// Pinned server certificate (`pin-sha256:…`) for servers whose
+        /// certificate the system CAs do not trust.
+        #[serde(default)]
+        servercert: String,
+        /// A session cookie obtained elsewhere (SAML login); skips the login.
+        #[serde(default)]
+        cookie: String,
+    },
+    /// openfortivpn (FortiGate SSL VPN over PPP).
+    Openfortivpn {
+        /// `host` or `host:port`.
+        server: String,
+        #[serde(default)]
+        user: String,
+        #[serde(default)]
+        password: String,
+        /// SHA-256 digests of server certificates to trust.
+        #[serde(default)]
+        trusted_cert: Vec<String>,
+    },
+    /// strongSwan (IKEv2/IPsec): a swanctl.conf and the files it refers to,
+    /// keyed by their path under the swanctl directory (`x509ca/ca.pem`…),
+    /// base64 encoded.
+    Ipsec {
+        config: String,
+        #[serde(default)]
+        files: BTreeMap<String, String>,
+    },
     /// Any other client, run inside the gateway's namespaces.
     Command { argv: Vec<String> },
     /// No tunnel and no kill switch: traffic leaves through the VM uplink.
@@ -67,6 +111,9 @@ impl Vpn {
         match self {
             Vpn::Wireguard { .. } => "wireguard",
             Vpn::Openvpn { .. } => "openvpn",
+            Vpn::Openconnect { .. } => "openconnect",
+            Vpn::Openfortivpn { .. } => "openfortivpn",
+            Vpn::Ipsec { .. } => "ipsec",
             Vpn::Command { .. } => "command",
             Vpn::None => "none",
         }
@@ -81,6 +128,9 @@ pub struct GatewayInfo {
     /// `up`, `starting` or `down` (the VPN client exited).
     pub state: String,
     pub dns: Vec<String>,
+    /// What the VPN client is waiting for the user to type, if anything.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
 }
 
 pub fn ok(extra: serde_json::Value) -> String {
@@ -122,6 +172,19 @@ mod tests {
                 ..
             }
         ));
+        let r: Request = serde_json::from_str(
+            r#"{"op":"gw_up","id":"c","vpn":{"type":"openconnect","protocol":"gp","server":"vpn.example"}}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            r,
+            Request::GwUp {
+                vpn: Vpn::Openconnect { .. },
+                ..
+            }
+        ));
+        let r: Request = serde_json::from_str(r#"{"op":"gw_input","id":"c","text":"123456"}"#).unwrap();
+        assert!(matches!(r, Request::GwInput { .. }));
         assert!(serde_json::from_str::<Request>(r#"{"op":"nope"}"#).is_err());
     }
 

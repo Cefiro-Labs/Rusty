@@ -11,12 +11,12 @@
 
 use crate::proto::{GatewayInfo, Vpn};
 use crate::util::{self, run};
-use crate::{dns, wg};
+use crate::{clients, dns, wg};
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader};
+use std::io::{Read, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpStream};
 use std::os::unix::process::CommandExt;
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -57,6 +57,11 @@ struct Gateway {
     running: Arc<Mutex<bool>>,
     up: bool,
     log: Log,
+    /// The client's stdin, to answer its prompts.
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    /// A line the client printed without ending it, and then waited: a
+    /// question for the user (password, OTP, "push"…).
+    prompt: Arc<Mutex<Option<String>>>,
 }
 
 impl Gateway {
@@ -74,7 +79,7 @@ impl Gateway {
             _ if !self.up => "starting".into(),
             Some(pid) if !*self.running.lock().unwrap() => format!("down (pid {pid} terminó)"),
             Some(pid)
-                if self.vpn == "openvpn"
+                if self.vpn != "command"
                     && !std::path::Path::new(&format!("/proc/{pid}/root/etc/rusty-vpn-up")).exists() =>
             {
                 "starting".into()
@@ -265,44 +270,124 @@ fn wireguard_up(index: u32, config: &str, log: &Log) -> Result<Vec<IpAddr>, Stri
     Ok(cfg.dns)
 }
 
+/// What a client shares with its gateway: log, running flag, stdin, prompt.
+type ClientIo<'a> = (
+    &'a Log,
+    &'a Arc<Mutex<bool>>,
+    &'a Arc<Mutex<Option<ChildStdin>>>,
+    &'a Arc<Mutex<Option<String>>>,
+);
+
+/// How long a line may stay unfinished before it counts as a prompt.
+const PROMPT_IDLE: Duration = Duration::from_millis(400);
+
+/// What a VPN client's output reader keeps between chunks.
+#[derive(Default)]
+struct Output {
+    partial: [Vec<u8>; 2],
+}
+
+impl Output {
+    /// Adds a chunk of stream `i`; returns the complete lines.
+    fn feed(&mut self, i: usize, chunk: &[u8]) -> Vec<String> {
+        let buf = &mut self.partial[i];
+        buf.extend_from_slice(chunk);
+        let mut lines = vec![];
+        while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = buf.drain(..=pos).collect();
+            let text = String::from_utf8_lossy(&line);
+            let text = text.trim_end_matches(['\r', '\n']);
+            // openconnect redraws some lines with \r: keep the last version
+            lines.push(text.rsplit('\r').next().unwrap_or("").to_string());
+        }
+        lines
+    }
+
+    /// The unfinished line the client is waiting on, if any. Prompts end in
+    /// `:` or `?` ("Password:", "Response:"); anything else is a log line
+    /// that is still being written.
+    fn pending(&self) -> Option<String> {
+        self.partial
+            .iter()
+            .rev()
+            .map(|b| String::from_utf8_lossy(b).trim().to_string())
+            .find(|t| t.ends_with([':', '?']))
+    }
+}
+
 /// Starts `argv` inside the gateway through `rusty-agent nsrun`, collecting
-/// its output in the gateway's log.
-fn spawn_client(index: u32, id: &str, argv: &[String], log: &Log, running: &Arc<Mutex<bool>>) -> Result<u32, String> {
+/// its output in the gateway's log and noticing when it waits for input.
+/// `first_input` is written to its stdin right away (a password).
+fn spawn_client(index: u32, id: &str, argv: &[String], first_input: Option<&str>, gw: ClientIo) -> Result<u32, String> {
+    let (log, running, stdin_slot, prompt) = gw;
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     let mut child = Command::new(exe)
         .arg("nsrun")
         .arg(ns_path(index))
         .arg("--")
         .args(argv)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("no se puede lanzar {}: {e}", argv[0]))?;
     let pid = child.id();
     *running.lock().unwrap() = true;
-    for out in [
-        child
-            .stdout
-            .take()
-            .map(|o| Box::new(o) as Box<dyn std::io::Read + Send>),
-        child.stderr.take().map(|e| Box::new(e) as _),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        let (log, id) = (log.clone(), id.to_string());
+    let mut stdin = child.stdin.take();
+    if let (Some(input), Some(pipe)) = (first_input, stdin.as_mut()) {
+        let _ = writeln!(pipe, "{input}");
+    }
+    *stdin_slot.lock().unwrap() = stdin;
+
+    let (tx, rx) = std::sync::mpsc::channel::<(usize, Vec<u8>)>();
+    let streams: [Option<Box<dyn Read + Send>>; 2] = [
+        child.stdout.take().map(|o| Box::new(o) as Box<dyn Read + Send>),
+        child.stderr.take().map(|e| Box::new(e) as Box<dyn Read + Send>),
+    ];
+    for (i, out) in streams.into_iter().enumerate() {
+        let Some(mut out) = out else { continue };
+        let tx = tx.clone();
         std::thread::spawn(move || {
-            for line in BufReader::new(out).lines().map_while(Result::ok) {
-                println!("[{id}] {line}");
-                push_log(&log, line);
+            let mut buf = [0u8; 4096];
+            while let Ok(n @ 1..) = out.read(&mut buf) {
+                if tx.send((i, buf[..n].to_vec())).is_err() {
+                    break;
+                }
             }
         });
     }
-    let (log, running, id) = (log.clone(), running.clone(), id.to_string());
+    drop(tx);
+    let (log2, prompt2, id2) = (log.clone(), prompt.clone(), id.to_string());
+    std::thread::spawn(move || {
+        let mut out = Output::default();
+        loop {
+            match rx.recv_timeout(PROMPT_IDLE) {
+                Ok((i, chunk)) => {
+                    *prompt2.lock().unwrap() = None;
+                    for line in out.feed(i, &chunk) {
+                        println!("[{id2}] {line}");
+                        push_log(&log2, line);
+                    }
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    let pending = out.pending();
+                    let mut p = prompt2.lock().unwrap();
+                    if pending.is_some() && *p != pending {
+                        println!("[{id2}] (esperando respuesta) {}", pending.as_deref().unwrap_or(""));
+                    }
+                    *p = pending;
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            }
+        }
+        *prompt2.lock().unwrap() = None;
+    });
+
+    let (log, running, stdin_slot, id) = (log.clone(), running.clone(), stdin_slot.clone(), id.to_string());
     std::thread::spawn(move || {
         let status = child.wait();
         *running.lock().unwrap() = false;
+        *stdin_slot.lock().unwrap() = None;
         let msg = format!(
             "el cliente VPN terminó: {}",
             status.map_or_else(|e| e.to_string(), |s| s.to_string())
@@ -313,14 +398,21 @@ fn spawn_client(index: u32, id: &str, argv: &[String], log: &Log, running: &Arc<
     Ok(pid)
 }
 
+/// A fresh private directory for gateway `index`'s client files.
+fn client_dir(index: u32) -> Result<String, String> {
+    let dir = format!("/var/lib/rusty/gw{index}");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
+    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).map_err(|e| e.to_string())?;
+    Ok(dir)
+}
+
 fn openvpn_argv(
     index: u32,
     config: &str,
     files: &std::collections::BTreeMap<String, String>,
 ) -> Result<Vec<String>, String> {
-    let dir = format!("/var/lib/rusty/gw{index}");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
+    let dir = client_dir(index)?;
     let write = |name: &str, body: &str| -> Result<(), String> {
         if name.is_empty() || name.contains('/') || name.starts_with('.') {
             return Err(format!("nombre de archivo no válido: {name}"));
@@ -356,6 +448,9 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
     }
     let log: Log = Default::default();
     let running = Arc::new(Mutex::new(false));
+    let stdin: Arc<Mutex<Option<ChildStdin>>> = Default::default();
+    let prompt: Arc<Mutex<Option<String>>> = Default::default();
+    let client = (&log, &running, &stdin, &prompt);
     let index = {
         let mut gws = gateways();
         if gws.contains_key(id) {
@@ -372,6 +467,8 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
             running: running.clone(),
             up: false,
             log: log.clone(),
+            stdin: stdin.clone(),
+            prompt: prompt.clone(),
         };
         gws.insert(id.to_string(), placeholder);
         index
@@ -390,10 +487,36 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
             Vpn::Wireguard { config } => Ok((wireguard_up(index, config, &log)?, None)),
             Vpn::Openvpn { config, files } => {
                 let argv = openvpn_argv(index, config, files)?;
-                Ok((vec![], Some(spawn_client(index, id, &argv, &log, &running)?)))
+                Ok((vec![], Some(spawn_client(index, id, &argv, None, client)?)))
+            }
+            Vpn::Openconnect {
+                protocol,
+                server,
+                user,
+                password,
+                authgroup,
+                servercert,
+                cookie,
+            } => {
+                let (argv, first) =
+                    clients::openconnect_argv(protocol, server, user, password, authgroup, servercert, cookie)?;
+                Ok((vec![], Some(spawn_client(index, id, &argv, first.as_deref(), client)?)))
+            }
+            Vpn::Openfortivpn {
+                server,
+                user,
+                password,
+                trusted_cert,
+            } => {
+                let argv = clients::openfortivpn_argv(&client_dir(index)?, server, user, password, trusted_cert)?;
+                Ok((vec![], Some(spawn_client(index, id, &argv, None, client)?)))
+            }
+            Vpn::Ipsec { config, files } => {
+                let argv = clients::ipsec_argv(&client_dir(index)?, config, files)?;
+                Ok((vec![], Some(spawn_client(index, id, &argv, None, client)?)))
             }
             Vpn::Command { argv } if argv.is_empty() => Err("la orden de la VPN está vacía".into()),
-            Vpn::Command { argv } => Ok((vec![], Some(spawn_client(index, id, argv, &log, &running)?))),
+            Vpn::Command { argv } => Ok((vec![], Some(spawn_client(index, id, argv, None, client)?))),
             Vpn::None => {
                 let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
                 Ok((dns::nameservers(&resolv), None))
@@ -452,6 +575,7 @@ pub fn list() -> Vec<GatewayInfo> {
             vpn: g.vpn,
             state: g.state(),
             dns: g.dns().iter().map(IpAddr::to_string).collect(),
+            prompt: g.prompt.lock().unwrap().clone(),
         })
         .collect();
     v.sort_by_key(|g| g.index);
@@ -462,6 +586,24 @@ pub fn log(id: &str) -> Result<Vec<String>, String> {
     let gws = gateways();
     let gw = gws.get(id).ok_or_else(|| format!("el gateway {id} no existe"))?;
     Ok(gw.log.lock().unwrap().iter().cloned().collect())
+}
+
+/// Answers the pending prompt of gateway `id`'s VPN client.
+pub fn input(id: &str, text: &str) -> Result<(), String> {
+    let (stdin, prompt, log) = {
+        let gws = gateways();
+        let gw = gws.get(id).ok_or_else(|| format!("el gateway {id} no existe"))?;
+        (gw.stdin.clone(), gw.prompt.clone(), gw.log.clone())
+    };
+    if text.contains(['\n', '\r']) {
+        return Err("la respuesta no puede tener saltos de línea".into());
+    }
+    let mut stdin = stdin.lock().unwrap();
+    let pipe = stdin.as_mut().ok_or("el cliente VPN no espera nada")?;
+    writeln!(pipe, "{text}").map_err(|e| format!("no se pudo responder al cliente VPN: {e}"))?;
+    let asked = prompt.lock().unwrap().take();
+    push_log(&log, format!("{} (respondido)", asked.unwrap_or_default()));
+    Ok(())
 }
 
 /// Opens a TCP connection to `host:port` from inside gateway `id`.
@@ -517,6 +659,18 @@ mod tests {
         assert_eq!(handshake_state("pk1\t990\npk2\t950\n", 1000), "up");
         assert!(handshake_state("pk1\t500\n", 1000).starts_with("down"));
         assert_eq!(handshake_state("", 1000), "connecting (sin handshake)");
+    }
+
+    #[test]
+    fn prompts_and_lines() {
+        let mut out = Output::default();
+        assert_eq!(out.feed(1, b"POST https://vpn/\nPass"), ["POST https://vpn/"]);
+        assert_eq!(out.pending(), None, "half a log line is not a prompt");
+        assert!(out.feed(1, b"word: ").is_empty());
+        assert_eq!(out.pending().as_deref(), Some("Password:"));
+        assert_eq!(out.feed(1, b"\n"), ["Password: "]);
+        assert_eq!(out.pending(), None);
+        assert_eq!(out.feed(0, b"50%\r100%\r\n"), ["100%"]);
     }
 
     #[test]

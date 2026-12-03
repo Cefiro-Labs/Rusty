@@ -87,7 +87,8 @@ pub fn nameservers(resolv_conf: &str) -> Vec<IpAddr> {
     resolv_conf
         .lines()
         .filter_map(|l| l.trim().strip_prefix("nameserver"))
-        .filter_map(|rest| rest.trim().split('%').next()?.parse().ok())
+        // the address is the first word ("nameserver 10.0.0.1  # by strongSwan")
+        .filter_map(|rest| rest.split_whitespace().next()?.split('%').next()?.parse().ok())
         .collect()
 }
 
@@ -182,7 +183,8 @@ mod tests {
 
     #[test]
     fn reads_resolv_conf() {
-        let s = "# x\nnameserver 10.0.0.1\nsearch corp\nnameserver fe80::1%eth0\n nameserver  9.9.9.9 \n";
+        let s =
+            "# x\nnameserver 10.0.0.1\nsearch corp\nnameserver fe80::1%eth0\n nameserver  9.9.9.9   # by strongSwan\n";
         assert_eq!(
             nameservers(s),
             vec![
