@@ -1452,6 +1452,7 @@ impl Workspace {
                     label: target.label(),
                     slot: s.ssh_handle.clone(),
                     terminal: term.downgrade(),
+                    options: target.options.sftp.clone(),
                 }),
                 _ => None,
             }

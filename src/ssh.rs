@@ -102,6 +102,8 @@ pub struct SshOptions {
     pub env: BTreeMap<String, String>,
     /// TERM given to the server; empty = xterm-256color.
     pub term: String,
+    /// The SFTP panel of this connection.
+    pub sftp: crate::sftp_panel::SftpOptions,
 }
 
 impl Default for SshOptions {
@@ -116,6 +118,7 @@ impl Default for SshOptions {
             legacy_algorithms: false,
             env: BTreeMap::new(),
             term: String::new(),
+            sftp: Default::default(),
         }
     }
 }

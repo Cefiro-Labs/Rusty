@@ -189,6 +189,10 @@ autenticada (también tras reconectar); si la pestaña aún está conectando, es
   (pasa el ratón por encima para ver qué hace cada uno). También puedes arrastrar desde
   Finder.
 - Las transferencias muestran velocidad y tiempo restante; **Limpiar** quita las terminadas.
+- En la pestaña **Archivos** del perfil SSH: carpeta remota al abrir, carpeta para las
+  descargas, mostrar ocultos, qué hacer si el archivo ya existe (preguntar, sobrescribir,
+  saltar o solo si es más nuevo), conservar fecha y permisos, y cuántos archivos copiar a
+  la vez dentro de una carpeta.
 
 Para que Rusty sepa la carpeta del shell remoto, el título debe ser «user@host: ruta»
 (lo normal en Debian/Ubuntu) o el shell debe enviar OSC 7. En bash, por ejemplo:

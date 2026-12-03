@@ -25,6 +25,101 @@ pub struct Source {
     pub label: String,
     pub slot: HandleSlot,
     pub terminal: WeakEntity<TerminalView>,
+    pub options: SftpOptions,
+}
+
+/// What to do when the destination already has a file with that name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum OnExists {
+    /// Uploads ask first; downloads get a new name ("a (1).txt").
+    #[default]
+    Ask,
+    Overwrite,
+    Skip,
+    /// Only when the source is newer.
+    IfNewer,
+}
+
+impl OnExists {
+    pub const ALL: [OnExists; 4] = [OnExists::Ask, OnExists::Overwrite, OnExists::Skip, OnExists::IfNewer];
+    pub fn label(self) -> &'static str {
+        match self {
+            OnExists::Ask => "Preguntar",
+            OnExists::Overwrite => "Sobrescribir",
+            OnExists::Skip => "Saltar",
+            OnExists::IfNewer => "Solo si es más nuevo",
+        }
+    }
+}
+
+/// SFTP panel settings of an SSH profile.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct SftpOptions {
+    /// Remote folder to open; empty = the terminal's folder, else home.
+    pub remote_dir: String,
+    /// Where downloads go; empty = ~/Downloads.
+    pub local_dir: String,
+    pub show_hidden: bool,
+    pub on_exists: OnExists,
+    /// Keep modification time and permissions.
+    pub preserve: bool,
+    /// Files copied at once inside a folder (1 to 8).
+    pub parallel: u8,
+}
+
+impl Default for SftpOptions {
+    fn default() -> Self {
+        Self {
+            remote_dir: String::new(),
+            local_dir: String::new(),
+            show_hidden: false,
+            on_exists: OnExists::Ask,
+            preserve: false,
+            parallel: 1,
+        }
+    }
+}
+
+pub const PARALLEL: [u8; 4] = [1, 2, 4, 8];
+
+/// How one transfer treats existing files and metadata.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct XferOpts {
+    pub on_exists: OnExists,
+    pub preserve: bool,
+    /// 0 or 1 = one file at a time.
+    pub parallel: usize,
+}
+
+impl From<&SftpOptions> for XferOpts {
+    fn from(o: &SftpOptions) -> Self {
+        Self {
+            on_exists: o.on_exists,
+            preserve: o.preserve,
+            parallel: o.parallel as usize,
+        }
+    }
+}
+
+/// Copy over an existing file? `dst` = None when there is none; times in
+/// seconds since the epoch.
+pub fn should_copy(on: OnExists, src: Option<u64>, dst: Option<Option<u64>>) -> bool {
+    match dst {
+        None => true,
+        Some(d) => match on {
+            OnExists::Ask | OnExists::Overwrite => true,
+            OnExists::Skip => false,
+            OnExists::IfNewer => match (src, d) {
+                (Some(s), Some(d)) => s > d,
+                _ => true,
+            },
+        },
+    }
+}
+
+fn secs(t: SystemTime) -> Option<u64> {
+    t.duration_since(SystemTime::UNIX_EPOCH).ok().map(|d| d.as_secs())
 }
 
 /// Run a future on the SSH runtime and await it from gpui.
@@ -205,8 +300,17 @@ pub async fn download_file(
     remote: String,
     local: &Path,
     cancel: &Cancel,
+    x: &XferOpts,
     mut on_bytes: impl FnMut(u64),
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let attrs = sftp.metadata(remote.clone()).await.ok();
+    if let Ok(m) = std::fs::metadata(local) {
+        let src = attrs.as_ref().and_then(|a| a.mtime).map(u64::from);
+        if !should_copy(x.on_exists, src, Some(m.modified().ok().and_then(secs))) {
+            on_bytes(attrs.as_ref().and_then(|a| a.size).unwrap_or(0));
+            return Ok(false);
+        }
+    }
     let r = async {
         let mut src = sftp.open(remote).await.map_err(|e| e.to_string())?;
         let mut dst = tokio::fs::File::create(local).await.map_err(|e| e.to_string())?;
@@ -221,13 +325,28 @@ pub async fn download_file(
             on_bytes(n as u64);
         }
         dst.flush().await.map_err(|e| e.to_string())?;
-        Ok(())
+        Ok::<(), String>(())
     }
     .await;
     if r.is_err() {
         let _ = tokio::fs::remove_file(local).await;
     }
-    r
+    r?;
+    if x.preserve
+        && let Some(a) = &attrs
+    {
+        if let Some(t) = a.mtime
+            && let Ok(f) = std::fs::File::options().write(true).open(local)
+        {
+            let _ = f.set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(u64::from(t)));
+        }
+        #[cfg(unix)]
+        if let Some(mode) = a.permissions {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(local, std::fs::Permissions::from_mode(mode & 0o7777));
+        }
+    }
+    Ok(true)
 }
 
 /// Upload `local` to `remote`, reporting bytes as they are sent.
@@ -236,8 +355,37 @@ pub async fn upload_file(
     local: &Path,
     remote: String,
     cancel: &Cancel,
+    x: &XferOpts,
     mut on_bytes: impl FnMut(u64),
-) -> Result<(), String> {
+) -> Result<bool, String> {
+    let local_meta = std::fs::metadata(local).ok();
+    if matches!(x.on_exists, OnExists::Skip | OnExists::IfNewer)
+        && let Ok(m) = sftp.metadata(remote.clone()).await
+    {
+        let src = local_meta.as_ref().and_then(|m| m.modified().ok()).and_then(secs);
+        if !should_copy(x.on_exists, src, Some(m.mtime.map(u64::from))) {
+            on_bytes(local_meta.as_ref().map(|m| m.len()).unwrap_or(0));
+            return Ok(false);
+        }
+    }
+    // Times and mode to give the copy, when keeping them.
+    let keep = x.preserve.then(|| {
+        let m = local_meta.as_ref();
+        let t = m.and_then(|m| m.modified().ok()).and_then(secs).map(|s| s as u32);
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            m.map(|m| m.permissions().mode() & 0o7777)
+        };
+        #[cfg(not(unix))]
+        let mode = None;
+        FileAttributes {
+            mtime: t,
+            atime: t,
+            permissions: mode,
+            ..FileAttributes::empty()
+        }
+    });
     let mut src = tokio::fs::File::open(local).await.map_err(|e| e.to_string())?;
     // Write to a sibling temp file and rename it over the target, so a failed
     // upload never leaves the remote file truncated. Falls back to writing in
@@ -274,14 +422,20 @@ pub async fn upload_file(
     .await;
     drop(dst);
     if in_place {
-        return copied;
+        copied?;
+        if let Some(a) = keep {
+            let _ = sftp.set_metadata(remote, a).await;
+        }
+        return Ok(true);
     }
     if let Err(e) = copied {
         let _ = sftp.remove_file(tmp).await;
         return Err(e);
     }
-    // Keep the mode of the file being replaced (best effort).
-    if let Some(mode) = existing.as_ref().and_then(|m| m.permissions) {
+    if let Some(a) = keep {
+        let _ = sftp.set_metadata(tmp.clone(), a).await;
+    } else if let Some(mode) = existing.as_ref().and_then(|m| m.permissions) {
+        // Keep the mode of the file being replaced (best effort).
         let attrs = FileAttributes {
             permissions: Some(mode & 0o7777),
             ..FileAttributes::empty()
@@ -291,16 +445,16 @@ pub async fn upload_file(
     // Atomic replace where the server supports it; plain SFTP rename refuses
     // to overwrite, so the old file is removed first in that case.
     if matches!(sftp.posix_rename(tmp.clone(), remote.clone()).await, Ok(true)) {
-        return Ok(());
+        return Ok(true);
     }
     if sftp.rename(tmp.clone(), remote.clone()).await.is_ok() {
-        return Ok(());
+        return Ok(true);
     }
     if existing.is_some() {
         let _ = sftp.remove_file(remote.clone()).await;
     }
     match sftp.rename(tmp.clone(), remote).await {
-        Ok(()) => Ok(()),
+        Ok(()) => Ok(true),
         Err(e) => {
             let _ = sftp.remove_file(tmp).await;
             Err(e.to_string())
@@ -338,15 +492,69 @@ fn walk_local(root: &Path) -> (Vec<PathBuf>, Vec<(PathBuf, String, u64)>) {
     (dirs, files)
 }
 
-/// Upload a folder into `remote_parent`.
+/// Copy `$jobs` with up to `$x.parallel` at once, in this task (so nothing
+/// has to be `'static`). `$copy` gets a job and a byte reporter and returns
+/// `Result<bool>` (false = skipped). Evaluates to how many were skipped.
+macro_rules! run_jobs {
+    ($jobs:expr, $x:expr, $cancel:expr, $on_bytes:expr, |$job:pat_param, $report:ident| $copy:expr) => {{
+        use std::sync::Mutex;
+        let queue = Mutex::new(std::collections::VecDeque::from($jobs));
+        let on_bytes = Mutex::new($on_bytes);
+        let skipped = std::sync::atomic::AtomicUsize::new(0);
+        // Set by the first failure so the other workers stop taking files.
+        let stop = Cancel::default();
+        let n = $x.parallel.clamp(1, 8);
+        let worker = |slot: usize| {
+            let (queue, on_bytes, skipped, stop) = (&queue, &on_bytes, &skipped, &stop);
+            async move {
+                if slot >= n {
+                    return Ok::<(), String>(());
+                }
+                loop {
+                    $cancel.check()?;
+                    stop.check()?;
+                    let Some($job) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front() else {
+                        return Ok(());
+                    };
+                    let $report = |b: u64| (on_bytes.lock().unwrap_or_else(|e| e.into_inner()))(b);
+                    match $copy.await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            skipped.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        Err(e) => {
+                            stop.cancel();
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        };
+        let r = tokio::join!(worker(0), worker(1), worker(2), worker(3), worker(4), worker(5), worker(6), worker(7));
+        let all = [r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7];
+        // The first real error wins over the stop the others saw.
+        let first = all
+            .iter()
+            .find_map(|r| r.as_ref().err().filter(|e| e.as_str() != CANCELLED))
+            .or_else(|| all.iter().find_map(|r| r.as_ref().err()))
+            .cloned();
+        match first {
+            Some(e) => Err(e),
+            None => Ok(skipped.into_inner()),
+        }
+    }};
+}
+
+/// Upload a folder into `remote_parent`. Returns how many files were skipped.
 pub async fn upload_dir(
     sftp: &SftpSession,
     local: &Path,
     remote_parent: &str,
     cancel: &Cancel,
+    x: &XferOpts,
     mut on_total: impl FnMut(u64),
-    mut on_bytes: impl FnMut(u64),
-) -> Result<(), String> {
+    on_bytes: impl FnMut(u64) + Send,
+) -> Result<usize, String> {
     let name = local
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -366,10 +574,8 @@ pub async fn upload_dir(
             return Err(format!("no se pudo crear {target}"));
         }
     }
-    for (path, rel, _) in files {
-        upload_file(sftp, &path, join_remote(&base, &rel), cancel, &mut on_bytes).await?;
-    }
-    Ok(())
+    let jobs: Vec<(PathBuf, String)> = files.into_iter().map(|(p, rel, _)| (p, join_remote(&base, &rel))).collect();
+    run_jobs!(jobs, x, cancel, on_bytes, |(path, remote), report| upload_file(sftp, &path, remote, cancel, x, report))
 }
 
 /// Validate a single remote filename before joining it onto any local path.
@@ -437,14 +643,22 @@ async fn walk_remote(sftp: &SftpSession, root: &str) -> Result<RemoteTree, Strin
 
 /// Download a remote folder into `local`. Symlinks are skipped for safety;
 /// returns how many were left out.
+/// What a folder download left out.
+#[derive(Debug, Default, Clone, Copy, PartialEq)]
+pub struct DirDownload {
+    pub symlinks: usize,
+    pub skipped: usize,
+}
+
 pub async fn download_dir(
     sftp: &SftpSession,
     remote: &str,
     local: &Path,
     cancel: &Cancel,
+    x: &XferOpts,
     mut on_total: impl FnMut(u64),
-    mut on_bytes: impl FnMut(u64),
-) -> Result<usize, String> {
+    on_bytes: impl FnMut(u64) + Send,
+) -> Result<DirDownload, String> {
     let (dirs, files, symlinks) = walk_remote(sftp, remote).await?;
     on_total(files.iter().map(|f| f.2).sum());
     for d in dirs {
@@ -452,10 +666,12 @@ pub async fn download_dir(
             .await
             .map_err(|e| e.to_string())?;
     }
-    for (path, rel, _) in files {
-        download_file(sftp, path, &local.join(rel), cancel, &mut on_bytes).await?;
-    }
-    Ok(symlinks.len())
+    let jobs: Vec<(String, PathBuf)> = files.into_iter().map(|(p, rel, _)| (p, local.join(rel))).collect();
+    let skipped: usize = run_jobs!(jobs, x, cancel, on_bytes, |(path, dst), report| download_file(sftp, path, &dst, cancel, x, report))?;
+    Ok(DirDownload {
+        symlinks: symlinks.len(),
+        skipped,
+    })
 }
 
 /// Delete a remote folder and everything in it (symlinks are unlinked, never followed).
@@ -636,11 +852,17 @@ impl SftpPanel {
             None => panel.status = Some("Esta pestaña no es SSH. Enfoca una pestaña SSH para ver sus archivos.".into()),
             Some(src) => {
                 panel.label = src.label.clone();
+                panel.show_hidden = src.options.show_hidden;
                 panel.source = Some(src);
                 panel.connect(cx);
             }
         }
         panel
+    }
+
+    /// The profile's SFTP settings (defaults when there is no SSH tab).
+    fn options(&self) -> SftpOptions {
+        self.source.as_ref().map(|s| s.options.clone()).unwrap_or_default()
     }
 
     fn current_handle(&self) -> Option<SshHandle> {
@@ -694,11 +916,18 @@ impl SftpPanel {
                     p.sftp = Some(sftp);
                     p.status = None;
                     p.home = home.clone();
-                    // Start where the shell is, if we can tell.
-                    let start = if p.cwd.is_empty() {
-                        p.terminal_dir(cx).unwrap_or(home)
-                    } else {
+                    // Start in the profile's folder, else where the shell is.
+                    let chosen = p.options().remote_dir.trim().to_string();
+                    let start = if !p.cwd.is_empty() {
                         p.cwd.clone()
+                    } else if chosen == "~" {
+                        home
+                    } else if let Some(r) = chosen.strip_prefix("~/") {
+                        join_remote(&home, r)
+                    } else if !chosen.is_empty() {
+                        chosen
+                    } else {
+                        p.terminal_dir(cx).unwrap_or(home)
                     };
                     p.cd(start, cx);
                 }
@@ -844,12 +1073,26 @@ impl SftpPanel {
             cx.notify();
             return;
         };
-        let downloads = dirs::download_dir().unwrap_or_else(|| {
+        let o = self.options();
+        let chosen = o.local_dir.trim();
+        let downloads = if chosen.is_empty() {
+            dirs::download_dir()
+        } else {
+            Some(crate::ssh_config::expand_tilde(chosen))
+        }
+        .filter(|d| std::fs::create_dir_all(d).is_ok())
+        .unwrap_or_else(|| {
             let d = std::env::temp_dir().join("rusty-downloads");
             let _ = std::fs::create_dir_all(&d);
             d
         });
-        let local = unique_path(downloads.join(safe_name));
+        let x = XferOpts::from(&o);
+        // "Ask" keeps both copies; the other choices act on the same name.
+        let local = if x.on_exists == OnExists::Ask {
+            unique_path(downloads.join(safe_name))
+        } else {
+            downloads.join(safe_name)
+        };
         let remote = join_remote(&self.cwd, &entry.name);
         let is_dir = entry.is_dir;
         let label = if is_dir {
@@ -868,16 +1111,24 @@ impl SftpPanel {
                 let _ = t2.send(Progress::Bytes(idx, n));
             };
             let r = if is_dir {
-                download_dir(&sftp, &remote, &local, &cancel, total, bytes).await.map(|skipped| {
-                    if skipped > 0 {
-                        let _ = tx.send(Progress::Note(
-                            idx,
-                            format!("{skipped} enlace(s) simbólico(s) sin descargar"),
-                        ));
+                download_dir(&sftp, &remote, &local, &cancel, &x, total, bytes).await.map(|d| {
+                    let mut notes = Vec::new();
+                    if d.symlinks > 0 {
+                        notes.push(format!("{} enlace(s) simbólico(s) sin descargar", d.symlinks));
+                    }
+                    if d.skipped > 0 {
+                        notes.push(format!("{} archivo(s) ya existían y se han saltado", d.skipped));
+                    }
+                    if !notes.is_empty() {
+                        let _ = tx.send(Progress::Note(idx, notes.join(" · ")));
                     }
                 })
             } else {
-                download_file(&sftp, remote, &local, &cancel, bytes).await
+                download_file(&sftp, remote, &local, &cancel, &x, bytes).await.map(|copied| {
+                    if !copied {
+                        let _ = tx.send(Progress::Note(idx, "Ya existía; no se ha descargado".into()));
+                    }
+                })
             };
             let _ = tx.send(Progress::Finished(idx, r));
         });
@@ -886,6 +1137,7 @@ impl SftpPanel {
 
     fn upload(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let Some(sftp) = self.sftp.clone() else { return };
+        let x = XferOpts::from(&self.options());
         for local in paths {
             let name = local
                 .file_name()
@@ -918,9 +1170,17 @@ impl SftpPanel {
                     let _ = t2.send(Progress::Bytes(idx, n));
                 };
                 let r = if is_dir {
-                    upload_dir(&sftp, &local, &cwd, &cancel, total, bytes).await
+                    upload_dir(&sftp, &local, &cwd, &cancel, &x, total, bytes).await.map(|skipped| {
+                        if skipped > 0 {
+                            let _ = tx.send(Progress::Note(idx, format!("{skipped} archivo(s) ya existían y se han saltado")));
+                        }
+                    })
                 } else {
-                    upload_file(&sftp, &local, join_remote(&cwd, &name), &cancel, bytes).await
+                    upload_file(&sftp, &local, join_remote(&cwd, &name), &cancel, &x, bytes).await.map(|copied| {
+                        if !copied {
+                            let _ = tx.send(Progress::Note(idx, "Ya existía; no se ha subido".into()));
+                        }
+                    })
                 };
                 let _ = tx.send(Progress::Finished(idx, r));
             });
@@ -930,6 +1190,10 @@ impl SftpPanel {
 
     /// Upload after asking, when something with the same name is already there.
     fn confirm_upload(&mut self, paths: Vec<PathBuf>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.options().on_exists != OnExists::Ask {
+            self.upload(paths, cx);
+            return;
+        }
         let clashes: Vec<String> = paths
             .iter()
             .filter_map(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
@@ -1149,10 +1413,15 @@ impl SftpPanel {
         let task = cx.spawn(async move |this, cx| {
             let tx2 = tx.clone();
             let res = on_tokio(async move {
-                let r = download_file(&sftp, r, &l, &cancel, |n| {
+                let overwrite = XferOpts {
+                    on_exists: OnExists::Overwrite,
+                    ..Default::default()
+                };
+                let r = download_file(&sftp, r, &l, &cancel, &overwrite, |n| {
                     let _ = tx2.send(Progress::Bytes(idx, n));
                 })
-                .await;
+                .await
+                .map(|_| ());
                 #[cfg(unix)]
                 if r.is_ok() {
                     use std::os::unix::fs::PermissionsExt;
@@ -1202,10 +1471,15 @@ impl SftpPanel {
             let sftp = sftp.clone();
             runtime().spawn(async move {
                 let t = tx.clone();
-                let r = upload_file(&sftp, &local, remote, &cancel, |n| {
+                let overwrite = XferOpts {
+                    on_exists: OnExists::Overwrite,
+                    ..Default::default()
+                };
+                let r = upload_file(&sftp, &local, remote, &cancel, &overwrite, |n| {
                     let _ = t.send(Progress::Bytes(idx, n));
                 })
-                .await;
+                .await
+                .map(|_| ());
                 let _ = tx.send(Progress::Finished(idx, r));
             });
             cx.notify();
@@ -1780,5 +2054,18 @@ mod tests {
         assert_eq!(dir_from_title("root@db:/var/log", "/root").as_deref(), Some("/var/log"));
         assert_eq!(dir_from_title("ana@web1: ~", "/home/ana").as_deref(), Some("/home/ana"));
         assert_eq!(dir_from_title("vim notas.txt", "/home/ana"), None);
+    }
+
+    #[test]
+    fn existing_files() {
+        use super::{OnExists, should_copy};
+        // Nothing there: always copy.
+        assert!(should_copy(OnExists::Skip, Some(5), None));
+        assert!(should_copy(OnExists::Overwrite, Some(5), Some(Some(9))));
+        assert!(!should_copy(OnExists::Skip, Some(5), Some(Some(1))));
+        assert!(should_copy(OnExists::IfNewer, Some(9), Some(Some(5))));
+        assert!(!should_copy(OnExists::IfNewer, Some(5), Some(Some(5))));
+        // Unknown times: copy rather than lose a change.
+        assert!(should_copy(OnExists::IfNewer, None, Some(Some(5))));
     }
 }

@@ -41,6 +41,8 @@ enum EditorTab {
     Security,
     /// SSH: reconnect, TERM, environment.
     Session,
+    /// SSH: the SFTP panel.
+    Files,
     /// Terminals: the login script.
     Login,
     /// Serial pages.
@@ -61,6 +63,7 @@ impl EditorTab {
             EditorTab::Forwards => "Redirecciones",
             EditorTab::Security => "Seguridad",
             EditorTab::Session => "Sesión",
+            EditorTab::Files => "Archivos",
             EditorTab::Login => "Inicio de sesión",
             EditorTab::Port => "Puerto",
             EditorTab::Text => "Texto",
@@ -75,7 +78,7 @@ impl EditorTab {
     fn for_kind(kind: KindTag) -> &'static [EditorTab] {
         use EditorTab::*;
         match kind {
-            KindTag::Ssh => &[General, Network, Security, Forwards, Session, Login],
+            KindTag::Ssh => &[General, Network, Security, Forwards, Session, Files, Login],
             KindTag::Rdp => &[General, Display, Devices, Experience, Input],
             // The login script answers terminal output; VNC has none.
             KindTag::Vnc => &[General],
@@ -572,6 +575,8 @@ pub struct ProfileEditor {
     telnet: crate::telnet::TelnetOptions,
     /// TERM for SSH and Telnet.
     term: Entity<TextInput>,
+    sftp_remote: Entity<TextInput>,
+    sftp_local: Entity<TextInput>,
     rdp_w: Entity<TextInput>,
     rdp_h: Entity<TextInput>,
     rdp_folder: Entity<TextInput>,
@@ -765,6 +770,7 @@ impl ProfileEditor {
             }
         }
 
+        let (sftp_remote, sftp_local) = (ssh.sftp.remote_dir.clone(), ssh.sftp.local_dir.clone());
         let this = Self {
             workspace,
             id: profile.id.clone(),
@@ -821,6 +827,8 @@ impl ProfileEditor {
             ssh,
             telnet,
             term: mk("xterm-256color", term, cx),
+            sftp_remote: mk("La del terminal (ej. /var/www o ~/proyecto)", sftp_remote, cx),
+            sftp_local: mk("~/Downloads", sftp_local, cx),
             folder_picker: None,
             initial: String::new(),
             _subs: Vec::new(),
@@ -891,6 +899,8 @@ impl ProfileEditor {
             self.cwd.clone(),
             self.env.clone(),
             self.term.clone(),
+            self.sftp_remote.clone(),
+            self.sftp_local.clone(),
             self.host.clone(),
             self.port.clone(),
             self.user.clone(),
@@ -1038,6 +1048,11 @@ impl ProfileEditor {
                     options: crate::ssh::SshOptions {
                         env: parse_env(&self.text(&self.env, cx))?,
                         term: self.text(&self.term, cx),
+                        sftp: crate::sftp_panel::SftpOptions {
+                            remote_dir: self.text(&self.sftp_remote, cx),
+                            local_dir: self.text(&self.sftp_local, cx),
+                            ..self.ssh.sftp.clone()
+                        },
                         ..self.ssh.clone()
                     },
                 }
@@ -1940,6 +1955,48 @@ impl ProfileEditor {
                 .child(field("Variables de entorno remotas", self.env.clone()))
                 .child(hint("El servidor solo las acepta si su AcceptEnv lo permite (LANG y LC_* casi siempre)."))
                 .child(hint("Para abrir un programa en vez de la shell (htop, tmux attach…), escríbelo en «Shell» en General.")),
+            EditorTab::Files => {
+                use crate::sftp_panel::{OnExists, PARALLEL};
+                let s = &o.sftp;
+                let exists = OnExists::ALL.iter().copied().enumerate().fold(row(), |d, (i, e)| {
+                    d.child(pick(("sftp-exists", i), e.label(), s.on_exists == e, cx, move |o| o.sftp.on_exists = e))
+                });
+                let parallel = PARALLEL.iter().copied().fold(row(), |d, p| {
+                    d.child(pick(("sftp-par", p as usize), p.to_string(), s.parallel.max(1) == p, cx, move |o| {
+                        o.sftp.parallel = p
+                    }))
+                });
+                col.child(field("Carpeta remota al abrir", self.sftp_remote.clone()))
+                    .child(field(
+                        "Carpeta para las descargas",
+                        div()
+                            .flex()
+                            .gap(px(8.))
+                            .child(div().flex_1().child(self.sftp_local.clone()))
+                            .child(
+                                crate::ui::btn("sftp-local-pick", "Elegir…", crate::ui::ButtonKind::Secondary).on_click(
+                                    cx.listener(|ed, _, _, cx| {
+                                        let input = ed.sftp_local.clone();
+                                        ed.pick_folder_into(input, "Carpeta para las descargas", cx);
+                                    }),
+                                ),
+                            ),
+                    ))
+                    .child(check("sftp-hidden", s.show_hidden, "Mostrar los archivos ocultos", cx, |o| {
+                        o.sftp.show_hidden = !o.sftp.show_hidden
+                    }))
+                    .child(crate::ui::divider())
+                    .child(field("Si el archivo ya existe", exists))
+                    .child(hint("«Preguntar» avisa al subir y, al descargar, guarda una copia con otro nombre."))
+                    .child(check(
+                        "sftp-preserve",
+                        s.preserve,
+                        "Conservar la fecha de modificación y los permisos",
+                        cx,
+                        |o| o.sftp.preserve = !o.sftp.preserve,
+                    ))
+                    .child(field("Archivos a la vez al copiar carpetas", parallel))
+            }
             _ => col,
         }
     }
@@ -2007,7 +2064,7 @@ impl ProfileEditor {
                     .child(crate::ui::divider()),
                 cx,
             ),
-            EditorTab::Security | EditorTab::Session => self.render_ssh_page(tab, col, cx),
+            EditorTab::Security | EditorTab::Session | EditorTab::Files => self.render_ssh_page(tab, col, cx),
             EditorTab::Text if self.kind == KindTag::Telnet => self.render_telnet_page(col, cx),
             EditorTab::Forwards => col
                 .child(field("Redirecciones de puertos", self.render_forwards(cx)))
@@ -2058,6 +2115,16 @@ impl ProfileEditor {
                 let d = crate::ssh::SshOptions::default();
                 let o = &self.ssh;
                 n(o.host_key != d.host_key) + n(o.identities_only != d.identities_only) + n(o.legacy_algorithms != d.legacy_algorithms)
+            }
+            EditorTab::Files => {
+                let d = crate::sftp_panel::SftpOptions::default();
+                let o = &self.ssh.sftp;
+                n(!self.sftp_remote.read(cx).text().trim().is_empty())
+                    + n(!self.sftp_local.read(cx).text().trim().is_empty())
+                    + n(o.show_hidden != d.show_hidden)
+                    + n(o.on_exists != d.on_exists)
+                    + n(o.preserve != d.preserve)
+                    + n(o.parallel != d.parallel)
             }
             EditorTab::Session => {
                 n(self.ssh.auto_reconnect)
