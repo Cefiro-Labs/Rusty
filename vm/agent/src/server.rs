@@ -1,0 +1,194 @@
+//! Control server: accepts connections on vsock (or TCP, for tests) and
+//! answers the requests of `proto`, one thread per connection.
+
+use crate::gateway;
+use crate::proto::{self, Request};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream};
+
+/// A bidirectional byte stream that can be split for the pipe mode.
+pub trait Conn: Read + Write + Send + 'static {
+    fn try_clone_conn(&self) -> std::io::Result<Box<dyn Conn>>;
+    fn shutdown_write(&self);
+}
+
+impl Conn for TcpStream {
+    fn try_clone_conn(&self) -> std::io::Result<Box<dyn Conn>> {
+        Ok(Box::new(self.try_clone()?))
+    }
+    fn shutdown_write(&self) {
+        let _ = self.shutdown(Shutdown::Write);
+    }
+}
+
+impl Conn for vsock::VsockStream {
+    fn try_clone_conn(&self) -> std::io::Result<Box<dyn Conn>> {
+        Ok(Box::new(self.try_clone()?))
+    }
+    fn shutdown_write(&self) {
+        let _ = self.shutdown(Shutdown::Write);
+    }
+}
+
+/// Serves `listen`: `vsock:PORT` or `tcp:ADDR:PORT`. Never returns on success.
+pub fn serve(listen: &str) -> Result<(), String> {
+    if let Some(port) = listen.strip_prefix("vsock:") {
+        let port: u32 = port.parse().map_err(|_| format!("puerto vsock no válido: {port}"))?;
+        let l = vsock::VsockListener::bind_with_cid_port(libc::VMADDR_CID_ANY, port)
+            .map_err(|e| format!("vsock {port}: {e}"))?;
+        println!("rusty-agent: escuchando en vsock:{port}");
+        for c in l.incoming().flatten() {
+            std::thread::spawn(move || handle(Box::new(c)));
+        }
+    } else if let Some(addr) = listen.strip_prefix("tcp:") {
+        let l = std::net::TcpListener::bind(addr).map_err(|e| format!("tcp {addr}: {e}"))?;
+        println!("rusty-agent: escuchando en tcp:{addr}");
+        for c in l.incoming().flatten() {
+            std::thread::spawn(move || handle(Box::new(c)));
+        }
+    } else {
+        return Err(format!("dirección no válida: {listen} (vsock:PUERTO o tcp:DIR:PUERTO)"));
+    }
+    Err("el servidor de control terminó".into())
+}
+
+fn handle(conn: Box<dyn Conn>) {
+    let Ok(writer) = conn.try_clone_conn() else { return };
+    let mut writer = writer;
+    let mut reader = BufReader::new(conn);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if line.trim().is_empty() {
+            continue;
+        }
+        let reply = match serde_json::from_str::<Request>(&line) {
+            Err(e) => proto::err(format!("petición no válida: {e}")),
+            Ok(Request::Connect { gw, host, port }) => match gateway::connect(&gw, &host, port) {
+                Ok(target) => {
+                    if writeln!(writer, "{}", proto::ok(serde_json::json!({}))).is_ok() {
+                        pipe(reader, writer, target);
+                    }
+                    return;
+                }
+                Err(e) => proto::err(e),
+            },
+            Ok(req) => dispatch(req),
+        };
+        if writeln!(writer, "{reply}").is_err() {
+            return;
+        }
+    }
+}
+
+fn dispatch(req: Request) -> String {
+    let done = |r: Result<(), String>| r.map_or_else(proto::err, |()| proto::ok(serde_json::json!({})));
+    match req {
+        Request::Ping => proto::ok(serde_json::json!({ "version": env!("CARGO_PKG_VERSION") })),
+        Request::SetTime { unix_ms } => done(set_time(unix_ms)),
+        Request::GwUp { id, vpn } => done(gateway::up(&id, vpn)),
+        Request::GwDown { id } => done(gateway::down(&id)),
+        Request::GwList => proto::ok(serde_json::json!({ "gateways": gateway::list() })),
+        Request::GwLog { id } => {
+            gateway::log(&id).map_or_else(proto::err, |l| proto::ok(serde_json::json!({ "lines": l })))
+        }
+        Request::Exec { argv } => exec(&argv),
+        Request::Poweroff => {
+            println!("rusty-agent: apagando");
+            unsafe {
+                libc::sync();
+                libc::reboot(libc::RB_POWER_OFF);
+            }
+            proto::err("no se pudo apagar")
+        }
+        Request::Connect { .. } => unreachable!("handled by the caller"),
+    }
+}
+
+fn set_time(unix_ms: u64) -> Result<(), String> {
+    let ts = libc::timespec {
+        tv_sec: (unix_ms / 1000) as _,
+        tv_nsec: ((unix_ms % 1000) * 1_000_000) as _,
+    };
+    crate::util::check(
+        unsafe { libc::clock_settime(libc::CLOCK_REALTIME, &ts) },
+        "clock_settime",
+    )
+}
+
+fn exec(argv: &[String]) -> String {
+    let Some((cmd, args)) = argv.split_first() else {
+        return proto::err("orden vacía");
+    };
+    match std::process::Command::new(cmd)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+    {
+        Ok(out) => proto::ok(serde_json::json!({
+            "status": out.status.code().unwrap_or(-1),
+            "stdout": String::from_utf8_lossy(&out.stdout),
+            "stderr": String::from_utf8_lossy(&out.stderr),
+        })),
+        Err(e) => proto::err(format!("{cmd}: {e}")),
+    }
+}
+
+/// Copies both directions until each side closes. `from_client` may hold
+/// bytes the client sent right after the `connect` line.
+fn pipe(mut from_client: BufReader<Box<dyn Conn>>, mut to_client: Box<dyn Conn>, target: TcpStream) {
+    let Ok(mut to_target) = target.try_clone() else { return };
+    let mut from_target = target;
+    let up = std::thread::spawn(move || {
+        let _ = std::io::copy(&mut from_client, &mut to_target);
+        let _ = to_target.shutdown(Shutdown::Write);
+    });
+    let _ = std::io::copy(&mut from_target, &mut to_client);
+    to_client.shutdown_write();
+    let _ = up.join();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    fn start() -> u16 {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for c in l.incoming().flatten() {
+                std::thread::spawn(move || handle(Box::new(c)));
+            }
+        });
+        port
+    }
+
+    fn request(s: &mut BufReader<TcpStream>, line: &str) -> serde_json::Value {
+        writeln!(s.get_mut(), "{line}").unwrap();
+        let mut reply = String::new();
+        s.read_line(&mut reply).unwrap();
+        serde_json::from_str(&reply).unwrap()
+    }
+
+    #[test]
+    fn answers_requests() {
+        let port = start();
+        let mut s = BufReader::new(TcpStream::connect(("127.0.0.1", port)).unwrap());
+        assert_eq!(request(&mut s, r#"{"op":"ping"}"#)["ok"], true);
+        let r = request(&mut s, r#"{"op":"exec","argv":["sh","-c","echo hola; exit 3"]}"#);
+        assert_eq!((r["status"].as_i64(), r["stdout"].as_str()), (Some(3), Some("hola\n")));
+        let r = request(&mut s, r#"{"op":"connect","gw":"nada","host":"x","port":1}"#);
+        assert_eq!(r["ok"], false);
+        assert!(r["error"].as_str().unwrap().contains("no existe"));
+        assert_eq!(request(&mut s, "basura")["ok"], false);
+        assert_eq!(
+            request(&mut s, r#"{"op":"gw_list"}"#)["gateways"],
+            serde_json::json!([])
+        );
+    }
+}
