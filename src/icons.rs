@@ -21,6 +21,7 @@ macro_rules! svg_icon {
 fn icon_bytes(path: &str) -> Option<&'static [u8]> {
     Some(match path {
         "icons/sidebar.svg" => svg_icon!(r#"<rect x="2" y="2.5" width="12" height="11" rx="2"/><line x1="6" y1="2.5" x2="6" y2="13.5"/>"#),
+        "icons/gateway.svg" => svg_icon!(r#"<circle cx="8" cy="8" r="5.5"/><line x1="2.5" y1="8" x2="13.5" y2="8"/><path d="M8 2.5c1.5 1.6 2.3 3.4 2.3 5.5S9.5 11.9 8 13.5C6.5 11.9 5.7 10.1 5.7 8S6.5 4.1 8 2.5z"/>"#),
         "icons/plus.svg" => svg_icon!(r#"<line x1="8" y1="3.5" x2="8" y2="12.5"/><line x1="3.5" y1="8" x2="12.5" y2="8"/>"#),
         "icons/minus.svg" => svg_icon!(r#"<line x1="3.5" y1="8" x2="12.5" y2="8"/>"#),
         "icons/close.svg" => svg_icon!(r#"<line x1="4.2" y1="4.2" x2="11.8" y2="11.8"/><line x1="11.8" y1="4.2" x2="4.2" y2="11.8"/>"#),

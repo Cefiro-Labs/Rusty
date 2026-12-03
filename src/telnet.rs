@@ -1,4 +1,5 @@
 //! Telnet client: minimal option negotiation (ECHO, SGA, NAWS, TERMINAL-TYPE).
+//! Through a gateway, the host name is resolved by the gateway, not the Mac.
 
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -258,6 +259,52 @@ fn echo_bytes(bytes: &[u8]) -> Vec<u8> {
     out
 }
 
+/// The connection: straight TCP, or a local socket joined to a gateway.
+enum Sock {
+    Tcp(TcpStream),
+    Gateway(std::os::unix::net::UnixStream),
+}
+
+impl Sock {
+    fn try_clone(&self) -> std::io::Result<Sock> {
+        Ok(match self {
+            Sock::Tcp(s) => Sock::Tcp(s.try_clone()?),
+            Sock::Gateway(s) => Sock::Gateway(s.try_clone()?),
+        })
+    }
+
+    fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
+        match self {
+            Sock::Tcp(s) => s.shutdown(how),
+            Sock::Gateway(s) => s.shutdown(how),
+        }
+    }
+}
+
+impl Read for Sock {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Sock::Tcp(s) => s.read(buf),
+            Sock::Gateway(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for Sock {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Sock::Tcp(s) => s.write(buf),
+            Sock::Gateway(s) => s.write(buf),
+        }
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Sock::Tcp(s) => s.flush(),
+            Sock::Gateway(s) => s.flush(),
+        }
+    }
+}
+
 struct NawsResizer(flume::Sender<GridSize>);
 
 impl Resizer for NawsResizer {
@@ -266,7 +313,12 @@ impl Resizer for NawsResizer {
     }
 }
 
-pub fn connect_session(host: String, port: u16, opts: TelnetOptions) -> Session {
+pub fn connect_session(
+    host: String,
+    port: u16,
+    opts: TelnetOptions,
+    gateway: Option<crate::gateway::Gateway>,
+) -> Session {
     // Bounded: a flood of output blocks this reader (and so TCP) instead of
     // growing without limit.
     let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
@@ -285,6 +337,7 @@ pub fn connect_session(host: String, port: u16, opts: TelnetOptions) -> Session 
         host: host.clone(),
         port,
         options: opts.clone(),
+        gateway: gateway.clone(),
     });
 
     let link = session.link.clone();
@@ -295,7 +348,17 @@ pub fn connect_session(host: String, port: u16, opts: TelnetOptions) -> Session 
         };
         loop {
             set_link(&link, LINK_CONNECTING);
-            let failure = run_once(&host, port, &opts, &screen_tx, &keys_rx, &resize_rx, &link, &say);
+            let failure = run_once(
+                &host,
+                port,
+                &opts,
+                gateway.as_ref(),
+                &screen_tx,
+                &keys_rx,
+                &resize_rx,
+                &link,
+                &say,
+            );
             // A clean close ends the tab like a shell exit. A failure stays on
             // screen and offers to reconnect, or nobody would see why.
             let Some(e) = failure else { break };
@@ -330,6 +393,7 @@ fn run_once(
     host: &str,
     port: u16,
     opts: &TelnetOptions,
+    gateway: Option<&crate::gateway::Gateway>,
     screen_tx: &flume::Sender<Vec<u8>>,
     keys_rx: &flume::Receiver<Vec<u8>>,
     resize_rx: &flume::Receiver<GridSize>,
@@ -340,30 +404,44 @@ fn run_once(
     if !matches!(host.trim().to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1") {
         say("\x1b[33mAviso: Telnet transmite todo el tráfico (incluidas contraseñas) sin cifrar.\x1b[0m\n".into());
     }
-    let stream = (host, port)
-        .to_socket_addrs()
-        .map_err(|e| e.to_string())
-        .and_then(|addrs| {
-            let mut last_err = "dirección no encontrada".to_string();
-            for addr in addrs {
-                match TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
-                    Ok(s) => return Ok(s),
-                    Err(e) => last_err = e.to_string(),
+    let stream = match gateway {
+        Some(gw) => {
+            say(format!("\x1b[2mSaliendo por el gateway «{}»…\x1b[0m\n", gw.name));
+            // Prompts (an SSH gateway's password) use this tab's screen and keys.
+            let tty = crate::ssh::Tty::new(screen_tx.clone(), keys_rx.clone());
+            crate::ssh::runtime()
+                .block_on(crate::gateway::connect(gw, host, port, "", &tty))
+                .and_then(|s| crate::gateway::blocking_socket(s).map_err(|e| e.to_string()))
+                .map(Sock::Gateway)
+        }
+        None => (host, port)
+            .to_socket_addrs()
+            .map_err(|e| e.to_string())
+            .and_then(|addrs| {
+                let mut last_err = "dirección no encontrada".to_string();
+                for addr in addrs {
+                    match TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
+                        Ok(s) => return Ok(s),
+                        Err(e) => last_err = e.to_string(),
+                    }
                 }
-            }
-            Err(last_err)
-        });
+                Err(last_err)
+            })
+            .map(Sock::Tcp),
+    };
     let stream = match stream {
         Ok(s) => s,
         Err(e) => return Some(e),
     };
     crate::session::set_link(link, crate::session::LINK_UP);
-    let _ = stream.set_nodelay(true);
+    if let Sock::Tcp(s) = &stream {
+        let _ = s.set_nodelay(true);
+    }
     let size = Arc::new(Mutex::new(GridSize { cols: 80, rows: 24 }));
     let naws_on = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let server_echo = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (Ok(w_stream), Ok(s_stream)) = (stream.try_clone(), stream.try_clone()) else {
-        return Some("No se pudo duplicar el socket TCP.".into());
+        return Some("No se pudo duplicar el socket.".into());
     };
     let writer = Arc::new(Mutex::new(w_stream));
     let (stop_tx, stop_rx) = flume::bounded::<()>(1);
@@ -524,7 +602,7 @@ mod tests {
             c.write_all(b"\r\nhola ana\r\n").unwrap();
             got
         });
-        let s = connect_session("127.0.0.1".into(), port, Default::default());
+        let s = connect_session("127.0.0.1".into(), port, Default::default(), None);
         let screen = || {
             use alacritty_terminal::grid::Dimensions;
             use alacritty_terminal::index::{Column, Line, Point};
@@ -552,5 +630,57 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "{}", screen());
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Through a SOCKS5 gateway: the name only the gateway knows is resolved
+    /// there, and the session works both ways.
+    #[test]
+    fn through_gateway() {
+        use std::net::TcpListener;
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let srv = std::thread::spawn(move || {
+            let (mut c, _) = l.accept().unwrap();
+            c.write_all(b"login: ").unwrap();
+            let mut got = Vec::new();
+            let mut b = [0u8; 256];
+            while !got.ends_with(&[b'\r', 0]) {
+                let n = c.read(&mut b).unwrap();
+                got.extend_from_slice(&b[..n]);
+            }
+            c.write_all(b"\r\nhola por el gateway\r\n").unwrap();
+            got
+        });
+        let (sport, seen) = crate::gateway::testing::socks5_server("router-interno");
+        let gw = crate::gateway::testing::socks5_gateway(sport);
+        let s = connect_session("router-interno".into(), port, Default::default(), Some(gw));
+        let screen = || {
+            use alacritty_terminal::grid::Dimensions;
+            use alacritty_terminal::index::{Column, Line, Point};
+            let t = s.term.lock();
+            let g = t.grid();
+            (0..g.screen_lines() as i32)
+                .map(|l| {
+                    (0..g.columns())
+                        .map(|c| g[Point::new(Line(l), Column(c))].c)
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+        let start = std::time::Instant::now();
+        while !screen().contains("login:") {
+            assert!(start.elapsed() < Duration::from_secs(5), "{}", screen());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(screen().contains("gateway «Prueba»"), "{}", screen());
+        s.write(b"ana\r".to_vec());
+        let got = srv.join().unwrap();
+        assert!(got.windows(5).any(|w| w == [b'a', b'n', b'a', b'\r', 0]));
+        while !screen().contains("hola por el gateway") {
+            assert!(start.elapsed() < Duration::from_secs(5), "{}", screen());
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(seen.lock().unwrap().as_slice(), [format!("router-interno:{port}")]);
     }
 }

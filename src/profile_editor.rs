@@ -147,7 +147,7 @@ fn folder_selector_control<V: 'static>(
     let t = theme();
     let store = Store {
         groups: groups.to_vec(),
-        profiles: Vec::new(),
+        ..Default::default()
     };
     let path_label = selected
         .filter(|id| groups.iter().any(|g| g.id == *id))
@@ -366,7 +366,7 @@ fn render_folder_picker<V: 'static>(
     let t = theme();
     let full_store = Store {
         groups: groups.to_vec(),
-        profiles: Vec::new(),
+        ..Default::default()
     };
     let allowed: Vec<Group> = groups
         .iter()
@@ -545,6 +545,9 @@ pub struct ProfileEditor {
     kind: KindTag,
     group: Option<String>,
     color: Option<String>,
+    /// Gateway id, `gateway::DIRECT`, or `None` to use the folder's.
+    gateway: Option<String>,
+    gateways: Vec<crate::gateway::Gateway>,
     auth: AuthMethod,
     save_password: bool,
     groups: Vec<Group>,
@@ -655,7 +658,7 @@ impl ProfileEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let groups = Store::load().map(|s| s.groups).unwrap_or_default();
+        let (groups, gateways) = Store::load().map(|s| (s.groups, s.gateways)).unwrap_or_default();
         let mk = |ph: &str, text: String, cx: &mut Context<Self>| {
             cx.new(|cx| TextInput::new(ph.to_string(), cx).with_text(text))
         };
@@ -801,6 +804,8 @@ impl ProfileEditor {
             kind: profile.kind.tag(),
             group: profile.group.clone(),
             color: profile.color.clone(),
+            gateway: profile.gateway.clone(),
+            gateways,
             auth,
             save_password,
             groups,
@@ -1203,6 +1208,7 @@ impl ProfileEditor {
             name,
             group: self.group.clone(),
             color: self.color.clone(),
+            gateway: self.gateway.clone().filter(|_| self.kind.uses_gateway()),
             login_script,
             terminal: if matches!(self.kind, KindTag::Vnc | KindTag::Rdp) {
                 Default::default()
@@ -2789,6 +2795,23 @@ impl Render for ProfileEditor {
             cx,
         );
 
+        let gateway_field = self.kind.uses_gateway().then(|| {
+            let lookup = Store {
+                groups: self.groups.clone(),
+                gateways: self.gateways.clone(),
+                ..Default::default()
+            };
+            let inherited = lookup.gateway_for(None, self.group.as_deref());
+            crate::gateway_dialog::gateway_chips(
+                "prof-gw",
+                self.gateway.as_deref(),
+                inherited.as_ref(),
+                &self.gateways,
+                |ed: &mut ProfileEditor, g| ed.gateway = g,
+                cx,
+            )
+        });
+
         let mut colors = div().flex().items_center().gap(px(8.)).child(
             div()
                 .id("color-none")
@@ -2971,6 +2994,7 @@ impl Render for ProfileEditor {
                     .when(tab == EditorTab::General, |d| {
                         d.child(field("Nombre", self.name.clone()))
                             .child(field("Carpeta", folder_field))
+                            .when_some(gateway_field, |d, f| d.child(field("Salir por gateway", f)))
                             .child(field("Color", colors))
                             .child(crate::ui::divider())
                     })
@@ -3000,6 +3024,9 @@ pub struct GroupDialog {
     id: Option<String>,
     parent: Option<String>,
     groups: Vec<Group>,
+    /// Gateway for what the folder holds: id, `gateway::DIRECT`, or `None` = the parent's.
+    gateway: Option<String>,
+    gateways: Vec<crate::gateway::Gateway>,
     folder_picker: Option<FolderPicker>,
     name: Entity<TextInput>,
     error: Option<String>,
@@ -3021,6 +3048,7 @@ impl GroupDialog {
             .as_ref()
             .map(|g| g.parent.clone())
             .unwrap_or(default_parent);
+        let gateway = existing.as_ref().and_then(|g| g.gateway.clone());
         let id = existing.map(|g| g.id);
         let name = cx.new(|cx| TextInput::new("Producción, Europa, Clientes…", cx).with_text(text));
         let sub = cx.subscribe_in(&name, window, |d, _, ev: &InputEvent, window, cx| match ev {
@@ -3048,6 +3076,8 @@ impl GroupDialog {
             id,
             parent,
             groups: store.groups,
+            gateway,
+            gateways: store.gateways,
             folder_picker: None,
             name,
             error: None,
@@ -3065,6 +3095,7 @@ impl GroupDialog {
         }
         let id = self.id.clone();
         let parent = self.parent.clone();
+        let gateway = self.gateway.clone();
         let res = Store::load().and_then(|mut s| {
             let valid_parent = parent.filter(|pid| s.groups.iter().any(|g| &g.id == pid));
             if let (Some(self_id), Some(pid)) = (&id, &valid_parent)
@@ -3083,10 +3114,14 @@ impl GroupDialog {
                     if let Some(g) = s.groups.iter_mut().find(|g| &g.id == id) {
                         g.name = name.clone();
                         g.parent = valid_parent;
+                        g.gateway = gateway;
                     }
                 }
                 None => {
-                    s.create_folder(&name, valid_parent);
+                    let new = s.create_folder(&name, valid_parent);
+                    if let Some(g) = s.groups.iter_mut().find(|g| g.id == new) {
+                        g.gateway = gateway;
+                    }
                 }
             }
             s.save()
@@ -3134,6 +3169,22 @@ impl Render for GroupDialog {
             },
             cx,
         );
+        let gateway_field = {
+            let lookup = Store {
+                groups: self.groups.clone(),
+                gateways: self.gateways.clone(),
+                ..Default::default()
+            };
+            let inherited = lookup.gateway_for(None, self.parent.as_deref());
+            crate::gateway_dialog::gateway_chips(
+                "grp-gw",
+                self.gateway.as_deref(),
+                inherited.as_ref(),
+                &self.gateways,
+                |d: &mut GroupDialog, g| d.gateway = g,
+                cx,
+            )
+        };
         let picker_overlay = self.folder_picker.as_ref().map(|picker| {
             render_folder_picker(
                 "Elegir ubicación",
@@ -3188,6 +3239,7 @@ impl Render for GroupDialog {
                     .gap(px(14.))
                     .child(field("Nombre", self.name.clone()))
                     .child(field("Ubicación", location_field))
+                    .child(field("Salir por gateway", gateway_field))
                     .when_some(self.error.clone(), |d, e| {
                         d.child(div().text_size(px(12.)).text_color(to_hsla(t.ansi[1])).child(e))
                     }),

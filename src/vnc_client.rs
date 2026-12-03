@@ -81,6 +81,9 @@ pub struct VncTarget {
     pub name: Option<String>,
     #[serde(default)]
     pub options: VncOptions,
+    /// Where the connection leaves from (see `gateway.rs`); `None` = from the Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<crate::gateway::Gateway>,
 }
 
 impl VncTarget {
@@ -180,15 +183,31 @@ fn is_loopback_host(host: &str) -> bool {
 
 async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume::Receiver<Input>) -> Result<()> {
     tty.info(&format!("Conectando a {}:{} (VNC)…", target.host, target.port));
-    if !is_loopback_host(&target.host) {
+    if let Some(gw) = &target.gateway {
+        tty.info(&format!(
+            "Aviso: VNC no cifra el tráfico. Desde el gateway «{}» hasta el servidor viaja en claro.",
+            gw.name
+        ));
+    } else if !is_loopback_host(&target.host) {
         tty.info("Aviso: VNC no cifra el tráfico de pantalla ni teclado. Usa un túnel SSH en redes no confiables.");
     }
-    let tcp = tokio::time::timeout(
-        Duration::from_secs(15),
-        tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
-    )
-    .await
-    .map_err(|_| anyhow!("tiempo de espera agotado"))??;
+    let tcp = match &target.gateway {
+        Some(gw) => {
+            tty.info(&format!("Saliendo por el gateway «{}»…", gw.name));
+            let s = crate::gateway::connect(gw, &target.host, target.port, &target.user, tty)
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
+            crate::gateway::SyncStream::new(s)
+        }
+        None => crate::gateway::SyncStream::new(Box::new(
+            tokio::time::timeout(
+                Duration::from_secs(15),
+                tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
+            )
+            .await
+            .map_err(|_| anyhow!("tiempo de espera agotado"))??,
+        )),
+    };
 
     let saved = crate::keychain::get_async(target.keychain_id.clone()).await;
     let typed: Arc<Mutex<Option<String>>> = Arc::default();
@@ -638,6 +657,50 @@ mod tests {
         while let Ok(ev) = events.try_recv() {
             assert!(!matches!(ev, ServerEvent::PointerMove { .. }), "solo ver: no debe llegar el ratón");
         }
+    }
+
+    /// Through a SOCKS5 gateway: the name is resolved by the proxy and the
+    /// picture arrives.
+    #[test]
+    fn through_gateway() {
+        let (w, h) = (32u16, 24u16);
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let (server, _events) = VncServer::new(w, h, "prueba".into(), None);
+        let rgba = [10u8, 200, 30, 255].repeat(w as usize * h as usize);
+        let server = std::sync::Arc::new(server);
+        let srv = server.clone();
+        runtime().block_on(async { srv.framebuffer().update_cropped(&rgba, 0, 0, w, h).await.unwrap() });
+        let srv = server.clone();
+        runtime().spawn(async move {
+            let _ = srv.listen(port).await;
+        });
+        std::thread::sleep(Duration::from_millis(200));
+
+        let (sport, seen) = crate::gateway::testing::socks5_server("escritorio-interno");
+        let s = connect_session(VncTarget {
+            host: "escritorio-interno".into(),
+            port,
+            gateway: Some(crate::gateway::testing::socks5_gateway(sport)),
+            ..Default::default()
+        });
+        let r = s.remote.clone().unwrap();
+        let start = Instant::now();
+        loop {
+            {
+                let sc = r.screen.lock().unwrap();
+                if r.is_active() && sc.width == w as u32 && sc.bgra[..4] == [30, 200, 10, 255] {
+                    break;
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(10), "sin imagen:\n{}", screen(&s));
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(screen(&s).contains("gateway «Prueba»"), "{}", screen(&s));
+        assert_eq!(seen.lock().unwrap().as_slice(), [format!("escritorio-interno:{port}")]);
     }
 
     #[test]

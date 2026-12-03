@@ -161,6 +161,9 @@ pub struct SshTarget {
     pub shell: Option<String>,
     #[serde(default)]
     pub options: SshOptions,
+    /// Where the connection leaves from (see `gateway.rs`); `None` = from the Mac.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<crate::gateway::Gateway>,
 }
 
 impl SshTarget {
@@ -197,6 +200,7 @@ impl SshTarget {
             },
             shell: None,
             options: SshOptions::default(),
+            gateway: None,
         }
     }
 
@@ -350,6 +354,8 @@ pub struct Client {
     /// Lets the connect timeout stand still while the user answers a prompt.
     user_wait: Arc<UserWait>,
     host_key: HostKeyPolicy,
+    /// The gateway's own known_hosts; `None` = `~/.ssh/known_hosts`.
+    known_hosts: Option<PathBuf>,
 }
 
 /// Tracks whether the handshake is blocked on the user (host-key question),
@@ -472,6 +478,16 @@ fn cert_authorities(host: &str, port: u16) -> Vec<russh::keys::PublicKey> {
 }
 
 impl Client {
+    /// The known_hosts file that holds this host's key.
+    fn known_hosts_file(&self) -> Result<PathBuf, String> {
+        match &self.known_hosts {
+            Some(p) => Ok(p.clone()),
+            None => dirs::home_dir()
+                .map(|h| h.join(".ssh/known_hosts"))
+                .ok_or_else(|| "no se pudo localizar el directorio HOME".to_string()),
+        }
+    }
+
     /// A certificate signed by a trusted CA, valid now, for this host.
     fn check_certificate(&self, cert: &russh::keys::Certificate) -> Result<(), String> {
         let host_key = russh::keys::PublicKey::from(cert.public_key().clone());
@@ -523,7 +539,9 @@ impl client::Handler for Client {
                 }
             },
         };
-        match russh::keys::check_known_hosts(&self.host, self.port, key) {
+        let file = self.known_hosts_file();
+        let file = file.as_deref().map_err(|e| anyhow!("{e}"))?;
+        match russh::keys::check_known_hosts_path(&self.host, self.port, key, file) {
             Ok(true) => Ok(true),
             Ok(false) if self.host_key == HostKeyPolicy::Strict => {
                 self.tty.error(&format!(
@@ -534,7 +552,7 @@ impl client::Handler for Client {
             }
             Ok(false) if self.host_key == HostKeyPolicy::AcceptNew => {
                 let fp = key.fingerprint(HashAlg::Sha256);
-                match russh::keys::known_hosts::learn_known_hosts(&self.host, self.port, key) {
+                match russh::keys::known_hosts::learn_known_hosts_path(&self.host, self.port, key, file) {
                     Ok(()) => self.tty.info(&format!(
                         "'{}' añadido a known_hosts ({} {fp}).",
                         self.host,
@@ -560,7 +578,9 @@ impl client::Handler for Client {
                         .await?;
                     match a.trim().to_ascii_lowercase().as_str() {
                         "yes" | "y" | "si" | "sí" => {
-                            if let Err(e) = russh::keys::known_hosts::learn_known_hosts(&self.host, self.port, key) {
+                            if let Err(e) =
+                                russh::keys::known_hosts::learn_known_hosts_path(&self.host, self.port, key, file)
+                            {
                                 self.tty.error(&format!("No se pudo guardar en known_hosts: {e}"));
                             } else {
                                 self.tty.info(&format!("'{}' añadido a known_hosts.", self.host));
@@ -788,6 +808,7 @@ fn connect_and_auth<'a>(
             extras,
             user_wait: user_wait.clone(),
             host_key: target.options.host_key,
+            known_hosts: target.gateway.as_ref().map(|g| g.known_hosts_path()),
         };
         let timeout = std::time::Duration::from_secs(u64::from(target.options.connect_timeout_secs.max(1)));
         let late = || anyhow!("tiempo de espera agotado conectando a {}:{}", target.host, target.port);
@@ -803,6 +824,8 @@ fn connect_and_auth<'a>(
             if !earlier.is_empty() {
                 jt.proxy_jump = Some(earlier.join(","));
             }
+            // Behind a gateway, the first hop goes through it too.
+            jt.gateway = target.gateway.clone();
             // Jump hosts connect the same way as the target.
             jt.options = SshOptions {
                 env: BTreeMap::new(),
@@ -817,6 +840,21 @@ fn connect_and_auth<'a>(
             let stream = ch.into_stream();
             jumps.push(jh);
             jumps.append(&mut inner_jumps);
+            timeout_excluding_prompts(
+                timeout,
+                &user_wait,
+                client::connect_stream(client_config(target), stream, handler),
+            )
+            .await
+            .ok_or_else(late)??
+        } else if let Some(gw) = &target.gateway {
+            if target.proxy.kind != crate::proxy::ProxyKind::None {
+                tty.info("El gateway sustituye al proxy del perfil.");
+            }
+            tty.info(&format!("Saliendo por el gateway «{}»…", gw.name));
+            let stream = crate::gateway::connect(gw, &target.host, target.port, &target.user, tty)
+                .await
+                .map_err(|e| anyhow!("{e}"))?;
             timeout_excluding_prompts(
                 timeout,
                 &user_wait,
@@ -855,6 +893,72 @@ fn connect_and_auth<'a>(
         authenticate(&mut handle, target, tty).await?;
         Ok((handle, jumps))
     })
+}
+
+/// A stream to `host:port` opened by an SSH server, as `ssh -J` does: the
+/// way SSH gateways reach hosts for every protocol. `jump` is an alias,
+/// `user@host[:port]` or a chain `a,b`; the jump connections stay open as
+/// long as the stream.
+pub(crate) async fn open_tunnel(jump: &str, host: &str, port: u16, tty: &Tty) -> Result<Box<dyn crate::proxy::Stream>> {
+    let hops: Vec<&str> = jump.split(',').map(str::trim).filter(|h| !h.is_empty()).collect();
+    let Some((last, earlier)) = hops.split_last() else {
+        bail!("falta el servidor SSH del gateway");
+    };
+    let mut jt = SshTarget::resolve(last, &SshConfig::load_default());
+    if !earlier.is_empty() {
+        jt.proxy_jump = Some(earlier.join(","));
+    }
+    tty.info(&format!("Saltando a través de {}…", jt.label()));
+    let (jh, hops) = connect_and_auth(&jt, tty, 1, None).await?;
+    let ch = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        jh.channel_open_direct_tcpip(host.to_string(), u32::from(port), "127.0.0.1", 0),
+    )
+    .await
+    .map_err(|_| anyhow!("tiempo de espera agotado abriendo el túnel a {host}:{port}"))?
+    .with_context(|| format!("abriendo el túnel a {host}:{port}"))?;
+    Ok(Box::new(Tunnel {
+        stream: ch.into_stream(),
+        _jumps: (jh, hops),
+    }))
+}
+
+/// A direct-tcpip channel plus the SSH connections it rides on.
+struct Tunnel {
+    stream: russh::ChannelStream<client::Msg>,
+    _jumps: (Handle<Client>, Vec<Handle<Client>>),
+}
+
+impl tokio::io::AsyncRead for Tunnel {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for Tunnel {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
 }
 
 async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty) -> Result<()> {

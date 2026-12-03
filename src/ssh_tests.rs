@@ -300,7 +300,7 @@ fn ssh_end_to_end() {
     assert_eq!(names.1, vec!["logs", "notas.txt"]);
 
     // 2nd connection: host is known now -> straight to the password prompt.
-    let s2 = connect_session(target);
+    let s2 = connect_session(target.clone());
     wait_for(&s2, "password:");
     assert!(!screen(&s2).contains("(yes/no)"));
     s2.write(b"secret\r".to_vec());
@@ -323,6 +323,29 @@ fn ssh_end_to_end() {
     s2.write(b"exit\r".to_vec());
     wait_exited(&s2);
     assert_eq!(screen(&s2).matches("Pulsa R").count(), 1, "exit no ofrece reconectar");
+
+    // Through a SOCKS5 gateway: the name is resolved by the proxy, and the
+    // host key goes to the gateway's own known_hosts, so the same address
+    // on the gateway's network is asked about again instead of matching.
+    let (sport, seen) = crate::gateway::testing::socks5_server("servidor-interno");
+    let gw = crate::gateway::testing::socks5_gateway(sport);
+    let s3 = connect_session(SshTarget {
+        host: "servidor-interno".into(),
+        gateway: Some(gw.clone()),
+        ..target.clone()
+    });
+    wait_for(&s3, "(yes/no)");
+    assert!(screen(&s3).contains("gateway «Prueba»"), "{}", screen(&s3));
+    s3.write(b"yes\r".to_vec());
+    wait_for(&s3, "password:");
+    s3.write(b"secret\r".to_vec());
+    wait_for(&s3, "bienvenido");
+    assert_eq!(seen.lock().unwrap().as_slice(), [format!("servidor-interno:{port}")]);
+    let gw_kh = std::fs::read_to_string(gw.known_hosts_path()).unwrap();
+    assert!(gw_kh.contains(&format!("[servidor-interno]:{port}")), "{gw_kh}");
+    let kh = std::fs::read_to_string(home.join(".ssh/known_hosts")).unwrap();
+    assert!(!kh.contains("servidor-interno"), "{kh}");
+    drop(s3);
 
     drop(s);
     drop(s2);

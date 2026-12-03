@@ -771,9 +771,12 @@ impl Workspace {
                 }
             }),
             Launch::Ssh(target) => crate::ssh::connect_session(target.clone()),
-            Launch::Telnet { host, port, options } => {
-                crate::telnet::connect_session(host.clone(), *port, options.clone())
-            }
+            Launch::Telnet {
+                host,
+                port,
+                options,
+                gateway,
+            } => crate::telnet::connect_session(host.clone(), *port, options.clone(), gateway.clone()),
             Launch::Serial { device, baud, options } => {
                 crate::serial::connect_session(device.clone(), *baud, options.clone())
             }
@@ -826,7 +829,7 @@ impl Workspace {
     }
 
     pub fn open_profile(&mut self, p: &Profile, window: &mut Window, cx: &mut Context<Self>) {
-        let mut launch = p.launch(&crate::ssh_config::SshConfig::load_default());
+        let mut launch = crate::profiles::launch_of(p);
         self.inherit_cwd(&mut launch, window, cx);
         let color = p.color.as_deref().map(color_by_name);
         self.open_tab_with(launch, Some(p.name.clone()), color, p.setup(), window, cx);
@@ -854,7 +857,7 @@ impl Workspace {
     }
 
     pub fn open_profile_in_split(&mut self, p: &Profile, window: &mut Window, cx: &mut Context<Self>) {
-        let mut launch = p.launch(&crate::ssh_config::SshConfig::load_default());
+        let mut launch = crate::profiles::launch_of(p);
         self.inherit_cwd(&mut launch, window, cx);
         let color = p.color.as_deref().map(color_by_name);
         self.open_in_split(launch, Some(p.name.clone()), color, p.setup(), window, cx);
@@ -945,6 +948,38 @@ impl Workspace {
         let this = cx.entity().downgrade();
         let d = cx.new(|cx| GroupDialog::new(this, group, default_parent, window, cx));
         self.open_modal(d.into(), cx);
+    }
+
+    pub fn gateway_dialog(
+        &mut self,
+        gateway: Option<crate::gateway::Gateway>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let this = cx.entity().downgrade();
+        let d = cx.new(|cx| crate::gateway_dialog::GatewayDialog::new(this, gateway, window, cx));
+        self.open_modal(d.into(), cx);
+    }
+
+    pub fn delete_gateway(&mut self, g: crate::gateway::Gateway, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &format!("¿Borrar el gateway «{}»?", g.name),
+            Some("Los perfiles y carpetas que lo usan pasan a heredar el de su carpeta. Las pestañas abiertas siguen conectadas."),
+            &["Borrar gateway", "Cancelar"],
+            cx,
+        );
+        cx.spawn(async move |ws, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = Store::load().and_then(|mut s| {
+                s.remove_gateway(&g.id);
+                s.save()
+            });
+            let _ = ws.update(cx, |ws, cx| ws.profiles_changed(cx));
+        })
+        .detach();
     }
 
     pub fn open_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1678,6 +1713,20 @@ impl Workspace {
                 .unwrap_or(if active { t.foreground } else { t.muted });
             let pane_count = leaves.len();
             let drag_title = title.clone();
+            // The gateway the shown pane leaves through, as a small badge.
+            let gateway = shown.as_ref().and_then(|tv| {
+                tv.read(cx)
+                    .session()
+                    .launch
+                    .as_ref()
+                    .and_then(Launch::gateway)
+                    .map(|g| {
+                        (
+                            g.name.clone(),
+                            g.color.as_deref().map(color_by_name).unwrap_or(t.accent),
+                        )
+                    })
+            });
             let link_dot = shown.as_ref().and_then(|tv| {
                 match tv.read(cx).session().link.load(std::sync::atomic::Ordering::Relaxed) {
                     crate::session::LINK_CONNECTING => Some(t.ansi[3]),
@@ -1780,6 +1829,29 @@ impl Workspace {
                         .text_ellipsis()
                         .child(title),
                 )
+                .when_some(gateway, |d, (name, color)| {
+                    d.child(
+                        div()
+                            .id(("tab-gw", i))
+                            .flex_none()
+                            .max_w(px(80.))
+                            .px(px(5.))
+                            .h(px(16.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(to_hsla(color).opacity(0.55))
+                            .bg(to_hsla(color).opacity(0.12))
+                            .text_size(px(10.5))
+                            .text_color(to_hsla(color))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .tooltip(crate::ui::tooltip(format!("Sale por el gateway «{name}»")))
+                            .child(name),
+                    )
+                })
                 .when(pane_count > 1, |d| {
                     d.child(
                         div()

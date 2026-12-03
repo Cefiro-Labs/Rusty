@@ -88,6 +88,35 @@ La barra lateral muestra tus perfiles en carpetas (que pueden anidarse) y, apart
 Se guardan en `~/.config/rusty/profiles.toml`; los hosts del antiguo `config.toml` se
 importan la primera vez.
 
+### Gateways
+
+Un gateway es el sitio por el que salen las conexiones de un perfil en vez de salir del
+Mac: un proxy **SOCKS5** o **HTTP CONNECT** (`[usuario:clave@]host:puerto`), un
+**comando** que conecta su entrada y salida con el destino (`%h %p %r`, como
+`ProxyCommand`) o un **salto SSH** (alias de `~/.ssh/config`, `usuario@host[:puerto]` o una
+cadena `a,b`, como `ssh -J`). Sirve para SSH (también para el primer salto de ProxyJump y
+para SFTP), Telnet, VNC y RDP.
+
+- **+ Gateway** abajo en la barra lateral, o clic derecho › **Nuevo gateway…**. Aparecen
+  en la sección **Gateways**; doble clic para editar, clic derecho para borrar.
+- **Salir por gateway** en el editor de perfiles y en el de carpetas: *Heredar* (el de la
+  carpeta más cercana que tenga uno; muestra cuál), *Directo* o un gateway concreto. Una
+  carpeta se lo pasa a todo lo que contiene, subcarpetas incluidas.
+- La barra lateral muestra «vía *gateway*» en cada perfil que sale por uno, y la pestaña
+  lleva una etiqueta con su nombre.
+- El nombre del servidor se resuelve en el gateway, nunca con el DNS del Mac.
+- Un perfil cuyo gateway se ha borrado a mano en `profiles.toml` no conecta en directo:
+  da error hasta que eliges otro. Borrar un gateway desde la barra lateral devuelve a sus
+  perfiles a heredar.
+- Las claves de los servidores alcanzados por un gateway se guardan aparte, porque la misma
+  dirección puede ser otra máquina en la red de cada gateway: SSH en
+  `~/.config/rusty/known_hosts.d/<id>` y RDP en `rdp_known_hosts` con el prefijo
+  `gw/<id>/`. La primera conexión por un gateway vuelve a preguntar por la huella aunque el
+  servidor ya estuviera en `~/.ssh/known_hosts`. Las CA (`@cert-authority`) y las claves
+  revocadas de `~/.ssh/known_hosts` siguen valiendo.
+- Si el perfil SSH tiene además su propio proxy o `ProxyCommand`, manda el gateway.
+- VNC no cifra: desde el gateway hasta el servidor el tráfico va en claro.
+
 ### Local
 
 - **Arranque**: un comando que se escribe al abrir (`htop`, `tmux attach`…), shell de
@@ -230,7 +259,8 @@ cargo test
 ```
 
 Incluye un test de extremo a extremo con un servidor SSH/SFTP en localhost, Telnet contra
-un servidor local y Serie contra un pseudoterminal. Tests opcionales contra un OpenSSH real:
+un servidor local y Serie contra un pseudoterminal. SSH, Telnet y VNC se prueban también a
+través de un gateway SOCKS5 en localhost (el de RDP va en su test opcional). Tests opcionales contra un OpenSSH real:
 
 ```bash
 RUSTY_SSHD_PORT=2222 RUSTY_SSHD_KEY=~/.ssh/clave_de_prueba RUSTY_SSHD_CA=ca.pub cargo test real_openssh -- --ignored

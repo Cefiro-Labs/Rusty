@@ -1,6 +1,8 @@
 mod config;
 mod forward;
 mod forwards_dialog;
+mod gateway;
+mod gateway_dialog;
 mod gradients;
 mod icons;
 mod keychain;
