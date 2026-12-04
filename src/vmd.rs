@@ -609,10 +609,10 @@ fn gateway_up_leader(
                         if we_started && !other_waiters {
                             let _ = request(&json!({ "op": "gw_down", "id": id }));
                         }
-                        return (
-                            Err(format!("conexión a la VPN «{}» cancelada", gw.name)),
-                            cancelled() && other_waiters,
-                        );
+                        // Other tabs still wait for this VPN: hand the question
+                        // over to one of them instead of failing them all with
+                        // the tunnel left waiting for an answer.
+                        return (Err(format!("conexión a la VPN «{}» cancelada", gw.name)), other_waiters);
                     }
                 }
             }

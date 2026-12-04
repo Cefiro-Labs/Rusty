@@ -609,7 +609,6 @@ const FORBIDDEN_OVPN_DIRECTIVES: &[&str] = &[
     "setenv-safe",
     "user",
     "group",
-    "pkcs12",
 ];
 
 /// Inline PEM/key blocks whose body is not parsed as directives.
@@ -624,6 +623,7 @@ const OVPN_OPAQUE_TAGS: &[&str] = &[
     "dh",
     "secret",
     "crl-verify",
+    "pkcs12",
 ];
 
 fn validate_openvpn_conf(config: &str) -> Result<(), String> {
@@ -664,13 +664,13 @@ fn validate_openvpn_conf(config: &str) -> Result<(), String> {
         {
             return Err(format!("auth-user-pass con ruta externa no permitida: {arg}"));
         }
-        if directive == "crl-verify"
+        if matches!(directive.as_str(), "crl-verify" | "pkcs12")
             && let Some(arg) = parts.next()
             && !arg.starts_with('#')
             && !arg.starts_with(';')
             && arg != "[inline]"
         {
-            return Err("crl-verify con ruta externa no permitida".into());
+            return Err(format!("{directive} con ruta externa no permitida"));
         }
     }
     Ok(())
@@ -1160,6 +1160,8 @@ mod tests {
         assert!(validate_openvpn_conf("remote vpn 1194\nscript-security 3\n").is_err());
         assert!(validate_openvpn_conf("remote vpn 1194\n--up /bin/sh\n").is_err());
         assert!(validate_openvpn_conf("remote vpn 1194\nPLUGIN /tmp/evil.so\n").is_err());
+        assert!(validate_openvpn_conf("remote vpn 1194\n<pkcs12>\nTUlJ\n</pkcs12>\n").is_ok());
+        assert!(validate_openvpn_conf("remote vpn 1194\npkcs12 /var/lib/rusty/gw1/x.p12\n").is_err());
         assert!(validate_openvpn_conf("remote vpn 1194\nauth-user-pass /etc/shadow\n").is_err());
         assert!(validate_openvpn_conf("<connection>\ntls-verify /bin/sh\n</connection>\n").is_err());
     }

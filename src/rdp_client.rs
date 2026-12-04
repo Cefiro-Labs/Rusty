@@ -464,14 +464,28 @@ async fn check_server_key(
     let id = known_hosts_key(gateway, &clean_host, port);
     let fp = fingerprint(key);
     let path = known_hosts_path().ok_or_else(|| anyhow!("no se pudo localizar el directorio HOME"))?;
-    let existing = {
+    // Earlier versions named a gateway's entries differently: a key trusted
+    // there still counts, and is saved again under the current name.
+    let legacy_id = gateway.map(|g| format!("{}{clean_host}:{port}", g.legacy_rdp_key_prefix()));
+    let (existing, from_legacy) = {
         let _guard = RDP_KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let text = std::fs::read_to_string(&path).unwrap_or_default();
-        text.lines()
-            .find_map(|l| l.split_once(' ').filter(|(h, _)| *h == id).map(|(_, f)| f.to_string()))
+        match lookup_known(&text, &id) {
+            Some(f) => (Some(f), false),
+            None => match legacy_id.as_deref().and_then(|l| lookup_known(&text, l)) {
+                Some(f) => (Some(f), true),
+                None => (None, false),
+            },
+        }
     };
     match existing {
-        Some(known) if known == fp => Ok(()),
+        Some(known) if known == fp => {
+            if from_legacy {
+                let _guard = RDP_KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+                let _ = remember_key(&path, &id, &fp);
+            }
+            Ok(())
+        }
         Some(_) => bail!(
             "¡ATENCIÓN! LA CLAVE DEL SERVIDOR RDP HA CAMBIADO.\n\
              Alguien podría estar interceptando la conexión. Si el cambio es legítimo,\n\
@@ -491,36 +505,46 @@ async fn check_server_key(
                 }
             }
             let _guard = RDP_KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(dir) = path.parent() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-            // Re-read under lock so concurrent RDP connections never clobber each other.
-            let mut next = std::fs::read_to_string(&path).unwrap_or_default();
-            if next
-                .lines()
-                .any(|l| l.split_once(' ').is_some_and(|(h, _)| h == id))
-            {
-                return Ok(());
-            }
-            if !next.is_empty() && !next.ends_with('\n') {
-                next.push('\n');
-            }
-            next.push_str(&format!("{id} {fp}\n"));
-            let tmp = path.with_extension(format!("tmp-{}", crate::profiles::new_id("kh")));
-            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
-                }
-                use std::io::Write;
-                if f.write_all(next.as_bytes()).is_ok() && f.sync_all().is_ok() {
-                    let _ = std::fs::rename(&tmp, &path);
-                } else {
-                    let _ = std::fs::remove_file(&tmp);
-                }
-            }
-            Ok(())
+            remember_key(&path, &id, &fp)
+        }
+    }
+}
+
+/// The fingerprint saved for `id` in the text of `rdp_known_hosts`.
+fn lookup_known(text: &str, id: &str) -> Option<String> {
+    text.lines()
+        .find_map(|l| l.split_once(' ').filter(|(h, _)| *h == id).map(|(_, f)| f.to_string()))
+}
+
+/// Saves `id fp` in `rdp_known_hosts` (call with `RDP_KH_LOCK` held). The
+/// file is read again first: another connection may have saved this server
+/// meanwhile, and then its key must be the same one.
+fn remember_key(path: &std::path::Path, id: &str, fp: &str) -> Result<()> {
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let mut next = std::fs::read_to_string(path).unwrap_or_default();
+    match lookup_known(&next, id) {
+        Some(known) if known == fp => return Ok(()),
+        Some(_) => bail!("la clave del servidor RDP {id} ha cambiado mientras se conectaba"),
+        None => {}
+    }
+    if !next.is_empty() && !next.ends_with('\n') {
+        next.push('\n');
+    }
+    next.push_str(&format!("{id} {fp}\n"));
+    let tmp = path.with_extension(format!("tmp-{}", crate::profiles::new_id("kh")));
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = f.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        use std::io::Write;
+        if f.write_all(next.as_bytes()).is_ok() && f.sync_all().is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        } else {
+            let _ = std::fs::remove_file(&tmp);
         }
     }
 }
@@ -1345,6 +1369,21 @@ mod real {
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
+    /// Saving a server never overwrites a different key saved meanwhile.
+    #[test]
+    fn remember_key_checks_the_saved_one() {
+        let dir = std::env::temp_dir().join(format!("rusty-rdpkh-{}", std::process::id()));
+        let path = dir.join("rdp_known_hosts");
+        super::remember_key(&path, "gw/a/h:3389", "aa").unwrap();
+        super::remember_key(&path, "gw/a/h:3389", "aa").unwrap();
+        assert!(super::remember_key(&path, "gw/a/h:3389", "bb").is_err());
+        super::remember_key(&path, "h:3389", "cc").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, "gw/a/h:3389 aa\nh:3389 cc\n");
+        assert_eq!(super::lookup_known(&text, "h:3389").as_deref(), Some("cc"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
             .unwrap()
             .port();
         let mut child = std::process::Command::new(bin)
