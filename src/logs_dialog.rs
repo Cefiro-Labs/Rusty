@@ -74,11 +74,11 @@ pub fn open(gateway: Option<(String, String)>, window: &mut Window, cx: &mut App
         sources.extend([Source::Daemon, Source::Console, Source::Network]);
         let poll = cx.spawn(async move |this, cx| {
             loop {
-                let Ok(source) = this.update(cx, |d, _| d.sources[d.current].clone()) else {
+                let Ok(source) = this.update(cx, |d: &mut LogsDialog, _| d.sources[d.current].clone()) else {
                     break;
                 };
                 let lines = cx.background_executor().spawn(async move { source.read() }).await;
-                if this.update(cx, |d, cx| d.show(lines, cx)).is_err() {
+                if this.update(cx, |d: &mut LogsDialog, cx| d.show(lines, cx)).is_err() {
                     break;
                 }
                 cx.background_executor().timer(Duration::from_secs(2)).await;
