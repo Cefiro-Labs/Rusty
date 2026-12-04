@@ -12,6 +12,7 @@
 //! - IPsec (IKEv2): server, identities and EAP password or a PKCS#12
 //!   certificate, turned into a swanctl.conf for the gateway's own charon.
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -504,12 +505,103 @@ pub enum IpsecAuth<'a> {
         p12: &'a [u8],
         password: &'a str,
     },
+    /// IKEv2 with a pre-shared key on both sides (macOS "Shared secret").
+    Psk { secret: &'a str },
+    /// IKEv1 with a group pre-shared key plus XAuth user and password: what
+    /// macOS calls "Cisco IPSec" (ASA, Meraki, many firewalls). The group
+    /// name is [`IpsecOptions::local_id`].
+    Xauth {
+        psk: &'a str,
+        user: &'a str,
+        password: &'a str,
+    },
+}
+
+/// Settings of an IPsec gateway beyond server and credentials, as the
+/// strongSwan app and the macOS VPN settings offer them. The default
+/// produces the swanctl.conf of earlier versions, byte for byte.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IpsecOptions {
+    /// IKEv1 with XAuth (Cisco IPSec) instead of IKEv2.
+    #[serde(skip_serializing_if = "is_false")]
+    pub ikev1: bool,
+    /// IKEv2 with a pre-shared key instead of EAP or a certificate.
+    #[serde(skip_serializing_if = "is_false")]
+    pub psk: bool,
+    /// Our identity (EAP, PSK) or the group name (IKEv1).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub local_id: String,
+    /// IKE proposals (`aes256-sha256-modp2048,…`); empty: strongSwan's.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub ike: String,
+    /// ESP proposals; empty: strongSwan's.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub esp: String,
+    /// Dead peer detection interval in seconds (0: 30 s).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub dpd: u32,
+    /// Turn MOBIKE off (some servers break when the client's address changes).
+    #[serde(skip_serializing_if = "is_false")]
+    pub no_mobike: bool,
+    /// Networks sent through the tunnel (`10.0.0.0/8, 192.168.1.0/24`);
+    /// empty: everything.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub routes: String,
+}
+
+impl IpsecOptions {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 /// A swanctl.conf string value, quoted.
 fn swan_str(what: &str, v: &str) -> Result<String, String> {
     one_line(what, v)?;
     Ok(format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")))
+}
+
+/// A swanctl.conf secret: quoted, or base64 when swanctl would read it as
+/// hex or base64 (`0x…`, `0s…`).
+fn swan_secret(what: &str, v: &str) -> Result<String, String> {
+    use base64::Engine;
+    one_line(what, v)?;
+    if v.starts_with("0x") || v.starts_with("0s") {
+        Ok(format!(
+            "0s{}",
+            base64::engine::general_purpose::STANDARD.encode(v.as_bytes())
+        ))
+    } else {
+        swan_str(what, v)
+    }
+}
+
+/// A proposal list as typed (`aes256-sha256-modp2048, aes128…`), checked.
+fn swan_proposals(what: &str, v: &str) -> Result<String, String> {
+    let list: Vec<&str> = v.split([',', ' ']).map(str::trim).filter(|p| !p.is_empty()).collect();
+    if list
+        .iter()
+        .any(|p| !p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_'))
+    {
+        return Err(format!("{what}: solo letras, números y guiones, separados por comas"));
+    }
+    Ok(list.join(","))
+}
+
+/// Networks for `remote_ts` (`10.0.0.0/8, 192.168.1.0/24`), checked.
+fn swan_routes(v: &str) -> Result<String, String> {
+    let mut out = Vec::new();
+    for net in v.split([',', ' ', ';']).map(str::trim).filter(|n| !n.is_empty()) {
+        let (addr, len) = net.split_once('/').unwrap_or((net, ""));
+        let ip: std::net::IpAddr = addr.parse().map_err(|_| format!("red no válida en las rutas: {net}"))?;
+        let max = if ip.is_ipv4() { 32 } else { 128 };
+        if !len.is_empty() && len.parse::<u8>().map_or(true, |l| l > max) {
+            return Err(format!("prefijo no válido en las rutas: {net}"));
+        }
+        out.push(net.to_string());
+    }
+    Ok(out.join(","))
 }
 
 /// Splits a PEM bundle into individual `-----BEGIN CERTIFICATE-----…-----END CERTIFICATE-----`
@@ -538,38 +630,61 @@ fn split_pem_certs(pem: &str) -> Vec<String> {
 /// XFRM interface id of the gateway's `ipsec0` (the agent's IPSEC_IF_ID).
 const IPSEC_IF_ID: u32 = 0x52;
 
-/// The `vpn` object of a `gw_up` request for IKEv2: a swanctl.conf that
-/// routes everything through the gateway's `ipsec0`, plus its files.
-/// `remote_id` defaults to the server name; `ca_pem` replaces the system CAs.
+/// IKEv1 proposals tried when none are given: what Cisco ASA and most
+/// firewalls offer to their "Cisco IPSec" clients, then strongSwan's.
+const IKEV1_IKE: &str = "aes256-sha1-modp1024,aes128-sha1-modp1024,3des-sha1-modp1024,aes256-sha256-modp2048,default";
+const IKEV1_ESP: &str = "aes256-sha1,aes128-sha1,3des-sha1,default";
+
+/// The `vpn` object of a `gw_up` request for IKEv2 with default settings.
 pub fn ipsec_request(server: &str, remote_id: &str, auth: &IpsecAuth, ca_pem: Option<&str>) -> Result<Value, String> {
+    ipsec_request_with(server, remote_id, auth, ca_pem, &IpsecOptions::default())
+}
+
+/// The `vpn` object of a `gw_up` request for IPsec: a swanctl.conf that
+/// routes the tunnel through the gateway's `ipsec0`, plus its files.
+/// `remote_id` defaults to the server name (any, with a pre-shared key);
+/// `ca_pem` replaces the system CAs.
+pub fn ipsec_request_with(
+    server: &str,
+    remote_id: &str,
+    auth: &IpsecAuth,
+    ca_pem: Option<&str>,
+    opts: &IpsecOptions,
+) -> Result<Value, String> {
     use base64::Engine;
     let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
     let server = server.trim();
     if server.is_empty() {
         return Err("falta el servidor de la VPN".into());
     }
-    let remote_id = if remote_id.trim().is_empty() {
-        server
-    } else {
-        remote_id.trim()
+    let ikev1 = matches!(auth, IpsecAuth::Xauth { .. });
+    let psk = matches!(auth, IpsecAuth::Psk { .. } | IpsecAuth::Xauth { .. });
+    let remote_id = match remote_id.trim() {
+        "" if psk => "%any",
+        "" => server,
+        id => id,
+    };
+    let local_id = opts.local_id.trim();
+    let id_line = |indent: &str| -> Result<String, String> {
+        Ok(if local_id.is_empty() {
+            String::new()
+        } else {
+            format!("{indent}id = {}\n", swan_str("la identidad local", local_id)?)
+        })
     };
     let mut files = serde_json::Map::new();
-    let (local, secrets) = match auth {
+    let (locals, secrets) = match auth {
         IpsecAuth::Eap { user, password } => {
             if user.trim().is_empty() {
                 return Err("falta el usuario".into());
             }
             let user = swan_str("el usuario", user.trim())?;
-            one_line("la contraseña", password)?;
-            // Passwords starting with `0x` or `0s` are parsed by swanctl as hex/base64
-            // unless explicitly encoded as `0s<base64>`.
-            let secret = if password.starts_with("0x") || password.starts_with("0s") {
-                format!("0s{}", b64(password.as_bytes()))
-            } else {
-                swan_str("la contraseña", password)?
-            };
+            let secret = swan_secret("la contraseña", password)?;
             (
-                format!("      auth = eap\n      eap_id = {user}\n"),
+                format!(
+                    "    local {{\n      auth = eap\n      eap_id = {user}\n{}    }}\n",
+                    id_line("      ")?
+                ),
                 format!("  eap-rusty {{\n    id = {user}\n    secret = {secret}\n  }}\n"),
             )
         }
@@ -584,10 +699,42 @@ pub fn ipsec_request(server: &str, remote_id: &str, auth: &IpsecAuth, ca_pem: Op
                 format!("      id = {}\n", swan_str("la identidad", id.trim())?)
             };
             (
-                format!("      auth = pubkey\n{id_line}"),
+                format!("    local {{\n      auth = pubkey\n{id_line}    }}\n"),
                 format!(
                     "  pkcs12-rusty {{\n    file = client.p12\n    secret = {}\n  }}\n",
                     swan_str("la contraseña del certificado", password)?
+                ),
+            )
+        }
+        IpsecAuth::Psk { secret } => {
+            if secret.is_empty() {
+                return Err("falta la clave compartida".into());
+            }
+            (
+                format!("    local {{\n      auth = psk\n{}    }}\n", id_line("      ")?),
+                format!(
+                    "  ike-rusty {{\n    secret = {}\n  }}\n",
+                    swan_secret("la clave compartida", secret)?
+                ),
+            )
+        }
+        IpsecAuth::Xauth { psk, user, password } => {
+            if psk.is_empty() {
+                return Err("falta la clave compartida del grupo".into());
+            }
+            if user.trim().is_empty() {
+                return Err("falta el usuario".into());
+            }
+            let user = swan_str("el usuario", user.trim())?;
+            (
+                format!(
+                    "    local-1 {{\n      auth = psk\n{}    }}\n    local-2 {{\n      auth = xauth\n      xauth_id = {user}\n    }}\n",
+                    id_line("      ")?
+                ),
+                format!(
+                    "  ike-rusty {{\n    secret = {}\n  }}\n  xauth-rusty {{\n    id = {user}\n    secret = {}\n  }}\n",
+                    swan_secret("la clave compartida", psk)?,
+                    swan_secret("la contraseña", password)?
                 ),
             )
         }
@@ -605,25 +752,52 @@ pub fn ipsec_request(server: &str, remote_id: &str, auth: &IpsecAuth, ca_pem: Op
             }
         }
     }
+    // Optional lines: none of them with the default options.
+    let mut conn_extra = String::new();
+    let ike = match swan_proposals("las propuestas IKE", &opts.ike)? {
+        p if p.is_empty() && ikev1 => IKEV1_IKE.to_string(),
+        p => p,
+    };
+    if !ike.is_empty() {
+        conn_extra += &format!("    proposals = {ike}\n");
+    }
+    if ikev1 {
+        conn_extra += "    aggressive = yes\n";
+    }
+    if opts.no_mobike && !ikev1 {
+        conn_extra += "    mobike = no\n";
+    }
+    let mut child_extra = String::new();
+    let esp = match swan_proposals("las propuestas ESP", &opts.esp)? {
+        p if p.is_empty() && ikev1 => IKEV1_ESP.to_string(),
+        p => p,
+    };
+    if !esp.is_empty() {
+        child_extra += &format!("        esp_proposals = {esp}\n");
+    }
+    let routes = match swan_routes(&opts.routes)? {
+        r if r.is_empty() => "0.0.0.0/0".to_string(),
+        r => r,
+    };
+    let dpd = if opts.dpd == 0 { 30 } else { opts.dpd.clamp(5, 3600) };
+    let remote_auth = if psk { "psk" } else { "pubkey" };
     let config = format!(
         "connections {{
   rusty {{
-    version = 2
+    version = {version}
     remote_addrs = {server}
     vips = 0.0.0.0
     if_id_in = {IPSEC_IF_ID}
     if_id_out = {IPSEC_IF_ID}
-    dpd_delay = 30s
-    local {{
-{local}    }}
-    remote {{
-      auth = pubkey
+    dpd_delay = {dpd}s
+{conn_extra}{locals}    remote {{
+      auth = {remote_auth}
       id = {remote_id}
     }}
     children {{
       rusty {{
-        remote_ts = 0.0.0.0/0
-        if_id_in = {IPSEC_IF_ID}
+        remote_ts = {routes}
+{child_extra}        if_id_in = {IPSEC_IF_ID}
         if_id_out = {IPSEC_IF_ID}
         set_mark_out = 0/0x1
         updown = /usr/sbin/rusty-agent ipsec-updown
@@ -636,10 +810,665 @@ pub fn ipsec_request(server: &str, remote_id: &str, auth: &IpsecAuth, ca_pem: Op
 secrets {{
 {secrets}}}
 ",
+        version = if ikev1 { 1 } else { 2 },
         server = swan_str("el servidor", server)?,
         remote_id = swan_str("la identidad del servidor", remote_id)?,
     );
     Ok(json!({ "type": "ipsec", "config": config, "files": files }))
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
+/// Secrets of a gateway beyond its password, kept together in the Keychain
+/// (never in `profiles.toml`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct VpnSecrets {
+    /// Seed of the software token (base32, or hex with `0x`) that generates
+    /// the OTP codes, like RSA/TOTP soft tokens in the official clients.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub token: String,
+    /// Client certificate, base64: PKCS#12 or PEM for openconnect, PEM for
+    /// FortiGate.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cert: String,
+    /// FortiGate: the client certificate's PEM private key, base64.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub key: String,
+    /// Password of the client certificate (openconnect) or of the private
+    /// key of an OpenVPN profile.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub key_password: String,
+    /// IPsec pre-shared key (IKEv2 PSK, or the IKEv1 group secret).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub psk: String,
+}
+
+impl VpnSecrets {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Inserts `key: value` in a request object.
+fn put(req: &mut Value, key: &str, value: impl Into<Value>) {
+    if let Some(o) = req.as_object_mut() {
+        o.insert(key.into(), value.into());
+    }
+}
+
+/// Minimum TLS versions offered in the editors.
+pub const TLS_VERSIONS: &[&str] = &["1.0", "1.1", "1.2", "1.3"];
+
+fn check_tls(v: &str) -> Result<(), String> {
+    if v.is_empty() || TLS_VERSIONS.contains(&v) {
+        Ok(())
+    } else {
+        Err(format!("versión de TLS no válida: {v}"))
+    }
+}
+
+/// OpenVPN settings that override the imported profile, as OpenVPN Connect
+/// and Tunnelblick offer them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenvpnOptions {
+    /// `udp` or `tcp`; empty: the profile's.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub proto: String,
+    /// `host` or `host:port` replacing the profile's servers.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub server: String,
+    /// Seconds to wait for each server (0: OpenVPN's).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub timeout: u32,
+    /// Minimum TLS version; empty: the profile's.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub tls_min: String,
+    /// Old ciphers (BF-CBC, CBC data channels) and OpenSSL security level 0,
+    /// for old servers ("Security level: insecure" in OpenVPN Connect).
+    #[serde(skip_serializing_if = "is_false")]
+    pub legacy: bool,
+    /// Accept compression pushed by the server.
+    #[serde(skip_serializing_if = "is_false")]
+    pub compression: bool,
+    /// Tunnel MTU (0: the profile's).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub mtu: u32,
+    /// Ignore the IPv6 addresses and routes the server pushes.
+    #[serde(skip_serializing_if = "is_false")]
+    pub no_ipv6: bool,
+}
+
+impl OpenvpnOptions {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Splits `host`, `host:port`, `[v6]` or `[v6]:port`.
+fn host_port(v: &str) -> (&str, Option<&str>) {
+    if let Some(rest) = v.strip_prefix('[')
+        && let Some((h, tail)) = rest.split_once(']')
+    {
+        return (h, tail.strip_prefix(':'));
+    }
+    match v.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h, Some(p)),
+        _ => (v, None),
+    }
+}
+
+/// Applies `opts` to a sanitized OpenVPN configuration.
+pub fn apply_openvpn_options(config: &str, opts: &OpenvpnOptions) -> Result<String, String> {
+    if opts.is_default() {
+        return Ok(config.to_string());
+    }
+    let proto = match opts.proto.as_str() {
+        "" => None,
+        "udp" => Some("udp"),
+        "tcp" => Some("tcp-client"),
+        p => return Err(format!("protocolo OpenVPN no válido: {p}")),
+    };
+    check_tls(&opts.tls_min)?;
+    let server = opts.server.trim();
+    one_line("el servidor", server)?;
+    let mut out = String::with_capacity(config.len() + 256);
+    let mut in_tag: Option<String> = None;
+    let mut first_port: Option<String> = None;
+    for line in config.lines() {
+        let trimmed = line.trim();
+        if let Some(tag) = &in_tag {
+            out.push_str(line);
+            out.push('\n');
+            if trimmed.eq_ignore_ascii_case(&format!("</{tag}>")) {
+                in_tag = None;
+            }
+            continue;
+        }
+        if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+            let lower = inner.to_ascii_lowercase();
+            if lower == "connection" && !server.is_empty() {
+                return Err("el perfil tiene bloques <connection>: cambia el servidor en el propio .ovpn".into());
+            }
+            if OVPN_OPAQUE_TAGS.contains(&lower.as_str()) {
+                in_tag = Some(lower);
+            }
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let words = tokenize_ovpn_line(line);
+        let directive = words
+            .first()
+            .map(|w| w.trim_start_matches('-').to_ascii_lowercase())
+            .unwrap_or_default();
+        match directive.as_str() {
+            "remote" => {
+                if first_port.is_none() {
+                    first_port = Some(words.get(2).cloned().unwrap_or_else(|| "1194".into()));
+                }
+                if !server.is_empty() {
+                    continue;
+                }
+                if proto.is_some() && words.len() > 3 {
+                    // The protocol of each remote would win over `proto`.
+                    out.push_str(&format!("remote {} {}\n", words[1], words[2]));
+                    continue;
+                }
+            }
+            "proto" if proto.is_some() => continue,
+            "remote-random" if !server.is_empty() => continue,
+            _ => {}
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str("# Rusty: opciones del editor de gateways\n");
+    if !server.is_empty() {
+        let (host, port) = host_port(server);
+        let port = port.map(str::to_string).or(first_port).unwrap_or_else(|| "1194".into());
+        if host.is_empty() || host.starts_with('-') || host.contains(char::is_whitespace) {
+            return Err(format!("servidor no válido: {server}"));
+        }
+        if port.parse::<u16>().map_or(true, |p| p == 0) {
+            return Err(format!("puerto no válido: {port}"));
+        }
+        out.push_str(&format!("remote {host} {port}\n"));
+    }
+    if let Some(p) = proto {
+        out.push_str(&format!("proto {p}\n"));
+    }
+    if opts.timeout > 0 {
+        out.push_str(&format!("server-poll-timeout {}\n", opts.timeout.clamp(1, 600)));
+    }
+    if !opts.tls_min.is_empty() {
+        out.push_str(&format!("tls-version-min {}\n", opts.tls_min));
+    }
+    if opts.legacy {
+        out.push_str(
+            "providers legacy default\n\
+             data-ciphers AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-256-CBC:AES-192-CBC:AES-128-CBC:BF-CBC\n\
+             tls-cipher DEFAULT:@SECLEVEL=0\n",
+        );
+    }
+    if opts.compression {
+        out.push_str("allow-compression yes\n");
+    }
+    if opts.mtu > 0 {
+        out.push_str(&format!("tun-mtu {}\n", opts.mtu.clamp(576, 9000)));
+    }
+    if opts.no_ipv6 {
+        out.push_str("pull-filter ignore \"ifconfig-ipv6\"\npull-filter ignore \"route-ipv6\"\n");
+    }
+    Ok(out)
+}
+
+/// [`openvpn_request`] with the editor's options and, if the profile's
+/// private key is encrypted, its password (through a file only the gateway
+/// sees, like the user's).
+pub fn openvpn_request_with(
+    config: &str,
+    user: &str,
+    password: &str,
+    opts: &OpenvpnOptions,
+    key_password: &str,
+) -> Result<Value, String> {
+    let mut req = openvpn_request(config, user, password)?;
+    let mut cfg = apply_openvpn_options(req["config"].as_str().unwrap_or_default(), opts)?;
+    if !key_password.is_empty() {
+        one_line("la contraseña de la clave", key_password)?;
+        cfg.push_str("askpass key-pass.txt\n");
+        let files = req
+            .as_object_mut()
+            .map(|o| o.entry("files").or_insert_with(|| json!({})));
+        if let Some(Value::Object(f)) = files {
+            f.insert("key-pass.txt".into(), format!("{key_password}\n").into());
+        }
+    }
+    put(&mut req, "config", cfg);
+    Ok(req)
+}
+
+/// Operating systems openconnect can report (`--os`), with their labels.
+pub const OPENCONNECT_OS: &[(&str, &str)] = &[
+    ("win", "Windows"),
+    ("mac-intel", "macOS"),
+    ("linux-64", "Linux"),
+    ("android", "Android"),
+    ("apple-ios", "iOS"),
+];
+
+/// openconnect settings beyond server and credentials, as Cisco Secure
+/// Client, GlobalProtect and Ivanti Secure Access offer them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenconnectOptions {
+    /// `--usergroup` (GlobalProtect: `portal` or `gateway`; AnyConnect: the
+    /// group URL path).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub usergroup: String,
+    /// Trusted server certificate (`pin-sha256:…` or a SHA-1/SHA-256 hash)
+    /// for servers the system CAs do not trust.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub servercert: String,
+    /// Operating system reported to the server (see [`OPENCONNECT_OS`]).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub os: String,
+    /// HTTP User-Agent, for servers that only accept their official client.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub useragent: String,
+    /// Client version reported (`--version-string`).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub version_string: String,
+    /// Host name reported to the server.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub local_hostname: String,
+    /// Only TLS: no DTLS/ESP over UDP (for networks that block it).
+    #[serde(skip_serializing_if = "is_false")]
+    pub no_dtls: bool,
+    /// Tunnel MTU (0: negotiated).
+    #[serde(skip_serializing_if = "is_zero")]
+    pub mtu: u32,
+    /// No IPv6 inside the tunnel.
+    #[serde(skip_serializing_if = "is_false")]
+    pub no_ipv6: bool,
+    /// Old ciphers and TLS versions, for old servers.
+    #[serde(skip_serializing_if = "is_false")]
+    pub insecure_crypto: bool,
+    /// Software token: `totp` or `hotp`; its seed is in [`VpnSecrets::token`].
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub token: String,
+    /// Client certificate in [`VpnSecrets::cert`].
+    #[serde(skip_serializing_if = "is_false")]
+    pub cert: bool,
+}
+
+impl OpenconnectOptions {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Adds `opts` (and the secrets they use) to an openconnect request. With
+/// default options the request does not change, so existing gateways keep
+/// their fingerprint.
+pub fn openconnect_options(req: &mut Value, opts: &OpenconnectOptions, secrets: &VpnSecrets) -> Result<(), String> {
+    for (what, key, v) in [
+        ("el grupo de usuario", "usergroup", &opts.usergroup),
+        ("el certificado del servidor", "servercert", &opts.servercert),
+    ] {
+        let v = v.trim();
+        one_line(what, v)?;
+        if v.contains(char::is_whitespace) {
+            return Err(format!("{what} no puede tener espacios"));
+        }
+        if !v.is_empty() {
+            put(req, key, v);
+        }
+    }
+    let mut o = serde_json::Map::new();
+    if !opts.os.is_empty() {
+        if !OPENCONNECT_OS.iter().any(|(os, _)| *os == opts.os) {
+            return Err(format!("sistema operativo no válido: {}", opts.os));
+        }
+        o.insert("os".into(), opts.os.clone().into());
+    }
+    for (what, key, v) in [
+        ("el User-Agent", "useragent", &opts.useragent),
+        ("la versión", "version_string", &opts.version_string),
+        ("el nombre del equipo", "local_hostname", &opts.local_hostname),
+    ] {
+        let v = v.trim();
+        one_line(what, v)?;
+        if !v.is_empty() {
+            o.insert(key.into(), v.into());
+        }
+    }
+    if opts.no_dtls {
+        o.insert("no_dtls".into(), true.into());
+    }
+    if opts.mtu > 0 {
+        o.insert("mtu".into(), opts.mtu.clamp(576, 9000).into());
+    }
+    if opts.no_ipv6 {
+        o.insert("disable_ipv6".into(), true.into());
+    }
+    if opts.insecure_crypto {
+        o.insert("allow_insecure_crypto".into(), true.into());
+    }
+    match opts.token.as_str() {
+        "" => {}
+        "totp" | "hotp" => {
+            let seed = secrets.token.trim();
+            if seed.is_empty() {
+                return Err("falta la semilla del token OTP".into());
+            }
+            one_line("la semilla del token", seed)?;
+            o.insert("token_mode".into(), opts.token.clone().into());
+            o.insert("token_secret".into(), seed.into());
+        }
+        t => return Err(format!("tipo de token no válido: {t}")),
+    }
+    if opts.cert {
+        if secrets.cert.is_empty() {
+            return Err("falta el certificado de cliente".into());
+        }
+        one_line("la contraseña del certificado", &secrets.key_password)?;
+        o.insert("cert".into(), secrets.cert.clone().into());
+        if !secrets.key_password.is_empty() {
+            o.insert("cert_password".into(), secrets.key_password.clone().into());
+        }
+    }
+    if !o.is_empty() {
+        put(req, "options", Value::Object(o));
+    }
+    Ok(())
+}
+
+/// FortiGate settings beyond server and credentials, as FortiClient offers
+/// them.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FortivpnOptions {
+    /// Authentication realm (the `/realm` in the FortiClient URL).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub realm: String,
+    /// Client certificate and key in [`VpnSecrets`].
+    #[serde(skip_serializing_if = "is_false")]
+    pub cert: bool,
+    /// Minimum TLS version; empty: openfortivpn's.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub min_tls: String,
+    /// OpenSSL security level 1, for FortiGates with old keys or ciphers.
+    #[serde(skip_serializing_if = "is_false")]
+    pub seclevel1: bool,
+    /// Accept old protocols and ciphers (FortiOS < 5.6).
+    #[serde(skip_serializing_if = "is_false")]
+    pub insecure_ssl: bool,
+    /// Type the FortiToken code instead of waiting for the push.
+    #[serde(skip_serializing_if = "is_false")]
+    pub no_ftm_push: bool,
+}
+
+impl FortivpnOptions {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// Adds `opts` to an openfortivpn request (unchanged with default options).
+pub fn openfortivpn_options(req: &mut Value, opts: &FortivpnOptions, secrets: &VpnSecrets) -> Result<(), String> {
+    let mut o = serde_json::Map::new();
+    let realm = opts.realm.trim();
+    if !realm.is_empty() {
+        if !realm
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(format!("realm no válido: {realm}"));
+        }
+        o.insert("realm".into(), realm.into());
+    }
+    if opts.cert {
+        if secrets.cert.is_empty() || secrets.key.is_empty() {
+            return Err("falta el certificado de cliente o su clave privada".into());
+        }
+        o.insert("user_cert".into(), secrets.cert.clone().into());
+        o.insert("user_key".into(), secrets.key.clone().into());
+    }
+    check_tls(&opts.min_tls)?;
+    if !opts.min_tls.is_empty() {
+        o.insert("min_tls".into(), opts.min_tls.clone().into());
+    }
+    for (key, on) in [
+        ("seclevel_1", opts.seclevel1),
+        ("insecure_ssl", opts.insecure_ssl),
+        ("no_ftm_push", opts.no_ftm_push),
+    ] {
+        if on {
+            o.insert(key.into(), true.into());
+        }
+    }
+    if !o.is_empty() {
+        put(req, "options", Value::Object(o));
+    }
+    Ok(())
+}
+
+/// A WireGuard peer as the official app shows it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WgPeer {
+    pub public_key: String,
+    pub preshared_key: String,
+    pub endpoint: String,
+    pub allowed_ips: String,
+    pub keepalive: String,
+    /// Other `Key = value` lines, kept as they were.
+    pub extra: Vec<String>,
+}
+
+/// A wg-quick configuration split into the fields of the official app's
+/// editor. Comments are not kept.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WgDoc {
+    pub private_key: String,
+    pub address: String,
+    pub dns: String,
+    pub mtu: String,
+    pub listen_port: String,
+    /// Other `[Interface]` lines, kept as they were.
+    pub extra: Vec<String>,
+    pub peers: Vec<WgPeer>,
+}
+
+impl WgDoc {
+    pub fn parse(text: &str) -> WgDoc {
+        let mut doc = WgDoc::default();
+        let mut section = String::new();
+        let join = |field: &mut String, v: &str| {
+            if field.is_empty() {
+                *field = v.to_string();
+            } else {
+                field.push_str(", ");
+                field.push_str(v);
+            }
+        };
+        for raw in text.lines() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+                if section == "peer" {
+                    doc.peers.push(WgPeer::default());
+                }
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else { continue };
+            let (key, v) = (k.trim().to_ascii_lowercase(), v.trim());
+            match section.as_str() {
+                "interface" => match key.as_str() {
+                    "privatekey" => doc.private_key = v.to_string(),
+                    "address" => join(&mut doc.address, v),
+                    "dns" => join(&mut doc.dns, v),
+                    "mtu" => doc.mtu = v.to_string(),
+                    "listenport" => doc.listen_port = v.to_string(),
+                    _ => doc.extra.push(format!("{} = {v}", k.trim())),
+                },
+                "peer" => {
+                    let Some(p) = doc.peers.last_mut() else { continue };
+                    match key.as_str() {
+                        "publickey" => p.public_key = v.to_string(),
+                        "presharedkey" => p.preshared_key = v.to_string(),
+                        "endpoint" => p.endpoint = v.to_string(),
+                        "allowedips" => join(&mut p.allowed_ips, v),
+                        "persistentkeepalive" => p.keepalive = v.to_string(),
+                        _ => p.extra.push(format!("{} = {v}", k.trim())),
+                    }
+                }
+                _ => {}
+            }
+        }
+        doc
+    }
+
+    /// The wg-quick text.
+    pub fn to_config(&self) -> String {
+        let mut out = String::from("[Interface]\n");
+        let kv = |out: &mut String, k: &str, v: &str| {
+            let v = v.trim();
+            if !v.is_empty() {
+                out.push_str(&format!("{k} = {v}\n"));
+            }
+        };
+        kv(&mut out, "PrivateKey", &self.private_key);
+        kv(&mut out, "Address", &self.address);
+        kv(&mut out, "DNS", &self.dns);
+        kv(&mut out, "MTU", &self.mtu);
+        kv(&mut out, "ListenPort", &self.listen_port);
+        for l in &self.extra {
+            out.push_str(l);
+            out.push('\n');
+        }
+        for p in &self.peers {
+            out.push_str("\n[Peer]\n");
+            kv(&mut out, "PublicKey", &p.public_key);
+            kv(&mut out, "PresharedKey", &p.preshared_key);
+            kv(&mut out, "Endpoint", &p.endpoint);
+            kv(&mut out, "AllowedIPs", &p.allowed_ips);
+            kv(&mut out, "PersistentKeepalive", &p.keepalive);
+            for l in &p.extra {
+                out.push_str(l);
+                out.push('\n');
+            }
+        }
+        out
+    }
+
+    /// What is wrong with it, if anything.
+    pub fn check(&self) -> Result<(), String> {
+        let fields = [
+            ("la clave privada", &self.private_key),
+            ("las direcciones", &self.address),
+            ("el DNS", &self.dns),
+            ("el MTU", &self.mtu),
+            ("el puerto", &self.listen_port),
+        ];
+        for (what, v) in fields {
+            one_line(what, v)?;
+            if v.contains(['[', ']', '=']) && what != "la clave privada" {
+                return Err(format!("{what} no puede tener «[», «]» ni «=»"));
+            }
+        }
+        if !wg_key_ok(&self.private_key) {
+            return Err("la clave privada no es válida (32 bytes en base64)".into());
+        }
+        if self.address.trim().is_empty() {
+            return Err("falta la dirección de la interfaz (Address)".into());
+        }
+        if !self.mtu.trim().is_empty()
+            && self
+                .mtu
+                .trim()
+                .parse::<u32>()
+                .map_or(true, |m| !(576..=9000).contains(&m))
+        {
+            return Err("el MTU debe estar entre 576 y 9000".into());
+        }
+        if !self.listen_port.trim().is_empty() && self.listen_port.trim().parse::<u16>().is_err() {
+            return Err("el puerto de escucha no es válido".into());
+        }
+        if self.peers.is_empty() {
+            return Err("añade al menos un par (peer)".into());
+        }
+        for (i, p) in self.peers.iter().enumerate() {
+            let n = i + 1;
+            for v in [
+                &p.public_key,
+                &p.preshared_key,
+                &p.endpoint,
+                &p.allowed_ips,
+                &p.keepalive,
+            ] {
+                one_line("el par", v)?;
+                if v.contains(['[', ']']) && !v.contains("]:") {
+                    return Err(format!("el par {n} tiene «[» o «]» fuera de un endpoint IPv6"));
+                }
+            }
+            if !wg_key_ok(&p.public_key) {
+                return Err(format!("la clave pública del par {n} no es válida"));
+            }
+            if !p.preshared_key.trim().is_empty() && !wg_key_ok(&p.preshared_key) {
+                return Err(format!("la clave precompartida del par {n} no es válida"));
+            }
+            if p.allowed_ips.trim().is_empty() {
+                return Err(format!("faltan las IP permitidas (AllowedIPs) del par {n}"));
+            }
+            if !p.keepalive.trim().is_empty() && p.keepalive.trim().parse::<u16>().is_err() {
+                return Err(format!("el keepalive del par {n} debe ser un número de segundos"));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether `k` is a WireGuard key: 32 bytes in base64.
+pub fn wg_key_ok(k: &str) -> bool {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(k.trim())
+        .is_ok_and(|b| b.len() == 32)
+}
+
+/// The public key of a WireGuard private key (`wg pubkey`).
+pub fn wg_public_key(private: &str) -> Option<String> {
+    use base64::Engine;
+    let b64 = base64::engine::general_purpose::STANDARD;
+    let bytes: [u8; 32] = b64.decode(private.trim()).ok()?.try_into().ok()?;
+    let public = curve25519_dalek::MontgomeryPoint::mul_base_clamped(bytes);
+    Some(b64.encode(public.to_bytes()))
+}
+
+/// A new WireGuard private key (`wg genkey`).
+pub fn wg_generate_key() -> Result<String, String> {
+    use base64::Engine;
+    use std::io::Read;
+    let mut k = [0u8; 32];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut k))
+        .map_err(|e| format!("no se pudo generar la clave: {e}"))?;
+    // Clamped like `wg genkey`, so it reads the same in every tool.
+    k[0] &= 248;
+    k[31] = (k[31] & 127) | 64;
+    Ok(base64::engine::general_purpose::STANDARD.encode(k))
 }
 
 /// Ensures every `[Peer]` in a WireGuard config has a `PersistentKeepalive`
@@ -761,7 +1590,11 @@ mod tests {
              <tls-auth>\nKEY\n</tls-auth>\nkey-direction 1\nauth-user-pass\n<cert>\nX\n</cert>\n"
         );
         assert_eq!(creds, Some(("ana".into(), "secreto".into())));
-        assert!(inline_ovpn("ca nope.crt\n", Some(&dir)).unwrap_err().contains("nope.crt"));
+        assert!(
+            inline_ovpn("ca nope.crt\n", Some(&dir))
+                .unwrap_err()
+                .contains("nope.crt")
+        );
         // Reject path traversal, absolute paths, clipboard external files, and tag escape.
         assert!(inline_ovpn("ca /etc/passwd\n", Some(&dir)).is_err());
         assert!(inline_ovpn("ca ../secret.key\n", Some(&dir)).is_err());
@@ -878,6 +1711,345 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn openvpn_options() {
+        let base = "client\nremote a.example 1194 udp\nremote b.example 443 tcp\nproto udp\n<ca>\nproto x\n</ca>\n";
+        assert_eq!(apply_openvpn_options(base, &OpenvpnOptions::default()).unwrap(), base);
+        let o = OpenvpnOptions {
+            proto: "tcp".into(),
+            timeout: 15,
+            tls_min: "1.2".into(),
+            legacy: true,
+            compression: true,
+            mtu: 1400,
+            no_ipv6: true,
+            ..Default::default()
+        };
+        let c = apply_openvpn_options(base, &o).unwrap();
+        assert!(c.contains("remote a.example 1194\nremote b.example 443\n"), "{c}");
+        assert!(c.contains("<ca>\nproto x\n</ca>\n"), "tags stay untouched: {c}");
+        assert!(!c.contains("proto udp"));
+        for l in [
+            "proto tcp-client\n",
+            "server-poll-timeout 15\n",
+            "tls-version-min 1.2\n",
+            "BF-CBC",
+            "allow-compression yes\n",
+            "tun-mtu 1400\n",
+            "pull-filter ignore \"route-ipv6\"\n",
+        ] {
+            assert!(c.contains(l), "{l}: {c}");
+        }
+        let o = OpenvpnOptions {
+            server: "vpn.new".into(),
+            ..Default::default()
+        };
+        let c = apply_openvpn_options(base, &o).unwrap();
+        assert!(!c.contains("a.example") && c.ends_with("remote vpn.new 1194\n"), "{c}");
+        let o = OpenvpnOptions {
+            server: "[2001:db8::1]:8443".into(),
+            ..Default::default()
+        };
+        assert!(
+            apply_openvpn_options(base, &o)
+                .unwrap()
+                .contains("remote 2001:db8::1 8443\n")
+        );
+        assert!(apply_openvpn_options("<connection>\nremote a 1\n</connection>\n", &o).is_err());
+        assert!(
+            apply_openvpn_options(
+                base,
+                &OpenvpnOptions {
+                    proto: "sctp".into(),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            apply_openvpn_options(
+                base,
+                &OpenvpnOptions {
+                    server: "a:0".into(),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        // The key password goes in a file, never in the configuration.
+        let r = openvpn_request_with("remote a 1\n", "", "", &OpenvpnOptions::default(), "clave").unwrap();
+        assert_eq!(r["config"], "remote a 1\naskpass key-pass.txt\n");
+        assert_eq!(r["files"]["key-pass.txt"], "clave\n");
+        let r = openvpn_request_with(
+            "remote a 1\nauth-user-pass\n",
+            "ana",
+            "x",
+            &OpenvpnOptions::default(),
+            "k",
+        )
+        .unwrap();
+        assert_eq!(r["files"]["auth.txt"], "ana\nx\n");
+        assert_eq!(r["files"]["key-pass.txt"], "k\n");
+        assert!(openvpn_request_with("remote a 1\n", "", "", &OpenvpnOptions::default(), "a\nb").is_err());
+    }
+
+    #[test]
+    fn openconnect_and_forti_options() {
+        let base = openconnect_request("gp", "vpn", "ana", "pw", "").unwrap();
+        let mut r = base.clone();
+        openconnect_options(&mut r, &OpenconnectOptions::default(), &VpnSecrets::default()).unwrap();
+        assert_eq!(r, base, "default options change nothing (same fingerprint)");
+        let o = OpenconnectOptions {
+            usergroup: "gateway".into(),
+            servercert: "pin-sha256:abc=".into(),
+            os: "win".into(),
+            useragent: "PAN GlobalProtect".into(),
+            no_dtls: true,
+            mtu: 1300,
+            token: "totp".into(),
+            cert: true,
+            ..Default::default()
+        };
+        let s = VpnSecrets {
+            token: "JBSWY3DPEHPK3PXP".into(),
+            cert: "UDEy".into(),
+            key_password: "k".into(),
+            ..Default::default()
+        };
+        openconnect_options(&mut r, &o, &s).unwrap();
+        assert_eq!(r["usergroup"], "gateway");
+        assert_eq!(r["servercert"], "pin-sha256:abc=");
+        assert_eq!(r["options"]["os"], "win");
+        assert_eq!(r["options"]["no_dtls"], true);
+        assert_eq!(r["options"]["mtu"], 1300);
+        assert_eq!(r["options"]["token_mode"], "totp");
+        assert_eq!(r["options"]["token_secret"], "JBSWY3DPEHPK3PXP");
+        assert_eq!(r["options"]["cert"], "UDEy");
+        assert_eq!(r["options"]["cert_password"], "k");
+        let mut r = base.clone();
+        assert!(
+            openconnect_options(
+                &mut r,
+                &OpenconnectOptions {
+                    os: "beos".into(),
+                    ..Default::default()
+                },
+                &s
+            )
+            .is_err()
+        );
+        assert!(
+            openconnect_options(
+                &mut r,
+                &OpenconnectOptions {
+                    token: "totp".into(),
+                    ..Default::default()
+                },
+                &VpnSecrets::default()
+            )
+            .is_err()
+        );
+        assert!(
+            openconnect_options(
+                &mut r,
+                &OpenconnectOptions {
+                    usergroup: "a b".into(),
+                    ..Default::default()
+                },
+                &s
+            )
+            .is_err()
+        );
+
+        let base = openfortivpn_request("fw", "ana", "pw", "").unwrap();
+        let mut r = base.clone();
+        openfortivpn_options(&mut r, &FortivpnOptions::default(), &VpnSecrets::default()).unwrap();
+        assert_eq!(r, base);
+        let o = FortivpnOptions {
+            realm: "staff".into(),
+            cert: true,
+            min_tls: "1.2".into(),
+            seclevel1: true,
+            no_ftm_push: true,
+            ..Default::default()
+        };
+        let s = VpnSecrets {
+            cert: "Qw==".into(),
+            key: "Sw==".into(),
+            ..Default::default()
+        };
+        openfortivpn_options(&mut r, &o, &s).unwrap();
+        assert_eq!(r["options"]["realm"], "staff");
+        assert_eq!(r["options"]["user_cert"], "Qw==");
+        assert_eq!(r["options"]["user_key"], "Sw==");
+        assert_eq!(r["options"]["seclevel_1"], true);
+        assert!(r["options"].get("insecure_ssl").is_none());
+        let mut r = base.clone();
+        assert!(
+            openfortivpn_options(
+                &mut r,
+                &FortivpnOptions {
+                    realm: "a b".into(),
+                    ..Default::default()
+                },
+                &s
+            )
+            .is_err()
+        );
+        assert!(
+            openfortivpn_options(
+                &mut r,
+                &FortivpnOptions {
+                    cert: true,
+                    ..Default::default()
+                },
+                &VpnSecrets::default()
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn ipsec_options_psk_and_ikev1() {
+        let eap = IpsecAuth::Eap {
+            user: "bob",
+            password: "pw",
+        };
+        assert_eq!(
+            ipsec_request("vpn", "", &eap, None).unwrap(),
+            ipsec_request_with("vpn", "", &eap, None, &IpsecOptions::default()).unwrap()
+        );
+        let o = IpsecOptions {
+            local_id: "bob@corp".into(),
+            ike: "aes256-sha256-modp2048, aes128-sha256-ecp256".into(),
+            esp: "aes256gcm16".into(),
+            dpd: 10,
+            no_mobike: true,
+            routes: "10.0.0.0/8, 192.168.1.0/24".into(),
+            ..Default::default()
+        };
+        let r = ipsec_request_with("vpn", "", &eap, None, &o).unwrap();
+        let c = r["config"].as_str().unwrap();
+        for l in [
+            "dpd_delay = 10s\n",
+            "proposals = aes256-sha256-modp2048,aes128-sha256-ecp256\n",
+            "mobike = no\n",
+            "eap_id = \"bob\"\n      id = \"bob@corp\"\n",
+            "remote_ts = 10.0.0.0/8,192.168.1.0/24\n        esp_proposals = aes256gcm16\n",
+        ] {
+            assert!(c.contains(l), "{l}: {c}");
+        }
+        assert_eq!(c.matches('{').count(), c.matches('}').count());
+        assert!(
+            ipsec_request_with(
+                "vpn",
+                "",
+                &eap,
+                None,
+                &IpsecOptions {
+                    routes: "10.0.0.0/40".into(),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            ipsec_request_with(
+                "vpn",
+                "",
+                &eap,
+                None,
+                &IpsecOptions {
+                    ike: "aes;rm".into(),
+                    ..Default::default()
+                }
+            )
+            .is_err()
+        );
+
+        let r = ipsec_request_with(
+            "vpn",
+            "",
+            &IpsecAuth::Psk { secret: "0xsecret" },
+            None,
+            &IpsecOptions::default(),
+        )
+        .unwrap();
+        let c = r["config"].as_str().unwrap();
+        assert!(c.contains("local {\n      auth = psk\n    }\n"), "{c}");
+        assert!(c.contains("remote {\n      auth = psk\n      id = \"%any\"\n"), "{c}");
+        assert!(c.contains("ike-rusty {\n    secret = 0s"), "{c}");
+        assert!(
+            ipsec_request_with(
+                "vpn",
+                "",
+                &IpsecAuth::Psk { secret: "" },
+                None,
+                &IpsecOptions::default()
+            )
+            .is_err()
+        );
+
+        let xauth = IpsecAuth::Xauth {
+            psk: "grupo",
+            user: "ana",
+            password: "pw",
+        };
+        let o = IpsecOptions {
+            ikev1: true,
+            local_id: "ventas".into(),
+            ..Default::default()
+        };
+        let r = ipsec_request_with("asa.corp", "", &xauth, None, &o).unwrap();
+        let c = r["config"].as_str().unwrap();
+        for l in [
+            "version = 1\n",
+            "aggressive = yes\n",
+            "modp1024",
+            "local-1 {\n      auth = psk\n      id = \"ventas\"\n    }\n",
+            "local-2 {\n      auth = xauth\n      xauth_id = \"ana\"\n",
+            "xauth-rusty {\n    id = \"ana\"\n    secret = \"pw\"\n",
+            "esp_proposals = aes256-sha1",
+        ] {
+            assert!(c.contains(l), "{l}: {c}");
+        }
+        assert_eq!(c.matches('{').count(), c.matches('}').count());
+    }
+
+    #[test]
+    fn wireguard_document() {
+        let text = "[Interface]\n# comment\nPrivateKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=\nAddress = 10.0.0.2/32\n\
+                    Address = fd00::2/128\nDNS = 10.0.0.1\nTable = off\n\n[Peer]\n\
+                    PublicKey = HIgo9xNzJMWLKASShiTqIybxZ0U3wGLiUeJ1PKf8ykw=\nEndpoint = vpn.x:51820\n\
+                    AllowedIPs = 0.0.0.0/0\nPersistentKeepalive = 25\n";
+        let doc = WgDoc::parse(text);
+        assert_eq!(doc.address, "10.0.0.2/32, fd00::2/128");
+        assert_eq!(doc.extra, ["Table = off"]);
+        assert_eq!(doc.peers.len(), 1);
+        assert_eq!(doc.peers[0].endpoint, "vpn.x:51820");
+        assert!(doc.check().is_ok(), "{:?}", doc.check());
+        assert_eq!(WgDoc::parse(&doc.to_config()), doc);
+        assert!(validate(&doc.to_config(), true).is_ok());
+        assert_eq!(
+            wg_public_key(&doc.private_key).as_deref(),
+            Some("HIgo9xNzJMWLKASShiTqIybxZ0U3wGLiUeJ1PKf8ykw=")
+        );
+        let k = wg_generate_key().unwrap();
+        assert!(wg_key_ok(&k) && wg_public_key(&k).is_some());
+        let mut bad = doc.clone();
+        bad.peers[0].public_key = "nope".into();
+        assert!(bad.check().is_err());
+        let mut bad = doc.clone();
+        bad.peers.clear();
+        assert!(bad.check().is_err());
+        let mut bad = doc.clone();
+        bad.dns = "1.1.1.1\n[Peer]".into();
+        assert!(bad.check().is_err());
+        let mut bad = doc;
+        bad.mtu = "10".into();
+        assert!(bad.check().is_err());
     }
 
     /// The e2e test in QEMU connects with a copy of this configuration.

@@ -120,21 +120,38 @@ para SFTP), Telnet, VNC y RDP.
 #### Gateways VPN
 
 Un gateway también puede ser una **VPN** (WireGuard, OpenVPN, Cisco AnyConnect,
-GlobalProtect, Ivanti/Pulse, Fortinet, F5, Array o IPsec IKEv2) que Rusty conecta dentro
+GlobalProtect, Ivanti/Pulse, Fortinet, F5, Array o IPsec IKEv2/IKEv1) que Rusty conecta dentro
 de una pequeña máquina virtual Linux propia (Virtualization.framework, solo Mac con Apple
 silicon). Así puedes tener a la vez las VPN de varios clientes, aunque usen las mismas
 subredes, y ninguna toca la red del Mac: ni rutas, ni DNS, ni interfaces nuevas.
 
-- **Nuevo gateway** › *WireGuard* o *OpenVPN* › **Importar archivo…** (un `.conf` o un
-  `.ovpn`) o **Pegar**. Los archivos que el `.ovpn` menciona (`ca`, `cert`, `key`,
-  `tls-auth`…) se incorporan al importarlo. Si el servidor OpenVPN pide usuario y
-  contraseña, se escriben en el gateway.
-- *Cisco · GlobalProtect · Ivanti…* (openconnect): elige el protocolo (Cisco AnyConnect,
-  GlobalProtect, Ivanti/Pulse, Juniper, Fortinet, F5 o Array) y escribe el servidor, el
-  usuario y la contraseña; el grupo es opcional. Lo que falte se pregunta al conectar.
-- *FortiGate* (openfortivpn): servidor (`vpn.empresa.com:10443`), usuario y contraseña. Si
-  el certificado del FortiGate no es de una CA reconocida, pega su huella SHA-256 en
-  *Certificado de confianza* (openfortivpn la muestra en el registro al rechazarlo).
+El editor de cada VPN tiene pestañas, como el de perfiles: **General** (nombre, color y
+desconexión por inactividad) y las de cada tipo, con lo que permite el cliente oficial:
+
+- *WireGuard* (como la app oficial): **Interfaz** con clave privada (**Generar** crea un
+  par nuevo y se muestra la clave pública para copiarla), direcciones, DNS, MTU y puerto;
+  **Pares** con clave pública, IP permitidas, endpoint, clave precompartida y keepalive,
+  para añadir o quitar. **Importar archivo…** (un `.conf`) o **Pegar** rellena los campos;
+  se guarda lo que ves.
+- *OpenVPN* (como OpenVPN Connect): **Perfil** con el `.ovpn` importado o pegado (los
+  archivos que menciona, `ca`, `cert`, `key`, `tls-auth`…, se incorporan), usuario,
+  contraseña y la contraseña de la clave privada si está cifrada. **Conexión** sustituye
+  el servidor y el protocolo (UDP/TCP) del perfil, el tiempo de espera, el MTU o ignora el
+  IPv6 del servidor. **Seguridad**: TLS mínimo, cifrados antiguos (BF-CBC) y compresión.
+- *Cisco · GlobalProtect · Ivanti…* (openconnect): **Servidor** con el protocolo (Cisco
+  AnyConnect, GlobalProtect, Ivanti/Pulse, Juniper, Fortinet, F5 o Array), el grupo y el
+  grupo de usuario (*portal* o *gateway* en GlobalProtect). **Autenticación**: usuario y
+  contraseña o SAML, **token OTP** (con la semilla TOTP/HOTP, Rusty genera los códigos
+  como el autenticador del móvil) y **certificado de cliente** (`.p12`, `.pfx` o `.pem`).
+  **Seguridad**: huella del certificado del servidor (`pin-sha256:…`) y cifrados antiguos.
+  **Avanzado**: sistema operativo y versión que se comunican al servidor (para políticas
+  HIP), User-Agent, nombre del equipo, solo TLS (sin DTLS), MTU y sin IPv6.
+- *FortiGate* (openfortivpn, como FortiClient): **Servidor** (`vpn.empresa.com:10443`) y
+  *realm*. **Autenticación**: usuario y contraseña o SAML, escribir el código de
+  FortiToken en vez de esperar el push, y certificado de cliente (PEM y su clave).
+  **Seguridad**: huella SHA-256 del certificado si no es de una CA reconocida
+  (openfortivpn la muestra en el registro al rechazarlo), TLS mínimo, nivel de seguridad 1
+  de OpenSSL y protocolos antiguos para FortiOS viejos.
 - **SAML (navegador)**: en *FortiGate* y en *Cisco AnyConnect*, elige *SAML (navegador)*
   si la VPN inicia sesión con el proveedor de identidad de la empresa (Entra ID, Okta…).
   Al conectar, Rusty abre la página de inicio de sesión en tu navegador y, al terminar,
@@ -142,14 +159,16 @@ subredes, y ninguna toca la red del Mac: ni rutas, ni DNS, ni interfaces nuevas.
   redirigir a `127.0.0.1:8020` (su `saml-redirect-port` por defecto) y el Cisco ASA o FTD
   debe tener `saml external-browser` en el grupo. Los puertos 8020 y
   29786 del Mac deben estar libres mientras inicias sesión.
-- *IPsec IKEv2* (strongSwan): servidor, identidad del servidor (si no es su nombre) y
-  usuario y contraseña EAP, o un certificado de cliente `.p12` con su contraseña. El
-  certificado del servidor se comprueba con las CA del sistema o con una CA que importes.
+- *IPsec* (strongSwan): **IKEv2** como la VPN IKEv2 de macOS (usuario y contraseña EAP,
+  certificado `.p12` o clave compartida) o **IKEv1 · Cisco IPSec** (nombre de grupo, clave
+  del grupo, usuario y contraseña XAuth, para ASA, Meraki y muchos firewalls). Identidad
+  del servidor y local, CA propia o las del sistema y, en **Avanzado**, propuestas IKE y
+  ESP, intervalo DPD, MOBIKE y las redes que van por el túnel (vacío: todo).
 - **OTP y push**: si la VPN pide un código de un solo uso, un segundo factor o confirmar
   un *push*, la pregunta aparece en la pestaña que está conectando: escribe el código (o
   `push`, según lo que pida el servidor) e Intro. Ctrl-C cancela la conexión.
-- La configuración, las contraseñas y los certificados se guardan en el **Llavero**
-  (`gateway:<id>`), nunca en `profiles.toml`.
+- La configuración, las contraseñas, las semillas de token, las claves y los certificados
+  se guardan en el **Llavero** (`gateway:<id>`), nunca en `profiles.toml`.
 - La VPN se conecta sola la primera vez que abres un perfil que sale por ella; la pestaña
   muestra el progreso. La barra lateral indica si está *conectando*, *conectada* o
   *caída*, y la etiqueta de la pestaña se pone roja si el túnel cae. Clic derecho ›

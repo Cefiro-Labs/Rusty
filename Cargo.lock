@@ -6216,11 +6216,13 @@ version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "block2",
+ "curve25519-dalek",
  "dispatch2",
  "libc",
  "objc2",
  "objc2-foundation",
  "objc2-virtualization",
+ "serde",
  "serde_json",
  "sha2 0.10.9",
 ]

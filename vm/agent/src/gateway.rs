@@ -47,10 +47,7 @@ pub fn set_uplink(name: &str) {
 }
 
 pub fn set_uplink_dns(dns_str: &str) {
-    let addrs: Vec<IpAddr> = dns_str
-        .split_whitespace()
-        .filter_map(|s| s.parse().ok())
-        .collect();
+    let addrs: Vec<IpAddr> = dns_str.split_whitespace().filter_map(|s| s.parse().ok()).collect();
     let _ = UPLINK_DNS.set(addrs);
 }
 
@@ -660,6 +657,10 @@ fn validate_openvpn_conf(config: &str) -> Result<(), String> {
         let mut parts = trimmed.split_whitespace();
         let Some(first) = parts.next() else { continue };
         let directive = first.trim_start_matches('-').to_ascii_lowercase();
+        // The private key's password, in the file the host sends next to the config.
+        if directive == "askpass" && parts.clone().eq(["key-pass.txt"]) {
+            continue;
+        }
         if FORBIDDEN_OVPN_DIRECTIVES.contains(&directive.as_str()) {
             return Err(format!("directiva OpenVPN no permitida por seguridad: {directive}"));
         }
@@ -798,7 +799,9 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
                 servercert,
                 cookie,
                 saml,
+                options,
             } => {
+                let dir = client_dir(index)?;
                 let opts = clients::Openconnect {
                     protocol,
                     server,
@@ -809,15 +812,11 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
                     servercert,
                     cookie,
                     saml: *saml,
+                    options,
+                    dir: &dir,
                 };
                 let (argv, first) = clients::openconnect_argv(&opts)?;
-                Ok(client_only(spawn_client(
-                    index,
-                    id,
-                    &argv,
-                    first.as_deref(),
-                    client,
-                )?))
+                Ok(client_only(spawn_client(index, id, &argv, first.as_deref(), client)?))
             }
             Vpn::Openfortivpn {
                 server,
@@ -825,9 +824,17 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
                 password,
                 trusted_cert,
                 cookie,
+                options,
             } => {
-                let (argv, first) =
-                    clients::openfortivpn_argv(&client_dir(index)?, server, user, password, trusted_cert, cookie)?;
+                let (argv, first) = clients::openfortivpn_argv(
+                    &client_dir(index)?,
+                    server,
+                    user,
+                    password,
+                    trusted_cert,
+                    cookie,
+                    options,
+                )?;
                 Ok(client_only(spawn_client(index, id, &argv, first.as_deref(), client)?))
             }
             Vpn::Ipsec { config, files } => {
@@ -1052,7 +1059,11 @@ pub fn kick() -> Vec<String> {
                             "dev",
                             "eth0",
                         ]);
-                        let _ = run_in(index, &["wg", "set", "wg0", "peer", pk, "endpoint", &addr.to_string()], None);
+                        let _ = run_in(
+                            index,
+                            &["wg", "set", "wg0", "peer", pk, "endpoint", &addr.to_string()],
+                            None,
+                        );
                     }
                 }
                 run_in(index, &["wg", "set", "wg0", "listen-port", "0"], None).is_ok()
@@ -1176,6 +1187,9 @@ mod tests {
         assert!(validate_openvpn_conf("client\nremote vpn.example 1194\nauth-user-pass auth.txt\n").is_ok());
         assert!(validate_openvpn_conf("remote vpn 1194\n<ca>\nscript-security 3\n</ca>\n").is_ok());
         assert!(validate_openvpn_conf("remote vpn 1194\nscript-security 3\n").is_err());
+        assert!(validate_openvpn_conf("remote vpn 1194\naskpass key-pass.txt\n").is_ok());
+        assert!(validate_openvpn_conf("remote vpn 1194\naskpass /etc/shadow\n").is_err());
+        assert!(validate_openvpn_conf("remote vpn 1194\naskpass\n").is_err());
         assert!(validate_openvpn_conf("remote vpn 1194\n--up /bin/sh\n").is_err());
         assert!(validate_openvpn_conf("remote vpn 1194\nPLUGIN /tmp/evil.so\n").is_err());
         assert!(validate_openvpn_conf("remote vpn 1194\n<pkcs12>\nTUlJ\n</pkcs12>\n").is_ok());
