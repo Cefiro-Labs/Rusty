@@ -30,7 +30,8 @@ use gpui::*;
 use rusty_vmm::vpn::{FortivpnOptions, IpsecOptions, OpenconnectOptions, OpenvpnOptions, VpnSecrets, WgDoc, WgPeer};
 
 use crate::gateway::{DIRECT, Gateway, GatewayKind};
-use crate::profiles::{COLORS, Store};
+use crate::profile_editor::{FolderPicker, folder_selector_control, render_folder_picker};
+use crate::profiles::{COLORS, Group, Store};
 use crate::proxy::{Proxy, ProxyKind};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{color_by_name, theme, to_hsla};
@@ -390,8 +391,15 @@ pub struct GatewayDialog {
     original_gateway: Option<Gateway>,
     initial_was_vpn: bool,
     kind: Kind,
+    /// The last type chosen in each family, so VPN ⇄ Salto comes back to it.
+    last_vpn: Kind,
+    last_jump: Kind,
     page: Page,
     color: Option<String>,
+    /// Sidebar folder (`None`: the root) and the folders to choose from.
+    group: Option<String>,
+    groups: Vec<Group>,
+    folder_picker: Option<FolderPicker>,
     name: Entity<TextInput>,
     value: Entity<TextInput>,
     /// VPN password (the certificate's for IPsec with a certificate); empty
@@ -488,6 +496,7 @@ impl GatewayDialog {
     pub fn new(
         workspace: WeakEntity<Workspace>,
         existing: Option<Gateway>,
+        folder: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -495,8 +504,10 @@ impl GatewayDialog {
         let original_gateway = existing.clone();
         let gw = existing.unwrap_or_else(|| Gateway {
             kind: GatewayKind::Wireguard {},
+            group: folder,
             ..Gateway::new_socks5()
         });
+        let groups = Store::load().map(|s| s.groups).unwrap_or_default();
         let initial_was_vpn = is_existing && gw.kind.in_vm();
         let (kind, value) = Kind::of(&gw.kind);
         let name = cx.new(|cx| TextInput::new("Cliente A, Oficina, Laboratorio…", cx).with_text(gw.name.clone()));
@@ -670,8 +681,13 @@ impl GatewayDialog {
             original_gateway,
             initial_was_vpn,
             kind,
+            last_vpn: if kind.is_vpn() { kind } else { Kind::Wireguard },
+            last_jump: if kind.is_vpn() { Kind::Ssh } else { kind },
             page: Page::General,
             color: gw.color,
+            group: gw.group.filter(|id| groups.iter().any(|g| &g.id == id)),
+            groups,
+            folder_picker: None,
             name,
             value,
             password,
@@ -816,9 +832,10 @@ impl GatewayDialog {
         let inputs: Vec<&str> = self.inputs.values().map(|i| i.read(cx).text()).collect();
         let peers: Vec<WgPeer> = self.peers.iter().map(|p| p.peer(cx)).collect();
         format!(
-            "{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}",
+            "{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}",
             self.kind,
             self.color,
+            self.group,
             self.protocol,
             self.cert,
             self.saml,
@@ -873,6 +890,11 @@ impl GatewayDialog {
         }
         let prev = self.kind;
         self.kind = next;
+        if next.is_vpn() {
+            self.last_vpn = next;
+        } else {
+            self.last_jump = next;
+        }
         self.error = None;
         self.notice = None;
         if !next.pages().contains(&self.page) {
@@ -1074,6 +1096,7 @@ impl GatewayDialog {
             id: self.id.clone(),
             name: name.clone(),
             color: self.color.clone(),
+            group: self.group.clone(),
             idle_minutes: if kind.is_vpn() { self.idle_minutes } else { 0 },
             kind: kind.build(value.clone(), &fields),
         };
@@ -2129,8 +2152,25 @@ impl GatewayDialog {
                     })),
             );
         }
+        let folder = folder_selector_control(
+            "gw-folder-picker",
+            self.group.as_deref(),
+            &self.groups,
+            |d: &mut Self, window, cx| {
+                d.folder_picker = Some(FolderPicker::new(d.group.clone()));
+                d.keychain = None;
+                window.focus(&d.focus);
+                cx.notify();
+            },
+            |d: &mut Self, cx| {
+                d.group = None;
+                cx.notify();
+            },
+            cx,
+        );
         let body = div()
             .child(field("Nombre", self.name.clone()))
+            .child(field("Carpeta", folder))
             .when(!self.kind.is_vpn(), |d| {
                 d.child(field_hint(self.kind.field(), self.value.clone(), self.kind.hint()))
             })
@@ -3137,36 +3177,92 @@ impl GatewayDialog {
 impl Render for GatewayDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
-        let make_chips = |items: &[Kind], cx: &mut Context<Self>| {
-            items
-                .iter()
-                .copied()
-                .fold(div().flex().flex_wrap().gap(px(6.)), |d, k| {
-                    d.child(
-                        crate::ui::chip(
-                            SharedString::from(format!("gwk-{}", k.label())),
-                            k.label(),
-                            self.kind == k,
-                        )
-                        .when_some(k.tooltip(), |c, tip| c.tooltip(crate::ui::tooltip(tip)))
-                        .on_click(cx.listener(move |d, _, window, cx| d.switch_kind(k, window, cx))),
-                    )
-                })
-        };
-        let group = |title: &'static str, chips: Div| {
+        let is_vpn = self.kind.is_vpn();
+        // First the family (VPN or jump), then the types of that family.
+        let family = |id: &'static str, icon: &'static str, title: &'static str, sub: &'static str, on: bool| {
             div()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .px(px(12.))
+                .py(px(9.))
                 .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(div().text_size(px(11.)).text_color(to_hsla(t.muted)).child(title))
-                .child(chips)
+                .items_center()
+                .gap(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .cursor_pointer()
+                .when(on, |d| {
+                    d.border_color(to_hsla(t.accent).opacity(0.75))
+                        .bg(to_hsla(t.accent).opacity(0.12))
+                })
+                .when(!on, |d| {
+                    d.border_color(crate::theme::hairline(t))
+                        .bg(crate::theme::surface_elevated(t))
+                        .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                })
+                .child(crate::ui::icon(
+                    icon,
+                    16.,
+                    if on { to_hsla(t.accent) } else { to_hsla(t.muted) },
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if on { to_hsla(t.foreground) } else { to_hsla(t.muted) })
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(to_hsla(t.muted))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(sub),
+                        ),
+                )
         };
-        let kinds = div()
+        let families = div()
             .flex()
-            .flex_col()
             .gap(px(8.))
-            .child(group("VPN aislada (micro-VM)", make_chips(&Kind::VPN_KINDS, cx)))
-            .child(group("Proxy y salto", make_chips(&Kind::PROXY_KINDS, cx)));
+            .child(
+                family("gw-family-vpn", "key", "VPN", "Aislada en la micro-VM", is_vpn).on_click(cx.listener(
+                    |d, _, window, cx| {
+                        let k = d.last_vpn;
+                        d.switch_kind(k, window, cx)
+                    },
+                )),
+            )
+            .child(
+                family("gw-family-jump", "link", "Salto", "Proxy o servidor SSH", !is_vpn).on_click(cx.listener(
+                    |d, _, window, cx| {
+                        let k = d.last_jump;
+                        d.switch_kind(k, window, cx)
+                    },
+                )),
+            );
+        let items: &[Kind] = if is_vpn { &Kind::VPN_KINDS } else { &Kind::PROXY_KINDS };
+        let kinds = items
+            .iter()
+            .copied()
+            .fold(div().flex().flex_wrap().gap(px(6.)), |d, k| {
+                d.child(
+                    crate::ui::chip(
+                        SharedString::from(format!("gwk-{}", k.label())),
+                        k.label(),
+                        self.kind == k,
+                    )
+                    .when_some(k.tooltip(), |c, tip| c.tooltip(crate::ui::tooltip(tip)))
+                    .on_click(cx.listener(move |d, _, window, cx| d.switch_kind(k, window, cx))),
+                )
+            });
 
         let pages = self.kind.pages();
         let page = if pages.contains(&self.page) {
@@ -3221,11 +3317,36 @@ impl Render for GatewayDialog {
         };
         let picker_overlay = self.render_keychain_picker(cx);
         let show_main_error = picker_overlay.is_none();
+        let folder_overlay = self.folder_picker.as_ref().map(|picker| {
+            render_folder_picker(
+                "Elegir carpeta",
+                &self.groups,
+                None,
+                picker,
+                |d: &mut GatewayDialog| &mut d.folder_picker,
+                |d: &mut GatewayDialog, chosen| d.group = chosen,
+                cx,
+            )
+        });
 
         let main_dialog = crate::ui::sheet_frame(560.)
             .id("gateway-dialog")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|d, ev: &KeyDownEvent, window, cx| {
+                if d.folder_picker.is_some() {
+                    match ev.keystroke.key.as_str() {
+                        "escape" => d.folder_picker = None,
+                        "enter" => {
+                            if let Some(p) = d.folder_picker.take() {
+                                d.group = p.selected;
+                            }
+                        }
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if ev.keystroke.key == "escape" {
                     if d.keychain.is_some() {
                         if !d.exporting {
@@ -3260,9 +3381,23 @@ impl Render for GatewayDialog {
                                 "Nuevo gateway"
                             }),
                     )
-                    .child(field("Tipo", kinds))
-                    .when_some(tab_bar, |d, bar| d.child(bar)),
+                    .child(field("Tipo", families))
+                    .child(crate::ui::divider())
+                    .child(field(if is_vpn { "Cliente VPN" } else { "Tipo de salto" }, kinds)),
             )
+            // The pages of the chosen type, under the header's separator.
+            .when_some(tab_bar, |d, bar| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px(px(18.))
+                        .py(px(8.))
+                        .border_b_1()
+                        .border_color(crate::theme::hairline(t))
+                        .bg(to_hsla(t.background).opacity(0.35))
+                        .child(bar),
+                )
+            })
             .child(
                 div()
                     .id(("gw-dialog-body", (self.kind as usize) * 16 + page as usize))
@@ -3338,6 +3473,7 @@ impl Render for GatewayDialog {
             .justify_center()
             .child(main_dialog)
             .children(picker_overlay)
+            .children(folder_overlay)
     }
 }
 

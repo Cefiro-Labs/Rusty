@@ -39,6 +39,9 @@ pub struct Gateway {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color: Option<String>,
+    /// Sidebar folder it sits in (`None`: the root), like a profile's `group`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     /// VM gateways: minutes without connections before the VPN is brought
     /// down (0: it stays up until the VM stops).
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -175,6 +178,7 @@ impl Gateway {
             id: crate::profiles::new_id("gw"),
             name: String::new(),
             color: None,
+            group: None,
             idle_minutes: 0,
             kind: GatewayKind::Proxy {
                 proxy: Proxy {
@@ -191,6 +195,7 @@ impl Gateway {
             id: id.to_string(),
             name: id.to_string(),
             color: None,
+            group: None,
             idle_minutes: 0,
             kind: GatewayKind::Missing,
         }
@@ -512,6 +517,7 @@ pub(crate) mod testing {
             id: "gwtest".into(),
             name: "Prueba".into(),
             color: None,
+            group: None,
             idle_minutes: 0,
             kind: super::GatewayKind::Proxy {
                 proxy: crate::proxy::Proxy {
@@ -535,6 +541,7 @@ mod tests {
                 id: "gw1".into(),
                 name: "Cliente A".into(),
                 color: Some("green".into()),
+                group: None,
                 idle_minutes: 0,
                 kind: GatewayKind::Proxy {
                     proxy: Proxy {
@@ -547,6 +554,7 @@ mod tests {
                 id: "gw2".into(),
                 name: "Bastión".into(),
                 color: None,
+                group: None,
                 idle_minutes: 0,
                 kind: GatewayKind::Ssh {
                     jump: "ana@bastion:2222".into(),
@@ -556,6 +564,7 @@ mod tests {
                 id: "gw3".into(),
                 name: "Cliente GP".into(),
                 color: None,
+                group: None,
                 idle_minutes: 30,
                 kind: GatewayKind::Openconnect {
                     protocol: "gp".into(),
@@ -574,6 +583,7 @@ mod tests {
                 id: "gw4".into(),
                 name: "IKEv2".into(),
                 color: None,
+                group: None,
                 idle_minutes: 0,
                 kind: GatewayKind::Ipsec {
                     server: "1.2.3.4".into(),
@@ -587,6 +597,7 @@ mod tests {
                 id: "gw5".into(),
                 name: "Forti".into(),
                 color: None,
+                group: None,
                 idle_minutes: 0,
                 kind: GatewayKind::Fortivpn {
                     server: "fw:10443".into(),

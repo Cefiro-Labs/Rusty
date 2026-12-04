@@ -918,6 +918,18 @@ impl Store {
         false
     }
 
+    /// Move a gateway into `target_folder` (or root when `None`).
+    pub fn move_gateway(&mut self, gateway_id: &str, target_folder: Option<String>) -> bool {
+        let valid_target = target_folder.filter(|fid| self.groups.iter().any(|g| &g.id == fid));
+        match self.gateways.iter_mut().find(|g| g.id == gateway_id) {
+            Some(g) if g.group != valid_target => {
+                g.group = valid_target;
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// Move a folder under `target_parent` (or root when `None`), guarding against cycles.
     pub fn move_folder(&mut self, folder_id: &str, target_parent: Option<String>) -> Result<bool, String> {
         let valid_parent = target_parent.filter(|pid| self.groups.iter().any(|g| &g.id == pid));
@@ -958,7 +970,7 @@ impl Store {
         crate::keychain::forget(id);
     }
 
-    /// Delete a folder; its direct profiles and subfolders move up to its parent folder.
+    /// Delete a folder; its direct profiles, gateways and subfolders move up to its parent folder.
     pub fn remove_group(&mut self, id: &str) {
         let parent = self
             .groups
@@ -974,6 +986,11 @@ impl Store {
         for p in &mut self.profiles {
             if p.group.as_deref() == Some(id) {
                 p.group = parent.clone();
+            }
+        }
+        for g in &mut self.gateways {
+            if g.group.as_deref() == Some(id) {
+                g.group = parent.clone();
             }
         }
     }
@@ -1262,6 +1279,37 @@ mod tests {
         let text = toml::to_string_pretty(&s).unwrap();
         let back: Store = toml::from_str(&text).unwrap();
         assert_eq!(back, s, "{text}");
+    }
+
+    /// Gateways live in folders like profiles: they move, and a deleted
+    /// folder hands them to its parent.
+    #[test]
+    fn gateways_in_folders() {
+        let mut s = Store::default();
+        s.upsert_gateway(crate::gateway::Gateway {
+            id: "gwa".into(),
+            name: "Cliente A".into(),
+            ..crate::gateway::Gateway::new_socks5()
+        });
+        let top = s.create_folder("Clientes", None);
+        let sub = s.create_folder("A", Some(top.clone()));
+        assert!(s.move_gateway("gwa", Some(sub.clone())));
+        assert!(!s.move_gateway("gwa", Some(sub.clone())));
+        assert!(!s.move_gateway("nope", None));
+        // A folder that does not exist means the root.
+        assert!(s.move_gateway("gwa", Some("zz".into())));
+        assert_eq!(s.gateways[0].group, None);
+        assert!(s.move_gateway("gwa", Some(sub.clone())));
+        let text = toml::to_string_pretty(&s).unwrap();
+        assert!(text.contains(&format!("group = \"{sub}\"")), "{text}");
+        s.remove_group(&sub);
+        assert_eq!(s.gateways[0].group.as_deref(), Some(top.as_str()));
+        s.remove_group(&top);
+        assert_eq!(s.gateways[0].group, None);
+        // Gateways saved without a folder still load, at the root.
+        let old: Store =
+            toml::from_str("[[gateways]]\nid = \"g\"\nname = \"n\"\ntype = \"ssh\"\njump = \"b\"\n").unwrap();
+        assert_eq!(old.gateways[0].group, None);
     }
 
     /// Open tabs are saved with their gateway (session.toml) and come back with it.
