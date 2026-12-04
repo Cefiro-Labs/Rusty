@@ -968,7 +968,11 @@ impl Workspace {
         };
         let new = self.make_terminal(launch, title, color, setup, window, cx);
         let tab = &mut self.tabs[self.active];
-        tab.root.split(current.entity_id(), Axis::Row, new.clone());
+        // A pane left outside every tab could be neither seen nor closed.
+        if !tab.root.split(current.entity_id(), Axis::Row, new.clone()) {
+            self.push_tab(new, window, cx);
+            return;
+        }
         tab.last_focused = Some(new.clone());
         window.focus(&new.read(cx).focus_handle(cx).clone());
         self.changed(cx);
@@ -1313,7 +1317,7 @@ impl Workspace {
             .iter()
             .find(|t| t.read(cx).focus_handle(cx).is_focused(window))
             .cloned()
-            .or_else(|| tab.last_focused.clone())
+            .or_else(|| tab.last_focused.clone().filter(|l| leaves.contains(l)))
             .or_else(|| leaves.first().cloned())
     }
 
@@ -1332,7 +1336,10 @@ impl Workspace {
         let setup = current.read(cx).session().setup();
         let new = self.make_terminal(launch, Some(title), color, setup, window, cx);
         let tab = &mut self.tabs[self.active];
-        tab.root.split(current.entity_id(), axis, new.clone());
+        if !tab.root.split(current.entity_id(), axis, new.clone()) {
+            self.push_tab(new, window, cx);
+            return;
+        }
         tab.last_focused = Some(new.clone());
         window.focus(&new.read(cx).focus_handle(cx).clone());
         self.changed(cx);

@@ -790,6 +790,7 @@ impl Sidebar {
                             | crate::vmd::TunnelState::Down(_)
                     )
                 );
+                let log_of = Some((g.id.clone(), g.name.clone()));
                 let (g1, g2, g3, g4) = (g.clone(), g.clone(), g.clone(), g);
                 let (w5, w6, w7) = (weak.clone(), weak.clone(), weak.clone());
                 let (id_prof, id_gw, id_dir) = (g4.id.clone(), g4.id.clone(), g4.id.clone());
@@ -841,12 +842,9 @@ impl Sidebar {
                     });
                 }));
                 if in_vm {
-                    entries.push(MenuEntry::item(tr!("Show VM logs"), move |_, _| {
-                        std::thread::spawn(|| {
-                            let dir = crate::vmd::logs_dir();
-                            let _ = std::fs::create_dir_all(&dir);
-                            let _ = std::process::Command::new("open").arg(dir).status();
-                        });
+                    entries.push(MenuEntry::item(tr!("Logs…"), move |window, cx| {
+                        let log_of = log_of.clone();
+                        window.defer(cx, move |window, cx| crate::logs_dialog::open(log_of, window, cx));
                     }));
                 }
                 entries.extend([
@@ -972,6 +970,7 @@ impl Sidebar {
     ) -> AnyElement {
         let t = theme();
         let collapsed = self.collapsed.contains(&g.id);
+        let has_children = self.container_has_children(&g.id);
         let (gid_toggle, gid_drop) = (g.id.clone(), g.id.clone());
         let node_id = SelectedNode::Gateway(g.id.clone());
         let is_selected = self.selected_node.as_ref() == Some(&node_id);
@@ -1060,11 +1059,7 @@ impl Sidebar {
                 .on_drop(cx.listener(move |sb, d: &DraggedNode, _, cx| {
                     sb.handle_drop(d, Some(gid_drop.clone()), cx);
                 }))
-                .child(crate::ui::icon(
-                    if collapsed { "chevron-right" } else { "chevron-down" },
-                    11.5,
-                    to_hsla(t.muted),
-                ))
+                .child(expander(collapsed, has_children))
             })
             .child(crate::ui::icon("gateway", 14.5, to_hsla(color)))
             .child(
@@ -1198,6 +1193,7 @@ impl Sidebar {
                 continue;
             }
             let collapsed = self.collapsed.contains(&g.id);
+            let has_children = self.container_has_children(&g.id);
             let is_selected = self.selected_node.as_ref() == Some(&SelectedNode::Folder(g.id.clone()));
             let total = self.totals.get(&g.id).copied().unwrap_or(0);
             let indent = (depth as f32) * 14.0;
@@ -1247,11 +1243,7 @@ impl Sidebar {
                     sb.handle_drop(d, Some(gid_drop.clone()), cx);
                 }))
                 .on_drag(drag_folder, |d, _, _, cx| cx.new(|_| d.clone()))
-                .child(crate::ui::icon(
-                    if collapsed { "chevron-right" } else { "chevron-down" },
-                    11.5,
-                    to_hsla(t.muted),
-                ))
+                .child(expander(collapsed, has_children))
                 .child(crate::ui::icon(
                     "folder",
                     13.5,
@@ -1307,18 +1299,8 @@ impl Sidebar {
                 continue;
             }
 
-            let child_indent = ((depth + 1) as f32) * 14.0;
-            if self.container_has_children(&g.id) {
+            if has_children {
                 self.render_branch(Some(g.id.as_str()), depth + 1, valid_ids, visited, list, cx);
-            } else {
-                *list = self.counted(std::mem::replace(list, div().id("tmp"))).child(
-                    div()
-                        .pl(px(22. + child_indent))
-                        .py(px(4.))
-                        .text_size(px(11.5))
-                        .text_color(to_hsla(t.muted))
-                        .child(tr!("Empty folder")),
-                );
             }
         }
 
@@ -1365,6 +1347,21 @@ impl Sidebar {
         self.groups.iter().any(|c| c.parent.as_deref() == Some(id))
             || self.gateways.iter().any(|g| g.group.as_deref() == Some(id))
             || self.items.iter().any(|i| i.group == id)
+    }
+}
+
+/// The chevron that opens or closes a folder or gateway; an empty one has
+/// nothing to open, so it gets a blank of the same width instead.
+fn expander(collapsed: bool, has_children: bool) -> AnyElement {
+    if has_children {
+        crate::ui::icon(
+            if collapsed { "chevron-right" } else { "chevron-down" },
+            11.5,
+            to_hsla(theme().muted),
+        )
+        .into_any_element()
+    } else {
+        div().flex_none().w(px(11.5)).into_any_element()
     }
 }
 

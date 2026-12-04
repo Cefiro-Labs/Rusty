@@ -1016,8 +1016,33 @@ pub fn wait_stopped(timeout: Duration) {
 }
 
 /// Where the VM's logs are, for "show logs".
-pub fn logs_dir() -> PathBuf {
-    base()
+/// The last lines of one of the VM's log files (`vmd.log`, `console.log`,
+/// `gvproxy.log`), or `None` when it does not exist yet.
+pub fn log_tail(file: &str, max_lines: usize) -> Option<Vec<String>> {
+    let mut f = std::fs::File::open(base().join(file)).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(256 * 1024))).ok()?;
+    let mut bytes = Vec::new();
+    f.read_to_end(&mut bytes).ok()?;
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<String> = text.lines().map(sanitize_server_text).collect();
+    // The first line may start halfway through.
+    let skip = usize::from(len > 256 * 1024);
+    let lines = &lines[skip.min(lines.len())..];
+    Some(lines[lines.len().saturating_sub(max_lines)..].to_vec())
+}
+
+/// What the VPN client of gateway `gw_id` has logged in the VM, or `None`
+/// when the VM is off or the tunnel is not there.
+pub fn tunnel_log(gw_id: &str) -> Option<Vec<String>> {
+    if !control().exists() {
+        return None;
+    }
+    let id = vm_gateways()
+        .into_iter()
+        .filter_map(|g| g["id"].as_str().map(str::to_string))
+        .find(|gid| vm_id_matches(gid, gw_id))?;
+    Some(gateway_log(&id))
 }
 
 #[cfg(test)]

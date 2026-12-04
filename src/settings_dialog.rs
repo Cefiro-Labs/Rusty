@@ -1263,14 +1263,8 @@ impl SettingsDialog {
                 )
             })
             .child(
-                ui::btn("vm-logs", tr!("View logs"), ButtonKind::Secondary).on_click(|_, _, cx| {
-                    cx.background_executor()
-                        .spawn(async {
-                            let dir = crate::vmd::logs_dir();
-                            let _ = std::fs::create_dir_all(&dir);
-                            let _ = std::process::Command::new("open").arg(dir).status();
-                        })
-                        .detach();
+                ui::btn("vm-logs", tr!("Logs…"), ButtonKind::Secondary).on_click(|_, window, cx| {
+                    window.defer(cx, |window, cx| crate::logs_dialog::open(None, window, cx));
                 }),
             );
 
