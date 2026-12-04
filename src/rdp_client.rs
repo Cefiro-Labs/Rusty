@@ -547,6 +547,7 @@ fn remember_key(path: &std::path::Path, id: &str, fp: &str) -> Result<()> {
             let _ = std::fs::remove_file(&tmp);
         }
     }
+    Ok(())
 }
 
 fn config(
@@ -1357,18 +1358,6 @@ mod real {
         assert_ne!(kb.to_lowercase(), kc.to_lowercase());
     }
 
-    #[test]
-    #[ignore]
-    fn against_ironrdp_server() {
-        let spec = std::env::var("RUSTY_RDP_SERVER").unwrap();
-        let mut parts = spec.split_whitespace();
-        let (bin, cert, key) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
-        let home = std::env::temp_dir().join(format!("rusty-rdp-{}", std::process::id()));
-        std::fs::create_dir_all(&home).unwrap();
-        unsafe { std::env::set_var("HOME", &home) };
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
     /// Saving a server never overwrites a different key saved meanwhile.
     #[test]
     fn remember_key_checks_the_saved_one() {
@@ -1384,6 +1373,18 @@ mod real {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    #[ignore]
+    fn against_ironrdp_server() {
+        let spec = std::env::var("RUSTY_RDP_SERVER").unwrap();
+        let mut parts = spec.split_whitespace();
+        let (bin, cert, key) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
+        let home = std::env::temp_dir().join(format!("rusty-rdp-{}", std::process::id()));
+        std::fs::create_dir_all(&home).unwrap();
+        unsafe { std::env::set_var("HOME", &home) };
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
             .unwrap()
             .port();
         let mut child = std::process::Command::new(bin)

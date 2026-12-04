@@ -1041,8 +1041,9 @@ impl Workspace {
     pub fn profiles_changed(&mut self, cx: &mut Context<Self>) {
         // A failed read (e.g. another window saving right now) must not turn
         // every open tab's gateway into a missing one: keep the snapshots.
-        if let Ok(store) = Store::load() {
-            self.sync_pane_gateways(&store.gateways, cx);
+        let latest_gws = Store::load().ok().map(|s| s.gateways);
+        if let Some(gws) = &latest_gws {
+            self.sync_pane_gateways(gws, cx);
         }
         let me = cx.entity_id();
         // Deferred: this is often reached from inside a sidebar handler, where
@@ -1059,7 +1060,9 @@ impl Workspace {
             let gws = latest_gws.clone();
             cx.defer(move |cx| {
                 ws.update(cx, |ws, cx| {
-                    ws.sync_pane_gateways(&gws, cx);
+                    if let Some(gws) = &gws {
+                        ws.sync_pane_gateways(gws, cx);
+                    }
                     if let Some(sb) = &ws.sidebar {
                         sb.update(cx, |sb, cx| {
                             sb.reload();
