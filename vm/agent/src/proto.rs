@@ -9,6 +9,8 @@
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
+// Parsed once per request line: the size of `GwUp` does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Request {
@@ -90,6 +92,10 @@ pub enum Vpn {
         /// relays the browser's final redirect into the gateway.
         #[serde(default)]
         saml: bool,
+        /// Client settings beyond the login (OS reported, DTLS, software
+        /// token, client certificate…).
+        #[serde(default)]
+        options: OpenconnectOptions,
     },
     /// openfortivpn (FortiGate SSL VPN over PPP).
     Openfortivpn {
@@ -106,6 +112,8 @@ pub enum Vpn {
         /// Mac's browser); replaces user and password.
         #[serde(default)]
         cookie: String,
+        #[serde(default)]
+        options: FortiOptions,
     },
     /// strongSwan (IKEv2/IPsec): a swanctl.conf and the files it refers to,
     /// keyed by their path under the swanctl directory (`x509ca/ca.pem`…),
@@ -120,6 +128,41 @@ pub enum Vpn {
     /// No tunnel and no kill switch: traffic leaves through the VM uplink.
     /// Only meant for tests.
     None,
+}
+
+/// openconnect settings beyond server and credentials.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct OpenconnectOptions {
+    /// `--os`: the operating system reported to the server.
+    pub os: String,
+    pub useragent: String,
+    pub version_string: String,
+    pub local_hostname: String,
+    pub no_dtls: bool,
+    pub mtu: u32,
+    pub disable_ipv6: bool,
+    pub allow_insecure_crypto: bool,
+    /// `totp` or `hotp`: openconnect generates the OTP codes from `token_secret`.
+    pub token_mode: String,
+    pub token_secret: String,
+    /// Client certificate (PKCS#12 or PEM), base64.
+    pub cert: String,
+    pub cert_password: String,
+}
+
+/// openfortivpn settings beyond server and credentials.
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub struct FortiOptions {
+    pub realm: String,
+    /// Client certificate and its private key (PEM), base64.
+    pub user_cert: String,
+    pub user_key: String,
+    pub min_tls: String,
+    pub seclevel_1: bool,
+    pub insecure_ssl: bool,
+    pub no_ftm_push: bool,
 }
 
 impl Vpn {
@@ -206,6 +249,18 @@ mod tests {
                 ..
             }
         ));
+        let r: Request = serde_json::from_str(
+            r#"{"op":"gw_up","id":"d","vpn":{"type":"openconnect","protocol":"gp","server":"v","options":{"os":"win","no_dtls":true}}}"#,
+        )
+        .unwrap();
+        let Request::GwUp {
+            vpn: Vpn::Openconnect { options, .. },
+            ..
+        } = r
+        else {
+            panic!("openconnect")
+        };
+        assert!(options.no_dtls && options.os == "win" && options.mtu == 0);
         let r: Request = serde_json::from_str(r#"{"op":"gw_input","id":"c","text":"123456"}"#).unwrap();
         assert!(matches!(r, Request::GwInput { .. }));
         assert!(serde_json::from_str::<Request>(r#"{"op":"nope"}"#).is_err());

@@ -16,6 +16,7 @@
 //! A profile that names a gateway never falls back to a direct connection: a
 //! gateway that no longer exists refuses to connect.
 
+use rusty_vmm::vpn::{FortivpnOptions, IpsecOptions, OpenconnectOptions, OpenvpnOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::proxy::{Proxy, ProxyKind, Stream};
@@ -69,6 +70,9 @@ pub enum GatewayKind {
     Openvpn {
         #[serde(default, skip_serializing_if = "String::is_empty")]
         user: String,
+        /// Overrides of the imported profile (protocol, server, TLS…).
+        #[serde(default, skip_serializing_if = "OpenvpnOptions::is_default")]
+        options: OpenvpnOptions,
     },
     /// openconnect inside the micro-VM: Cisco AnyConnect, GlobalProtect,
     /// Ivanti/Pulse, Juniper, Fortinet, F5 or Array (`protocol` as openconnect
@@ -86,6 +90,10 @@ pub enum GatewayKind {
         /// Single sign-on (SAML) in the Mac's browser; Cisco AnyConnect only.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         saml: bool,
+        /// Everything else the official clients offer (OS reported, DTLS,
+        /// software token, client certificate…).
+        #[serde(default, skip_serializing_if = "OpenconnectOptions::is_default")]
+        options: OpenconnectOptions,
     },
     /// openfortivpn (FortiGate SSL VPN) inside the micro-VM.
     Fortivpn {
@@ -99,10 +107,13 @@ pub enum GatewayKind {
         /// Single sign-on (SAML) in the Mac's browser instead of a password.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         saml: bool,
+        /// Realm, client certificate, TLS settings…
+        #[serde(default, skip_serializing_if = "FortivpnOptions::is_default")]
+        options: FortivpnOptions,
     },
-    /// IPsec IKEv2 (strongSwan) inside the micro-VM. With `cert`, `user` is
-    /// the identity of a PKCS#12 certificate kept in the Keychain; otherwise
-    /// it is the EAP user.
+    /// IPsec (strongSwan) inside the micro-VM: IKEv2, or IKEv1 with XAuth
+    /// (Cisco IPSec). With `cert`, `user` is the identity of a PKCS#12
+    /// certificate kept in the Keychain; otherwise it is the EAP or XAuth user.
     Ipsec {
         #[serde(default)]
         server: String,
@@ -112,6 +123,9 @@ pub enum GatewayKind {
         user: String,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         cert: bool,
+        /// IKE version, pre-shared key, proposals, routes…
+        #[serde(default, skip_serializing_if = "IpsecOptions::is_default")]
+        options: IpsecOptions,
     },
     /// Named by a profile but no longer defined. Connecting fails instead of
     /// silently going direct.
@@ -147,6 +161,7 @@ impl GatewayKind {
                 .find(|(p, _)| p == protocol)
                 .map_or("openconnect", |(_, l)| l),
             GatewayKind::Fortivpn { .. } => "FortiGate",
+            GatewayKind::Ipsec { options, .. } if options.ikev1 => "IPsec IKEv1",
             GatewayKind::Ipsec { .. } => "IPsec",
             GatewayKind::Missing => "No existe",
         }
@@ -548,6 +563,11 @@ mod tests {
                     user: "ana".into(),
                     authgroup: String::new(),
                     saml: false,
+                    options: OpenconnectOptions {
+                        os: "win".into(),
+                        no_dtls: true,
+                        ..Default::default()
+                    },
                 },
             },
             Gateway {
@@ -560,6 +580,7 @@ mod tests {
                     remote_id: String::new(),
                     user: "ana".into(),
                     cert: false,
+                    options: IpsecOptions::default(),
                 },
             },
             Gateway {
@@ -572,6 +593,7 @@ mod tests {
                     user: "ana".into(),
                     trusted_cert: String::new(),
                     saml: true,
+                    options: FortivpnOptions::default(),
                 },
             },
         ];
@@ -588,6 +610,13 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("cert = false"), "{text}");
+        // Options only when something is set, and only what is set.
+        assert_eq!(text.matches("[gateways.options]").count(), 1, "{text}");
+        assert!(text.contains("os = \"win\"") && !text.contains("mtu"), "{text}");
+        // Gateways saved by earlier versions still load.
+        let old: W =
+            toml::from_str("[[gateways]]\nid = \"g\"\nname = \"n\"\ntype = \"openvpn\"\nuser = \"ana\"\n").unwrap();
+        assert!(matches!(&old.gateways[0].kind, GatewayKind::Openvpn { options, .. } if options.is_default()));
         assert!(
             text.contains("idle_minutes = 30") && text.matches("idle_minutes").count() == 1,
             "{text}"
@@ -601,13 +630,27 @@ mod tests {
             id: "../a b".into(),
             ..gws[1].clone()
         };
-        let kh_name = odd.known_hosts_path().file_name().unwrap().to_string_lossy().to_string();
+        let kh_name = odd
+            .known_hosts_path()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
         assert!(kh_name.starts_with("___a_b-"), "{kh_name}");
         assert_eq!(odd.rdp_key_prefix(), format!("gw/{kh_name}/"));
         // Distinct ids that normalize similarly or differ only in case must not collide.
-        let a = Gateway { id: "corp.a".into(), ..gws[1].clone() };
-        let b = Gateway { id: "corp_a".into(), ..gws[1].clone() };
-        let c = Gateway { id: "Corp_A".into(), ..gws[1].clone() };
+        let a = Gateway {
+            id: "corp.a".into(),
+            ..gws[1].clone()
+        };
+        let b = Gateway {
+            id: "corp_a".into(),
+            ..gws[1].clone()
+        };
+        let c = Gateway {
+            id: "Corp_A".into(),
+            ..gws[1].clone()
+        };
         assert_ne!(a.known_hosts_path(), b.known_hosts_path());
         assert_ne!(b.known_hosts_path(), c.known_hosts_path());
     }

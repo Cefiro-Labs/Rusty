@@ -71,8 +71,7 @@ pub fn write_private(dir: &str, name: &str, body: &[u8]) -> Result<(), String> {
         .mode(0o600)
         .open(&path)
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    file.write_all(body)
-        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.write_all(body).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(())
 }
 
@@ -87,6 +86,120 @@ pub struct Openconnect<'a> {
     pub servercert: &'a str,
     pub cookie: &'a str,
     pub saml: bool,
+    pub options: &'a crate::proto::OpenconnectOptions,
+    /// Where the token seed and the client certificate are written.
+    pub dir: &'a str,
+}
+
+static NO_OPENCONNECT_OPTIONS: crate::proto::OpenconnectOptions = crate::proto::OpenconnectOptions {
+    os: String::new(),
+    useragent: String::new(),
+    version_string: String::new(),
+    local_hostname: String::new(),
+    no_dtls: false,
+    mtu: 0,
+    disable_ipv6: false,
+    allow_insecure_crypto: false,
+    token_mode: String::new(),
+    token_secret: String::new(),
+    cert: String::new(),
+    cert_password: String::new(),
+};
+
+impl Default for Openconnect<'_> {
+    fn default() -> Self {
+        Openconnect {
+            protocol: "",
+            server: "",
+            user: "",
+            password: "",
+            authgroup: "",
+            usergroup: "",
+            servercert: "",
+            cookie: "",
+            saml: false,
+            options: &NO_OPENCONNECT_OPTIONS,
+            dir: "",
+        }
+    }
+}
+
+/// Operating systems openconnect may report (`--os`).
+const OPENCONNECT_OS: &[&str] = &["win", "mac-intel", "linux", "linux-64", "android", "apple-ios"];
+
+/// Decodes a base64 file sent by the host.
+fn b64_file(what: &str, v: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    base64::engine::general_purpose::STANDARD
+        .decode(v.trim())
+        .map_err(|e| format!("{what}: base64 no válido: {e}"))
+}
+
+/// The openconnect options beyond the login, writing the files they need in `dir`.
+fn openconnect_extra(o: &crate::proto::OpenconnectOptions, dir: &str) -> Result<Vec<String>, String> {
+    for (what, val) in [
+        ("el sistema operativo", &o.os),
+        ("el User-Agent", &o.useragent),
+        ("la versión", &o.version_string),
+        ("el nombre del equipo", &o.local_hostname),
+        ("el token", &o.token_secret),
+        ("la contraseña del certificado", &o.cert_password),
+    ] {
+        no_ctrl(what, val)?;
+    }
+    let mut argv = Vec::new();
+    if !o.os.is_empty() {
+        if !OPENCONNECT_OS.contains(&o.os.as_str()) {
+            return Err(format!("sistema operativo no válido: {}", o.os));
+        }
+        argv.push(format!("--os={}", o.os));
+    }
+    if !o.useragent.is_empty() {
+        argv.push(format!("--useragent={}", o.useragent));
+    }
+    if !o.version_string.is_empty() {
+        argv.push(format!("--version-string={}", o.version_string));
+    }
+    if !o.local_hostname.is_empty() {
+        argv.push(format!("--local-hostname={}", o.local_hostname));
+    }
+    if o.no_dtls {
+        argv.push("--no-dtls".into());
+    }
+    if o.mtu > 0 {
+        argv.push(format!("--mtu={}", o.mtu.clamp(576, 9000)));
+    }
+    if o.disable_ipv6 {
+        argv.push("--disable-ipv6".into());
+    }
+    if o.allow_insecure_crypto {
+        argv.push("--allow-insecure-crypto".into());
+    }
+    let needs_dir = !o.token_mode.is_empty() || !o.cert.is_empty();
+    if needs_dir && dir.is_empty() {
+        return Err("falta la carpeta del cliente".into());
+    }
+    if !o.token_mode.is_empty() {
+        if !matches!(o.token_mode.as_str(), "totp" | "hotp") {
+            return Err(format!("tipo de token no válido: {}", o.token_mode));
+        }
+        if o.token_secret.trim().is_empty() {
+            return Err("falta la semilla del token".into());
+        }
+        // In a file, so the seed never shows in the process list; openconnect
+        // also keeps the HOTP counter there.
+        write_private(dir, "token-secret", o.token_secret.trim().as_bytes())?;
+        argv.push(format!("--token-mode={}", o.token_mode));
+        argv.push(format!("--token-secret=@{dir}/token-secret"));
+    }
+    if !o.cert.is_empty() {
+        write_private(dir, "client-cert", &b64_file("el certificado", &o.cert)?)?;
+        argv.push(format!("--certificate={dir}/client-cert"));
+        if !o.cert_password.is_empty() {
+            argv.push(format!("--key-password={}", o.cert_password));
+        }
+    }
+    Ok(argv)
 }
 
 /// Where `rusty-agent https://…` (openconnect's `--external-browser`) leaves
@@ -168,6 +281,7 @@ pub fn openconnect_argv(o: &Openconnect) -> Result<(Vec<String>, Option<String>)
     if !o.servercert.is_empty() {
         argv.push(format!("--servercert={}", o.servercert));
     }
+    argv.extend(openconnect_extra(o.options, o.dir)?);
     argv.push("--".into());
     argv.push(server.to_string());
     Ok((argv, stdin))
@@ -203,17 +317,14 @@ pub fn openfortivpn_argv(
     password: &str,
     trusted_cert: &[String],
     cookie: &str,
+    options: &crate::proto::FortiOptions,
 ) -> Result<(Vec<String>, Option<String>), String> {
     let server = server.trim();
     let (host, port) = split_host_port(server, "443");
     if host.is_empty() || host.starts_with('-') {
         return Err("falta el servidor de la VPN".into());
     }
-    for (what, val) in [
-        ("el servidor", host),
-        ("el usuario", user),
-        ("la contraseña", password),
-    ] {
+    for (what, val) in [("el servidor", host), ("el usuario", user), ("la contraseña", password)] {
         no_ctrl(what, val)?;
     }
     for c in trusted_cert {
@@ -234,8 +345,47 @@ pub fn openfortivpn_argv(
             conf += &format!("trusted-cert = {hex}\n");
         }
     }
+    let o = options;
+    no_ctrl("el realm", &o.realm)?;
+    if !o.realm.is_empty() {
+        if !o
+            .realm
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(format!("realm no válido: {}", o.realm));
+        }
+        conf += &format!("realm = {}\n", o.realm);
+    }
+    if !o.user_cert.is_empty() || !o.user_key.is_empty() {
+        if o.user_cert.is_empty() || o.user_key.is_empty() {
+            return Err("el certificado de cliente necesita también su clave privada".into());
+        }
+        write_private(dir, "user-cert.pem", &b64_file("el certificado", &o.user_cert)?)?;
+        write_private(dir, "user-key.pem", &b64_file("la clave privada", &o.user_key)?)?;
+        conf += &format!("user-cert = {dir}/user-cert.pem\nuser-key = {dir}/user-key.pem\n");
+    }
+    if !o.min_tls.is_empty() {
+        if !matches!(o.min_tls.as_str(), "1.0" | "1.1" | "1.2" | "1.3") {
+            return Err(format!("versión de TLS no válida: {}", o.min_tls));
+        }
+        conf += &format!("min-tls = {}\n", o.min_tls);
+    }
+    for (key, on) in [
+        ("seclevel-1", o.seclevel_1),
+        ("insecure-ssl", o.insecure_ssl),
+        ("no-ftm-push", o.no_ftm_push),
+    ] {
+        if on {
+            conf += &format!("{key} = 1\n");
+        }
+    }
     write_private(dir, "openfortivpn.conf", conf.as_bytes())?;
-    let mut argv = vec!["openfortivpn".to_string(), "-c".into(), format!("{dir}/openfortivpn.conf")];
+    let mut argv = vec![
+        "openfortivpn".to_string(),
+        "-c".into(),
+        format!("{dir}/openfortivpn.conf"),
+    ];
     if cookie.is_empty() {
         return Ok((argv, None));
     }
@@ -276,7 +426,9 @@ pub fn ppp_up() -> Result<(), String> {
 /// Whether `ip route show dev X` lists a route besides the kernel's one to
 /// the PPP peer, i.e. openfortivpn has set the tunnel's routes.
 fn has_tunnel_routes(routes: &str) -> bool {
-    routes.lines().any(|l| !l.trim().is_empty() && !l.contains("proto kernel"))
+    routes
+        .lines()
+        .any(|l| !l.trim().is_empty() && !l.contains("proto kernel"))
 }
 
 /// `rusty-agent ppp-down`: `/etc/ppp/ip-down` hook for openfortivpn's pppd.
@@ -408,7 +560,10 @@ fn resolv_conf(servers: &[&str], domain: Option<&str>) -> String {
             .split_whitespace()
             .map(|tok| tok.trim_matches('.'))
             .filter(|tok| {
-                !tok.is_empty() && tok.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                !tok.is_empty()
+                    && tok
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
             })
             .collect();
         if !clean.is_empty() {
@@ -694,11 +849,7 @@ pub fn ipsec_updown() -> Result<(), String> {
     let sa_key = if unique.is_empty() {
         dest.replace(['/', ':'], "_")
     } else {
-        format!(
-            "{}_{}",
-            unique.replace(['/', ':'], "_"),
-            dest.replace(['/', ':'], "_")
-        )
+        format!("{}_{}", unique.replace(['/', ':'], "_"), dest.replace(['/', ':'], "_"))
     };
     let route_sig = format!("{fam} {dest}");
     let _ = std::fs::create_dir_all(IPSEC_SAS_DIR);
@@ -752,16 +903,16 @@ mod tests {
 
     #[test]
     fn openconnect_command_lines() {
+        let none = crate::proto::OpenconnectOptions::default();
         let oc = |protocol, server, user, password, servercert, cookie| Openconnect {
             protocol,
             server,
             user,
             password,
-            authgroup: "",
-            usergroup: "",
             servercert,
             cookie,
-            saml: false,
+            options: &none,
+            ..Default::default()
         };
         let (argv, stdin) = openconnect_argv(&oc("gp", "vpn.example", "ana", "s3cr", "", "")).unwrap();
         assert!(argv.contains(&"--protocol=gp".to_string()));
@@ -790,6 +941,78 @@ mod tests {
         assert!(openconnect_argv(&oc("ssh", "vpn", "", "", "", "")).is_err());
         assert!(openconnect_argv(&oc("gp", "--script=x", "", "", "", "")).is_err());
         assert!(openconnect_argv(&oc("gp", "vpn", "ana", "pw\nnext", "", "")).is_err());
+
+        // Options: flags before `--`, secrets in private files.
+        let dir = std::env::temp_dir().join(format!("rusty-oc-{}", std::process::id()));
+        let dir = dir.to_str().unwrap();
+        let opts = crate::proto::OpenconnectOptions {
+            os: "win".into(),
+            useragent: "PAN GlobalProtect".into(),
+            no_dtls: true,
+            mtu: 1300,
+            token_mode: "totp".into(),
+            token_secret: "JBSWY3DPEHPK3PXP".into(),
+            cert: "UDEy".into(),
+            cert_password: "k".into(),
+            ..Default::default()
+        };
+        let o = Openconnect {
+            options: &opts,
+            dir,
+            ..oc("gp", "vpn", "ana", "pw", "", "")
+        };
+        let (argv, _) = openconnect_argv(&o).unwrap();
+        let sep = argv.iter().position(|a| a == "--").unwrap();
+        for flag in [
+            "--os=win".to_string(),
+            "--useragent=PAN GlobalProtect".into(),
+            "--no-dtls".into(),
+            "--mtu=1300".into(),
+            "--token-mode=totp".into(),
+            format!("--token-secret=@{dir}/token-secret"),
+            format!("--certificate={dir}/client-cert"),
+            "--key-password=k".into(),
+        ] {
+            let i = argv
+                .iter()
+                .position(|a| *a == flag)
+                .unwrap_or_else(|| panic!("{flag}: {argv:?}"));
+            assert!(i < sep);
+        }
+        assert!(!argv.iter().any(|a| a.contains("JBSWY3DPEHPK3PXP")));
+        assert_eq!(std::fs::read(format!("{dir}/client-cert")).unwrap(), b"P12");
+        assert_eq!(
+            std::fs::read_to_string(format!("{dir}/token-secret")).unwrap(),
+            "JBSWY3DPEHPK3PXP"
+        );
+        let bad = crate::proto::OpenconnectOptions {
+            os: "beos".into(),
+            ..Default::default()
+        };
+        assert!(
+            openconnect_argv(&Openconnect {
+                options: &bad,
+                dir,
+                ..oc("gp", "vpn", "", "", "", "")
+            })
+            .is_err()
+        );
+        let bad = crate::proto::OpenconnectOptions {
+            token_mode: "totp".into(),
+            token_secret: "x".into(),
+            ..Default::default()
+        };
+        assert!(openconnect_argv(&oc("gp", "vpn", "", "", "", "")).is_ok());
+        assert!(
+            openconnect_argv(&Openconnect {
+                options: &bad,
+                dir: "",
+                ..oc("gp", "vpn", "", "", "", "")
+            })
+            .is_err(),
+            "files need a directory"
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
@@ -838,11 +1061,13 @@ mod tests {
     fn private_files() {
         let dir = std::env::temp_dir().join(format!("rusty-clients-{}", std::process::id()));
         let dir = dir.to_str().unwrap();
+        let none = crate::proto::FortiOptions::default();
         write_private(dir, "x509ca/ca.pem", b"x").unwrap();
         assert!(write_private(dir, "../etc/passwd", b"x").is_err());
         assert!(write_private(dir, "/etc/passwd", b"x").is_err());
         assert!(write_private(dir, "a//b", b"x").is_err());
-        let (argv, stdin) = openfortivpn_argv(dir, "fw.example:10443", "ana", "pw", &["ab:12".into()], "").unwrap();
+        let (argv, stdin) =
+            openfortivpn_argv(dir, "fw.example:10443", "ana", "pw", &["ab:12".into()], "", &none).unwrap();
         assert!(stdin.is_none());
         assert_eq!(argv[0], "openfortivpn");
         let conf = std::fs::read_to_string(format!("{dir}/openfortivpn.conf")).unwrap();
@@ -850,14 +1075,47 @@ mod tests {
         assert!(conf.contains("trusted-cert = ab12\n"));
         assert_eq!(split_host_port("[2001:db8::1]:8443", "443"), ("2001:db8::1", "8443"));
         assert_eq!(split_host_port("2001:db8::1", "443"), ("2001:db8::1", "443"));
-        assert!(openfortivpn_argv(dir, "fw", "ana\nhost = evil", "", &[], "").is_err());
+        assert!(openfortivpn_argv(dir, "fw", "ana\nhost = evil", "", &[], "", &none).is_err());
         // SAML: the session cookie on stdin, and no user nor password in the file.
-        let (argv, stdin) = openfortivpn_argv(dir, "fw", "ana", "pw", &[], "SVPNCOOKIE=abc").unwrap();
+        let (argv, stdin) = openfortivpn_argv(dir, "fw", "ana", "pw", &[], "SVPNCOOKIE=abc", &none).unwrap();
         assert!(argv.contains(&"--cookie-on-stdin".to_string()));
         assert_eq!(stdin.as_deref(), Some("SVPNCOOKIE=abc\n"));
         let conf = std::fs::read_to_string(format!("{dir}/openfortivpn.conf")).unwrap();
         assert!(!conf.contains("username") && !conf.contains("password"));
-        assert!(openfortivpn_argv(dir, "fw", "", "", &[], "a\nb").is_err());
+        assert!(openfortivpn_argv(dir, "fw", "", "", &[], "a\nb", &none).is_err());
+        let opts = crate::proto::FortiOptions {
+            realm: "staff".into(),
+            user_cert: "Q0VSVA==".into(),
+            user_key: "S0VZ".into(),
+            min_tls: "1.2".into(),
+            seclevel_1: true,
+            no_ftm_push: true,
+            ..Default::default()
+        };
+        openfortivpn_argv(dir, "fw", "ana", "pw", &[], "", &opts).unwrap();
+        let conf = std::fs::read_to_string(format!("{dir}/openfortivpn.conf")).unwrap();
+        for l in [
+            "realm = staff\n".to_string(),
+            format!("user-cert = {dir}/user-cert.pem\n"),
+            format!("user-key = {dir}/user-key.pem\n"),
+            "min-tls = 1.2\n".into(),
+            "seclevel-1 = 1\n".into(),
+            "no-ftm-push = 1\n".into(),
+        ] {
+            assert!(conf.contains(&l), "{l}: {conf}");
+        }
+        assert!(!conf.contains("insecure-ssl"));
+        assert_eq!(std::fs::read_to_string(format!("{dir}/user-key.pem")).unwrap(), "KEY");
+        let bad = crate::proto::FortiOptions {
+            realm: "a\nhost = evil".into(),
+            ..Default::default()
+        };
+        assert!(openfortivpn_argv(dir, "fw", "", "", &[], "", &bad).is_err());
+        let bad = crate::proto::FortiOptions {
+            user_cert: "Q0VSVA==".into(),
+            ..Default::default()
+        };
+        assert!(openfortivpn_argv(dir, "fw", "", "", &[], "", &bad).is_err());
         assert!(validate_swanctl_conf("include /etc/shadow", "/usr/sbin/rusty-agent ipsec-updown").is_err());
         assert!(validate_swanctl_conf("updown = /bin/sh", "/usr/sbin/rusty-agent ipsec-updown").is_err());
         let _ = std::fs::remove_dir_all(dir);
@@ -866,7 +1124,9 @@ mod tests {
     #[test]
     fn fortigate_routes_wait_for_openfortivpn() {
         assert!(!has_tunnel_routes(""));
-        assert!(!has_tunnel_routes("169.254.2.1 proto kernel scope link src 10.212.134.200 \n"));
+        assert!(!has_tunnel_routes(
+            "169.254.2.1 proto kernel scope link src 10.212.134.200 \n"
+        ));
         assert!(has_tunnel_routes(
             "10.0.0.0/8 scope link \n169.254.2.1 proto kernel scope link src 10.212.134.200 \n"
         ));

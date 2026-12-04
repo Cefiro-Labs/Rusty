@@ -65,6 +65,28 @@ pub fn password_account(id: &str) -> String {
     format!("gateway:{id}:password")
 }
 
+/// Keychain account of a gateway's other secrets ([`vpn::VpnSecrets`]: OTP
+/// token seed, client certificate, pre-shared key…).
+pub fn secrets_account(id: &str) -> String {
+    format!("gateway:{id}:secrets")
+}
+
+pub fn load_secrets(id: &str) -> vpn::VpnSecrets {
+    crate::keychain::get(&secrets_account(id))
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_secrets(id: &str, secrets: &vpn::VpnSecrets) -> Result<(), String> {
+    if secrets.is_empty() {
+        crate::keychain::forget(&secrets_account(id));
+        Ok(())
+    } else {
+        let s = serde_json::to_string(secrets).map_err(|e| e.to_string())?;
+        crate::keychain::try_set(&secrets_account(id), &s)
+    }
+}
+
 /// Entry point of `rusty --vmd`: runs the daemon and exits.
 pub fn run_daemon() -> ! {
     let s = crate::settings::get();
@@ -311,48 +333,62 @@ fn vpn_request(gw: &Gateway) -> Result<Value, String> {
             )
         })
     };
+    let secrets = || load_secrets(&gw.id);
     match &gw.kind {
         GatewayKind::Wireguard {} => Ok(vpn::wireguard_request(&config()?)),
-        GatewayKind::Openvpn { user } => vpn::openvpn_request(&config()?, user, &password()),
+        GatewayKind::Openvpn { user, options } => {
+            vpn::openvpn_request_with(&config()?, user, &password(), options, &secrets().key_password)
+        }
         GatewayKind::Openconnect {
             protocol,
             server,
             user,
             authgroup,
             saml,
+            options,
         } => {
-            let req = vpn::openconnect_request(protocol, server, user, &password(), authgroup)?;
-            if *saml {
-                vpn::openconnect_saml(req)
-            } else {
-                Ok(req)
-            }
+            let mut req = vpn::openconnect_request(protocol, server, user, &password(), authgroup)?;
+            vpn::openconnect_options(&mut req, options, &secrets())?;
+            if *saml { vpn::openconnect_saml(req) } else { Ok(req) }
         }
-        GatewayKind::Fortivpn {
-            server,
-            trusted_cert,
-            saml: true,
-            ..
-        } => vpn::openfortivpn_request(server, "", "", trusted_cert),
         GatewayKind::Fortivpn {
             server,
             user,
             trusted_cert,
-            saml: false,
-        } => vpn::openfortivpn_request(server, user, &password(), trusted_cert),
+            saml,
+            options,
+        } => {
+            let mut req = if *saml {
+                vpn::openfortivpn_request(server, "", "", trusted_cert)?
+            } else {
+                vpn::openfortivpn_request(server, user, &password(), trusted_cert)?
+            };
+            vpn::openfortivpn_options(&mut req, options, &secrets())?;
+            Ok(req)
+        }
         GatewayKind::Ipsec {
             server,
             remote_id,
             user,
             cert,
+            options,
         } => {
             use base64::Engine;
             let files = IpsecFiles::load(&gw.id);
             let password = password();
+            let secrets = secrets();
             let p12 = base64::engine::general_purpose::STANDARD
                 .decode(files.p12.as_bytes())
                 .unwrap_or_default();
-            let auth = if *cert {
+            let auth = if options.ikev1 {
+                vpn::IpsecAuth::Xauth {
+                    psk: &secrets.psk,
+                    user,
+                    password: &password,
+                }
+            } else if options.psk {
+                vpn::IpsecAuth::Psk { secret: &secrets.psk }
+            } else if *cert {
                 vpn::IpsecAuth::Certificate {
                     id: user,
                     p12: &p12,
@@ -364,7 +400,7 @@ fn vpn_request(gw: &Gateway) -> Result<Value, String> {
                     password: &password,
                 }
             };
-            vpn::ipsec_request(server, remote_id, &auth, Some(&files.ca))
+            vpn::ipsec_request_with(server, remote_id, &auth, Some(&files.ca), options)
         }
         _ => Err("no es un gateway de la VM".into()),
     }
@@ -437,7 +473,9 @@ fn gateway_log(id: &str) -> Vec<String> {
 /// VPN never duplicate `gw_up`, show duplicate OTP prompts, or tear down a live
 /// tunnel when one tab cancels.
 enum FlightState {
-    Running { waiters: usize },
+    Running {
+        waiters: usize,
+    },
     /// The leader's tab closed while other waiters remained; waiters re-elect.
     Handoff,
     Done(Result<String, String>),
@@ -698,6 +736,7 @@ fn gateway_up_leader(
 pub fn forget(gw: &Gateway) {
     crate::keychain::forget(&config_account(&gw.id));
     crate::keychain::forget(&password_account(&gw.id));
+    crate::keychain::forget(&secrets_account(&gw.id));
     forget_vm_copy(&gw.id);
 }
 
