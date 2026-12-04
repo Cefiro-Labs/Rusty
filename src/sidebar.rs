@@ -1742,10 +1742,12 @@ impl Render for Sidebar {
         let footer_btn = |id: &'static str, icon_name: &'static str, label: &'static str| {
             div()
                 .id(id)
-                .flex_1()
+                // As wide as its label needs, so the longest ("Connection")
+                // isn't cut while the shortest has room to spare.
+                .flex_auto()
                 .min_w_0()
                 .overflow_hidden()
-                .px(px(5.))
+                .px(px(3.))
                 .h(px(26.))
                 .flex()
                 .items_center()
@@ -1782,7 +1784,7 @@ impl Render for Sidebar {
             .flex()
             .items_center()
             .gap(px(2.))
-            .px(px(6.))
+            .px(px(4.))
             .py(px(7.))
             .border_t_1()
             .border_color(hairline(t))

@@ -849,7 +849,15 @@ impl SettingsDialog {
         // While a name is being typed the chips narrow down to the fonts that
         // contain it; a full name (or nothing) shows them all.
         let typed = self.font.read(cx).text().trim().to_lowercase();
-        let filter = (!typed.is_empty() && !self.fonts.iter().any(|f| f.to_lowercase() == typed)).then_some(typed);
+        let filter = Some(typed).filter(|q| {
+            let (mut exact, mut partial) = (false, false);
+            for f in self.fonts.iter().map(|f| f.to_lowercase()) {
+                exact |= f == *q;
+                partial |= f.contains(q.as_str());
+            }
+            // Nothing matches: keep every font at hand instead of an empty row.
+            !q.is_empty() && !exact && partial
+        });
         let font_chips = self
             .fonts
             .iter()

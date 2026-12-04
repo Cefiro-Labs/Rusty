@@ -3193,8 +3193,11 @@ impl Render for ProfileEditor {
                     d.child(
                         crate::ui::chip(("editor-tab", tb as usize), label, tb == tab)
                             .h(px(24.))
+                            .px(px(8.))
                             .on_click(cx.listener(move |ed, _, _, cx| {
                                 ed.tab = tb;
+                                // The error belongs to the page it pointed at.
+                                ed.error = None;
                                 cx.notify();
                             })),
                     )
@@ -3247,8 +3250,11 @@ impl Render for ProfileEditor {
             )
         });
 
-        let main_dialog = crate::ui::sheet_frame(560.)
+        // Wide enough for the eight SSH pages in one row, and as tall on every
+        // page, so the tabs don't move under the pointer when changing page.
+        let main_dialog = crate::ui::sheet_frame(620.)
             .id("profile-editor")
+            .h(px(620.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|ed, ev: &KeyDownEvent, window, cx| {
                 if ed.folder_picker.is_some() {

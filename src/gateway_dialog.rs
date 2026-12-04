@@ -3266,6 +3266,8 @@ impl Render for GatewayDialog {
                             .h(px(24.))
                             .on_click(cx.listener(move |d, _, window, cx| {
                                 d.page = p;
+                                // The error belongs to the page it pointed at.
+                                d.error = None;
                                 d.keychain = None;
                                 window.focus(&d.focus);
                                 cx.notify();
@@ -3301,8 +3303,10 @@ impl Render for GatewayDialog {
             )
         });
 
+        // As tall on every page, so the tabs don't move when changing page.
         let main_dialog = crate::ui::sheet_frame(560.)
             .id("gateway-dialog")
+            .h(px(620.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|d, ev: &KeyDownEvent, window, cx| {
                 if d.folder_picker.is_some() {
