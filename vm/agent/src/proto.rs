@@ -137,6 +137,10 @@ pub struct GatewayInfo {
     /// What the VPN client is waiting for the user to type, if anything.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Monotonic id of the active prompt, so the host never asks the same
+    /// question twice while the VPN server validates the answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<u64>,
 }
 
 pub fn ok(extra: serde_json::Value) -> String {

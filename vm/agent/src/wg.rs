@@ -14,19 +14,26 @@ pub struct WgConfig {
     /// Interface addresses with prefix (`10.0.0.2/32`).
     pub addresses: Vec<String>,
     pub dns: Vec<IpAddr>,
+    /// Non-IP search domains from `DNS = ...` lines.
+    pub search: Vec<String>,
     pub mtu: Option<u32>,
     /// `AllowedIPs` of every peer: routed through the tunnel.
     pub allowed: Vec<String>,
     /// Resolved peer endpoints: reached through the uplink.
     pub endpoints: Vec<IpAddr>,
+    /// `(public_key, host:port)` for peers whose Endpoint was a hostname, so
+    /// `gw_kick` can re-resolve them after a network change.
+    pub hostname_endpoints: Vec<(String, String)>,
 }
 
-/// Keys only wg-quick understands; `wg setconf` rejects them.
+/// Keys only wg-quick understands (plus `fwmark`, which would break the
+/// gateway kill switch if set to the user-traffic mark).
 const QUICK_ONLY: &[&str] = &[
     "address",
     "dns",
     "mtu",
     "table",
+    "fwmark",
     "preup",
     "postup",
     "predown",
@@ -34,18 +41,52 @@ const QUICK_ONLY: &[&str] = &[
     "saveconfig",
 ];
 
+/// Default keepalive injected for peers without `PersistentKeepalive`, so
+/// WireGuard initiates a handshake right away and keeps NAT mappings alive.
+const DEFAULT_KEEPALIVE: u16 = 25;
+
 /// Parses `text`; endpoints given by name are resolved with `resolve`.
 pub fn parse(text: &str, resolve: impl Fn(&str) -> Result<SocketAddr, String>) -> Result<WgConfig, String> {
     let mut cfg = WgConfig::default();
     let mut section = String::new();
     let mut peers = 0;
     let mut has_key = false;
+    let mut peer_has_keepalive = false;
+    let mut peer_pubkey = String::new();
+    let mut peer_host_ep: Option<String> = None;
+
+    let flush_peer = |cfg: &mut WgConfig,
+                      section: &str,
+                      peer_has_keepalive: &mut bool,
+                      peer_pubkey: &mut String,
+                      peer_host_ep: &mut Option<String>| {
+        if section == "peer" {
+            if !*peer_has_keepalive {
+                cfg.setconf.push_str(&format!("PersistentKeepalive = {DEFAULT_KEEPALIVE}\n"));
+            }
+            if let Some(ep) = peer_host_ep.take()
+                && !peer_pubkey.is_empty()
+            {
+                cfg.hostname_endpoints.push((peer_pubkey.clone(), ep));
+            }
+            peer_pubkey.clear();
+            *peer_has_keepalive = false;
+        }
+    };
+
     for raw in text.lines() {
         let line = raw.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
             continue;
         }
         if line.starts_with('[') {
+            flush_peer(
+                &mut cfg,
+                &section,
+                &mut peer_has_keepalive,
+                &mut peer_pubkey,
+                &mut peer_host_ep,
+            );
             section = line.trim_matches(|c| c == '[' || c == ']').trim().to_ascii_lowercase();
             if section == "peer" {
                 peers += 1;
@@ -63,12 +104,27 @@ pub fn parse(text: &str, resolve: impl Fn(&str) -> Result<SocketAddr, String>) -
         let list = || value.split(',').map(str::trim).filter(|s| !s.is_empty());
         match (section.as_str(), key.as_str()) {
             ("interface", "address") => cfg.addresses.extend(list().map(with_prefix)),
-            ("interface", "dns") => cfg.dns.extend(list().filter_map(|s| s.parse::<IpAddr>().ok())),
+            ("interface", "dns") => {
+                for item in list() {
+                    if let Ok(ip) = item.parse::<IpAddr>() {
+                        cfg.dns.push(ip);
+                    } else {
+                        let dom = item.trim_matches('.');
+                        if !dom.is_empty() && !dom.contains(char::is_whitespace) {
+                            cfg.search.push(dom.to_string());
+                        }
+                    }
+                }
+            }
             ("interface", "mtu") => cfg.mtu = Some(value.parse().map_err(|_| format!("MTU no válida: {value}"))?),
             ("interface", k) if QUICK_ONLY.contains(&k) => {}
             ("interface", "privatekey") => {
                 has_key = true;
                 cfg.setconf.push_str(&format!("PrivateKey = {value}\n"));
+            }
+            ("peer", "publickey") => {
+                peer_pubkey = value.to_string();
+                cfg.setconf.push_str(&format!("PublicKey = {value}\n"));
             }
             ("peer", "allowedips") => {
                 cfg.allowed.extend(list().map(String::from));
@@ -77,15 +133,34 @@ pub fn parse(text: &str, resolve: impl Fn(&str) -> Result<SocketAddr, String>) -
             ("peer", "endpoint") => {
                 let addr = match value.parse::<SocketAddr>() {
                     Ok(a) => a,
-                    Err(_) => resolve(value)?,
+                    Err(_) => {
+                        peer_host_ep = Some(value.to_string());
+                        resolve(value)?
+                    }
                 };
                 cfg.endpoints.push(addr.ip());
                 cfg.setconf.push_str(&format!("Endpoint = {addr}\n"));
+            }
+            ("peer", "persistentkeepalive") => {
+                let secs: u16 = value
+                    .parse()
+                    .map_err(|_| format!("PersistentKeepalive no válido: {value}"))?;
+                if secs > 0 {
+                    peer_has_keepalive = true;
+                    cfg.setconf.push_str(&format!("PersistentKeepalive = {secs}\n"));
+                }
             }
             ("", _) => return Err("falta la sección [Interface]".into()),
             (_, _) => cfg.setconf.push_str(&format!("{line}\n")),
         }
     }
+    flush_peer(
+        &mut cfg,
+        &section,
+        &mut peer_has_keepalive,
+        &mut peer_pubkey,
+        &mut peer_host_ep,
+    );
     if !has_key {
         return Err("falta PrivateKey en [Interface]".into());
     }
@@ -146,14 +221,27 @@ PersistentKeepalive = 25
         .unwrap();
         assert_eq!(cfg.addresses, ["10.8.0.2/24", "fd00::2/128"]);
         assert_eq!(cfg.dns, ["10.8.0.1".parse::<IpAddr>().unwrap()]);
+        assert_eq!(cfg.search, ["corp.example"]);
         assert_eq!(cfg.mtu, Some(1380));
         assert_eq!(cfg.allowed, ["10.8.0.0/24", "192.168.50.0/24"]);
         assert_eq!(cfg.endpoints, ["203.0.113.5".parse::<IpAddr>().unwrap()]);
+        assert_eq!(
+            cfg.hostname_endpoints,
+            vec![("cHVibGlj".to_string(), "vpn.example.com:51820".to_string())]
+        );
         assert_eq!(
             cfg.setconf,
             "[Interface]\nPrivateKey = cHJpdmF0ZQ==\nListenPort = 51820\n[Peer]\nPublicKey = cHVibGlj\n\
              AllowedIPs = 10.8.0.0/24, 192.168.50.0/24\nEndpoint = 203.0.113.5:51820\nPersistentKeepalive = 25\n"
         );
+    }
+
+    #[test]
+    fn injects_keepalive_and_strips_fwmark() {
+        let conf = "[Interface]\nPrivateKey = a\nAddress = 10.0.0.2\nFwMark = 0x1\n[Peer]\nPublicKey = b\nEndpoint = 1.2.3.4:51820\n";
+        let cfg = parse(conf, |_| unreachable!()).unwrap();
+        assert!(!cfg.setconf.contains("FwMark"));
+        assert!(cfg.setconf.contains("PersistentKeepalive = 25\n"));
     }
 
     #[test]

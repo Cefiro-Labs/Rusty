@@ -82,35 +82,117 @@ pub fn parse_reply(id: u16, msg: &[u8]) -> Result<Vec<IpAddr>, String> {
     Ok(out)
 }
 
-/// Parses the `nameserver` lines of a resolv.conf.
-pub fn nameservers(resolv_conf: &str) -> Vec<IpAddr> {
-    resolv_conf
-        .lines()
-        .filter_map(|l| l.trim().strip_prefix("nameserver"))
-        // the address is the first word ("nameserver 10.0.0.1  # by strongSwan")
-        .filter_map(|rest| rest.split_whitespace().next()?.split('%').next()?.parse().ok())
-        .collect()
+/// DNS settings parsed from a resolv.conf file.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct DnsConfig {
+    pub servers: Vec<IpAddr>,
+    pub search: Vec<String>,
+}
+
+/// Parses `nameserver`, `search` and `domain` lines of a resolv.conf.
+pub fn parse_resolv_conf(resolv_conf: &str) -> DnsConfig {
+    let mut cfg = DnsConfig::default();
+    for raw in resolv_conf.lines() {
+        let line = raw.split(['#', ';']).next().unwrap_or("").trim();
+        let mut words = line.split_whitespace();
+        match words.next() {
+            Some("nameserver") => {
+                if let Some(ip) = words
+                    .next()
+                    .and_then(|w| w.split('%').next()?.parse::<IpAddr>().ok())
+                    && !cfg.servers.contains(&ip)
+                {
+                    cfg.servers.push(ip);
+                }
+            }
+            Some("search") => {
+                for dom in words {
+                    let dom = dom.trim_matches('.');
+                    if !dom.is_empty() && !cfg.search.iter().any(|d| d.eq_ignore_ascii_case(dom)) {
+                        cfg.search.push(dom.to_string());
+                    }
+                }
+            }
+            Some("domain") => {
+                if let Some(dom) = words.next() {
+                    let dom = dom.trim_matches('.');
+                    if !dom.is_empty() && !cfg.search.iter().any(|d| d.eq_ignore_ascii_case(dom)) {
+                        cfg.search.push(dom.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    cfg
+}
+
+/// Candidate FQDNs to query for `host` given `search` domains.
+fn candidates(host: &str, search: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    let trimmed = host.trim_end_matches('.');
+    // Trailing dot means an explicit FQDN: do not append search suffixes.
+    if host.ends_with('.') || search.is_empty() {
+        out.push(trimmed.to_string());
+        return out;
+    }
+    if !trimmed.contains('.') {
+        // Short corporate hostname (e.g. `db01`): try search domains first.
+        for dom in search {
+            out.push(format!("{trimmed}.{dom}"));
+        }
+        out.push(trimmed.to_string());
+    } else {
+        out.push(trimmed.to_string());
+        for dom in search {
+            out.push(format!("{trimmed}.{dom}"));
+        }
+    }
+    out
 }
 
 /// Resolves `host` asking `servers` in order; `mark` is applied to the query
 /// sockets. Must be called from a thread already inside the gateway namespace.
+#[cfg(test)]
 pub fn resolve(host: &str, servers: &[IpAddr], mark: u32) -> Result<Vec<IpAddr>, String> {
+    resolve_with_search(host, servers, &[], mark)
+}
+
+/// Like [`resolve`], also trying `search` domains for short hostnames.
+pub fn resolve_with_search(
+    host: &str,
+    servers: &[IpAddr],
+    search: &[String],
+    mark: u32,
+) -> Result<Vec<IpAddr>, String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return Ok(vec![ip]);
     }
     if servers.is_empty() {
         return Err(format!("no se puede resolver {host}: la VPN no ha dado servidores DNS"));
     }
+    let names = candidates(host, search);
     let mut last = String::new();
-    for &server in servers {
-        for qtype in [TYPE_A, TYPE_AAAA] {
-            match query(host, server, qtype, mark) {
-                Ok(addrs) if !addrs.is_empty() => return Ok(addrs),
-                Ok(_) => last = format!("{host} no tiene direcciones"),
-                Err(e) => {
-                    last = e;
-                    if last.contains("NXDOMAIN") {
-                        return Err(format!("{host}: {last}"));
+    for name in &names {
+        for &server in servers {
+            let mut server_dead = false;
+            for qtype in [TYPE_A, TYPE_AAAA] {
+                if server_dead {
+                    break;
+                }
+                match query(name, server, qtype, mark) {
+                    Ok(addrs) if !addrs.is_empty() => return Ok(addrs),
+                    Ok(_) => last = format!("{name} no tiene direcciones"),
+                    Err(e) => {
+                        if e.contains("no responde") {
+                            server_dead = true;
+                        }
+                        last = e;
+                        // On NXDOMAIN from this server, skip AAAA on the same server
+                        // but still try the remaining DNS servers (split-DNS).
+                        if last.contains("NXDOMAIN") {
+                            break;
+                        }
                     }
                 }
             }
@@ -129,7 +211,7 @@ fn query(host: &str, server: IpAddr, qtype: u16, mark: u32) -> Result<Vec<IpAddr
     let id = std::time::UNIX_EPOCH.elapsed().map_or(7, |d| d.subsec_nanos() as u16) ^ qtype;
     let q = build_query(id, host, qtype)?;
     let mut buf = [0u8; 1500];
-    for timeout in [1, 2, 3] {
+    for timeout in [1, 2] {
         sock.set_read_timeout(Some(Duration::from_secs(timeout))).ok();
         sock.send(&q).map_err(|e| format!("DNS {server}: {e}"))?;
         loop {
@@ -184,15 +266,22 @@ mod tests {
     #[test]
     fn reads_resolv_conf() {
         let s =
-            "# x\nnameserver 10.0.0.1\nsearch corp\nnameserver fe80::1%eth0\n nameserver  9.9.9.9   # by strongSwan\n";
+            "# x\nnameserver 10.0.0.1\nsearch corp sub.corp\ndomain alt.corp\nnameserver fe80::1%eth0\n nameserver  9.9.9.9   # by strongSwan\n";
+        let cfg = parse_resolv_conf(s);
         assert_eq!(
-            nameservers(s),
+            cfg.servers,
             vec![
                 "10.0.0.1".parse::<IpAddr>().unwrap(),
                 "fe80::1".parse().unwrap(),
                 "9.9.9.9".parse().unwrap()
             ]
         );
+        assert_eq!(cfg.search, vec!["corp", "sub.corp", "alt.corp"]);
+        assert_eq!(
+            candidates("db01", &["corp.local".into()]),
+            vec!["db01.corp.local", "db01"]
+        );
+        assert_eq!(candidates("db01.corp.", &["x".into()]), vec!["db01.corp"]);
     }
 
     /// Answers with a real UDP server on localhost.

@@ -46,6 +46,9 @@ fn main() -> ExitCode {
         Some("serve") => serve(&args[1..]),
         Some("nsrun") => nsrun::run(&args[1..]),
         Some("ovpn-up") => nsrun::ovpn_up(),
+        Some("ovpn-down") => nsrun::ovpn_down(),
+        Some("ppp-up") => clients::ppp_up(),
+        Some("ppp-down") => clients::ppp_down(),
         Some("vpnc-script") => clients::vpnc_script(),
         Some("ipsec-run") => clients::ipsec_run(&args[1..]),
         Some("ipsec-updown") => clients::ipsec_updown(),
@@ -69,15 +72,18 @@ fn main() -> ExitCode {
 fn serve(args: &[String]) -> Result<(), String> {
     let mut listen = None;
     let mut uplink = "eth0".to_string();
+    let mut allow_exec = false;
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--listen" => listen = it.next().cloned(),
             "--uplink" => uplink = it.next().cloned().ok_or("falta --uplink")?,
+            "--allow-exec" => allow_exec = true,
             other => return Err(format!("argumento desconocido: {other}")),
         }
     }
     let listen = listen.ok_or("falta --listen")?;
     gateway::set_uplink(&uplink);
+    server::set_allow_exec(allow_exec);
     server::serve(&listen)
 }

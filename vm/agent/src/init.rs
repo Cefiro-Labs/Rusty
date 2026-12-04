@@ -18,8 +18,14 @@ pub fn run_as_init() -> Result<(), String> {
     // The kernel starts init without PATH. Still single threaded here.
     unsafe { std::env::set_var("PATH", "/usr/sbin:/usr/bin:/sbin:/bin") };
     if let Err(e) = setup() {
-        // Keep running: the console and the control server help diagnose it.
-        println!("rusty-agent: error al iniciar: {e}");
+        // Fail closed: never expose the control server without root firewall rules.
+        println!("rusty-agent: error fatal al iniciar: {e}; apagando");
+        std::thread::sleep(Duration::from_secs(1));
+        unsafe {
+            libc::sync();
+            libc::reboot(libc::RB_POWER_OFF);
+        }
+        return Err(e);
     }
     let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let params = parse_cmdline(&cmdline);
@@ -27,8 +33,19 @@ pub fn run_as_init() -> Result<(), String> {
         .get("rusty.listen")
         .cloned()
         .unwrap_or_else(|| "vsock:1024".into());
+    if params.get("rusty.allow_exec").is_some_and(|v| v == "1") {
+        crate::server::set_allow_exec(true);
+    }
 
     let pid = unsafe { libc::fork() };
+    if pid < 0 {
+        println!("rusty-agent: fork falló: {}; apagando", std::io::Error::last_os_error());
+        unsafe {
+            libc::sync();
+            libc::reboot(libc::RB_POWER_OFF);
+        }
+        return Err("fork falló".into());
+    }
     if pid == 0 {
         if let Err(e) = crate::server::serve(&listen) {
             println!("rusty-agent: {e}");
@@ -103,6 +120,7 @@ fn setup() -> Result<(), String> {
         get("rusty.dns", "192.168.127.1"),
     );
     std::fs::write("/etc/resolv.conf", format!("nameserver {dns}\n")).map_err(|e| format!("resolv.conf: {e}"))?;
+    gateway::set_uplink_dns(&dns);
     std::fs::write("/etc/hostname", "rusty-gw\n").ok();
     run(&["ip", "link", "set", "lo", "up"])?;
     run(&["ip", "link", "set", "eth0", "up"])?;

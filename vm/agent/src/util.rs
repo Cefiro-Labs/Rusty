@@ -9,12 +9,23 @@ pub fn run_input(argv: &[&str], stdin: Option<&str>) -> Result<String, String> {
     cmd.args(&argv[1..]).stdout(Stdio::piped()).stderr(Stdio::piped());
     cmd.stdin(if stdin.is_some() { Stdio::piped() } else { Stdio::null() });
     let mut child = cmd.spawn().map_err(|e| format!("{}: {e}", argv[0]))?;
-    if let Some(input) = stdin {
+    let write_err = if let Some(input) = stdin {
         let mut pipe = child.stdin.take().expect("piped stdin");
-        pipe.write_all(input.as_bytes())
-            .map_err(|e| format!("{}: {e}", argv[0]))?;
-    }
+        pipe.write_all(input.as_bytes()).err()
+    } else {
+        None
+    };
+    // Always reap the child even if writing stdin failed, to avoid zombies.
     let out = child.wait_with_output().map_err(|e| format!("{}: {e}", argv[0]))?;
+    if let Some(e) = write_err {
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let detail = stderr.trim();
+        return Err(if detail.is_empty() {
+            format!("{}: {e}", argv[0])
+        } else {
+            format!("{}: {e} ({detail})", argv[0])
+        });
+    }
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {

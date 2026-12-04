@@ -1,17 +1,24 @@
-//! `rusty-agent nsrun NETNS -- ARGV…`: runs a VPN client inside a gateway.
+//! `rusty-agent nsrun [--dir DIR] NETNS -- ARGV…`: runs a VPN client inside a gateway.
 //!
 //! Joins the gateway's network namespace and creates private mount and PID
-//! namespaces, so the client gets its own `/etc` (an overlay: the resolv.conf
-//! it writes stays in the gateway) and `/run` and everything it starts dies with it.
+//! namespaces, so the client gets its own `/etc` (an overlay), `/run`, `/tmp`,
+//! and `/var/lib/rusty` (only its own state dir when `--dir` is given), and
+//! everything it starts dies with it.
 //! The process forks: the child is PID 1 of the new PID namespace and execs
 //! the client; the parent waits, forwarding signals and the exit code.
 //!
-//! `rusty-agent ovpn-up` is the OpenVPN `--up` hook: it writes the DNS servers
-//! pushed by the server (`foreign_option_N=dhcp-option DNS …`) to that private
-//! resolv.conf and marks the tunnel as up.
+//! `rusty-agent ovpn-up` / `ovpn-down` are OpenVPN's hooks: they write the DNS
+//! servers pushed by the server (`foreign_option_N=dhcp-option DNS …`) to the
+//! gateway's private `/run/rusty-dns` (leaving `/etc/resolv.conf` intact so
+//! OpenVPN can re-resolve its server hostname on reconnect) and mark the tunnel
+//! up/down via `/run/rusty-vpn-up`.
 
 use crate::util::{self, check, cstr, mount};
+use std::path::Path;
 use std::sync::atomic::{AtomicI32, Ordering};
+
+pub const UP_MARKER: &str = "/run/rusty-vpn-up";
+pub const DNS_FILE: &str = "/run/rusty-dns";
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
 
@@ -23,11 +30,15 @@ extern "C" fn forward_signal(sig: libc::c_int) {
 }
 
 pub fn run(args: &[String]) -> Result<(), String> {
-    let [netns, dashdash, argv @ ..] = args else {
-        return Err("uso: rusty-agent nsrun NETNS -- ORDEN…".into());
+    let (gw_dir, rest) = match args {
+        [flag, dir, rest @ ..] if flag == "--dir" => (Some(dir.as_str()), rest),
+        _ => (None, args),
+    };
+    let [netns, dashdash, argv @ ..] = rest else {
+        return Err("uso: rusty-agent nsrun [--dir DIR] NETNS -- ORDEN…".into());
     };
     if dashdash != "--" || argv.is_empty() {
-        return Err("uso: rusty-agent nsrun NETNS -- ORDEN…".into());
+        return Err("uso: rusty-agent nsrun [--dir DIR] NETNS -- ORDEN…".into());
     }
     util::enter_netns(netns)?;
     check(
@@ -37,7 +48,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     // Mounts made from now on must not propagate back to the VM.
     mount("none", "/", "", libc::MS_REC | libc::MS_PRIVATE, None)?;
     private_etc()?;
-    // Pid files and control sockets (pppd, charon) must not clash between gateways.
+    // Pid files, control sockets (pppd, charon) and rusty-dns/marker live here.
     mount(
         "tmpfs",
         "/run",
@@ -45,6 +56,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
         libc::MS_NOSUID | libc::MS_NODEV,
         Some("mode=0755,size=8m"),
     )?;
+    if let Some(dir) = gw_dir {
+        isolate_state_dirs(dir)?;
+    }
 
     let pid = unsafe { libc::fork() };
     if pid < 0 {
@@ -72,7 +86,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     CHILD.store(pid, Ordering::Relaxed);
     unsafe {
-        // SIGUSR1/SIGUSR2/SIGHUP: OpenVPN and openconnect restart on them (`gateway::kick`)
+        // SIGUSR1/SIGUSR2/SIGHUP: OpenVPN, openconnect and IPsec restart on them (`gateway::kick`)
         for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGUSR1, libc::SIGUSR2, libc::SIGHUP] {
             libc::signal(sig, forward_signal as *const () as libc::sighandler_t);
         }
@@ -95,14 +109,15 @@ pub fn run(args: &[String]) -> Result<(), String> {
     std::process::exit(code);
 }
 
-/// Mounts a writable overlay over `/etc` with an empty resolv.conf.
+/// Mounts a writable overlay over `/etc`, preserving `/etc/resolv.conf` so
+/// VPN clients can resolve their VPN server hostnames via the VM's uplink DNS.
 fn private_etc() -> Result<(), String> {
     mount(
         "tmpfs",
         "/mnt",
         "tmpfs",
         libc::MS_NOSUID | libc::MS_NODEV,
-        Some("mode=0755,size=8m"),
+        Some("mode=0755,size=16m"),
     )?;
     for d in ["/mnt/etc", "/mnt/work"] {
         std::fs::create_dir(d).map_err(|e| format!("{d}: {e}"))?;
@@ -114,32 +129,103 @@ fn private_etc() -> Result<(), String> {
         0,
         Some("lowerdir=/etc,upperdir=/mnt/etc,workdir=/mnt/work"),
     )?;
-    std::fs::write("/etc/resolv.conf", "").map_err(|e| format!("/etc/resolv.conf: {e}"))?;
     let _ = std::fs::remove_file("/etc/rusty-vpn-up");
     Ok(())
 }
 
-/// The `dhcp-option DNS` values of OpenVPN's `foreign_option_N` variables.
-fn pushed_dns(vars: impl Iterator<Item = (String, String)>) -> Vec<String> {
+/// Gives the gateway private `/tmp`, `/var/tmp` and `/var/lib/rusty` containing
+/// ONLY its own state directory `gw_dir`, hiding other gateways' credentials.
+fn isolate_state_dirs(gw_dir: &str) -> Result<(), String> {
+    mount(
+        "tmpfs",
+        "/tmp",
+        "tmpfs",
+        libc::MS_NOSUID | libc::MS_NODEV,
+        Some("mode=1777,size=16m"),
+    )?;
+    if Path::new("/var/tmp").exists() {
+        mount(
+            "tmpfs",
+            "/var/tmp",
+            "tmpfs",
+            libc::MS_NOSUID | libc::MS_NODEV,
+            Some("mode=1777,size=8m"),
+        )?;
+    }
+    if Path::new("/var/lib/rusty").exists() {
+        let has_dir = Path::new(gw_dir).exists();
+        if has_dir {
+            std::fs::create_dir_all("/mnt/gw").map_err(|e| format!("/mnt/gw: {e}"))?;
+            mount(gw_dir, "/mnt/gw", "", libc::MS_BIND, None)?;
+        }
+        mount(
+            "tmpfs",
+            "/var/lib/rusty",
+            "tmpfs",
+            libc::MS_NOSUID | libc::MS_NODEV,
+            Some("mode=0700,size=4m"),
+        )?;
+        if has_dir {
+            std::fs::create_dir_all(gw_dir).map_err(|e| format!("{gw_dir}: {e}"))?;
+            std::fs::set_permissions(gw_dir, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+                .map_err(|e| format!("{gw_dir}: {e}"))?;
+            mount("/mnt/gw", gw_dir, "", libc::MS_BIND, None)?;
+            unsafe { libc::umount2(cstr("/mnt/gw").as_ptr(), libc::MNT_DETACH) };
+        }
+    }
+    Ok(())
+}
+
+/// The `dhcp-option DNS`/`DNS6` and `DOMAIN`/`DOMAIN-SEARCH` values of
+/// OpenVPN's `foreign_option_N` variables.
+fn pushed_dns_and_domains(vars: impl Iterator<Item = (String, String)>) -> (Vec<String>, Vec<String>) {
     let mut opts: Vec<(u32, String)> = vars
         .filter_map(|(k, v)| Some((k.strip_prefix("foreign_option_")?.parse().ok()?, v)))
         .collect();
     opts.sort();
-    opts.into_iter()
-        .filter_map(|(_, v)| {
-            let mut w = v.split_whitespace();
-            (w.next() == Some("dhcp-option") && matches!(w.next(), Some("DNS" | "DNS6")))
-                .then(|| w.next().map(String::from))
-                .flatten()
-        })
-        .collect()
+    let mut servers = Vec::new();
+    let mut domains = Vec::new();
+    for (_, v) in opts {
+        let mut w = v.split_whitespace();
+        if w.next() != Some("dhcp-option") {
+            continue;
+        }
+        match w.next() {
+            Some("DNS" | "DNS6") => {
+                if let Some(ip) = w.next()
+                    && ip.parse::<std::net::IpAddr>().is_ok()
+                {
+                    servers.push(ip.to_string());
+                }
+            }
+            Some("DOMAIN" | "DOMAIN-SEARCH") => {
+                for dom in w {
+                    let dom = dom.trim_matches('.');
+                    if !dom.is_empty()
+                        && dom.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                        && !domains.iter().any(|d: &String| d.eq_ignore_ascii_case(dom))
+                    {
+                        domains.push(dom.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (servers, domains)
 }
 
 pub fn ovpn_up() -> Result<(), String> {
-    let servers = pushed_dns(std::env::vars());
-    let body: String = servers.iter().map(|s| format!("nameserver {s}\n")).collect();
-    std::fs::write("/etc/resolv.conf", body).map_err(|e| format!("/etc/resolv.conf: {e}"))?;
-    std::fs::write("/etc/rusty-vpn-up", "").map_err(|e| format!("/etc/rusty-vpn-up: {e}"))?;
+    let (servers, domains) = pushed_dns_and_domains(std::env::vars());
+    let mut body = String::new();
+    if !domains.is_empty() {
+        body.push_str(&format!("search {}\n", domains.join(" ")));
+    }
+    for s in &servers {
+        body.push_str(&format!("nameserver {s}\n"));
+    }
+    std::fs::write(DNS_FILE, body).map_err(|e| format!("{DNS_FILE}: {e}"))?;
+    std::fs::write(UP_MARKER, "").map_err(|e| format!("{UP_MARKER}: {e}"))?;
     println!(
         "rusty-agent: túnel activo, DNS: {}",
         if servers.is_empty() {
@@ -148,6 +234,13 @@ pub fn ovpn_up() -> Result<(), String> {
             servers.join(", ")
         }
     );
+    Ok(())
+}
+
+pub fn ovpn_down() -> Result<(), String> {
+    let _ = std::fs::remove_file(UP_MARKER);
+    let _ = std::fs::remove_file(DNS_FILE);
+    println!("rusty-agent: túnel OpenVPN cerrado");
     Ok(())
 }
 
@@ -161,10 +254,13 @@ mod tests {
             ("foreign_option_2", "dhcp-option DNS 10.0.0.2"),
             ("foreign_option_1", "dhcp-option DNS 10.0.0.1"),
             ("foreign_option_3", "dhcp-option DOMAIN corp"),
+            ("foreign_option_4", "dhcp-option DOMAIN-SEARCH sub.corp"),
             ("foreign_option_10", "dhcp-option DNS6 fd00::53"),
             ("PATH", "/bin"),
         ]
         .map(|(k, v)| (k.to_string(), v.to_string()));
-        assert_eq!(pushed_dns(vars.into_iter()), ["10.0.0.1", "10.0.0.2", "fd00::53"]);
+        let (dns, domains) = pushed_dns_and_domains(vars.into_iter());
+        assert_eq!(dns, ["10.0.0.1", "10.0.0.2", "fd00::53"]);
+        assert_eq!(domains, ["corp", "sub.corp"]);
     }
 }
