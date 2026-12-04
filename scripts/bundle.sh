@@ -31,6 +31,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 # The gateway micro-VM (rusty --vmd) needs the virtualization entitlement.
 ENT=$(mktemp)
+trap 'rm -f "$ENT"' EXIT
 cat > "$ENT" <<ENTITLEMENTS
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -40,6 +41,11 @@ cat > "$ENT" <<ENTITLEMENTS
 </dict>
 </plist>
 ENTITLEMENTS
-codesign --force --deep -s - --entitlements "$ENT" "$APP" 2>/dev/null || true
-rm -f "$ENT"
+xattr -cr "$APP" 2>/dev/null || true
+codesign --force --sign - --entitlements "$ENT" "$APP/Contents/MacOS/rusty"
+codesign --force --sign - --entitlements "$ENT" "$APP"
+codesign -d --entitlements - --xml "$APP" 2>/dev/null | grep -q com.apple.security.virtualization || {
+  echo "Error: $APP no quedó firmada con com.apple.security.virtualization" >&2
+  exit 1
+}
 echo "Listo: $APP"

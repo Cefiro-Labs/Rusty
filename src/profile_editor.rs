@@ -963,10 +963,11 @@ impl ProfileEditor {
     /// Everything the form holds, as text, to tell whether it was edited.
     fn fingerprint(&self, cx: &App) -> String {
         let mut out = format!(
-            "{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}|",
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}|",
             self.kind,
             self.group,
             self.color,
+            self.gateway,
             self.auth,
             self.save_password,
             self.agent_forward,
@@ -1246,7 +1247,8 @@ impl ProfileEditor {
         let mut target_changed = false;
         let res = Store::load().and_then(|mut s| {
             if let Some(prev) = s.profiles.iter().find(|p| p.id == profile.id) {
-                target_changed = auth_target(&prev.kind) != auth_target(&profile.kind);
+                target_changed =
+                    auth_target(&prev.kind) != auth_target(&profile.kind) || prev.gateway != profile.gateway;
             }
             s.upsert(profile.clone());
             s.save()
@@ -3222,6 +3224,7 @@ impl Render for GroupDialog {
             }))
             .child(
                 div()
+                    .flex_none()
                     .px(px(18.))
                     .pt(px(16.))
                     .pb(px(12.))
@@ -3233,6 +3236,11 @@ impl Render for GroupDialog {
             )
             .child(
                 div()
+                    .id("group-dialog-body")
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_y_scroll()
                     .p(px(18.))
                     .flex()
                     .flex_col()
@@ -3246,6 +3254,7 @@ impl Render for GroupDialog {
             )
             .child(
                 div()
+                    .flex_none()
                     .flex()
                     .gap(px(8.))
                     .px(px(18.))

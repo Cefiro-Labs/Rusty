@@ -14,10 +14,12 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   image:
+    permissions:
+      contents: write
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     defaults:
@@ -50,7 +52,7 @@ jobs:
             vm/out/SHA256SUMS
             vm/out/rootfs-packages.txt
       - name: Publicar la release (solo la primera vez de cada versión)
-        if: github.event_name == 'push'
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

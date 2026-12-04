@@ -41,6 +41,7 @@ actions!(
         ToggleSftp,
         QuickConnect,
         OpenSettings,
+        OpenVmSettings,
         Minimize,
         Zoom,
         About,
@@ -183,6 +184,54 @@ pub fn open_window(initial: Initial, cx: &mut App) {
         ws
     });
     if let Ok(w) = opened {
+        let _ = w.update(cx, |_, window, _| window.activate_window());
+    }
+}
+
+/// Runs `f` on the active window's `Workspace`, opening a new window first if
+/// none is open (standard macOS menu bar behavior).
+pub fn with_active_or_new_window(
+    cx: &mut App,
+    f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
+) {
+    if let Some(handle) = cx.active_window().or_else(|| cx.windows().into_iter().next())
+        && let Some(ws_handle) = handle.downcast::<Workspace>()
+    {
+        let _ = ws_handle.update(cx, |ws, window, cx| {
+            window.activate_window();
+            f(ws, window, cx);
+        });
+        return;
+    }
+    let bounds = WindowBounds::Windowed(Bounds::centered(None, size(px(1220.), px(760.)), cx));
+    let options = WindowOptions {
+        window_bounds: Some(bounds),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Rusty".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        window_min_size: Some(size(px(480.), px(300.))),
+        window_background: if crate::settings::get().opacity < 1.0 {
+            WindowBackgroundAppearance::Blurred
+        } else {
+            WindowBackgroundAppearance::Opaque
+        },
+        ..Default::default()
+    };
+    let f = RefCell::new(Some(f));
+    if let Ok(w) = cx.open_window(options, |window, cx| {
+        let ws = cx.new(|cx| {
+            let mut ws = Workspace::new(Initial::Default, window, cx);
+            if let Some(cb) = f.take() {
+                cb(&mut ws, window, cx);
+            }
+            ws
+        });
+        let weak = ws.downgrade();
+        cx.default_global::<Windows>().0.push(weak);
+        ws
+    }) {
         let _ = w.update(cx, |_, window, _| window.activate_window());
     }
 }
@@ -692,17 +741,28 @@ impl Workspace {
             SavedPane::Leaf {
                 title,
                 color: [r, g, b],
-                launch,
+                mut launch,
                 script,
                 terminal,
-            } => Pane::Leaf(self.make_terminal(
-                launch,
-                Some(title),
-                Some(Rgb { r, g, b }),
-                crate::session::TabSetup { script, terminal },
-                window,
-                cx,
-            )),
+            } => {
+                // Refresh persisted gateway snapshots against the current Store so edits or
+                // deletions take effect on session restore (fail-closed if deleted).
+                if let Some(old_gw) = launch.gateway().cloned() {
+                    let current = Store::load()
+                        .ok()
+                        .and_then(|s| s.gateways.into_iter().find(|g| g.id == old_gw.id))
+                        .unwrap_or_else(|| crate::gateway::Gateway::missing(&old_gw.id));
+                    launch.set_gateway(Some(current));
+                }
+                Pane::Leaf(self.make_terminal(
+                    launch,
+                    Some(title),
+                    Some(Rgb { r, g, b }),
+                    crate::session::TabSetup { script, terminal },
+                    window,
+                    cx,
+                ))
+            }
             SavedPane::Split { row, ratio, a, b } => Pane::Split {
                 id: next_split_id(),
                 axis: if row { Axis::Row } else { Axis::Column },
@@ -715,30 +775,38 @@ impl Workspace {
 
     /// This window as saved state.
     fn saved(&self, cx: &App) -> SavedWindow {
-        fn pane(p: &Pane, colors: &HashMap<EntityId, Rgb>, cx: &App) -> SavedPane {
+        fn pane(p: &Pane, colors: &HashMap<EntityId, Rgb>, cx: &App) -> Option<SavedPane> {
             match p {
                 Pane::Leaf(term) => {
                     let v = term.read(cx);
+                    if v.session().transient {
+                        return None;
+                    }
                     let mut launch = v.session().launch.clone().unwrap_or_else(Launch::local);
                     // Local shells come back in the directory they were in.
                     if let Launch::Local(opts) = &mut launch
-                        && let Some(cwd) = v.local_cwd() {
-                            opts.cwd = Some(cwd);
-                        }
+                        && let Some(cwd) = v.local_cwd()
+                    {
+                        opts.cwd = Some(cwd);
+                    }
                     let c = colors.get(&term.entity_id()).copied().unwrap_or(theme().muted);
-                    SavedPane::Leaf {
+                    Some(SavedPane::Leaf {
                         title: v.title.to_string(),
                         color: [c.r, c.g, c.b],
                         launch,
                         script: v.session().script.clone(),
                         terminal: v.session().terminal.clone(),
-                    }
+                    })
                 }
-                Pane::Split { axis, ratio, a, b, .. } => SavedPane::Split {
-                    row: *axis == Axis::Row,
-                    ratio: *ratio,
-                    a: Box::new(pane(a, colors, cx)),
-                    b: Box::new(pane(b, colors, cx)),
+                Pane::Split { axis, ratio, a, b, .. } => match (pane(a, colors, cx), pane(b, colors, cx)) {
+                    (Some(a), Some(b)) => Some(SavedPane::Split {
+                        row: *axis == Axis::Row,
+                        ratio: *ratio,
+                        a: Box::new(a),
+                        b: Box::new(b),
+                    }),
+                    (Some(only), None) | (None, Some(only)) => Some(only),
+                    (None, None) => None,
                 },
             }
         }
@@ -746,6 +814,20 @@ impl Workspace {
             WindowBounds::Windowed(b) => (b, false),
             WindowBounds::Maximized(b) | WindowBounds::Fullscreen(b) => (b, true),
         };
+        let mut tabs = Vec::new();
+        let mut active = 0;
+        for (i, t) in self.tabs.iter().enumerate() {
+            if let Some(root) = pane(&t.root, &self.colors, cx) {
+                if i == self.active {
+                    active = tabs.len();
+                }
+                tabs.push(SavedTab {
+                    title: t.title.clone(),
+                    color: t.color.map(|c| [c.r, c.g, c.b]),
+                    root,
+                });
+            }
+        }
         SavedWindow {
             bounds: Some([
                 f32::from(b.origin.x),
@@ -755,16 +837,8 @@ impl Workspace {
             ]),
             maximized,
             show_sidebar: self.show_sidebar,
-            active: self.active,
-            tabs: self
-                .tabs
-                .iter()
-                .map(|t| SavedTab {
-                    title: t.title.clone(),
-                    color: t.color.map(|c| [c.r, c.g, c.b]),
-                    root: pane(&t.root, &self.colors, cx),
-                })
-                .collect(),
+            active,
+            tabs,
         }
     }
 
@@ -939,8 +1013,38 @@ impl Workspace {
 
     // ---- profiles, groups and modals ----
 
-    /// Reload the sidebar in every window.
+    /// Refreshes gateway snapshots held by open panes so edits/deletions apply
+    /// to splits, tab badges, and session saves.
+    fn sync_pane_gateways(&mut self, gateways: &[crate::gateway::Gateway], cx: &mut Context<Self>) {
+        let mut leaves = Vec::new();
+        for tab in &self.tabs {
+            leaves.clear();
+            tab.root.leaves(&mut leaves);
+            for term in &leaves {
+                term.update(cx, |tv, _| {
+                    if let Some(launch) = tv.session_mut().launch.as_mut()
+                        && let Some(old_gw) = launch.gateway().cloned()
+                    {
+                        let next = gateways
+                            .iter()
+                            .find(|g| g.id == old_gw.id)
+                            .cloned()
+                            .unwrap_or_else(|| crate::gateway::Gateway::missing(&old_gw.id));
+                        launch.set_gateway(Some(next));
+                    }
+                });
+            }
+        }
+    }
+
+    /// Reload the sidebar in every window and refresh live gateway snapshots.
     pub fn profiles_changed(&mut self, cx: &mut Context<Self>) {
+        // A failed read (e.g. another window saving right now) must not turn
+        // every open tab's gateway into a missing one: keep the snapshots.
+        let latest_gws = Store::load().ok().map(|s| s.gateways);
+        if let Some(gws) = &latest_gws {
+            self.sync_pane_gateways(gws, cx);
+        }
         let me = cx.entity_id();
         // Deferred: this is often reached from inside a sidebar handler, where
         // the sidebar entity is already leased and a nested update would panic.
@@ -953,17 +1057,23 @@ impl Workspace {
             });
         }
         for ws in workspaces(cx).into_iter().filter(|w| w.entity_id() != me) {
+            let gws = latest_gws.clone();
             cx.defer(move |cx| {
                 ws.update(cx, |ws, cx| {
+                    if let Some(gws) = &gws {
+                        ws.sync_pane_gateways(gws, cx);
+                    }
                     if let Some(sb) = &ws.sidebar {
                         sb.update(cx, |sb, cx| {
                             sb.reload();
                             cx.notify();
                         });
                     }
+                    cx.notify();
                 })
             });
         }
+        cx.notify();
     }
 
     pub fn open_modal(&mut self, view: AnyView, cx: &mut Context<Self>) {
@@ -1007,8 +1117,8 @@ impl Workspace {
         self.open_modal(d.into(), cx);
     }
 
-    /// Gateways menu: a tab that connects the VPN `id` (and asks for its OTP).
-    fn connect_gateway(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
+    /// Gateways menu / sidebar: a tab that connects the VPN `id` (and asks for its OTP).
+    pub fn connect_gateway(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(gw) = Store::load()
             .ok()
             .and_then(|s| s.gateways.into_iter().find(|g| g.id == id))
@@ -1024,14 +1134,31 @@ impl Workspace {
     }
 
     pub fn delete_gateway(&mut self, g: crate::gateway::Gateway, window: &mut Window, cx: &mut Context<Self>) {
+        let (prof_n, grp_n) = Store::load()
+            .map(|s| {
+                let p = s.profiles.iter().filter(|p| p.gateway.as_deref() == Some(g.id.as_str())).count();
+                let f = s.groups.iter().filter(|f| f.gateway.as_deref() == Some(g.id.as_str())).count();
+                (p, f)
+            })
+            .unwrap_or((0, 0));
+        let usage = if prof_n > 0 || grp_n > 0 {
+            format!(
+                "Lo usan {prof_n} perfil{} y {grp_n} carpeta{} (pasarán a heredar el de su carpeta). ",
+                if prof_n == 1 { "" } else { "es" },
+                if grp_n == 1 { "" } else { "s" },
+            )
+        } else {
+            String::new()
+        };
+        let detail = if g.kind.in_vm() {
+            format!("{usage}Su VPN se desconecta y su configuración se borra del Llavero.")
+        } else {
+            format!("{usage}Las pestañas abiertas siguen conectadas.")
+        };
         let answer = window.prompt(
             PromptLevel::Warning,
             &format!("¿Borrar el gateway «{}»?", g.name),
-            Some(if g.kind.in_vm() {
-                "Los perfiles y carpetas que lo usan pasan a heredar el de su carpeta. Su VPN se desconecta y su configuración se borra del Llavero."
-            } else {
-                "Los perfiles y carpetas que lo usan pasan a heredar el de su carpeta. Las pestañas abiertas siguen conectadas."
-            }),
+            Some(&detail),
             &["Borrar gateway", "Cancelar"],
             cx,
         );
@@ -1039,15 +1166,27 @@ impl Workspace {
             if answer.await != Ok(0) {
                 return;
             }
-            let _ = Store::load().and_then(|mut s| {
-                s.remove_gateway(&g.id);
-                s.save()
-            });
-            if g.kind.in_vm() {
-                // Its tunnel and its secrets go with it.
-                std::thread::spawn(move || crate::vmd::forget(&g));
+            let g_bg = g.clone();
+            let saved = cx
+                .background_executor()
+                .spawn(async move {
+                    let res = Store::load().and_then(|mut s| {
+                        s.remove_gateway(&g_bg.id);
+                        s.save()
+                    });
+                    if res.is_ok() {
+                        // Only delete Keychain secrets, VPN tunnel and known_hosts once saved.
+                        let _ = std::fs::remove_file(g_bg.known_hosts_path());
+                        if g_bg.kind.in_vm() {
+                            crate::vmd::forget(&g_bg);
+                        }
+                    }
+                    res.is_ok()
+                })
+                .await;
+            if saved {
+                let _ = ws.update(cx, |ws, cx| ws.profiles_changed(cx));
             }
-            let _ = ws.update(cx, |ws, cx| ws.profiles_changed(cx));
         })
         .detach();
     }
@@ -1783,7 +1922,8 @@ impl Workspace {
                 .unwrap_or(if active { t.foreground } else { t.muted });
             let pane_count = leaves.len();
             let drag_title = title.clone();
-            // The gateway the shown pane leaves through, as a small badge.
+            // The gateway the shown pane leaves through, as a small badge:
+            // `(label, tooltip, dot_color, is_alert)`.
             let gateway = shown.as_ref().and_then(|tv| {
                 tv.read(cx)
                     .session()
@@ -1791,11 +1931,35 @@ impl Workspace {
                     .as_ref()
                     .and_then(Launch::gateway)
                     .map(|g| {
+                        if matches!(g.kind, crate::gateway::GatewayKind::Missing) {
+                            return (
+                                "sin gateway".to_string(),
+                                format!("El gateway «{}» ya no existe", g.id),
+                                t.ansi[1],
+                                true,
+                            );
+                        }
                         let color = g.color.as_deref().map(color_by_name).unwrap_or(t.accent);
                         // A VPN gateway whose tunnel fell shows in red.
                         match g.kind.in_vm().then(|| crate::vmd::state(&g.id)) {
-                            Some(crate::vmd::TunnelState::Down(_)) => (format!("{} (VPN caída)", g.name), t.ansi[1]),
-                            _ => (g.name.clone(), color),
+                            Some(crate::vmd::TunnelState::Down(reason)) => (
+                                g.name.clone(),
+                                format!("Gateway «{}» — VPN caída ({reason})", g.name),
+                                t.ansi[1],
+                                true,
+                            ),
+                            Some(crate::vmd::TunnelState::Connecting) => (
+                                g.name.clone(),
+                                format!("Gateway «{}» — conectando VPN…", g.name),
+                                t.ansi[3],
+                                false,
+                            ),
+                            _ => (
+                                g.name.clone(),
+                                format!("Sale por el gateway «{}»", g.name),
+                                color,
+                                false,
+                            ),
                         }
                     })
             });
@@ -1901,27 +2065,33 @@ impl Workspace {
                         .text_ellipsis()
                         .child(title),
                 )
-                .when_some(gateway, |d, (name, color)| {
+                .when_some(gateway, |d, (name, tip, color, alert)| {
                     d.child(
                         div()
                             .id(("tab-gw", i))
                             .flex_none()
-                            .max_w(px(80.))
+                            .max_w(px(72.))
                             .px(px(5.))
                             .h(px(16.))
                             .flex()
                             .items_center()
+                            .gap(px(4.))
                             .rounded(px(4.))
                             .border_1()
-                            .border_color(to_hsla(color).opacity(0.55))
-                            .bg(to_hsla(color).opacity(0.12))
+                            .border_color(to_hsla(color).opacity(if alert { 0.65 } else { 0.45 }))
+                            .bg(to_hsla(color).opacity(if alert { 0.16 } else { 0.10 }))
                             .text_size(px(10.5))
-                            .text_color(to_hsla(color))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .tooltip(crate::ui::tooltip(format!("Sale por el gateway «{name}»")))
-                            .child(name),
+                            .text_color(to_hsla(if alert { t.ansi[1] } else { t.foreground }))
+                            .tooltip(crate::ui::tooltip(tip))
+                            .child(div().flex_none().size(px(5.)).rounded_full().bg(to_hsla(color)))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .child(name),
+                            ),
                     )
                 })
                 .when(pane_count > 1, |d| {
@@ -2644,6 +2814,9 @@ impl Render for Workspace {
                 if ws.modal.is_none() {
                     ws.open_settings(window, cx);
                 }
+            }))
+            .on_action(cx.listener(|ws, _: &OpenVmSettings, window, cx| {
+                ws.open_settings_tab(crate::settings_dialog::Tab::Gateways, window, cx);
             }))
             .on_action(cx.listener(|ws, _: &QuickConnect, window, cx| {
                 if ws.modal.is_some() {

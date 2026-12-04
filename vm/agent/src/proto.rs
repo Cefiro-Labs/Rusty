@@ -84,6 +84,12 @@ pub enum Vpn {
         /// A session cookie obtained elsewhere (SAML login); skips the login.
         #[serde(default)]
         cookie: String,
+        /// Single sign-on in the Mac's browser (Cisco "external browser"
+        /// SAML): openconnect waits on 127.0.0.1:29786 inside the gateway,
+        /// the login URL shows up in `gw_list` as `saml_url`, and the host
+        /// relays the browser's final redirect into the gateway.
+        #[serde(default)]
+        saml: bool,
     },
     /// openfortivpn (FortiGate SSL VPN over PPP).
     Openfortivpn {
@@ -96,6 +102,10 @@ pub enum Vpn {
         /// SHA-256 digests of server certificates to trust.
         #[serde(default)]
         trusted_cert: Vec<String>,
+        /// `SVPNCOOKIE` of a session the host opened (SAML login in the
+        /// Mac's browser); replaces user and password.
+        #[serde(default)]
+        cookie: String,
     },
     /// strongSwan (IKEv2/IPsec): a swanctl.conf and the files it refers to,
     /// keyed by their path under the swanctl directory (`x509ca/ca.pem`…),
@@ -137,6 +147,13 @@ pub struct GatewayInfo {
     /// What the VPN client is waiting for the user to type, if anything.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
+    /// Monotonic id of the active prompt, so the host never asks the same
+    /// question twice while the VPN server validates the answer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prompt_id: Option<u64>,
+    /// Single sign-on URL the VPN client wants opened in a browser.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub saml_url: Option<String>,
 }
 
 pub fn ok(extra: serde_json::Value) -> String {

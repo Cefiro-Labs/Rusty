@@ -339,6 +339,10 @@ impl TerminalView {
         matches!(self.session.launch, Some(Launch::Ssh(_)))
     }
 
+    pub fn session_mut(&mut self) -> &mut Session {
+        &mut self.session
+    }
+
     // ---- remote desktop -----------------------------------------------------------
 
     /// The remote desktop, when it is being shown.

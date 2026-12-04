@@ -83,6 +83,9 @@ pub enum GatewayKind {
         user: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         authgroup: String,
+        /// Single sign-on (SAML) in the Mac's browser; Cisco AnyConnect only.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        saml: bool,
     },
     /// openfortivpn (FortiGate SSL VPN) inside the micro-VM.
     Fortivpn {
@@ -93,6 +96,9 @@ pub enum GatewayKind {
         /// SHA-256 digests of server certificates to trust.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         trusted_cert: String,
+        /// Single sign-on (SAML) in the Mac's browser instead of a password.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        saml: bool,
     },
     /// IPsec IKEv2 (strongSwan) inside the micro-VM. With `cert`, `user` is
     /// the identity of a PKCS#12 certificate kept in the Keychain; otherwise
@@ -220,8 +226,31 @@ impl Gateway {
         }
     }
 
-    /// The id as a file name: only letters, digits, `-` and `_`.
+    /// The id as a collision-free file name: sanitized lowercase ASCII prefix
+    /// plus an 8-hex-digit SHA-256 suffix so distinct ids (`corp.a` vs `corp_a`,
+    /// or `gwA` vs `gwa` on case-insensitive APFS) never share `known_hosts`.
     fn file_id(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let safe: String = self
+            .id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c.to_ascii_lowercase()
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let prefix = if safe.is_empty() { "_" } else { safe.as_str() };
+        let digest = Sha256::digest(self.id.as_bytes());
+        let suffix: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+        format!("{prefix}-{suffix}")
+    }
+
+    /// The file name earlier versions used (letters, digits, `-` and `_`;
+    /// distinct ids could share it). Only read, to migrate trusted keys.
+    fn legacy_file_id(&self) -> String {
         let id: String = self
             .id
             .chars()
@@ -236,17 +265,39 @@ impl Gateway {
         if id.is_empty() { "_".into() } else { id }
     }
 
-    /// SSH `known_hosts` for the hosts reached through this gateway.
+    fn known_hosts_dir() -> std::path::PathBuf {
+        dirs::home_dir().unwrap_or_default().join(".config/rusty/known_hosts.d")
+    }
+
+    /// SSH `known_hosts` for the hosts reached through this gateway. The
+    /// first time, it starts as a copy of the file earlier versions kept
+    /// under the old name, so no trusted key is lost (a copy, not a move:
+    /// two gateways may have shared that file).
     pub fn known_hosts_path(&self) -> std::path::PathBuf {
-        dirs::home_dir()
-            .unwrap_or_default()
-            .join(".config/rusty/known_hosts.d")
-            .join(self.file_id())
+        self.known_hosts_path_in(&Self::known_hosts_dir())
+    }
+
+    fn known_hosts_path_in(&self, dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join(self.file_id());
+        if !path.exists() {
+            let legacy = dir.join(self.legacy_file_id());
+            if legacy.is_file() && std::fs::copy(&legacy, &path).is_ok() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        path
     }
 
     /// Prefix of this gateway's entries in `rdp_known_hosts`.
     pub fn rdp_key_prefix(&self) -> String {
         format!("gw/{}/", self.file_id())
+    }
+
+    /// The prefix earlier versions used in `rdp_known_hosts` (see
+    /// [`Gateway::legacy_file_id`]); read only, to migrate trusted keys.
+    pub fn legacy_rdp_key_prefix(&self) -> String {
+        format!("gw/{}/", self.legacy_file_id())
     }
 }
 
@@ -255,6 +306,18 @@ impl Gateway {
 /// `user` fills `%r` in a proxy command; `tty` shows progress and asks for
 /// SSH passwords or host keys.
 pub async fn connect(gw: &Gateway, host: &str, port: u16, user: &str, tty: &Tty) -> Result<Box<dyn Stream>, String> {
+    connect_with_policy(gw, host, port, user, crate::ssh::HostKeyPolicy::Ask, tty).await
+}
+
+/// Like [`connect`], propagating `host_key` to SSH jump gateways.
+pub async fn connect_with_policy(
+    gw: &Gateway,
+    host: &str,
+    port: u16,
+    user: &str,
+    host_key: crate::ssh::HostKeyPolicy,
+    tty: &Tty,
+) -> Result<Box<dyn Stream>, String> {
     if let Some(why) = gw.problem() {
         return Err(why);
     }
@@ -262,14 +325,14 @@ pub async fn connect(gw: &Gateway, host: &str, port: u16, user: &str, tty: &Tty)
         GatewayKind::Proxy { proxy } => {
             let tty2 = tty.clone();
             let open = crate::proxy::connect_logged(proxy, host, port, user, move |line| {
-                tty2.error(&format!("Gateway: {line}"))
+                tty2.error(&format!("Gateway: {}", crate::ssh::sanitize_server_text(&line)))
             });
             tokio::time::timeout(PROXY_TIMEOUT, open)
                 .await
                 .map_err(|_| format!("el gateway «{}» no respondió a tiempo", gw.name))?
                 .map_err(|e| format!("gateway «{}»: {e}", gw.name))
         }
-        GatewayKind::Ssh { jump } => crate::ssh::open_tunnel(jump, host, port, tty)
+        GatewayKind::Ssh { jump } => crate::ssh::open_tunnel(jump, host, port, host_key, tty)
             .await
             .map_err(|e| format!("gateway «{}»: {e:#}", gw.name)),
         GatewayKind::Missing => Err(gw.problem().unwrap_or_default()),
@@ -326,19 +389,63 @@ impl tokio::io::AsyncWrite for SyncStream {
 }
 
 /// A blocking socket joined to a gateway stream, for backends that run on
+/// plain threads (Telnet), paired with any relay error so drops are never
+/// mistaken for a clean EOF.
+pub struct BlockingSocket {
+    pub stream: std::os::unix::net::UnixStream,
+    err: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl BlockingSocket {
+    pub fn try_clone(&self) -> std::io::Result<Self> {
+        Ok(Self {
+            stream: self.stream.try_clone()?,
+            err: self.err.clone(),
+        })
+    }
+
+    pub fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
+        self.stream.shutdown(how)
+    }
+
+    pub fn relay_error(&self) -> Option<String> {
+        self.err.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl std::io::Read for BlockingSocket {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.read(buf)
+    }
+}
+
+impl std::io::Write for BlockingSocket {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// A blocking socket joined to a gateway stream, for backends that run on
 /// plain threads (Telnet). Bytes are relayed on the async runtime until either
 /// side closes.
-pub fn blocking_socket(stream: Box<dyn Stream>) -> std::io::Result<std::os::unix::net::UnixStream> {
+pub fn blocking_socket(stream: Box<dyn Stream>) -> std::io::Result<BlockingSocket> {
     let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
     ours.set_nonblocking(true)?;
+    let err = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let err2 = err.clone();
     crate::ssh::runtime().spawn(async move {
         let Ok(mut ours) = tokio::net::UnixStream::from_std(ours) else {
             return;
         };
         let mut stream = stream;
-        let _ = tokio::io::copy_bidirectional(&mut ours, &mut stream).await;
+        if let Err(e) = tokio::io::copy_bidirectional(&mut ours, &mut stream).await {
+            *err2.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+        }
     });
-    Ok(theirs)
+    Ok(BlockingSocket { stream: theirs, err })
 }
 
 /// Test helpers: a SOCKS5 server on localhost that remembers what it was asked for.
@@ -440,6 +547,7 @@ mod tests {
                     server: "vpn.cliente.com".into(),
                     user: "ana".into(),
                     authgroup: String::new(),
+                    saml: false,
                 },
             },
             Gateway {
@@ -463,6 +571,7 @@ mod tests {
                     server: "fw:10443".into(),
                     user: "ana".into(),
                     trusted_cert: String::new(),
+                    saml: true,
                 },
             },
         ];
@@ -492,8 +601,40 @@ mod tests {
             id: "../a b".into(),
             ..gws[1].clone()
         };
-        assert!(odd.known_hosts_path().ends_with("known_hosts.d/___a_b"));
-        assert_eq!(odd.rdp_key_prefix(), "gw/___a_b/");
+        let kh_name = odd.known_hosts_path().file_name().unwrap().to_string_lossy().to_string();
+        assert!(kh_name.starts_with("___a_b-"), "{kh_name}");
+        assert_eq!(odd.rdp_key_prefix(), format!("gw/{kh_name}/"));
+        // Distinct ids that normalize similarly or differ only in case must not collide.
+        let a = Gateway { id: "corp.a".into(), ..gws[1].clone() };
+        let b = Gateway { id: "corp_a".into(), ..gws[1].clone() };
+        let c = Gateway { id: "Corp_A".into(), ..gws[1].clone() };
+        assert_ne!(a.known_hosts_path(), b.known_hosts_path());
+        assert_ne!(b.known_hosts_path(), c.known_hosts_path());
+    }
+
+    /// Keys trusted under the file name of earlier versions carry over.
+    #[test]
+    fn known_hosts_migrate_from_legacy_name() {
+        let dir = std::env::temp_dir().join(format!("rusty-kh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gw = Gateway {
+            id: "corp.a".into(),
+            ..Gateway::new_socks5()
+        };
+        std::fs::write(dir.join("corp_a"), "host ssh-ed25519 AAAA\n").unwrap();
+        let path = gw.known_hosts_path_in(&dir);
+        assert_ne!(path, dir.join("corp_a"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "host ssh-ed25519 AAAA\n");
+        // The old file stays for any other gateway that shared it, and an
+        // existing new file is never overwritten.
+        assert!(dir.join("corp_a").exists());
+        std::fs::write(&path, "nuevo\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(gw.known_hosts_path_in(&dir)).unwrap(),
+            "nuevo\n"
+        );
+        assert_eq!(gw.legacy_rdp_key_prefix(), "gw/corp_a/");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

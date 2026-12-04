@@ -262,7 +262,7 @@ fn echo_bytes(bytes: &[u8]) -> Vec<u8> {
 /// The connection: straight TCP, or a local socket joined to a gateway.
 enum Sock {
     Tcp(TcpStream),
-    Gateway(std::os::unix::net::UnixStream),
+    Gateway(crate::gateway::BlockingSocket),
 }
 
 impl Sock {
@@ -503,7 +503,14 @@ fn run_once(
     let mut failure = None;
     loop {
         match reader.read(&mut buf) {
-            Ok(0) => break,
+            Ok(0) => {
+                if let Sock::Gateway(gs) = &reader
+                    && let Some(err) = gs.relay_error()
+                {
+                    failure = Some(format!("Conexión perdida (gateway): {err}"));
+                }
+                break;
+            }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
                 failure = Some(format!("Conexión perdida: {e}"));

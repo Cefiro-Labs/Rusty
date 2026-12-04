@@ -60,6 +60,17 @@ pub fn monospace_fonts(window: &Window) -> Vec<String> {
         .clone()
 }
 
+#[derive(Clone, PartialEq)]
+enum VmState {
+    Loading,
+    Off,
+    Running {
+        status: serde_json::Value,
+        /// `(gateway_id, display_name, state)`
+        tunnels: Vec<(String, String, String)>,
+    },
+}
+
 pub struct SettingsDialog {
     tab: Tab,
     theme_filter: ThemeFilter,
@@ -67,9 +78,10 @@ pub struct SettingsDialog {
     fonts: Vec<String>,
     shells: Vec<String>,
     font_error: Option<String>,
-    /// Gateway VM: daemon status and number of gateways, `None` while it is off.
-    vm: Option<(serde_json::Value, usize)>,
+    /// Gateway VM status; starts as `Loading` to avoid flashing "Apagada".
+    vm: VmState,
     vm_busy: bool,
+    vm_error: Option<String>,
     focus: FocusHandle,
     _sub: Subscription,
     _vm_poll: Task<()>,
@@ -188,7 +200,54 @@ fn stepper(
         .child(step_btn(format!("{id}-plus").into(), "plus").on_click(move |_, _, cx| plus(cx)))
 }
 
+fn query_vm_state() -> VmState {
+    let Some(st) = crate::vmd::status() else {
+        return VmState::Off;
+    };
+    let names: std::collections::HashMap<String, String> = crate::profiles::Store::load()
+        .map(|s| s.gateways.into_iter().map(|g| (g.id, g.name)).collect())
+        .unwrap_or_default();
+    let tunnels = crate::vmd::active_tunnels()
+        .into_iter()
+        .map(|(id, state)| {
+            let name = names.get(&id).cloned().unwrap_or_else(|| id.clone());
+            (id, name, state)
+        })
+        .collect();
+    VmState::Running { status: st, tunnels }
+}
+
+fn format_uptime(secs: u64) -> String {
+    let mins = secs / 60;
+    if mins == 0 {
+        "menos de un minuto".into()
+    } else if mins < 60 {
+        format!("{mins} min")
+    } else if mins < 24 * 60 {
+        let h = mins / 60;
+        let m = mins % 60;
+        if m == 0 { format!("{h} h") } else { format!("{h} h {m} min") }
+    } else {
+        let d = mins / (24 * 60);
+        let h = (mins % (24 * 60)) / 60;
+        if h == 0 { format!("{d} d") } else { format!("{d} d {h} h") }
+    }
+}
+
 impl SettingsDialog {
+    fn refresh_vm(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let vm = cx.background_executor().spawn(async { query_vm_state() }).await;
+            let _ = this.update(cx, |d, cx| {
+                if d.vm != vm {
+                    d.vm = vm;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
     pub fn new_on(tab: Tab, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let st = settings::get();
         let font = cx.new(|cx| TextInput::new("SF Mono", cx).with_text(st.font_family.clone()));
@@ -220,25 +279,23 @@ impl SettingsDialog {
         window.focus(&focus);
         let vm_poll = cx.spawn(async move |this, cx| {
             loop {
-                let ask = cx.background_executor().spawn(async {
-                    crate::vmd::status().map(|st| {
-                        let n = crate::vmd::request(&serde_json::json!({ "op": "gw_list" }))
-                            .ok()
-                            .and_then(|r| r["gateways"].as_array().map(Vec::len))
-                            .unwrap_or(0);
-                        (st, n)
-                    })
-                });
-                let vm = ask.await;
-                if this
-                    .update(cx, |d, cx| {
-                        if d.vm != vm {
-                            d.vm = vm;
-                            cx.notify();
-                        }
-                    })
-                    .is_err()
-                {
+                let on_gateways = this
+                    .read_with(cx, |d, _| d.tab == Tab::Gateways)
+                    .unwrap_or(false);
+                if on_gateways {
+                    let vm = cx.background_executor().spawn(async { query_vm_state() }).await;
+                    if this
+                        .update(cx, |d, cx| {
+                            if d.vm != vm {
+                                d.vm = vm;
+                                cx.notify();
+                            }
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                } else if this.upgrade().is_none() {
                     break;
                 }
                 cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
@@ -251,8 +308,9 @@ impl SettingsDialog {
             fonts,
             shells,
             font_error: None,
-            vm: None,
+            vm: VmState::Loading,
             vm_busy: false,
+            vm_error: None,
             focus,
             _sub: sub,
             _vm_poll: vm_poll,
@@ -998,28 +1056,100 @@ impl SettingsDialog {
 }
 
 impl SettingsDialog {
+    fn stop_vm(&mut self, active_count: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vm_busy {
+            return;
+        }
+        let detail = if active_count > 0 {
+            format!(
+                "Hay {} túnel{} VPN activo{} dentro de la VM. Al apagarla se cerrarán esas conexiones.",
+                active_count,
+                if active_count == 1 { "" } else { "es" },
+                if active_count == 1 { "" } else { "s" },
+            )
+        } else {
+            "La micro-VM se volverá a arrancar automáticamente al abrir un perfil que use una VPN.".to_string()
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            "¿Apagar la micro-VM de gateways?",
+            Some(&detail),
+            &["Apagar la VM", "Cancelar"],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update(cx, |d, cx| {
+                d.vm_busy = true;
+                d.vm_error = None;
+                cx.notify();
+            });
+            let res = cx
+                .background_executor()
+                .spawn(async {
+                    let r = crate::vmd::stop();
+                    if r.is_ok() {
+                        crate::vmd::wait_stopped(std::time::Duration::from_secs(5));
+                    }
+                    let next = query_vm_state();
+                    (r, next)
+                })
+                .await;
+            let _ = this.update(cx, |d, cx| {
+                d.vm_busy = false;
+                d.vm = res.1;
+                d.vm_error = res.0.err();
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn render_gateways(&self, st: &Settings, cx: &mut Context<Self>) -> Div {
         let t = theme();
-        let status = match &self.vm {
-            Some((v, n)) => {
-                let mins = v["uptime_s"].as_u64().unwrap_or(0) / 60;
-                format!(
-                    "En marcha desde hace {} · {} gateway{} · imagen {} · {} CPU · {} MiB",
-                    if mins == 0 {
-                        "menos de un minuto".to_string()
-                    } else {
-                        format!("{mins} min")
-                    },
-                    n,
-                    if *n == 1 { "" } else { "s" },
+        let (status, dot, running, active_tunnels, resources_changed) = match &self.vm {
+            VmState::Loading => (
+                "Comprobando el estado de la micro-VM…".to_string(),
+                div().flex_none().size(px(8.)).rounded_full().bg(to_hsla(t.ansi[3])),
+                false,
+                Vec::new(),
+                false,
+            ),
+            VmState::Off => (
+                "Apagada. Arranca sola al conectar por un gateway VPN (WireGuard, OpenVPN, openconnect, FortiGate o IPsec)."
+                    .to_string(),
+                div()
+                    .flex_none()
+                    .size(px(8.))
+                    .rounded_full()
+                    .border_1()
+                    .border_color(to_hsla(t.muted).opacity(0.8)),
+                false,
+                Vec::new(),
+                false,
+            ),
+            VmState::Running { status: v, tunnels } => {
+                let n = tunnels.len();
+                let up = format_uptime(v["uptime_s"].as_u64().unwrap_or(0));
+                let cur_cpus = v["cpus"].as_u64().unwrap_or(st.vm_cpus as u64) as usize;
+                let cur_mem = v["memory_mib"].as_u64().unwrap_or(st.vm_memory_mib);
+                let text = format!(
+                    "En marcha desde hace {up} · {n} túnel{} · imagen {} · {cur_cpus} CPU · {cur_mem} MiB",
+                    if n == 1 { "" } else { "es" },
                     v["image"].as_str().unwrap_or("?"),
-                    v["cpus"],
-                    v["memory_mib"],
-                )
+                );
+                let dot = div()
+                    .flex_none()
+                    .size(px(8.))
+                    .rounded_full()
+                    .bg(to_hsla(if self.vm_busy { t.ansi[3] } else { t.ansi[2] }));
+                let changed = cur_cpus != st.vm_cpus || cur_mem != st.vm_memory_mib;
+                (text, dot, true, tunnels.clone(), changed)
             }
-            None => "Apagada. Arranca sola al conectar por un gateway WireGuard u OpenVPN.".to_string(),
         };
-        let running = self.vm.is_some();
+        let active_count = active_tunnels.len();
         let cpus = stepper(
             "vm-cpus",
             st.vm_cpus.to_string(),
@@ -1033,32 +1163,141 @@ impl SettingsDialog {
             |cx| change(|s| s.vm_memory_mib = (s.vm_memory_mib + 256).min(4096), cx),
         );
         let actions = div()
+            .w_full()
+            .min_w_0()
             .flex()
+            .flex_wrap()
             .gap(px(8.))
             .px(px(14.))
             .py(px(11.))
             .when(running, |d| {
                 d.child(
-                    ui::btn("vm-stop", "Apagar la VM", ButtonKind::Ghost).on_click(cx.listener(|d, _, _, cx| {
-                        d.vm_busy = true;
-                        cx.notify();
-                        cx.spawn(async move |this, cx| {
-                            let _ = cx.background_executor().spawn(async { crate::vmd::stop() }).await;
-                            let _ = this.update(cx, |d, cx| {
-                                d.vm_busy = false;
-                                cx.notify();
-                            });
-                        })
-                        .detach();
-                    })),
+                    ui::btn(
+                        "vm-stop",
+                        if self.vm_busy { "Apagando…" } else { "Apagar la VM" },
+                        ButtonKind::Danger,
+                    )
+                    .on_click(cx.listener(move |d, _, window, cx| d.stop_vm(active_count, window, cx))),
                 )
             })
             .child(
-                ui::btn("vm-logs", "Ver registros", ButtonKind::Ghost).on_click(|_, _, _| {
-                    let _ = std::fs::create_dir_all(crate::vmd::logs_dir());
-                    let _ = std::process::Command::new("open").arg(crate::vmd::logs_dir()).spawn();
+                ui::btn("vm-logs", "Ver registros", ButtonKind::Secondary).on_click(|_, _, cx| {
+                    cx.background_executor()
+                        .spawn(async {
+                            let dir = crate::vmd::logs_dir();
+                            let _ = std::fs::create_dir_all(&dir);
+                            let _ = std::process::Command::new("open").arg(dir).status();
+                        })
+                        .detach();
                 }),
             );
+
+        let mut vm_card = ui::card()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(14.))
+                    .py(px(11.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(dot)
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(to_hsla(t.foreground))
+                                    .child(if self.vm_busy { "Apagando…" } else { "Estado" }),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(11.5))
+                            .text_color(to_hsla(t.muted))
+                            .child(status),
+                    )
+                    .when_some(self.vm_error.clone(), |d, err| {
+                        d.child(div().text_size(px(11.5)).text_color(to_hsla(t.ansi[1])).child(err))
+                    }),
+            );
+
+        if !active_tunnels.is_empty() {
+            vm_card = vm_card.child(ui::divider());
+            let mut list = div().w_full().min_w_0().px(px(14.)).py(px(8.)).flex().flex_col().gap(px(6.));
+            for (idx, (gid, name, state)) in active_tunnels.into_iter().enumerate() {
+                let st_label = crate::vmd::human_state(&state);
+                let dot_color = match st_label {
+                    "conectada" => t.ansi[2],
+                    "conectando" => t.ansi[3],
+                    _ => t.ansi[1],
+                };
+                list = list.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().flex_none().size(px(7.)).rounded_full().bg(to_hsla(dot_color)))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(12.5))
+                                .text_color(to_hsla(t.foreground))
+                                .child(format!("{name} · {st_label}")),
+                        )
+                        .child(
+                            ui::btn(
+                                SharedString::from(format!("vm-disc-{idx}")),
+                                "Desconectar",
+                                ButtonKind::Ghost,
+                            )
+                            .h(px(24.))
+                            .px(px(8.))
+                            .text_size(px(11.5))
+                            .on_click(cx.listener(move |d, _, _, cx| {
+                                let id = gid.clone();
+                                cx.spawn(async move |this, cx| {
+                                    let next = cx
+                                        .background_executor()
+                                        .spawn(async move {
+                                            if let Some(g) = crate::profiles::Store::load()
+                                                .ok()
+                                                .and_then(|s| s.gateways.into_iter().find(|g| g.id == id))
+                                            {
+                                                crate::vmd::disconnect(&g);
+                                            }
+                                            query_vm_state()
+                                        })
+                                        .await;
+                                    let _ = this.update(cx, |d, cx| {
+                                        d.vm = next;
+                                        cx.notify();
+                                    });
+                                })
+                                .detach();
+                                d.vm_error = None;
+                            })),
+                        ),
+                );
+            }
+            vm_card = vm_card.child(list);
+        }
+
+        vm_card = vm_card.child(ui::divider()).child(actions);
+
         div()
             .w_full()
             .min_w_0()
@@ -1067,27 +1306,11 @@ impl SettingsDialog {
             .flex_col()
             .gap(px(18.))
             .child(
-                div().w_full().min_w_0().child(ui::section_heading("MICRO-VM DE GATEWAYS")).child(
-                    ui::card()
-                        .child(
-                            div()
-                                .px(px(14.))
-                                .py(px(11.))
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .text_size(px(13.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(to_hsla(t.foreground))
-                                        .child(if self.vm_busy { "Apagando…" } else { "Estado" }),
-                                )
-                                .child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(status)),
-                        )
-                        .child(ui::divider())
-                        .child(actions),
-                ),
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .child(ui::section_heading("MICRO-VM DE GATEWAYS"))
+                    .child(vm_card),
             )
             .child(
                 div().w_full().min_w_0().child(ui::section_heading("RECURSOS")).child(
@@ -1098,11 +1321,25 @@ impl SettingsDialog {
                             "Memoria",
                             Some("512 MiB bastan para varias VPN; se aplica al volver a arrancar"),
                             memory,
-                        )),
+                        ))
+                        .when(resources_changed, |d| {
+                            d.child(ui::divider()).child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(14.))
+                                    .py(px(9.))
+                                    .text_size(px(11.5))
+                                    .text_color(to_hsla(t.ansi[3]))
+                                    .child("Los recursos han cambiado respecto a la VM en marcha. Apágala para aplicar los nuevos valores."),
+                            )
+                        }),
                 ),
             )
             .child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .text_size(px(11.5))
                     .text_color(to_hsla(t.muted))
                     .child("Cada VPN corre aislada dentro de la VM: no cambia las rutas ni el DNS del Mac, y si un túnel cae, sus conexiones fallan en vez de salir por tu red. La VM sigue en marcha al cerrar Rusty mientras haya VPN conectadas y se apaga sola diez minutos después de quedarse sin ellas."),
@@ -1170,6 +1407,9 @@ impl Render for SettingsDialog {
                 .child(label)
                 .on_click(cx.listener(move |d, _, _, cx| {
                     d.tab = tab;
+                    if tab == Tab::Gateways {
+                        d.refresh_vm(cx);
+                    }
                     cx.notify();
                 }))
         };

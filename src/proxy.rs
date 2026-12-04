@@ -151,7 +151,9 @@ pub async fn connect_logged(
         ProxyKind::None => Ok(Box::new(TcpStream::connect((host, port)).await.map_err(io)?)),
         ProxyKind::Command => {
             validate_host(host)?;
-            validate_user(user)?;
+            if proxy.value.contains("%r") {
+                validate_user(user)?;
+            }
             // `exec`, like OpenSSH, so no idle shell is left wrapping the command.
             let cmd = format!("exec {}", expand_command(&proxy.value, host, port, user));
             let mut child = tokio::process::Command::new("/bin/sh")

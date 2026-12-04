@@ -13,6 +13,7 @@ mod profiles;
 mod proxy;
 mod rdp_client;
 mod remote;
+mod saml;
 mod script;
 mod serial;
 mod session;
@@ -41,7 +42,8 @@ use gpui::*;
 use terminal_view::{ClearBuffer, Copy, Find, Paste, SelectAll, SendBreak};
 use workspace::{
     About, CloseActive, ConnectGateway, DisconnectGateway, Hide, HideOthers, Minimize, NewTab, NewWindow, NextTab,
-    OpenSettings, PrevTab, QuickConnect, Quit, ShowAll, SplitDown, SplitRight, ToggleSftp, ToggleSidebar, Zoom,
+    OpenSettings, OpenVmSettings, PrevTab, QuickConnect, Quit, ShowAll, SplitDown, SplitRight, ToggleSftp,
+    ToggleSidebar, Zoom,
 };
 
 fn load_system_mono_fonts(cx: &App) {
@@ -60,7 +62,7 @@ fn load_system_mono_fonts(cx: &App) {
 }
 
 /// The app's menu bar. Rebuilt when the gateways or their tunnels change.
-fn install_menus(cx: &mut App) {
+fn install_menus(gateways: &[gateway::Gateway], cx: &mut App) {
     cx.set_menus(vec![
         Menu {
             name: "Rusty".into(),
@@ -111,7 +113,7 @@ fn install_menus(cx: &mut App) {
                 MenuItem::action("Archivos (SFTP)", ToggleSftp),
             ],
         },
-        gateways_menu(),
+        gateways_menu(gateways),
         Menu {
             name: "Ventana".into(),
             items: vec![
@@ -125,16 +127,19 @@ fn install_menus(cx: &mut App) {
     ]);
 }
 
-/// Gateways: the VM VPNs with their state, to connect or disconnect them.
-fn gateways_menu() -> Menu {
-    let gateways: Vec<gateway::Gateway> = profiles::Store::load()
+fn load_vm_gateways() -> Vec<gateway::Gateway> {
+    profiles::Store::load()
         .map(|s| s.gateways)
         .unwrap_or_default()
         .into_iter()
         .filter(|g| g.kind.in_vm())
-        .collect();
+        .collect()
+}
+
+/// Gateways: the VM VPNs with their state, to connect or disconnect them.
+fn gateways_menu(gateways: &[gateway::Gateway]) -> Menu {
     let mut items: Vec<MenuItem> = gateways
-        .into_iter()
+        .iter()
         .map(|g| {
             let state = vmd::state(&g.id);
             let (label, connected) = match &state {
@@ -159,27 +164,38 @@ fn gateways_menu() -> Menu {
     if !items.is_empty() {
         items.push(MenuItem::separator());
     }
-    items.push(MenuItem::action("Ajustes de la VM…", OpenSettings));
+    items.push(MenuItem::action("Ajustes de la VM…", OpenVmSettings));
     Menu {
         name: "Gateways".into(),
         items,
     }
 }
 
-/// Rebuilds the menus when `profiles.toml` or a tunnel's state changes.
+/// Rebuilds the menus when `profiles.toml` or a tunnel's state changes,
+/// keeping filesystem and TOML parsing off the GPUI UI thread.
 fn watch_gateways_menu(cx: &mut App) {
     let stamp = || {
         let mtime = std::fs::metadata(profiles::path()).and_then(|m| m.modified()).ok();
         (mtime, vmd::generation())
     };
-    let mut seen = stamp();
     cx.spawn(async move |cx| {
+        let mut seen = cx.background_executor().spawn(async move { stamp() }).await;
         loop {
             cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
-            let now = stamp();
-            if now != seen {
+            let (now, maybe_gws) = cx
+                .background_executor()
+                .spawn(async move {
+                    let now = stamp();
+                    if now != seen {
+                        (now, Some(load_vm_gateways()))
+                    } else {
+                        (now, None)
+                    }
+                })
+                .await;
+            if let Some(gws) = maybe_gws {
                 seen = now;
-                if cx.update(install_menus).is_err() {
+                if cx.update(|cx| install_menus(&gws, cx)).is_err() {
                     break;
                 }
             }
@@ -198,8 +214,25 @@ fn main() {
         load_system_mono_fonts(cx);
         workspace::bind_keys(cx);
         menu::install_keyboard(cx);
-        install_menus(cx);
+        let initial_gws = load_vm_gateways();
+        install_menus(&initial_gws, cx);
         watch_gateways_menu(cx);
+        cx.on_action(|a: &ConnectGateway, cx| {
+            let id = a.id.clone();
+            workspace::with_active_or_new_window(cx, move |ws, window, cx| {
+                ws.connect_gateway(&id, window, cx);
+            });
+        });
+        cx.on_action(|_: &OpenVmSettings, cx| {
+            workspace::with_active_or_new_window(cx, |ws, window, cx| {
+                ws.open_settings_tab(settings_dialog::Tab::Gateways, window, cx);
+            });
+        });
+        cx.on_action(|_: &OpenSettings, cx| {
+            workspace::with_active_or_new_window(cx, |ws, window, cx| {
+                ws.open_settings(window, cx);
+            });
+        });
         cx.on_action(|a: &DisconnectGateway, _| {
             let id = a.id.clone();
             std::thread::spawn(move || {

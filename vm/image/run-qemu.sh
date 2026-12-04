@@ -16,7 +16,7 @@ accel=tcg
 exec qemu-system-aarch64 -M virt -accel "$accel" -cpu max -smp 2 -m 512 -nographic -no-reboot \
     -kernel "$out/Image" \
     -append "console=ttyAMA0 root=/dev/vda rootfstype=erofs ro init=/sbin/rusty-agent panic=-1 quiet \
-rusty.listen=tcp:0.0.0.0:1024 rusty.ip=10.0.2.15/24 rusty.gw=10.0.2.2 rusty.dns=10.0.2.3" \
+rusty.listen=tcp:0.0.0.0:1024 rusty.ip=10.0.2.15/24 rusty.gw=10.0.2.2 rusty.dns=10.0.2.3 rusty.allow_exec=1" \
     -drive "file=$rootfs,format=raw,if=none,id=root,readonly=on" -device virtio-blk-pci,drive=root \
     -netdev "user,id=n0,hostfwd=tcp:127.0.0.1:$port-:1024" -device virtio-net-pci,netdev=n0 \
     -device virtio-rng-pci

@@ -17,8 +17,15 @@ pub async fn get_async(id: Option<String>) -> Option<String> {
     tokio::task::spawn_blocking(move || get(&id)).await.ok().flatten()
 }
 
+pub fn try_set(id: &str, password: &str) -> Result<(), String> {
+    set_generic_password(SERVICE, id, password.as_bytes())
+        .map_err(|e| format!("no se pudo guardar en el Llavero: {e}"))
+}
+
 pub fn set(id: &str, password: &str) {
-    let _ = set_generic_password(SERVICE, id, password.as_bytes());
+    if let Err(e) = try_set(id, password) {
+        eprintln!("rusty: {e}");
+    }
 }
 
 pub fn forget(id: &str) {

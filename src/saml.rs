@@ -1,0 +1,245 @@
+//! SAML login of VPN gateways in the Mac's browser (see `rusty_vmm::saml`).
+//!
+//! - FortiGate: the browser ends on `127.0.0.1:8020/?id=…`; that session id
+//!   is exchanged here with the FortiGate for its `SVPNCOOKIE`, which
+//!   openfortivpn then uses inside the VM.
+//! - Cisco AnyConnect (external browser): openconnect, inside the VM, gives
+//!   the login URL; the browser ends on `localhost:29786/api/sso/…`, and that
+//!   request is relayed to openconnect's own listener inside its gateway.
+//!
+//! Blocking: runs on the thread that brings the gateway up.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::Arc;
+use std::time::Duration;
+
+use rusty_vmm::saml::{self, Waiter};
+
+/// Opens an `https://` URL in the user's default browser.
+fn open_browser(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err("el servidor VPN dio una dirección de inicio de sesión no válida".into());
+    }
+    let status = std::process::Command::new("/usr/bin/open")
+        .arg(url)
+        .status()
+        .map_err(|e| format!("no se puede abrir el navegador: {e}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("no se puede abrir el navegador ({status})"))
+    }
+}
+
+/// Logs in to a FortiGate in the browser and returns `SVPNCOOKIE=…`.
+pub fn fortinet_cookie(
+    server: &str,
+    trusted_cert: &str,
+    progress: &dyn Fn(&str),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<String, String> {
+    let waiter = Waiter::bind(saml::FORTINET_PORT)?;
+    let url = saml::fortinet_login_url(server);
+    progress(&format!("Inicia sesión en el navegador ({url})…"));
+    open_browser(&url)?;
+    let mut redirect = waiter.wait(
+        saml::LOGIN_TIMEOUT,
+        &|line| saml::fortinet_session_id(line).is_some(),
+        cancelled,
+    )?;
+    let id = saml::fortinet_session_id(&redirect.request_line).unwrap_or_default();
+    progress("Sesión iniciada en el navegador; validándola con el FortiGate…");
+    let result = fortinet_exchange(server, trusted_cert, &id);
+    let page = match &result {
+        Ok(_) => "Sesión iniciada. Ya puedes volver a Rusty: la VPN se está conectando.".to_string(),
+        Err(e) => format!("No se pudo iniciar la sesión en la VPN: {e}"),
+    };
+    let _ = saml::reply(&mut redirect.stream, "200 OK", &page);
+    result
+}
+
+/// Logs in to a Cisco AnyConnect gateway in the browser: opens `url` (given
+/// by openconnect in gateway `vm_id`) and relays the final redirect to it.
+pub fn anyconnect_login(
+    vm_id: &str,
+    url: &str,
+    progress: &dyn Fn(&str),
+    cancelled: &dyn Fn() -> bool,
+) -> Result<(), String> {
+    let waiter = Waiter::bind(saml::ANYCONNECT_PORT)?;
+    progress("Inicia sesión en el navegador…");
+    open_browser(url)?;
+    let redirect = waiter.wait(saml::LOGIN_TIMEOUT, &saml::is_anyconnect_redirect, cancelled)?;
+    progress("Sesión iniciada en el navegador; entregándola a la VPN…");
+    let upstream = crate::vmd::open_stream(vm_id, "127.0.0.1", saml::ANYCONNECT_PORT)?;
+    upstream.set_read_timeout(Some(Duration::from_secs(30))).ok();
+    upstream.set_write_timeout(Some(Duration::from_secs(10))).ok();
+    saml::relay(redirect, upstream).map_err(|e| format!("no se pudo entregar el inicio de sesión a la VPN: {e}"))
+}
+
+/// `GET /remote/saml/auth_id?id=…` on the FortiGate, over TLS checked like
+/// openfortivpn does: a certificate pinned in the gateway (`trusted_cert`,
+/// SHA-256 digests) or one the Mac's CAs trust.
+fn fortinet_exchange(server: &str, trusted_cert: &str, id: &str) -> Result<String, String> {
+    let server = server.trim();
+    let (host, port) = split_host_port(server);
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let pins: Vec<String> = trusted_cert
+        .split([',', ' ', '\n', '\r', '\t'])
+        .map(|c| c.trim().replace(':', "").to_ascii_lowercase())
+        .filter(|c| !c.is_empty())
+        .collect();
+    let mut roots = rustls::RootCertStore::empty();
+    for cert in rustls_native_certs::load_native_certs().certs {
+        let _ = roots.add(cert);
+    }
+    let webpki = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .ok();
+    let verifier = Arc::new(Verifier {
+        pins,
+        webpki,
+        provider: provider.clone(),
+    });
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| e.to_string())?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    let name = rustls::pki_types::ServerName::try_from(host.to_string())
+        .map_err(|_| format!("nombre de servidor no válido: {host}"))?;
+    let conn = rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
+    let tcp = TcpStream::connect((host, port)).map_err(|e| format!("{server}: {e}"))?;
+    tcp.set_read_timeout(Some(Duration::from_secs(20))).ok();
+    tcp.set_write_timeout(Some(Duration::from_secs(20))).ok();
+    let mut tls = rustls::StreamOwned::new(conn, tcp);
+    let host_header = if port == 443 {
+        host.to_string()
+    } else {
+        format!("{host}:{port}")
+    };
+    write!(
+        tls,
+        "GET /remote/saml/auth_id?id={id} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: Mozilla/5.0 SV1\r\n\
+         Accept: */*\r\nConnection: close\r\n\r\n"
+    )
+    .map_err(|e| format!("{server}: {e}"))?;
+    let mut response = Vec::new();
+    let mut buf = [0u8; 8192];
+    loop {
+        match tls.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                response.extend_from_slice(&buf[..n]);
+                // The cookie is in the headers: no need to wait for the body.
+                if response.windows(4).any(|w| w == b"\r\n\r\n") || response.len() > 256 * 1024 {
+                    break;
+                }
+            }
+            // Servers that close without TLS close_notify.
+            Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof && !response.is_empty() => break,
+            Err(e) => return Err(format!("{server}: {e}")),
+        }
+    }
+    let text = String::from_utf8_lossy(&response);
+    match saml::svpncookie(&text) {
+        Some(cookie) => Ok(format!("SVPNCOOKIE={cookie}")),
+        None => Err(format!(
+            "el FortiGate no aceptó el inicio de sesión (HTTP {})",
+            saml::status_code(&text).map_or("?".into(), |c| c.to_string())
+        )),
+    }
+}
+
+/// `host`, `host:port` or `[v6]:port` (port 443 by default, as openfortivpn).
+fn split_host_port(server: &str) -> (&str, u16) {
+    if let Some(rest) = server.strip_prefix('[')
+        && let Some((h, tail)) = rest.split_once(']')
+    {
+        return (h, tail.strip_prefix(':').and_then(|p| p.parse().ok()).unwrap_or(443));
+    }
+    match server.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') => (h, p.parse().unwrap_or(443)),
+        _ => (server, 443),
+    }
+}
+
+/// Accepts a server certificate pinned by its SHA-256, or one that chains
+/// to the Mac's trusted CAs for this host name.
+#[derive(Debug)]
+struct Verifier {
+    pins: Vec<String>,
+    webpki: Option<Arc<rustls::client::WebPkiServerVerifier>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl rustls::client::danger::ServerCertVerifier for Verifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &rustls::pki_types::CertificateDer<'_>,
+        intermediates: &[rustls::pki_types::CertificateDer<'_>],
+        server_name: &rustls::pki_types::ServerName<'_>,
+        ocsp: &[u8],
+        now: rustls::pki_types::UnixTime,
+    ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
+        use sha2::Digest;
+        let digest: String = sha2::Sha256::digest(end_entity.as_ref())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        if self.pins.contains(&digest) {
+            return Ok(rustls::client::danger::ServerCertVerified::assertion());
+        }
+        match &self.webpki {
+            Some(v) => v
+                .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
+                .map_err(|e| rustls::Error::General(format!("{e} (huella SHA-256 {digest})"))),
+            None => Err(rustls::Error::General(format!(
+                "certificado no reconocido (SHA-256 {digest})"
+            ))),
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &rustls::pki_types::CertificateDer<'_>,
+        dss: &rustls::DigitallySignedStruct,
+    ) -> Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.provider.signature_verification_algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
+        self.provider.signature_verification_algorithms.supported_schemes()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_and_port() {
+        assert_eq!(split_host_port("fw.example.com"), ("fw.example.com", 443));
+        assert_eq!(split_host_port("fw.example.com:10443"), ("fw.example.com", 10443));
+        assert_eq!(split_host_port("[2001:db8::1]:8443"), ("2001:db8::1", 8443));
+        assert_eq!(split_host_port("2001:db8::1"), ("2001:db8::1", 443));
+    }
+
+    #[test]
+    fn only_https_urls_open() {
+        assert!(open_browser("file:///etc/passwd").is_err());
+        assert!(open_browser("https://a b").is_err());
+    }
+}

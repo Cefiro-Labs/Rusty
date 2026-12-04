@@ -75,8 +75,16 @@ done
 rm -rf usr/share/{doc,man,info,locale,lintian,bug,bash-completion} etc/init.d etc/systemd usr/lib/systemd var
 # glibc's iconv modules (20 MB): UTF-8 and Latin-1 are built in, nothing here needs more
 rm -rf usr/lib/*/gconv
-# busybox applets that no package provides (sh, ps, ping…)
-for applet in $(busybox --list 2>/dev/null || true); do
+# Deterministic set of busybox applets not provided by the unpacked packages
+# (never depend on the build host's busybox binary).
+busybox_applets=(
+    sh ash cat cp mv rm mkdir rmdir ln ls chmod chown sleep echo printf grep
+    sed awk head tail wc cut tr sort uniq seq basename dirname base64 ps kill
+    ping httpd dnsd netstat start-stop-daemon true false test '[' env id uname
+    touch mktemp date which xargs tee find timeout dd stat readlink realpath
+    sync hostname
+)
+for applet in "${busybox_applets[@]}"; do
     [ -e "usr/bin/$applet" ] || [ -e "usr/sbin/$applet" ] || ln -s busybox "usr/bin/$applet"
 done
 [ -e usr/bin/sh ] || ln -s busybox usr/bin/sh
@@ -85,7 +93,11 @@ done
 missing=0
 libdirs=(usr/lib/aarch64-linux-gnu usr/lib usr/lib/ipsec usr/lib/aarch64-linux-gnu/libproxy)
 bins=()
-for tool in ip nft wg openvpn openconnect openfortivpn pppd swanctl ${EXTRA_PACKAGES:+ocserv}; do
+tools=(ip nft wg openvpn openconnect openfortivpn pppd swanctl)
+case " ${EXTRA_PACKAGES:-} " in
+    *" ocserv "*) tools+=(ocserv) ;;
+esac
+for tool in "${tools[@]}"; do
     for d in usr/sbin usr/bin; do [ -e "$d/$tool" ] && bins+=("$d/$tool") && continue 2; done
     echo "Falta $tool en la imagen" >&2
     missing=1
@@ -112,7 +124,16 @@ done
 [ "$missing" = 0 ] || exit 1
 
 install -m 0755 "$agent" usr/sbin/rusty-agent
-mkdir -p proc sys dev run tmp var mnt root etc/openvpn
+mkdir -p proc sys dev run tmp var mnt root etc/openvpn etc/ppp
+cat > etc/ppp/ip-up <<'PPPUP'
+#!/bin/sh
+exec /usr/sbin/rusty-agent ppp-up
+PPPUP
+cat > etc/ppp/ip-down <<'PPPDOWN'
+#!/bin/sh
+exec /usr/sbin/rusty-agent ppp-down
+PPPDOWN
+chmod 0755 etc/ppp/ip-up etc/ppp/ip-down
 cat > etc/passwd <<'PASSWD'
 root:x:0:0:root:/root:/bin/sh
 nobody:x:65534:65534:nobody:/nonexistent:/usr/sbin/nologin

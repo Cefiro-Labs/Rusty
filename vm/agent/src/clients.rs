@@ -13,10 +13,14 @@
 //! Every hook marks the tunnel as up with `/etc/rusty-vpn-up`, like the
 //! OpenVPN one.
 
+use crate::nsrun::{DNS_FILE, UP_MARKER};
 use crate::util::run;
 use std::collections::BTreeMap;
-use std::net::Ipv4Addr;
+use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 /// Protocols of openconnect a gateway may use.
 pub const OPENCONNECT_PROTOCOLS: &[&str] = &["anyconnect", "gp", "pulse", "nc", "fortinet", "f5", "array"];
@@ -29,7 +33,7 @@ eap-md5 eap-gtc eap-tls eap-ttls eap-peap eap-dynamic xauth-generic counters";
 /// XFRM interface id shared by the `ipsec0` link and the SAs.
 pub const IPSEC_IF_ID: u32 = 0x52;
 
-const UP_MARKER: &str = "/etc/rusty-vpn-up";
+const IPSEC_SAS_DIR: &str = "/run/rusty-ipsec-sas";
 
 fn agent() -> Result<String, String> {
     Ok(std::env::current_exe()
@@ -38,18 +42,38 @@ fn agent() -> Result<String, String> {
         .to_string())
 }
 
-/// Writes `body` to `dir/name` (mode 0600), creating parent directories.
+fn no_ctrl(what: &str, v: &str) -> Result<(), String> {
+    if v.contains(['\n', '\r', '\0']) {
+        Err(format!("{what} contiene caracteres de control no válidos"))
+    } else {
+        Ok(())
+    }
+}
+
+/// Writes `body` to `dir/name` atomically with mode 0600 (no world-readable
+/// window), creating parent directories with mode 0700.
 pub fn write_private(dir: &str, name: &str, body: &[u8]) -> Result<(), String> {
-    if name.is_empty() || name.starts_with('/') || name.split('/').any(|c| c.is_empty() || c.starts_with('.')) {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.contains('\0')
+        || name.split('/').any(|c| c.is_empty() || c.starts_with('.'))
+    {
         return Err(format!("nombre de archivo no válido: {name}"));
     }
     let path = Path::new(dir).join(name);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("{}: {e}", parent.display()))?;
     }
-    std::fs::write(&path, body).map_err(|e| format!("{}: {e}", path.display()))?;
-    std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
-        .map_err(|e| format!("{}: {e}", path.display()))
+    let _ = std::fs::remove_file(&path);
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    file.write_all(body)
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(())
 }
 
 /// What a gateway asks of openconnect (see `proto::Vpn::Openconnect`).
@@ -62,6 +86,23 @@ pub struct Openconnect<'a> {
     pub usergroup: &'a str,
     pub servercert: &'a str,
     pub cookie: &'a str,
+    pub saml: bool,
+}
+
+/// Where `rusty-agent https://…` (openconnect's `--external-browser`) leaves
+/// the single sign-on URL, in the gateway's private `/run`.
+pub const SAML_URL_FILE: &str = "/run/rusty-saml-url";
+
+/// `rusty-agent URL`, run by openconnect as its external browser: there is no
+/// browser in the VM, so the URL is left for the host, which opens it on the
+/// Mac (see `gateway::list`).
+pub fn saml_browser(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") || url.contains(['\n', '\r', '\0']) || url.len() > 8192 {
+        return Err("URL de inicio de sesión no válida".into());
+    }
+    write_private("/run", "rusty-saml-url", url.as_bytes())?;
+    println!("rusty-agent: inicio de sesión SAML en el navegador del Mac");
+    Ok(())
 }
 
 /// The openconnect command line and what to write first on its stdin.
@@ -69,7 +110,19 @@ pub fn openconnect_argv(o: &Openconnect) -> Result<(Vec<String>, Option<String>)
     if !OPENCONNECT_PROTOCOLS.contains(&o.protocol) {
         return Err(format!("protocolo de openconnect desconocido: {}", o.protocol));
     }
-    if o.server.trim().is_empty() || o.server.starts_with('-') {
+    for (what, val) in [
+        ("el servidor", o.server),
+        ("el usuario", o.user),
+        ("la contraseña", o.password),
+        ("el grupo", o.authgroup),
+        ("el usergroup", o.usergroup),
+        ("servercert", o.servercert),
+        ("la cookie", o.cookie),
+    ] {
+        no_ctrl(what, val)?;
+    }
+    let server = o.server.trim();
+    if server.is_empty() || server.starts_with('-') {
         return Err("falta el servidor de la VPN".into());
     }
     let agent = agent()?;
@@ -85,6 +138,16 @@ pub fn openconnect_argv(o: &Openconnect) -> Result<(Vec<String>, Option<String>)
     if !o.cookie.is_empty() {
         argv.push("--cookie-on-stdin".into());
         stdin = Some(o.cookie.to_string());
+    } else if o.saml {
+        // openconnect listens on 127.0.0.1:29786 and runs this "browser"
+        // with the login URL; the user's password goes to the IdP, not here.
+        argv.push(format!("--external-browser={agent}"));
+        if !o.user.is_empty() {
+            argv.push(format!("--user={}", o.user));
+        }
+        if !o.authgroup.is_empty() {
+            argv.push(format!("--authgroup={}", o.authgroup));
+        }
     } else {
         if !o.user.is_empty() {
             argv.push(format!("--user={}", o.user));
@@ -95,7 +158,9 @@ pub fn openconnect_argv(o: &Openconnect) -> Result<(Vec<String>, Option<String>)
         if !o.usergroup.is_empty() {
             argv.push(format!("--usergroup={}", o.usergroup));
         }
-        if !o.password.is_empty() {
+        // Only send password blindly on stdin if user is known; otherwise
+        // openconnect prompts for Username first and would consume the password as user.
+        if !o.password.is_empty() && !o.user.is_empty() {
             argv.push("--passwd-on-stdin".into());
             stdin = Some(o.password.to_string());
         }
@@ -104,54 +169,159 @@ pub fn openconnect_argv(o: &Openconnect) -> Result<(Vec<String>, Option<String>)
         argv.push(format!("--servercert={}", o.servercert));
     }
     argv.push("--".into());
-    argv.push(o.server.trim().to_string());
+    argv.push(server.to_string());
     Ok((argv, stdin))
 }
 
-/// Writes openfortivpn's configuration in `dir` and returns its command line.
+/// Splits `host`, `host:port`, `[ipv6]` or `[ipv6]:port` safely.
+fn split_host_port<'a>(server: &'a str, default_port: &'a str) -> (&'a str, &'a str) {
+    if let Some(rest) = server.strip_prefix('[')
+        && let Some((h, tail)) = rest.split_once(']')
+    {
+        if let Some(p) = tail.strip_prefix(':')
+            && p.parse::<u16>().is_ok()
+        {
+            return (h, p);
+        }
+        return (h, default_port);
+    }
+    if server.parse::<IpAddr>().is_ok() {
+        return (server, default_port);
+    }
+    match server.rsplit_once(':') {
+        Some((h, p)) if !h.contains(':') && p.parse::<u16>().is_ok() => (h, p),
+        _ => (server, default_port),
+    }
+}
+
+/// Writes openfortivpn's configuration in `dir` and returns its command line
+/// and what to write first on its stdin (the SAML session cookie).
 pub fn openfortivpn_argv(
     dir: &str,
     server: &str,
     user: &str,
     password: &str,
     trusted_cert: &[String],
-) -> Result<Vec<String>, String> {
+    cookie: &str,
+) -> Result<(Vec<String>, Option<String>), String> {
     let server = server.trim();
-    let (host, port) = match server.rsplit_once(':') {
-        Some((h, p)) if p.parse::<u16>().is_ok() => (h, p),
-        _ => (server, "443"),
-    };
-    if host.is_empty() {
+    let (host, port) = split_host_port(server, "443");
+    if host.is_empty() || host.starts_with('-') {
         return Err("falta el servidor de la VPN".into());
     }
-    let clean = |s: &str| !s.contains(['\n', '\r']);
-    if !clean(host) || !clean(user) || !clean(password) || !trusted_cert.iter().all(|c| clean(c)) {
-        return Err("la configuración de openfortivpn tiene saltos de línea".into());
+    for (what, val) in [
+        ("el servidor", host),
+        ("el usuario", user),
+        ("la contraseña", password),
+    ] {
+        no_ctrl(what, val)?;
     }
+    for c in trusted_cert {
+        no_ctrl("trusted_cert", c)?;
+    }
+    no_ctrl("la cookie", cookie)?;
     let mut conf = format!("host = {host}\nport = {port}\nset-dns = 1\nset-routes = 1\npppd-use-peerdns = 0\n");
-    if !user.is_empty() {
+    // With a session cookie (SAML) there is no user nor password to send.
+    if cookie.is_empty() && !user.is_empty() {
         conf += &format!("username = {user}\n");
     }
-    if !password.is_empty() {
+    if cookie.is_empty() && !password.is_empty() {
         conf += &format!("password = {password}\n");
     }
     for c in trusted_cert {
-        conf += &format!("trusted-cert = {}\n", c.trim());
+        let hex: String = c.trim().chars().filter(|&ch| ch != ':').collect();
+        if !hex.is_empty() {
+            conf += &format!("trusted-cert = {hex}\n");
+        }
     }
     write_private(dir, "openfortivpn.conf", conf.as_bytes())?;
-    Ok(vec![
-        "openfortivpn".into(),
-        "-c".into(),
-        format!("{dir}/openfortivpn.conf"),
-    ])
+    let mut argv = vec!["openfortivpn".to_string(), "-c".into(), format!("{dir}/openfortivpn.conf")];
+    if cookie.is_empty() {
+        return Ok((argv, None));
+    }
+    argv.push("--cookie-on-stdin".into());
+    Ok((argv, Some(format!("{cookie}\n"))))
+}
+
+/// `rusty-agent ppp-up`: `/etc/ppp/ip-up` hook for openfortivpn's pppd.
+pub fn ppp_up() -> Result<(), String> {
+    let mut servers = Vec::new();
+    for var in ["DNS1", "DNS2"] {
+        if let Ok(val) = std::env::var(var)
+            && val.trim().parse::<IpAddr>().is_ok()
+        {
+            servers.push(val.trim().to_string());
+        }
+    }
+    if !servers.is_empty() {
+        let body: String = servers.iter().map(|s| format!("nameserver {s}\n")).collect();
+        let _ = std::fs::write(DNS_FILE, body);
+    }
+    // pppd runs this hook as soon as IPCP is up, before openfortivpn adds
+    // the tunnel's routes: marking it up now would send the first connection
+    // into the kill switch. pppd does not wait for the hook, so wait here.
+    let dev = std::env::var("IFNAME").unwrap_or_else(|_| "ppp0".into());
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(15) {
+        if run(&["ip", "route", "show", "dev", &dev]).is_ok_and(|r| has_tunnel_routes(&r)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    marker(true);
+    println!("rusty-agent: túnel FortiGate activo");
+    Ok(())
+}
+
+/// Whether `ip route show dev X` lists a route besides the kernel's one to
+/// the PPP peer, i.e. openfortivpn has set the tunnel's routes.
+fn has_tunnel_routes(routes: &str) -> bool {
+    routes.lines().any(|l| !l.trim().is_empty() && !l.contains("proto kernel"))
+}
+
+/// `rusty-agent ppp-down`: `/etc/ppp/ip-down` hook for openfortivpn's pppd.
+pub fn ppp_down() -> Result<(), String> {
+    marker(false);
+    let _ = std::fs::remove_file(DNS_FILE);
+    println!("rusty-agent: túnel FortiGate cerrado");
+    Ok(())
+}
+
+/// Validates a swanctl.conf before writing it to the gateway namespace:
+/// forbids `include` directives and arbitrary `updown` commands.
+fn validate_swanctl_conf(config: &str, allowed_updown: &str) -> Result<(), String> {
+    for raw in config.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower == "include" || lower.starts_with("include ") || lower.starts_with("include\t") {
+            return Err("directiva `include` no permitida en swanctl.conf".into());
+        }
+        if let Some((k, v)) = line.split_once('=')
+            && k.trim().eq_ignore_ascii_case("updown")
+        {
+            let val = v.trim().trim_matches('"');
+            if val != allowed_updown && val != "/usr/sbin/rusty-agent ipsec-updown" {
+                return Err("directiva `updown` no permitida en swanctl.conf".into());
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Writes strongSwan's files in `dir` and returns the `ipsec-run` command.
 pub fn ipsec_argv(dir: &str, config: &str, files: &BTreeMap<String, String>) -> Result<Vec<String>, String> {
     use base64::Engine;
+    let exe = agent()?;
+    validate_swanctl_conf(config, &format!("{exe} ipsec-updown"))?;
     let swanctl = format!("{dir}/swanctl");
     write_private(&swanctl, "swanctl.conf", config.as_bytes())?;
     for (name, b64) in files {
+        if name == "swanctl.conf" || name.ends_with("/swanctl.conf") {
+            return Err(format!("archivo reservado no permitido: {name}"));
+        }
         let body = base64::engine::general_purpose::STANDARD
             .decode(b64.trim())
             .map_err(|e| format!("{name}: base64 no válido: {e}"))?;
@@ -179,7 +349,7 @@ charon {
   install_virtual_ip_on = ipsec0
   plugins {
     resolve {
-      file = /etc/resolv.conf
+      file = /run/rusty-dns
     }
     vici {
       socket = unix:///run/charon.vici
@@ -193,7 +363,7 @@ swanctl {
 ";
     let conf = conf.replace("PLUGINS", CHARON_PLUGINS);
     write_private(dir, "strongswan.conf", conf.as_bytes())?;
-    Ok(vec![agent()?, "ipsec-run".into(), dir.to_string()])
+    Ok(vec![exe, "ipsec-run".into(), dir.to_string()])
 }
 
 /// The address of the root namespace on the gateway's veth: the next hop
@@ -233,11 +403,22 @@ fn route_to_server(server: &str) -> Result<(), String> {
 
 fn resolv_conf(servers: &[&str], domain: Option<&str>) -> String {
     let mut s = String::new();
-    if let Some(d) = domain.filter(|d| !d.trim().is_empty()) {
-        s += &format!("search {}\n", d.trim());
+    if let Some(d) = domain {
+        let clean: Vec<&str> = d
+            .split_whitespace()
+            .map(|tok| tok.trim_matches('.'))
+            .filter(|tok| {
+                !tok.is_empty() && tok.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            })
+            .collect();
+        if !clean.is_empty() {
+            s += &format!("search {}\n", clean.join(" "));
+        }
     }
     for ns in servers {
-        s += &format!("nameserver {ns}\n");
+        if ns.parse::<IpAddr>().is_ok() {
+            s += &format!("nameserver {ns}\n");
+        }
     }
     s
 }
@@ -275,21 +456,29 @@ fn vpnc_plan(env: &BTreeMap<String, String>) -> (Vec<Vec<String>>, Option<String
                 .collect(),
         )
     };
-    let mtu = env.get("INTERNAL_IP4_MTU").map_or("1300", String::as_str);
-    ip(&["link", "set", "dev", dev, "up", "mtu", mtu]);
     let v4 = get("INTERNAL_IP4_ADDRESS");
-    if !v4.is_empty() {
-        ip(&["addr", "replace", &format!("{v4}/32"), "dev", dev]);
-    }
     // INTERNAL_IP6_NETMASK carries the address with its prefix when set.
     let v6 = match (get("INTERNAL_IP6_NETMASK"), get("INTERNAL_IP6_ADDRESS")) {
         (m, _) if m.contains('/') => m.to_string(),
         (_, a) if !a.is_empty() => format!("{a}/128"),
         _ => String::new(),
     };
+    let min_mtu: u32 = if v6.is_empty() { 576 } else { 1280 };
+    let mtu_val: u32 = env
+        .get("INTERNAL_IP4_MTU")
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&m| (min_mtu..=9000).contains(&m))
+        .unwrap_or(1300);
+    let mtu = mtu_val.to_string();
+    ip(&["link", "set", "dev", dev, "up", "mtu", &mtu]);
+    if !v4.is_empty() {
+        ip(&["addr", "replace", &format!("{v4}/32"), "dev", dev]);
+    }
     if !v6.is_empty() {
         ip(&["-6", "addr", "replace", &v6, "dev", dev]);
     }
+    let dns4: Vec<&str> = get("INTERNAL_IP4_DNS").split_whitespace().collect();
+    let dns6: Vec<&str> = get("INTERNAL_IP6_DNS").split_whitespace().collect();
     let inc4 = split_routes(env, "CISCO_SPLIT_INC");
     if inc4.is_empty() {
         if !v4.is_empty() {
@@ -299,20 +488,29 @@ fn vpnc_plan(env: &BTreeMap<String, String>) -> (Vec<Vec<String>>, Option<String
         for net in &inc4 {
             ip(&["route", "replace", net, "dev", dev]);
         }
+        // Ensure pushed DNS servers are reachable via the tunnel in split-tunnel mode.
+        for ns in &dns4 {
+            if ns.parse::<Ipv4Addr>().is_ok() {
+                ip(&["route", "replace", &format!("{ns}/32"), "dev", dev]);
+            }
+        }
     }
     if !v6.is_empty() {
         let inc6 = split_routes(env, "CISCO_IPV6_SPLIT_INC");
         if inc6.is_empty() {
             ip(&["-6", "route", "replace", "default", "dev", dev]);
-        }
-        for net in &inc6 {
-            ip(&["-6", "route", "replace", net, "dev", dev]);
+        } else {
+            for net in &inc6 {
+                ip(&["-6", "route", "replace", net, "dev", dev]);
+            }
+            for ns in &dns6 {
+                if ns.parse::<std::net::Ipv6Addr>().is_ok() {
+                    ip(&["-6", "route", "replace", &format!("{ns}/128"), "dev", dev]);
+                }
+            }
         }
     }
-    let dns: Vec<&str> = [get("INTERNAL_IP4_DNS"), get("INTERNAL_IP6_DNS")]
-        .iter()
-        .flat_map(|s| s.split_whitespace())
-        .collect();
+    let dns: Vec<&str> = dns4.into_iter().chain(dns6).collect();
     let resolv = (!dns.is_empty()).then(|| resolv_conf(&dns, env.get("CISCO_DEF_DOMAIN").map(String::as_str)));
     (cmds, resolv)
 }
@@ -332,7 +530,7 @@ pub fn vpnc_script() -> Result<(), String> {
                 run(&argv)?;
             }
             if let Some(r) = resolv {
-                std::fs::write("/etc/resolv.conf", r).map_err(|e| format!("/etc/resolv.conf: {e}"))?;
+                std::fs::write(DNS_FILE, r).map_err(|e| format!("{DNS_FILE}: {e}"))?;
             }
             if !split_routes(&env, "CISCO_SPLIT_EXC").is_empty() {
                 println!(
@@ -346,11 +544,50 @@ pub fn vpnc_script() -> Result<(), String> {
                 env.get("TUNDEV").map_or("-", String::as_str)
             );
         }
-        "reconnect" => marker(true),
-        "attempt-reconnect" | "disconnect" => marker(false),
+        "reconnect" => {
+            if let Some(gw) = env.get("VPNGATEWAY") {
+                let _ = route_to_server(gw);
+            }
+            if env.contains_key("INTERNAL_IP4_ADDRESS") || env.contains_key("INTERNAL_IP6_ADDRESS") {
+                let (cmds, resolv) = vpnc_plan(&env);
+                for c in &cmds {
+                    let argv: Vec<&str> = c.iter().map(String::as_str).collect();
+                    let _ = run(&argv);
+                }
+                if let Some(r) = resolv {
+                    let _ = std::fs::write(DNS_FILE, r);
+                }
+            }
+            marker(true);
+        }
+        "attempt-reconnect" | "disconnect" => {
+            marker(false);
+            if reason == "disconnect" {
+                let _ = std::fs::remove_file(DNS_FILE);
+            }
+        }
         _ => {} // pre-init and future reasons
     }
     Ok(())
+}
+
+static CHARON_PID: AtomicI32 = AtomicI32::new(0);
+static LOG_PID: AtomicI32 = AtomicI32::new(0);
+static IPSEC_REKEY: AtomicBool = AtomicBool::new(false);
+
+extern "C" fn ipsec_on_term(sig: libc::c_int) {
+    let pid = CHARON_PID.load(Ordering::Relaxed);
+    if pid > 0 {
+        unsafe { libc::kill(pid, sig) };
+    }
+    let lpid = LOG_PID.load(Ordering::Relaxed);
+    if lpid > 0 {
+        unsafe { libc::kill(lpid, libc::SIGTERM) };
+    }
+}
+
+extern "C" fn ipsec_on_rekey(_sig: libc::c_int) {
+    IPSEC_REKEY.store(true, Ordering::Relaxed);
 }
 
 /// `rusty-agent ipsec-run DIR`: PID 1 of an IPsec gateway (inside `nsrun`).
@@ -362,7 +599,7 @@ pub fn ipsec_run(args: &[String]) -> Result<(), String> {
     run(&[
         "ip", "link", "add", "ipsec0", "type", "xfrm", "dev", "eth0", "if_id", &id,
     ])?;
-    run(&["ip", "link", "set", "ipsec0", "mtu", "1400", "up"])?;
+    run(&["ip", "link", "set", "ipsec0", "mtu", "1360", "up"])?;
     let charon = ["/usr/lib/ipsec/charon", "/usr/libexec/ipsec/charon"]
         .into_iter()
         .find(|p| Path::new(p).exists())
@@ -371,19 +608,31 @@ pub fn ipsec_run(args: &[String]) -> Result<(), String> {
         .env("STRONGSWAN_CONF", format!("{dir}/strongswan.conf"))
         .spawn()
         .map_err(|e| format!("{charon}: {e}"))?;
+    let charon_pid = daemon.id() as libc::pid_t;
+    CHARON_PID.store(charon_pid, Ordering::Relaxed);
+    // PID 1 ignores SIGTERM/SIGINT unless explicit handlers are installed.
+    unsafe {
+        libc::signal(libc::SIGTERM, ipsec_on_term as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGINT, ipsec_on_term as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGUSR1, ipsec_on_rekey as *const () as libc::sighandler_t);
+    }
     let start = std::time::Instant::now();
     while !Path::new("/run/charon.vici").exists() {
         if start.elapsed() > std::time::Duration::from_secs(15) || daemon.try_wait().ok().flatten().is_some() {
             let _ = daemon.kill();
+            let _ = daemon.wait();
             return Err("charon no arrancó".into());
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
     // charon's own log goes to the gateway log through vici
-    let _ = std::process::Command::new("swanctl")
+    if let Ok(log_child) = std::process::Command::new("swanctl")
         .args(["--log", "--uri", "unix:///run/charon.vici"])
         .env("STRONGSWAN_CONF", format!("{dir}/strongswan.conf"))
-        .spawn();
+        .spawn()
+    {
+        LOG_PID.store(log_child.id() as i32, Ordering::Relaxed);
+    }
     let load = std::process::Command::new("swanctl")
         .args(["--load-all", "--uri", "unix:///run/charon.vici", "--file"])
         .arg(format!("{dir}/swanctl/swanctl.conf"))
@@ -393,13 +642,44 @@ pub fn ipsec_run(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("swanctl: {e}"))?;
     if !load.success() {
         let _ = daemon.kill();
+        let _ = daemon.wait();
         return Err("swanctl no pudo cargar la configuración".into());
     }
-    let status = daemon.wait().map_err(|e| e.to_string())?;
-    Err(format!("charon terminó: {status}"))
+    // Reap all children (we are PID 1 of the gateway's PID namespace) until charon exits.
+    loop {
+        if IPSEC_REKEY.swap(false, Ordering::Relaxed) {
+            let _ = std::process::Command::new("swanctl")
+                .args(["--initiate", "--child", "rusty", "--uri", "unix:///run/charon.vici"])
+                .env("STRONGSWAN_CONF", format!("{dir}/strongswan.conf"))
+                .spawn();
+        }
+        let mut status: libc::c_int = 0;
+        let r = unsafe { libc::waitpid(-1, &mut status, 0) };
+        if r == charon_pid {
+            let lpid = LOG_PID.swap(0, Ordering::Relaxed);
+            if lpid > 0 {
+                unsafe { libc::kill(lpid, libc::SIGTERM) };
+            }
+            if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
+                return Ok(());
+            }
+            return Err(format!("charon terminó ({status})"));
+        }
+        if r < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            if err.raw_os_error() == Some(libc::ECHILD) {
+                return Err("charon terminó".into());
+            }
+        }
+    }
 }
 
 /// `rusty-agent ipsec-updown`: strongSwan's updown hook for one CHILD_SA.
+/// Tracks active SAs under `/run/rusty-ipsec-sas` so make-before-break
+/// reauthentication and multi-TS SAs never drop live routes or the up marker.
 pub fn ipsec_updown() -> Result<(), String> {
     let get = |k: &str| std::env::var(k).unwrap_or_default();
     let verb = get("PLUTO_VERB");
@@ -410,20 +690,52 @@ pub fn ipsec_updown() -> Result<(), String> {
     };
     let fam = if peer_client.contains(':') { "-6" } else { "-4" };
     let src = get("PLUTO_MY_SOURCEIP");
+    let unique = get("PLUTO_UNIQUEID");
+    let sa_key = if unique.is_empty() {
+        dest.replace(['/', ':'], "_")
+    } else {
+        format!(
+            "{}_{}",
+            unique.replace(['/', ':'], "_"),
+            dest.replace(['/', ':'], "_")
+        )
+    };
+    let route_sig = format!("{fam} {dest}");
+    let _ = std::fs::create_dir_all(IPSEC_SAS_DIR);
+    let sa_file = Path::new(IPSEC_SAS_DIR).join(&sa_key);
+
     match verb.as_str() {
-        v if v.starts_with("up-client") => {
+        v if v.starts_with("up-client") || v.starts_with("up-host") => {
             route_to_server(&get("PLUTO_PEER"))?;
             let mut argv = vec!["ip", fam, "route", "replace", dest, "dev", "ipsec0"];
             if !src.is_empty() && src.contains(':') == peer_client.contains(':') {
                 argv.extend(["src", src.as_str()]);
             }
             run(&argv)?;
+            let _ = std::fs::write(&sa_file, &route_sig);
             marker(true);
             println!("rusty-agent: túnel IPsec activo: {peer_client} por ipsec0 ({src})");
         }
-        v if v.starts_with("down-client") => {
-            let _ = run(&["ip", fam, "route", "del", dest, "dev", "ipsec0"]);
-            marker(false);
+        v if v.starts_with("down-client") || v.starts_with("down-host") => {
+            let _ = std::fs::remove_file(&sa_file);
+            let mut still_has_route = false;
+            let mut any_active = false;
+            if let Ok(entries) = std::fs::read_dir(IPSEC_SAS_DIR) {
+                for entry in entries.flatten() {
+                    if let Ok(sig) = std::fs::read_to_string(entry.path()) {
+                        any_active = true;
+                        if sig.trim() == route_sig {
+                            still_has_route = true;
+                        }
+                    }
+                }
+            }
+            if !still_has_route {
+                let _ = run(&["ip", fam, "route", "del", dest, "dev", "ipsec0"]);
+            }
+            if !any_active {
+                marker(false);
+            }
         }
         _ => {}
     }
@@ -449,6 +761,7 @@ mod tests {
             usergroup: "",
             servercert,
             cookie,
+            saml: false,
         };
         let (argv, stdin) = openconnect_argv(&oc("gp", "vpn.example", "ana", "s3cr", "", "")).unwrap();
         assert!(argv.contains(&"--protocol=gp".to_string()));
@@ -456,13 +769,27 @@ mod tests {
         assert!(argv.contains(&"--passwd-on-stdin".to_string()));
         assert_eq!(argv.last().unwrap(), "vpn.example");
         assert_eq!(stdin.as_deref(), Some("s3cr"));
+        // Without user, password must not be piped blindly (openconnect asks Username first).
+        let (argv_nouser, stdin_nouser) = openconnect_argv(&oc("gp", "vpn.example", "", "s3cr", "", "")).unwrap();
+        assert!(!argv_nouser.contains(&"--passwd-on-stdin".to_string()));
+        assert!(stdin_nouser.is_none());
         let (argv, stdin) = openconnect_argv(&oc("anyconnect", "vpn", "ana", "pw", "pin-sha256:x", "COOKIE")).unwrap();
         assert!(argv.contains(&"--cookie-on-stdin".to_string()));
         assert!(!argv.iter().any(|a| a.starts_with("--user")));
         assert!(argv.contains(&"--servercert=pin-sha256:x".to_string()));
         assert_eq!(stdin.as_deref(), Some("COOKIE"));
+        // SAML in the Mac's browser: openconnect runs the agent as its browser
+        // and gets no password.
+        let saml = Openconnect {
+            saml: true,
+            ..oc("anyconnect", "vpn", "ana", "pw", "", "")
+        };
+        let (argv, stdin) = openconnect_argv(&saml).unwrap();
+        assert!(argv.iter().any(|a| a.starts_with("--external-browser=")));
+        assert!(!argv.contains(&"--passwd-on-stdin".to_string()) && stdin.is_none());
         assert!(openconnect_argv(&oc("ssh", "vpn", "", "", "", "")).is_err());
         assert!(openconnect_argv(&oc("gp", "--script=x", "", "", "", "")).is_err());
+        assert!(openconnect_argv(&oc("gp", "vpn", "ana", "pw\nnext", "", "")).is_err());
     }
 
     #[test]
@@ -472,16 +799,15 @@ mod tests {
             ("INTERNAL_IP4_ADDRESS", "10.77.0.5"),
             ("INTERNAL_IP4_MTU", "1400"),
             ("INTERNAL_IP4_DNS", "10.77.0.1 10.77.0.2"),
-            ("CISCO_DEF_DOMAIN", "corp.example"),
+            ("CISCO_DEF_DOMAIN", "corp.example\nnameserver 6.6.6.6"),
         ]));
         let flat: Vec<String> = cmds.iter().map(|c| c.join(" ")).collect();
         assert_eq!(flat[0], "ip link set dev tun0 up mtu 1400");
         assert!(flat.contains(&"ip addr replace 10.77.0.5/32 dev tun0".into()));
         assert!(flat.contains(&"ip route replace default dev tun0".into()));
-        assert_eq!(
-            resolv.unwrap(),
-            "search corp.example\nnameserver 10.77.0.1\nnameserver 10.77.0.2\n"
-        );
+        let r = resolv.unwrap();
+        assert!(!r.contains("\nnameserver 6.6.6.6"));
+        assert!(r.contains("nameserver 10.77.0.1\nnameserver 10.77.0.2\n"));
     }
 
     #[test]
@@ -489,6 +815,8 @@ mod tests {
         let (cmds, resolv) = vpnc_plan(&env(&[
             ("TUNDEV", "tun0"),
             ("INTERNAL_IP4_ADDRESS", "10.77.0.5"),
+            ("INTERNAL_IP4_MTU", ""),
+            ("INTERNAL_IP4_DNS", "10.77.0.53"),
             ("CISCO_SPLIT_INC", "2"),
             ("CISCO_SPLIT_INC_0_ADDR", "10.0.0.0"),
             ("CISCO_SPLIT_INC_0_MASKLEN", "8"),
@@ -497,11 +825,13 @@ mod tests {
             ("INTERNAL_IP6_NETMASK", "fd00::5/64"),
         ]));
         let flat: Vec<String> = cmds.iter().map(|c| c.join(" ")).collect();
+        assert_eq!(flat[0], "ip link set dev tun0 up mtu 1300");
         assert!(flat.contains(&"ip route replace 10.0.0.0/8 dev tun0".into()));
         assert!(flat.contains(&"ip route replace 192.168.5.0/24 dev tun0".into()));
+        assert!(flat.contains(&"ip route replace 10.77.0.53/32 dev tun0".into()));
         assert!(!flat.iter().any(|c| c == "ip route replace default dev tun0"));
         assert!(flat.contains(&"ip -6 addr replace fd00::5/64 dev tun0".into()));
-        assert!(resolv.is_none());
+        assert_eq!(resolv.as_deref(), Some("nameserver 10.77.0.53\n"));
     }
 
     #[test]
@@ -512,12 +842,34 @@ mod tests {
         assert!(write_private(dir, "../etc/passwd", b"x").is_err());
         assert!(write_private(dir, "/etc/passwd", b"x").is_err());
         assert!(write_private(dir, "a//b", b"x").is_err());
-        let argv = openfortivpn_argv(dir, "fw.example:10443", "ana", "pw", &["ab12".into()]).unwrap();
+        let (argv, stdin) = openfortivpn_argv(dir, "fw.example:10443", "ana", "pw", &["ab:12".into()], "").unwrap();
+        assert!(stdin.is_none());
         assert_eq!(argv[0], "openfortivpn");
         let conf = std::fs::read_to_string(format!("{dir}/openfortivpn.conf")).unwrap();
         assert!(conf.contains("host = fw.example\nport = 10443\n"));
         assert!(conf.contains("trusted-cert = ab12\n"));
-        assert!(openfortivpn_argv(dir, "fw", "ana\nhost = evil", "", &[]).is_err());
+        assert_eq!(split_host_port("[2001:db8::1]:8443", "443"), ("2001:db8::1", "8443"));
+        assert_eq!(split_host_port("2001:db8::1", "443"), ("2001:db8::1", "443"));
+        assert!(openfortivpn_argv(dir, "fw", "ana\nhost = evil", "", &[], "").is_err());
+        // SAML: the session cookie on stdin, and no user nor password in the file.
+        let (argv, stdin) = openfortivpn_argv(dir, "fw", "ana", "pw", &[], "SVPNCOOKIE=abc").unwrap();
+        assert!(argv.contains(&"--cookie-on-stdin".to_string()));
+        assert_eq!(stdin.as_deref(), Some("SVPNCOOKIE=abc\n"));
+        let conf = std::fs::read_to_string(format!("{dir}/openfortivpn.conf")).unwrap();
+        assert!(!conf.contains("username") && !conf.contains("password"));
+        assert!(openfortivpn_argv(dir, "fw", "", "", &[], "a\nb").is_err());
+        assert!(validate_swanctl_conf("include /etc/shadow", "/usr/sbin/rusty-agent ipsec-updown").is_err());
+        assert!(validate_swanctl_conf("updown = /bin/sh", "/usr/sbin/rusty-agent ipsec-updown").is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fortigate_routes_wait_for_openfortivpn() {
+        assert!(!has_tunnel_routes(""));
+        assert!(!has_tunnel_routes("169.254.2.1 proto kernel scope link src 10.212.134.200 \n"));
+        assert!(has_tunnel_routes(
+            "10.0.0.0/8 scope link \n169.254.2.1 proto kernel scope link src 10.212.134.200 \n"
+        ));
+        assert!(has_tunnel_routes("default scope link \n"));
     }
 }

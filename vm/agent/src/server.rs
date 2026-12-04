@@ -5,6 +5,35 @@ use crate::gateway;
 use crate::proto::{self, Request};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+const MAX_REQUEST_BYTES: u64 = 1 << 20; // 1 MiB
+const MAX_CONNS: usize = 256;
+
+static ALLOW_EXEC: AtomicBool = AtomicBool::new(false);
+static ACTIVE_CONNS: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_allow_exec(allow: bool) {
+    ALLOW_EXEC.store(allow, Ordering::Relaxed);
+}
+
+struct ConnGuard;
+impl ConnGuard {
+    fn acquire() -> Option<Self> {
+        let prev = ACTIVE_CONNS.fetch_add(1, Ordering::Relaxed);
+        if prev >= MAX_CONNS {
+            ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
+            None
+        } else {
+            Some(Self)
+        }
+    }
+}
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        ACTIVE_CONNS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 /// A bidirectional byte stream that can be split for the pipe mode.
 pub trait Conn: Read + Write + Send + 'static {
@@ -30,6 +59,23 @@ impl Conn for vsock::VsockStream {
     }
 }
 
+fn spawn_conn(conn: Box<dyn Conn>) {
+    let Some(guard) = ConnGuard::acquire() else {
+        let mut conn = conn;
+        let _ = writeln!(conn, "{}", proto::err("demasiadas conexiones simultáneas"));
+        return;
+    };
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let _guard = guard;
+            handle(conn);
+        })
+        .is_err()
+    {
+        eprintln!("rusty-agent: no se pudo crear hilo de conexión");
+    }
+}
+
 /// Serves `listen`: `vsock:PORT` or `tcp:ADDR:PORT`. Never returns on success.
 pub fn serve(listen: &str) -> Result<(), String> {
     if let Some(port) = listen.strip_prefix("vsock:") {
@@ -38,13 +84,13 @@ pub fn serve(listen: &str) -> Result<(), String> {
             .map_err(|e| format!("vsock {port}: {e}"))?;
         println!("rusty-agent: escuchando en vsock:{port}");
         for c in l.incoming().flatten() {
-            std::thread::spawn(move || handle(Box::new(c)));
+            spawn_conn(Box::new(c));
         }
     } else if let Some(addr) = listen.strip_prefix("tcp:") {
         let l = std::net::TcpListener::bind(addr).map_err(|e| format!("tcp {addr}: {e}"))?;
         println!("rusty-agent: escuchando en tcp:{addr}");
         for c in l.incoming().flatten() {
-            std::thread::spawn(move || handle(Box::new(c)));
+            spawn_conn(Box::new(c));
         }
     } else {
         return Err(format!("dirección no válida: {listen} (vsock:PUERTO o tcp:DIR:PUERTO)"));
@@ -59,9 +105,13 @@ fn handle(conn: Box<dyn Conn>) {
     let mut line = String::new();
     loop {
         line.clear();
-        match reader.read_line(&mut line) {
+        let n = match (&mut reader).take(MAX_REQUEST_BYTES + 1).read_line(&mut line) {
             Ok(0) | Err(_) => return,
-            Ok(_) => {}
+            Ok(n) => n,
+        };
+        if n as u64 > MAX_REQUEST_BYTES {
+            let _ = writeln!(writer, "{}", proto::err("petición demasiado larga"));
+            return;
         }
         if line.trim().is_empty() {
             continue;
@@ -98,9 +148,16 @@ fn dispatch(req: Request) -> String {
         }
         Request::GwInput { id, text } => done(gateway::input(&id, &text)),
         Request::GwKick => proto::ok(serde_json::json!({ "kicked": gateway::kick() })),
-        Request::Exec { argv } => exec(&argv),
+        Request::Exec { argv } => {
+            if !ALLOW_EXEC.load(Ordering::Relaxed) {
+                proto::err("exec deshabilitado")
+            } else {
+                exec(&argv)
+            }
+        }
         Request::Poweroff => {
             println!("rusty-agent: apagando");
+            gateway::down_all();
             unsafe {
                 libc::sync();
                 libc::reboot(libc::RB_POWER_OFF);
@@ -182,6 +239,9 @@ mod tests {
         let port = start();
         let mut s = BufReader::new(TcpStream::connect(("127.0.0.1", port)).unwrap());
         assert_eq!(request(&mut s, r#"{"op":"ping"}"#)["ok"], true);
+        set_allow_exec(false);
+        assert_eq!(request(&mut s, r#"{"op":"exec","argv":["true"]}"#)["ok"], false);
+        set_allow_exec(true);
         let r = request(&mut s, r#"{"op":"exec","argv":["sh","-c","echo hola; exit 3"]}"#);
         assert_eq!((r["status"].as_i64(), r["stdout"].as_str()), (Some(3), Some("hola\n")));
         let r = request(&mut s, r#"{"op":"connect","gw":"nada","host":"x","port":1}"#);

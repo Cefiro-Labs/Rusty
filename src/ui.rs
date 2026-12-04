@@ -70,11 +70,13 @@ pub fn btn(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Butto
     let t = theme();
     div()
         .id(id)
+        .flex_none()
         .px(px(12.))
         .h(px(29.))
         .flex()
         .items_center()
         .justify_center()
+        .whitespace_nowrap()
         .rounded(px(6.))
         .text_size(px(12.5))
         .cursor_pointer()

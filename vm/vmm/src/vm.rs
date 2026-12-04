@@ -13,11 +13,12 @@ use objc2::rc::Retained;
 use objc2_foundation::{NSArray, NSError, NSFileHandle, NSString, NSURL};
 use objc2_virtualization::*;
 use std::io;
-use std::os::fd::{FromRawFd, IntoRawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd};
+use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::{UnixDatagram, UnixStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 /// Port the agent listens on inside the guest.
@@ -35,13 +36,13 @@ pub struct Options {
     pub console: Option<PathBuf>,
 }
 
-/// Objective-C objects only touched on the VM's queue.
-struct OnQueue<T>(T);
-unsafe impl<T> Send for OnQueue<T> {}
-unsafe impl<T> Sync for OnQueue<T> {}
+/// `VZVirtualMachine` is only accessed on its dedicated serial `DispatchQueue`.
+struct VmHandle(Retained<VZVirtualMachine>);
+unsafe impl Send for VmHandle {}
+unsafe impl Sync for VmHandle {}
 
 pub struct Vm {
-    vm: Arc<OnQueue<Retained<VZVirtualMachine>>>,
+    vm: Option<Arc<VmHandle>>,
     queue: DispatchRetained<DispatchQueue>,
     gvproxy: Child,
 }
@@ -57,8 +58,14 @@ fn start_network(opts: &Options) -> io::Result<(Child, UnixDatagram)> {
     for p in [&gv_sock, &vm_sock] {
         let _ = std::fs::remove_file(p);
     }
-    let log = std::fs::File::create(opts.dir.join("gvproxy.log"))?;
-    let child = Command::new(&opts.gvproxy)
+    let log = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(opts.dir.join("gvproxy.log"))?;
+    let mut child = Command::new(&opts.gvproxy)
         .arg("-listen-vfkit")
         .arg(format!("unixgram://{}", gv_sock.display()))
         .args(["-ssh-port", "-1"])
@@ -72,31 +79,52 @@ fn start_network(opts: &Options) -> io::Result<(Child, UnixDatagram)> {
                 format!("no se puede lanzar gvproxy ({}): {e}", opts.gvproxy.display()),
             )
         })?;
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while !gv_sock.exists() {
-        if Instant::now() > deadline {
-            return Err(io::Error::other("gvproxy no ha creado su socket (mira gvproxy.log)"));
+    let setup = (|| -> io::Result<UnixDatagram> {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !gv_sock.exists() {
+            if let Ok(Some(status)) = child.try_wait() {
+                return Err(io::Error::other(format!(
+                    "gvproxy terminó inesperadamente ({status}; mira gvproxy.log)"
+                )));
+            }
+            if Instant::now() > deadline {
+                return Err(io::Error::other("gvproxy no ha creado su socket (mira gvproxy.log)"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
         }
-        std::thread::sleep(Duration::from_millis(50));
+        let sock = UnixDatagram::bind(&vm_sock)?;
+        sock.connect(&gv_sock)?;
+        for (opt, size) in [(libc::SO_SNDBUF, 1 << 20), (libc::SO_RCVBUF, 4 << 20)] {
+            let size: libc::c_int = size;
+            let fd = sock.as_raw_fd();
+            let rc = unsafe {
+                libc::setsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    opt,
+                    (&size as *const libc::c_int).cast(),
+                    size_of_val(&size) as _,
+                )
+            };
+            if rc != 0 {
+                eprintln!(
+                    "rusty-vmm: aviso setsockopt({opt}, {size}): {}",
+                    io::Error::last_os_error()
+                );
+            }
+        }
+        // vfkit's greeting: lets gvproxy learn our address before the first frame.
+        sock.send(b"VFKT")?;
+        Ok(sock)
+    })();
+    match setup {
+        Ok(sock) => Ok((child, sock)),
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            Err(e)
+        }
     }
-    let sock = UnixDatagram::bind(&vm_sock)?;
-    sock.connect(&gv_sock)?;
-    for (opt, size) in [(libc::SO_SNDBUF, 1 << 20), (libc::SO_RCVBUF, 4 << 20)] {
-        let size: libc::c_int = size;
-        let fd = std::os::fd::AsRawFd::as_raw_fd(&sock);
-        unsafe {
-            libc::setsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                opt,
-                (&size as *const libc::c_int).cast(),
-                size_of_val(&size) as _,
-            )
-        };
-    }
-    // vfkit's greeting: lets gvproxy learn our address before the first frame.
-    sock.send(b"VFKT")?;
-    Ok((child, sock))
 }
 
 fn file_url(p: &Path) -> Retained<NSURL> {
@@ -129,7 +157,14 @@ fn configuration(opts: &Options, net: UnixDatagram) -> Result<Retained<VZVirtual
 
         let console_out = match &opts.console {
             Some(path) => {
-                let f = std::fs::File::create(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                let f = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create(true)
+                    .truncate(true)
+                    .mode(0o600)
+                    .custom_flags(libc::O_NOFOLLOW)
+                    .open(path)
+                    .map_err(|e| format!("{}: {e}", path.display()))?;
                 NSFileHandle::initWithFileDescriptor_closeOnDealloc(NSFileHandle::alloc(), f.into_raw_fd(), true)
             }
             None => NSFileHandle::fileHandleWithStandardOutput(),
@@ -200,8 +235,9 @@ impl Vm {
         };
         let queue = DispatchQueue::new("rusty.vm", DispatchQueueAttr::SERIAL);
         let vm = unsafe { VZVirtualMachine::initWithConfiguration_queue(VZVirtualMachine::alloc(), &cfg, &queue) };
-        let vm = Arc::new(OnQueue(vm));
+        let vm = Arc::new(VmHandle(vm));
         let (tx, rx) = mpsc::channel::<Result<(), String>>();
+        let tx = Mutex::new(Some(tx));
         let vm2 = vm.clone();
         queue.exec_async(move || {
             let block = RcBlock::new(move |err: *mut NSError| {
@@ -209,7 +245,9 @@ impl Vm {
                     None => Ok(()),
                     Some(e) => Err(ns_err(e)),
                 };
-                let _ = tx.send(r);
+                if let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                    let _ = tx.send(r);
+                }
             });
             unsafe { vm2.0.startWithCompletionHandler(&block) };
         });
@@ -225,7 +263,7 @@ impl Vm {
             }
         }
         Ok(Vm {
-            vm,
+            vm: Some(vm),
             queue,
             gvproxy: gv.take().unwrap(),
         })
@@ -233,17 +271,18 @@ impl Vm {
 
     /// A function that opens a new vsock connection to the agent.
     pub fn dialer(&self) -> crate::bridge::Dial {
-        let (vm, queue) = (self.vm.clone(), self.queue.clone());
+        let vm = self.vm.as_ref().expect("vm alive").clone();
+        let queue = self.queue.clone();
         Arc::new(move || {
             let (tx, rx) = mpsc::channel::<io::Result<UnixStream>>();
             let vm = vm.clone();
             queue.exec_async(move || {
-                let tx = OnQueue(tx);
+                let tx = Mutex::new(Some(tx));
                 let block = RcBlock::new(move |conn: *mut VZVirtioSocketConnection, err: *mut NSError| {
                     let r = match (unsafe { conn.as_ref() }, unsafe { err.as_ref() }) {
                         (Some(c), _) => {
-                            // Our own descriptor: the connection object closes its one.
-                            let fd = unsafe { libc::dup(c.fileDescriptor()) };
+                            // Duplicate with FD_CLOEXEC so vsock FDs never leak to child processes.
+                            let fd = unsafe { libc::fcntl(c.fileDescriptor(), libc::F_DUPFD_CLOEXEC, 0) };
                             if fd < 0 {
                                 Err(io::Error::last_os_error())
                             } else {
@@ -253,7 +292,9 @@ impl Vm {
                         (None, Some(e)) => Err(io::Error::other(ns_err(e))),
                         (None, None) => Err(io::Error::other("vsock: sin conexión")),
                     };
-                    let _ = tx.0.send(r);
+                    if let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        let _ = tx.send(r);
+                    }
                 });
                 let devices = unsafe { vm.0.socketDevices() };
                 let Some(dev) = devices.firstObject() else {
@@ -271,8 +312,10 @@ impl Vm {
     }
 
     pub fn state(&self) -> VZVirtualMachineState {
+        let Some(vm) = self.vm.as_ref().cloned() else {
+            return VZVirtualMachineState::Stopped;
+        };
         let (tx, rx) = mpsc::channel();
-        let vm = self.vm.clone();
         self.queue.exec_sync(move || {
             let _ = tx.send(unsafe { vm.0.state() });
         });
@@ -286,15 +329,27 @@ impl Vm {
         )
     }
 
+    /// Whether the companion `gvproxy` network helper is still alive.
+    pub fn gvproxy_alive(&mut self) -> bool {
+        self.gvproxy.try_wait().ok().flatten().is_none()
+    }
+
     /// Hard stop (the guest was asked to power off first, if possible).
     pub fn stop(&mut self) {
-        if self.is_running() {
+        if let Some(vm) = self.vm.as_ref().cloned() {
             let (tx, rx) = mpsc::channel::<()>();
-            let vm = self.vm.clone();
             self.queue.exec_async(move || {
-                let tx = OnQueue(tx);
+                // Check `canStop` on the VM queue right before stopping so we never
+                // raise an Objective-C exception if the guest already halted.
+                if !unsafe { vm.0.canStop() } {
+                    let _ = tx.send(());
+                    return;
+                }
+                let tx = Mutex::new(Some(tx));
                 let block = RcBlock::new(move |_err: *mut NSError| {
-                    let _ = tx.0.send(());
+                    if let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
+                        let _ = tx.send(());
+                    }
                 });
                 unsafe { vm.0.stopWithCompletionHandler(&block) };
             });
@@ -302,5 +357,16 @@ impl Vm {
         }
         let _ = self.gvproxy.kill();
         let _ = self.gvproxy.wait();
+    }
+}
+
+impl Drop for Vm {
+    fn drop(&mut self) {
+        let _ = self.gvproxy.kill();
+        let _ = self.gvproxy.wait();
+        if let Some(vm) = self.vm.take() {
+            // Release the `VZVirtualMachine` on its serial queue.
+            self.queue.exec_sync(move || drop(vm));
+        }
     }
 }
