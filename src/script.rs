@@ -89,9 +89,9 @@ impl Runner {
         for s in steps {
             let m = match s.expect.as_str() {
                 "" => Matcher::Now,
-                e if e.len() > 2 && e.starts_with('/') && e.ends_with('/') => {
-                    Matcher::Regex(regex::Regex::new(&e[1..e.len() - 1]).map_err(|err| format!("regex «{e}»: {err}"))?)
-                }
+                e if e.len() > 2 && e.starts_with('/') && e.ends_with('/') => Matcher::Regex(
+                    regex::Regex::new(&e[1..e.len() - 1]).map_err(|err| format!("regex \"{e}\": {err}"))?,
+                ),
                 e => Matcher::Text(e.to_string()),
             };
             let mut send = unescape(&s.send);

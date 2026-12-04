@@ -20,10 +20,10 @@ impl ProxyKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            ProxyKind::None => "Directo",
+            ProxyKind::None => tr!("Direct"),
             ProxyKind::Socks5 => "SOCKS5",
             ProxyKind::Http => "HTTP",
-            ProxyKind::Command => "Comando",
+            ProxyKind::Command => tr!("Command"),
         }
     }
 }
@@ -47,8 +47,10 @@ fn split_addr(v: &str) -> Result<(String, u16, Option<(String, String)>), String
         Some((c, a)) => (Some(c), a),
         None => (None, v),
     };
-    let (h, p) = addr.rsplit_once(':').ok_or("falta el puerto del proxy (host:puerto)")?;
-    let port = p.parse().map_err(|_| format!("puerto de proxy no válido: «{p}»"))?;
+    let (h, p) = addr
+        .rsplit_once(':')
+        .ok_or(tr!("the proxy port is missing (host:port)"))?;
+    let port = p.parse().map_err(|_| tr!("invalid proxy port: “{p}”", p = p))?;
     let cred = cred.map(|c| match c.split_once(':') {
         Some((u, p)) => (u.to_string(), p.to_string()),
         None => (c.to_string(), String::new()),
@@ -86,7 +88,7 @@ fn validate_host(host: &str) -> Result<(), String> {
                 )
         })
     {
-        return Err(format!("host no válido para proxy: «{host}»"));
+        return Err(tr!("invalid host for a proxy: “{host}”", host = host));
     }
     Ok(())
 }
@@ -102,7 +104,7 @@ fn validate_user(user: &str) -> Result<(), String> {
                 )
         })
     {
-        return Err(format!("usuario no válido para proxy: «{user}»"));
+        return Err(tr!("invalid user for a proxy: “{user}”", user = user));
     }
     Ok(())
 }
@@ -179,8 +181,8 @@ pub async fn connect_logged(
                     }
                 });
             }
-            let stdin = child.stdin.take().ok_or("ProxyCommand sin stdin")?;
-            let stdout = child.stdout.take().ok_or("ProxyCommand sin stdout")?;
+            let stdin = child.stdin.take().ok_or(tr!("ProxyCommand without stdin"))?;
+            let stdout = child.stdout.take().ok_or(tr!("ProxyCommand without stdout"))?;
             // The child lives as long as the stream.
             Ok(Box::new(ChildStream {
                 io: tokio::io::join(stdout, stdin),
@@ -239,18 +241,18 @@ pub async fn connect_over(
             while !head.ends_with(b"\r\n\r\n") {
                 head.push(s.read_u8().await.map_err(io)?);
                 if head.len() > 16 * 1024 {
-                    return Err("respuesta del proxy demasiado larga".into());
+                    return Err(tr!("proxy answer too long").into());
                 }
             }
             let status = String::from_utf8_lossy(&head);
             let line = status.lines().next().unwrap_or("");
             if line.split_whitespace().nth(1) != Some("200") {
-                return Err(format!("el proxy HTTP respondió: {line}"));
+                return Err(tr!("the HTTP proxy answered: {line}", line = line));
             }
             Ok(s)
         }
         ProxyKind::None | ProxyKind::Command => {
-            Err("solo un proxy SOCKS5 o HTTP puede ir dentro de otro gateway".into())
+            Err(tr!("only a SOCKS5 or HTTP proxy can go inside another gateway").into())
         }
     }
 }
@@ -268,13 +270,13 @@ async fn socks5_connect(
     let mut r = [0u8; 2];
     s.read_exact(&mut r).await.map_err(io)?;
     if r[0] != 5 {
-        return Err(format!("SOCKS5: versión inesperada ({})", r[0]));
+        return Err(tr!("SOCKS5: unexpected version ({})", r[0]));
     }
     match (r[1], &cred) {
         (0, _) => {}
         (2, Some((u, p))) => {
             if u.len() > 255 || p.len() > 255 {
-                return Err("SOCKS5: usuario o contraseña demasiado largos (>255 bytes)".into());
+                return Err(tr!("SOCKS5: user or password too long (>255 bytes)").into());
             }
             let mut m = vec![1, u.len() as u8];
             m.extend(u.as_bytes());
@@ -283,10 +285,10 @@ async fn socks5_connect(
             s.write_all(&m).await.map_err(io)?;
             s.read_exact(&mut r).await.map_err(io)?;
             if r[1] != 0 {
-                return Err("SOCKS5: usuario o contraseña incorrectos".into());
+                return Err(tr!("SOCKS5: wrong user or password").into());
             }
         }
-        _ => return Err("SOCKS5: el proxy pide un método de autenticación no admitido".into()),
+        _ => return Err(tr!("SOCKS5: the proxy asks for an unsupported authentication method").into()),
     }
     let mut req = vec![5, 1, 0];
     match host.parse::<std::net::IpAddr>() {
@@ -300,7 +302,7 @@ async fn socks5_connect(
         }
         Err(_) => {
             if host.len() > 255 {
-                return Err("SOCKS5: nombre de host demasiado largo (>255 bytes)".into());
+                return Err(tr!("SOCKS5: host name too long (>255 bytes)").into());
             }
             req.push(3);
             req.push(host.len() as u8);
@@ -312,16 +314,16 @@ async fn socks5_connect(
     let mut hdr = [0u8; 4];
     s.read_exact(&mut hdr).await.map_err(io)?;
     if hdr[0] != 5 {
-        return Err(format!("SOCKS5: respuesta inválida (versión {})", hdr[0]));
+        return Err(tr!("SOCKS5: invalid answer (version {})", hdr[0]));
     }
     if hdr[1] != 0 {
-        return Err(format!("SOCKS5: conexión rechazada (código {})", hdr[1]));
+        return Err(tr!("SOCKS5: connection refused (code {})", hdr[1]));
     }
     let skip = match hdr[3] {
         1 => 4,
         4 => 16,
         3 => s.read_u8().await.map_err(io)? as usize,
-        other => return Err(format!("SOCKS5: tipo de dirección desconocido ({other})")),
+        other => return Err(tr!("SOCKS5: unknown address type ({other})", other = other)),
     } + 2;
     let mut rest = vec![0u8; skip];
     s.read_exact(&mut rest).await.map_err(io)?;

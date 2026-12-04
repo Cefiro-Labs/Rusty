@@ -166,7 +166,7 @@ fn fuzzy(query: &str, text: &str) -> Option<usize> {
 
 impl Sidebar {
     pub fn new(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| TextInput::new("Buscar o user@host…", cx));
+        let search = cx.new(|cx| TextInput::new(tr!("Search or user@host…"), cx));
         let sub = cx.subscribe_in(&search, window, |sb, input, ev: &InputEvent, window, cx| {
             match ev {
                 InputEvent::Changed => {
@@ -621,29 +621,29 @@ impl Sidebar {
                 let (id_prof, id_sub, id_gw) = (g.id.clone(), g.id.clone(), g.id.clone());
                 let (g_edit, g_del) = (g.clone(), g);
                 vec![
-                    MenuEntry::item("Nueva conexión aquí…", move |window, cx| {
+                    MenuEntry::item(tr!("New connection here…"), move |window, cx| {
                         let _ = w1.update(cx, |sb, cx| sb.new_profile(Some(id_prof.clone()), window, cx));
                     }),
-                    MenuEntry::item("Nuevo gateway aquí…", move |window, cx| {
+                    MenuEntry::item(tr!("New gateway here…"), move |window, cx| {
                         let f = id_gw.clone();
                         let _ = w5.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.gateway_dialog(None, Some(f), window, cx))
                         });
                     }),
-                    MenuEntry::item("Nueva subcarpeta…", move |window, cx| {
+                    MenuEntry::item(tr!("New subfolder…"), move |window, cx| {
                         let p = id_sub.clone();
                         let _ = w2.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.group_dialog(None, Some(p), window, cx))
                         });
                     }),
                     MenuEntry::Separator,
-                    MenuEntry::item("Renombrar / mover…", move |window, cx| {
+                    MenuEntry::item(tr!("Rename / move…"), move |window, cx| {
                         let f = g_edit.clone();
                         let _ = w3.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.group_dialog(Some(f), None, window, cx))
                         });
                     }),
-                    MenuEntry::item("Borrar carpeta…", move |window, cx| {
+                    MenuEntry::item(tr!("Delete folder…"), move |window, cx| {
                         let f = g_del.clone();
                         let _ = w4.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.delete_group(f, window, cx)));
                     })
@@ -655,27 +655,27 @@ impl Sidebar {
                 let (w1, w2, w3, w4, w5) = (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak.clone());
                 let (p1, p2, p3, p4, p5) = (p.clone(), p.clone(), p.clone(), p.clone(), p);
                 vec![
-                    MenuEntry::item("Conectar", move |window, cx| {
+                    MenuEntry::item(tr!("Connect"), move |window, cx| {
                         let _ = w1.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.open_profile(&p1, window, cx)));
                     }),
-                    MenuEntry::item("Abrir en panel dividido", move |window, cx| {
+                    MenuEntry::item(tr!("Open in split pane"), move |window, cx| {
                         let _ = w2.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.open_profile_in_split(&p2, window, cx))
                         });
                     }),
                     MenuEntry::Separator,
-                    MenuEntry::item("Editar conexión…", move |window, cx| {
+                    MenuEntry::item(tr!("Edit connection…"), move |window, cx| {
                         let p = p3.clone();
                         let _ = w3.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.edit_profile(p, true, window, cx))
                         });
                     }),
-                    MenuEntry::item("Duplicar", move |_, cx| {
+                    MenuEntry::item(tr!("Duplicate"), move |_, cx| {
                         let p = p4.clone();
                         let _ = w4.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.duplicate_profile(p, cx)));
                     }),
                     MenuEntry::Separator,
-                    MenuEntry::item("Borrar conexión…", move |window, cx| {
+                    MenuEntry::item(tr!("Delete connection…"), move |window, cx| {
                         let p = p5.clone();
                         let _ = w5.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.delete_profile(p, window, cx))
@@ -689,10 +689,10 @@ impl Sidebar {
                 let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
                 let (i1, i2, i3) = (item.clone(), item.clone(), item);
                 vec![
-                    MenuEntry::item("Conectar", move |window, cx| {
+                    MenuEntry::item(tr!("Connect"), move |window, cx| {
                         let _ = w1.update(cx, |sb, cx| sb.open(&i1, window, cx));
                     }),
-                    MenuEntry::item("Abrir en panel dividido", move |window, cx| {
+                    MenuEntry::item(tr!("Open in split pane"), move |window, cx| {
                         let launch = i2.launch.clone();
                         let title = Some(i2.name.clone());
                         let _ = w2.update(cx, |sb, cx| {
@@ -702,7 +702,7 @@ impl Sidebar {
                         });
                     }),
                     MenuEntry::Separator,
-                    MenuEntry::item("Guardar como conexión…", move |window, cx| {
+                    MenuEntry::item(tr!("Save as connection…"), move |window, cx| {
                         let _ = w3.update(cx, |sb, cx| sb.save_as_profile(&i3, window, cx));
                     }),
                 ]
@@ -710,12 +710,12 @@ impl Sidebar {
             ContextTarget::Local => {
                 let (w1, w2, w4) = (weak.clone(), weak.clone(), weak.clone());
                 vec![
-                    MenuEntry::item("Abrir nueva pestaña", move |window, cx| {
+                    MenuEntry::item(tr!("Open new tab"), move |window, cx| {
                         let _ = w1.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.open_tab(Launch::local(), window, cx))
                         });
                     }),
-                    MenuEntry::item("Abrir en panel dividido", move |window, cx| {
+                    MenuEntry::item(tr!("Open in split pane"), move |window, cx| {
                         let _ = w2.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| {
                                 ws.open_in_split(Launch::local(), None, None, Default::default(), window, cx)
@@ -723,7 +723,7 @@ impl Sidebar {
                         });
                     }),
                     MenuEntry::Separator,
-                    MenuEntry::item("Cambiar shell por defecto…", move |window, cx| {
+                    MenuEntry::item(tr!("Change default shell…"), move |window, cx| {
                         let _ = w4.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| {
                                 ws.open_settings_tab(crate::settings_dialog::Tab::Behavior, window, cx)
@@ -734,7 +734,7 @@ impl Sidebar {
             }
             ContextTarget::LocalSection => {
                 let w2 = weak.clone();
-                vec![MenuEntry::item("Cambiar shell por defecto…", move |window, cx| {
+                vec![MenuEntry::item(tr!("Change default shell…"), move |window, cx| {
                     let _ = w2.update(cx, |sb, cx| {
                         sb.with_ws(cx, |ws, cx| {
                             ws.open_settings_tab(crate::settings_dialog::Tab::Behavior, window, cx)
@@ -747,27 +747,27 @@ impl Sidebar {
                 let (w1, w2, w3, w4, w6) = (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak.clone());
                 let (p1, p2, p3, p4, p5) = (p.clone(), p.clone(), p.clone(), p.clone(), p);
                 vec![
-                    MenuEntry::item("Abrir nueva pestaña", move |window, cx| {
+                    MenuEntry::item(tr!("Open new tab"), move |window, cx| {
                         let _ = w1.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.open_profile(&p1, window, cx)));
                     }),
-                    MenuEntry::item("Abrir en panel dividido", move |window, cx| {
+                    MenuEntry::item(tr!("Open in split pane"), move |window, cx| {
                         let _ = w2.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.open_profile_in_split(&p2, window, cx))
                         });
                     }),
                     MenuEntry::Separator,
-                    MenuEntry::item("Editar…", move |window, cx| {
+                    MenuEntry::item(tr!("Edit…"), move |window, cx| {
                         let p = p3.clone();
                         let _ = w3.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.edit_profile(p, true, window, cx))
                         });
                     }),
-                    MenuEntry::item("Duplicar", move |_, cx| {
+                    MenuEntry::item(tr!("Duplicate"), move |_, cx| {
                         let p = p4.clone();
                         let _ = w4.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.duplicate_profile(p, cx)));
                     }),
                     MenuEntry::Separator,
-                    MenuEntry::item("Borrar…", move |window, cx| {
+                    MenuEntry::item(tr!("Delete…"), move |window, cx| {
                         let p = p5.clone();
                         let _ = w6.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.delete_profile(p, window, cx))
@@ -795,16 +795,16 @@ impl Sidebar {
                 let (id_prof, id_gw, id_dir) = (g4.id.clone(), g4.id.clone(), g4.id.clone());
                 // What hangs from a gateway goes out through it.
                 let mut entries = vec![
-                    MenuEntry::item("Nueva conexión aquí…", move |window, cx| {
+                    MenuEntry::item(tr!("New connection here…"), move |window, cx| {
                         let _ = w5.update(cx, |sb, cx| sb.new_profile(Some(id_prof.clone()), window, cx));
                     }),
-                    MenuEntry::item("Nuevo gateway aquí…", move |window, cx| {
+                    MenuEntry::item(tr!("New gateway here…"), move |window, cx| {
                         let f = id_gw.clone();
                         let _ = w6.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.gateway_dialog(None, Some(f), window, cx))
                         });
                     }),
-                    MenuEntry::item("Nueva carpeta aquí…", move |window, cx| {
+                    MenuEntry::item(tr!("New folder here…"), move |window, cx| {
                         let f = id_dir.clone();
                         let _ = w7.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.group_dialog(None, Some(f), window, cx))
@@ -814,9 +814,9 @@ impl Sidebar {
                 ];
                 if can_connect {
                     let label = if matches!(st, Some(crate::vmd::TunnelState::Down(_))) {
-                        "Reconectar la VPN"
+                        tr!("Reconnect VPN")
                     } else {
-                        "Conectar la VPN"
+                        tr!("Connect VPN")
                     };
                     entries.push(MenuEntry::item(label, move |window, cx| {
                         let id = g4.id.clone();
@@ -826,7 +826,7 @@ impl Sidebar {
                     }));
                 }
                 if connected {
-                    entries.push(MenuEntry::item("Desconectar la VPN", move |_, _| {
+                    entries.push(MenuEntry::item(tr!("Disconnect VPN"), move |_, _| {
                         let g = g3.clone();
                         std::thread::spawn(move || crate::vmd::disconnect(&g));
                     }));
@@ -834,14 +834,14 @@ impl Sidebar {
                 if can_connect || connected {
                     entries.push(MenuEntry::Separator);
                 }
-                entries.push(MenuEntry::item("Editar gateway…", move |window, cx| {
+                entries.push(MenuEntry::item(tr!("Edit gateway…"), move |window, cx| {
                     let g = g1.clone();
                     let _ = w1.update(cx, |sb, cx| {
                         sb.with_ws(cx, |ws, cx| ws.gateway_dialog(Some(g), None, window, cx))
                     });
                 }));
                 if in_vm {
-                    entries.push(MenuEntry::item("Ver registros de la VM", move |_, _| {
+                    entries.push(MenuEntry::item(tr!("Show VM logs"), move |_, _| {
                         std::thread::spawn(|| {
                             let dir = crate::vmd::logs_dir();
                             let _ = std::fs::create_dir_all(&dir);
@@ -851,7 +851,7 @@ impl Sidebar {
                 }
                 entries.extend([
                     MenuEntry::Separator,
-                    MenuEntry::item("Borrar gateway…", move |window, cx| {
+                    MenuEntry::item(tr!("Delete gateway…"), move |window, cx| {
                         let g = g2.clone();
                         let _ = w2.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.delete_gateway(g, window, cx)));
                     })
@@ -862,15 +862,15 @@ impl Sidebar {
             ContextTarget::Root => {
                 let (w1, w3, w4) = (weak.clone(), weak.clone(), weak.clone());
                 vec![
-                    MenuEntry::item("Nueva conexión…", move |window, cx| {
+                    MenuEntry::item(tr!("New connection…"), move |window, cx| {
                         let _ = w1.update(cx, |sb, cx| sb.new_profile(None, window, cx));
                     }),
-                    MenuEntry::item("Nueva carpeta…", move |window, cx| {
+                    MenuEntry::item(tr!("New folder…"), move |window, cx| {
                         let _ = w3.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.group_dialog(None, None, window, cx))
                         });
                     }),
-                    MenuEntry::item("Nuevo gateway…", move |window, cx| {
+                    MenuEntry::item(tr!("New gateway…"), move |window, cx| {
                         let _ = w4.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.gateway_dialog(None, None, window, cx))
                         });
@@ -991,22 +991,22 @@ impl Sidebar {
         let dot = tunnel.as_ref().map(|st| {
             let (label, indicator) = match st {
                 crate::vmd::TunnelState::Up => (
-                    "conectada",
+                    tr!("connected"),
                     div().flex_none().size(px(7.)).rounded_full().bg(to_hsla(t.ansi[2])),
                 ),
                 crate::vmd::TunnelState::Connecting => (
-                    "conectando",
+                    tr!("connecting"),
                     div().flex_none().size(px(7.)).rounded_full().bg(to_hsla(t.ansi[3])),
                 ),
                 crate::vmd::TunnelState::Down(reason) => {
-                    tip = format!("{}\n{}\nEstado: {}", g.name, raw_subtitle, reason);
+                    tip = tr!("{}\n{}\nStatus: {}", g.name, raw_subtitle, reason);
                     (
-                        "caída",
+                        tr!("down"),
                         div().flex_none().size(px(7.)).rounded_full().bg(to_hsla(t.ansi[1])),
                     )
                 }
                 crate::vmd::TunnelState::Off => (
-                    "desconectada",
+                    tr!("disconnected"),
                     div()
                         .flex_none()
                         .size(px(7.))
@@ -1015,9 +1015,9 @@ impl Sidebar {
                         .border_color(to_hsla(t.muted).opacity(0.8)),
                 ),
             };
-            subtitle = format!("{} · {label}", g.kind.label());
+            subtitle = tr!("{} · {label}", g.kind.label(), label = label);
             if !matches!(st, crate::vmd::TunnelState::Down(_)) {
-                tip = format!("{}\n{}\nEstado: {label}", g.name, raw_subtitle);
+                tip = tr!("{}\n{}\nStatus: {label}", g.name, raw_subtitle, label = label);
             }
             indicator
         });
@@ -1317,7 +1317,7 @@ impl Sidebar {
                         .py(px(4.))
                         .text_size(px(11.5))
                         .text_color(to_hsla(t.muted))
-                        .child("Carpeta vacía"),
+                        .child(tr!("Empty folder")),
                 );
             }
         }
@@ -1438,7 +1438,7 @@ impl Render for Sidebar {
                         .text_size(px(10.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(to_hsla(t.muted))
-                        .child("GATEWAYS"),
+                        .child(tr!("GATEWAYS")),
                 );
                 for (i, g) in matching_gws.into_iter().enumerate() {
                     let row = self.gateway_row(10_000 + i, g, 0.0, false, cx);
@@ -1456,7 +1456,7 @@ impl Render for Sidebar {
                         .py(px(10.))
                         .text_size(px(12.))
                         .text_color(to_hsla(t.muted))
-                        .child(format!("Intro para conectar por SSH a «{}»", self.query)),
+                        .child(tr!("Press Return to connect over SSH to “{}”", self.query)),
                 );
             }
         } else {
@@ -1498,7 +1498,7 @@ impl Render for Sidebar {
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(to_hsla(t.muted))
-                                .child("LOCAL"),
+                                .child(tr!("LOCAL")),
                         ),
                 );
             }
@@ -1508,7 +1508,7 @@ impl Render for Sidebar {
                     self.row(
                         "local",
                         &Item {
-                            name: "Terminal local".into(),
+                            name: tr!("Local terminal").into(),
                             subtitle: default_shell,
                             group: String::new(),
                             folder_path: String::new(),
@@ -1617,7 +1617,7 @@ impl Render for Sidebar {
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(to_hsla(t.muted))
-                                .child("CONEXIONES"),
+                                .child(tr!("CONNECTIONS")),
                         ),
                 );
             }
@@ -1741,8 +1741,8 @@ impl Render for Sidebar {
             .border_t_1()
             .border_color(hairline(t))
             .child(
-                footer_btn("new-folder", "folder-plus", "Carpeta")
-                    .tooltip(crate::ui::tooltip("Nueva carpeta"))
+                footer_btn("new-folder", "folder-plus", tr!("Folder"))
+                    .tooltip(crate::ui::tooltip(tr!("New folder")))
                     .on_click(cx.listener(move |sb, _, window, cx| {
                         let parent = sel_f2.clone();
                         sb.with_ws(cx, |ws, cx| ws.group_dialog(None, parent, window, cx));
@@ -1751,7 +1751,7 @@ impl Render for Sidebar {
             .child(sep())
             .child(
                 footer_btn("new-gateway", "gateway", "Gateway")
-                    .tooltip(crate::ui::tooltip("Nuevo gateway: VPN, proxy o salto SSH"))
+                    .tooltip(crate::ui::tooltip(tr!("New gateway: VPN, proxy or SSH jump")))
                     .on_click(cx.listener(move |sb, _, window, cx| {
                         let folder = sel_f3.clone();
                         sb.with_ws(cx, |ws, cx| ws.gateway_dialog(None, folder, window, cx));
@@ -1759,8 +1759,8 @@ impl Render for Sidebar {
             )
             .child(sep())
             .child(
-                footer_btn("new-profile", "plus", "Conexión")
-                    .tooltip(crate::ui::tooltip("Nueva conexión"))
+                footer_btn("new-profile", "plus", tr!("Connection"))
+                    .tooltip(crate::ui::tooltip(tr!("New connection")))
                     .on_click(cx.listener(move |sb, _, window, cx| sb.new_profile(sel_f1.clone(), window, cx))),
             );
 

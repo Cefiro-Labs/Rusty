@@ -559,9 +559,9 @@ impl Render for TextInput {
         let show_eye = self.masked && self.revealable;
         let eye_icon = if self.revealed { "eye-off" } else { "eye" };
         let eye_tip = if self.revealed {
-            "Ocultar contraseña"
+            tr!("Hide password")
         } else {
-            "Mostrar contraseña"
+            tr!("Show password")
         };
 
         div()

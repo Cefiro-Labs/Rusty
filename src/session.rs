@@ -112,7 +112,7 @@ pub fn set_link(link: &Link, state: u8) {
 }
 
 /// Shown when a connection fails or drops.
-pub const RECONNECT_HINT: &str = "Pulsa R o Intro para reconectar · Esc para cerrar la pestaña.";
+pub const RECONNECT_HINT: &str = "Press R or Return to reconnect · Esc to close the tab.";
 
 /// What a key typed at the reconnect prompt means: `Some(true)` reconnect,
 /// `Some(false)` close the tab, `None` ignore it (so a stray key typed
@@ -144,7 +144,7 @@ pub fn wait_reconnect_choice(keys: &flume::Receiver<Vec<u8>>) -> bool {
 }
 
 /// Shown while a dropped connection comes back on its own.
-pub const AUTO_RECONNECT_HINT: &str = "Reconectando en 3 s… · Esc para no hacerlo.";
+pub const AUTO_RECONNECT_HINT: &str = "Reconnecting in 3 s… · Esc to cancel.";
 
 /// Wait 3 s before reconnecting on its own. `true` = go ahead, `false` = the
 /// user pressed Esc (or the tab closed).
@@ -459,11 +459,11 @@ impl Session {
                         log.write(&self.shared.recent.lock().unwrap_or_else(|e| e.into_inner()));
                         *slot = Some(log);
                     }
-                    self.write_to_screen(format!("\x1b[2mRegistro: {}\x1b[0m\r\n", path.display()));
+                    self.write_to_screen(format!("\x1b[2m{}\x1b[0m\r\n", tr!("Log: {}", path.display())));
                 }
                 Err(e) => self.write_to_screen(format!(
-                    "\x1b[31mNo se pudo crear el registro en {}: {e}\x1b[0m\r\n",
-                    dir.display()
+                    "\x1b[31m{}\x1b[0m\r\n",
+                    tr!("Couldn't create the log in {}: {e}", dir.display(), e = e)
                 )),
             }
         }
@@ -610,7 +610,7 @@ impl Session {
         if fg <= 0 || fg == shell {
             return None;
         }
-        Some(process_name(fg).unwrap_or_else(|| "un programa".into()))
+        Some(process_name(fg).unwrap_or_else(|| tr!("a program").into()))
     }
 
     pub fn write_to_screen(&self, text: impl AsRef<[u8]>) {
@@ -674,7 +674,7 @@ impl Session {
                 }
                 *script = Some(r);
             }
-            Err(e) => self.write_to_screen(format!("\x1b[31mScript de inicio: {e}\x1b[0m\r\n")),
+            Err(e) => self.write_to_screen(format!("\x1b[31m{}\x1b[0m\r\n", tr!("Login script: {e}", e = e))),
         }
         self.script = steps;
     }
@@ -820,8 +820,11 @@ fn confirm_receive(
     use std::sync::atomic::Ordering::Relaxed;
     while pick.try_recv().is_ok() {}
     show(&format!(
-        "\r\n\x1b[2mZmodem: el otro lado quiere enviar archivos a {}. Intro para aceptar, Esc o ⌃C para rechazar.\x1b[0m",
-        crate::zmodem::download_dir().display()
+        "\r\n\x1b[2m{}\x1b[0m",
+        tr!(
+            "Zmodem: the other side wants to send files to {}. Return to accept, Esc or ⌃C to refuse.",
+            crate::zmodem::download_dir().display()
+        )
     ));
     shared.zmodem_confirm.store(true, Relaxed);
     let answer = pick.recv_timeout(std::time::Duration::from_secs(60));
@@ -853,7 +856,7 @@ fn run_zmodem(
         crate::zmodem::Detect::Receive(_) if !confirm_receive(shared, pick, show) => {
             // Tell sz to stop.
             write(&crate::zmodem::CANCEL);
-            Err("recepción rechazada".into())
+            Err(tr!("receive refused").into())
         }
         crate::zmodem::Detect::Receive(_) => {
             let dir = crate::zmodem::download_dir();
@@ -867,11 +870,14 @@ fn run_zmodem(
             };
             crate::zmodem::receive(initial, &mut io, &dir).map(|(files, rest)| {
                 let names: Vec<String> = files.iter().map(|f| f.display().to_string()).collect();
-                (format!("recibido en {}", names.join(", ")), rest)
+                (tr!("received in {}", names.join(", ")), rest)
             })
         }
         _ => {
-            show("\r\n\x1b[2mZmodem: elige los archivos que enviar…\x1b[0m");
+            show(&format!(
+                "\r\n\x1b[2m{}\x1b[0m",
+                tr!("Zmodem: choose the files to send…")
+            ));
             let _ = ui.send(SessionEvent::ZmodemPick);
             match pick.recv_timeout(std::time::Duration::from_secs(600)) {
                 Ok(Some(files)) if !files.is_empty() => {
@@ -883,12 +889,12 @@ fn run_zmodem(
                         cancelled: &cancelled,
                     };
                     crate::zmodem::send(initial, &mut io, &files)
-                        .map(|rest| (format!("{} archivo(s) enviados", files.len()), rest))
+                        .map(|rest| (tr!("{} file(s) sent", files.len()), rest))
                 }
                 _ => {
                     // Tell rz to stop.
                     write(&crate::zmodem::CANCEL);
-                    Err("envío cancelado".into())
+                    Err(tr!("send cancelled").into())
                 }
             }
         }

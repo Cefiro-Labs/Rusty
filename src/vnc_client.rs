@@ -27,8 +27,8 @@ impl VncQuality {
     pub const ALL: [VncQuality; 2] = [VncQuality::Full, VncQuality::Reduced];
     pub fn label(self) -> &'static str {
         match self {
-            VncQuality::Full => "Millones de colores",
-            VncQuality::Reduced => "Miles de colores (más rápido)",
+            VncQuality::Full => tr!("Millions of colors"),
+            VncQuality::Reduced => tr!("Thousands of colors (faster)"),
         }
     }
 }
@@ -129,7 +129,7 @@ pub fn connect_session(target: VncTarget) -> Session {
             let (t, y, rm, i) = (target.clone(), tty.clone(), remote.clone(), input.clone());
             let r = match runtime().spawn(async move { run(&t, &y, &rm, &i).await }).await {
                 Ok(r) => r,
-                Err(e) => Err(anyhow!("error interno de la conexión VNC: {e}")),
+                Err(e) => Err(anyhow!("{}", tr!("internal VNC connection error: {e}", e = e))),
             };
             remote.set_active(false);
             let was_up = remote.link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
@@ -143,12 +143,12 @@ pub fn connect_session(target: VncTarget) -> Session {
             crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
             tty.error(&format!("\n{why}"));
             if was_up && target.options.auto_reconnect {
-                tty.info(crate::session::AUTO_RECONNECT_HINT);
+                tty.info(crate::i18n::tr(crate::session::AUTO_RECONNECT_HINT));
                 if crate::session::auto_reconnect_countdown(&tty.keys).await {
                     continue;
                 }
             }
-            tty.info(crate::session::RECONNECT_HINT);
+            tty.info(crate::i18n::tr(crate::session::RECONNECT_HINT));
             if !crate::session::wait_reconnect_choice_async(&tty.keys).await {
                 break;
             }
@@ -182,18 +182,20 @@ fn is_loopback_host(host: &str) -> bool {
 }
 
 async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume::Receiver<Input>) -> Result<()> {
-    tty.info(&format!("Conectando a {}:{} (VNC)…", target.host, target.port));
+    tty.info(&tr!("Connecting to {}:{} (VNC)…", target.host, target.port));
     if let Some(gw) = &target.gateway {
-        tty.info(&format!(
-            "Aviso: VNC no cifra el tráfico. Desde el gateway «{}» hasta el servidor viaja en claro.",
+        tty.info(&tr!(
+            "Warning: VNC doesn't encrypt traffic. From the gateway “{}” to the server it travels in the clear.",
             gw.name
         ));
     } else if !is_loopback_host(&target.host) {
-        tty.info("Aviso: VNC no cifra el tráfico de pantalla ni teclado. Usa un túnel SSH en redes no confiables.");
+        tty.info(tr!(
+            "Warning: VNC doesn't encrypt screen or keyboard traffic. Use an SSH tunnel on untrusted networks."
+        ));
     }
     let tcp = match &target.gateway {
         Some(gw) => {
-            tty.info(&format!("Saliendo por el gateway «{}»…", gw.name));
+            tty.info(&tr!("Going through the gateway “{}”…", gw.name));
             let s = crate::gateway::connect(gw, &target.host, target.port, &target.user, tty)
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
@@ -205,7 +207,7 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                 tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
             )
             .await
-            .map_err(|_| anyhow!("tiempo de espera agotado"))??,
+            .map_err(|_| anyhow!("{}", tr!("timed out")))??,
         )),
     };
 
@@ -226,7 +228,7 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
             }
             let _waiting = crate::ssh::UserWaitGuard::new(&waiting);
             let p = t
-                .read_line("Contraseña VNC: ", false)
+                .read_line(tr!("VNC password: "), false)
                 .await
                 .map_err(|_| vnc::VncError::NoPassword)?;
             *typed.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
@@ -237,7 +239,7 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
             Some(p) => p,
             None => {
                 let p = tty
-                    .read_line(&format!("Contraseña de {} en {}: ", target.user, target.host), false)
+                    .read_line(&tr!("Password for {} on {}: ", target.user, target.host), false)
                     .await?;
                 *typed.lock().unwrap_or_else(|e| e.into_inner()) = Some(p.clone());
                 p
@@ -268,7 +270,7 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     // The handshake has no timeout of its own, and must stop if the tab closes.
     let started = tokio::select! {
         r = crate::ssh::timeout_excluding_prompts(Duration::from_secs(20), &user_wait, starting) => {
-            r.ok_or_else(|| anyhow!("tiempo de espera agotado en el saludo VNC"))?
+            r.ok_or_else(|| anyhow!("{}", tr!("timed out in the VNC handshake")))?
         }
         _ = crate::remote::until_closed(input) => return Ok(()),
     };
@@ -293,7 +295,7 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     if let (Some(id), Some(p)) = (&target.keychain_id, typed.lock().unwrap_or_else(|e| e.into_inner()).take()) {
         crate::keychain::set(id, &p);
     }
-    tty.info("Conectado.");
+    tty.info(tr!("Connected."));
 
     let mut refresh = tokio::time::interval(Duration::from_millis(33));
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -548,7 +550,7 @@ mod tests {
             ..Default::default()
         });
         let start = Instant::now();
-        while !screen(&s).contains("Contraseña VNC") {
+        while !screen(&s).contains("VNC password") {
             assert!(start.elapsed() < Duration::from_secs(10), "{}", screen(&s));
             std::thread::sleep(Duration::from_millis(30));
         }
@@ -711,7 +713,7 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(10), "sin imagen:\n{}", screen(&s));
             std::thread::sleep(Duration::from_millis(30));
         }
-        assert!(screen(&s).contains("gateway «Prueba»"), "{}", screen(&s));
+        assert!(screen(&s).contains("gateway “Prueba”"), "{}", screen(&s));
         assert_eq!(seen.lock().unwrap().as_slice(), [format!("escritorio-interno:{port}")]);
     }
 

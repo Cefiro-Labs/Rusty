@@ -65,6 +65,9 @@ clic derecho, reabrir sesión, historial, confirmar antes de cerrar y **Option c
 Meta** (⌥B, ⌥F… envían Esc + tecla, útil en bash, zsh y emacs). Se aplican al momento y se
 guardan en `~/.config/rusty/settings.toml`.
 
+**Idioma**: la interfaz está en inglés por defecto; en Ajustes › Behavior › Language se cambia
+a español (los menús de la barra se actualizan en un par de segundos).
+
 ## Perfiles y carpetas
 
 La barra lateral muestra tus perfiles en carpetas (que pueden anidarse) y, aparte, los

@@ -90,6 +90,7 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
 | `cert_store.rs` | Certificados de cliente del Llavero de macOS (FNMT…) exportados para las VPN de la VM |
 | `theme.rs` / `gradients.rs` | Temas de color y fondos de gradiente animados |
 | `ui.rs`, `menu.rs`, `text_input.rs`, `icons.rs` | Primitivas de UI, menús contextuales, campo de texto, iconos SVG |
+| `i18n.rs` | Idioma de la interfaz: macro `tr!`, traducciones de `locales/*.toml` |
 | `ssh_tests.rs` | Test e2e con un servidor SSH/SFTP russh en localhost (`#[cfg(test)]`) |
 
 ### Archivos del usuario
@@ -101,9 +102,16 @@ sockets y registros en `~/Library/Application Support/Rusty/vm/`.
 
 ## Convenciones
 
-- **Idioma**: los textos que ve el usuario (menús, diálogos, mensajes en el terminal,
-  README) van en **español**. Los comentarios y la documentación del código (`//!`, `///`)
-  van en **inglés**.
+- **Idioma**: la app está en **inglés** por defecto y en Ajustes › Comportamiento se elige
+  otro idioma (de momento, español). Cada texto que ve el usuario (menús, diálogos, mensajes
+  en el terminal) se escribe en inglés dentro de `tr!("…")` (`i18n.rs`); con argumentos,
+  `tr!("Delete “{}”?", name)` o `tr!("Port {port}", port = p)`, sin especificadores de
+  formato. Su traducción va en `locales/es.toml` (`"English" = "Español"`); el test
+  `every_text_is_translated` falla si falta alguna. Un texto en una `const` se escribe en
+  inglés y se traduce donde se muestra con `crate::i18n::tr(TEXTO)`. Nunca compares texto
+  traducido (usa claves en inglés o enums). Al añadir un idioma: variante en `Lang`, su
+  archivo en `locales/` y su línea en `Lang::table`. El README sigue en español; los
+  comentarios y la documentación del código (`//!`, `///`) van en **inglés**.
 - Cada módulo empieza con un comentario `//!` que explica su propósito; mantenlo al día.
 - **Compatibilidad de configuración**: los campos nuevos en estructuras serializadas
   (`Profile`, `Settings`, opciones por tipo) llevan `#[serde(default)]` y, cuando aplica,
@@ -159,4 +167,4 @@ vm/image/test-e2e.py                   # e2e en QEMU
   versión de `vm/Cargo.toml` en el mismo PR → al fusionarlo, el primer CI de esa versión en
   `main` publica la release `vm-vX.Y.Z` → abre un PR que fije la etiqueta y los SHA-256 en
   `IMAGE` de `src/vmd.rs`. Hasta que se fusione, la app usa la imagen anterior.
-- Los mensajes al usuario van en español, igual que en la app.
+- Los mensajes al usuario del agente y del daemon aún van en español (la app los muestra tal cual).

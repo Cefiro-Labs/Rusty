@@ -56,7 +56,7 @@ fn identities() -> Result<Vec<SecIdentity>, String> {
         Ok(f) => f,
         // errSecItemNotFound: no identity at all.
         Err(e) if e.code() == -25300 => return Ok(Vec::new()),
-        Err(e) => return Err(format!("no se pudo leer el Llavero: {e}")),
+        Err(e) => return Err(tr!("couldn't read the Keychain: {e}", e = e)),
     };
     Ok(found
         .into_iter()
@@ -222,7 +222,7 @@ fn export_p12(id: &SecIdentity, password: &str) -> Result<Vec<u8>, String> {
     use security_framework_sys::import_export::{SecItemExport, SecItemImportExportKeyParameters, kSecFormatPKCS12};
     let pass = CFString::new(password);
     let title = CFString::new("Rusty");
-    let prompt = CFString::new("Rusty quiere exportar el certificado para usarlo en una VPN");
+    let prompt = CFString::new(tr!("Rusty wants to export the certificate to use it in a VPN"));
     let params = SecItemImportExportKeyParameters {
         version: 0,
         flags: 0,
@@ -239,11 +239,10 @@ fn export_p12(id: &SecIdentity, password: &str) -> Result<Vec<u8>, String> {
         return Err(match status {
             // errSecDataNotAvailable / errSecPassphraseRequired / errSecAuthFailed / errSecUserCanceled
             -25316 | -25260 | -25293 | -128 => {
-                "macOS no deja exportar este certificado: su clave no es exportable (tarjeta como el DNIe, o \
-                 instalado como no exportable) o no has dado permiso"
+                tr!("macOS won't export this certificate: its key isn't exportable (a card like the DNIe, or installed as non-exportable) or you didn't give permission")
                     .into()
             }
-            s => format!("no se pudo exportar el certificado del Llavero (error {s})"),
+            s => tr!("couldn't export the certificate from the Keychain (error {s})", s = s),
         });
     }
     let data = unsafe { CFData::wrap_under_create_rule(out) };
@@ -295,7 +294,7 @@ pub fn export(der: &[u8]) -> Result<Exported, String> {
     let id = identities()?
         .into_iter()
         .find(|i| i.certificate().is_ok_and(|c| c.to_der() == der))
-        .ok_or_else(|| "el certificado ya no está en el Llavero".to_string())?;
+        .ok_or_else(|| tr!("the certificate is no longer in the Keychain").to_string())?;
     let cert: SecCertificate = id.certificate().map_err(|e| e.to_string())?;
     let password = random_password()?;
     let p12 = export_p12(&id, &password)?;

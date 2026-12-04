@@ -97,6 +97,9 @@ pub struct Settings {
     pub vm_cpus: usize,
     /// Memory of the gateway micro-VM, in MiB.
     pub vm_memory_mib: u64,
+    /// Interface language code (`en`, `es`); empty means English.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub language: String,
 }
 
 impl Default for Settings {
@@ -125,6 +128,7 @@ impl Default for Settings {
             collapsed_folders: Vec::new(),
             vm_cpus: 2,
             vm_memory_mib: 512,
+            language: String::new(),
         }
     }
 }
@@ -245,6 +249,7 @@ pub fn set_transient(f: impl FnOnce(&mut Settings)) {
 fn apply(s: Settings) {
     let s = sanitize(s);
     crate::theme::set_theme(&s.theme);
+    crate::i18n::set(crate::i18n::Lang::from_code(&s.language));
     *SETTINGS.write().unwrap_or_else(|e| e.into_inner()) = s;
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
 }
@@ -257,6 +262,7 @@ pub fn update(f: impl FnOnce(&mut Settings)) -> Settings {
         f(&mut next);
         let next = sanitize(next);
         crate::theme::set_theme(&next.theme);
+        crate::i18n::set(crate::i18n::Lang::from_code(&next.language));
         *guard = next.clone();
         GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         next

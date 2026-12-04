@@ -306,12 +306,11 @@ impl TerminalView {
             return false;
         }
         let how = match code {
-            Some(0) => "\x1b[2mEl proceso terminó".to_string(),
-            Some(c) => format!("\x1b[31mEl proceso terminó con el código {c}"),
-            None => "\x1b[2mEl proceso terminó".to_string(),
+            Some(c) if c != 0 => format!("\x1b[31m{}", tr!("The process exited with code {c}", c = c)),
+            _ => format!("\x1b[2m{}", tr!("The process exited")),
         };
-        self.session
-            .write_to_screen(format!("\r\n{how}. Pulsa Intro o Esc para cerrar la pestaña.\x1b[0m\r\n"));
+        let close = tr!("Press Return or Esc to close the tab.");
+        self.session.write_to_screen(format!("\r\n{how}. {close}\x1b[0m\r\n"));
         true
     }
 
@@ -321,7 +320,7 @@ impl TerminalView {
             files: true,
             directories: false,
             multiple: true,
-            prompt: Some("Enviar por Zmodem".into()),
+            prompt: Some(tr!("Send with Zmodem").into()),
         });
         cx.spawn(async move |this, cx| {
             let files = rx.await.ok().and_then(|r| r.ok()).flatten();
@@ -541,7 +540,7 @@ impl TerminalView {
             .selection_to_string()
             .filter(|t| !t.contains('\n'))
             .unwrap_or_default();
-        let input = cx.new(|cx| TextInput::new("Buscar", cx).with_text(initial.clone()));
+        let input = cx.new(|cx| TextInput::new(tr!("Search"), cx).with_text(initial.clone()));
         let sub = cx.subscribe_in(&input, window, |v, input, ev: &InputEvent, window, cx| {
             match ev {
                 InputEvent::Changed => {
@@ -700,43 +699,40 @@ impl TerminalView {
         }) {
             let (u1, u2) = (link.uri.clone(), link.uri.clone());
             if is_safe_url(&u1) {
-                entries.push(Entry::item("Abrir enlace", move |_, cx| cx.open_url(&u1)));
+                entries.push(Entry::item(tr!("Open link"), move |_, cx| cx.open_url(&u1)));
             }
-            entries.push(Entry::item("Copiar enlace", move |_, cx| {
+            entries.push(Entry::item(tr!("Copy link"), move |_, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(u2.clone()))
             }));
             entries.push(Entry::Separator);
         }
         entries.extend([
-            Entry::item("Copiar", act(|v, _, cx| v.copy(cx)))
+            Entry::item(tr!("Copy"), act(|v, _, cx| v.copy(cx)))
                 .shortcut("⌘C")
                 .enabled(has_selection),
-            Entry::item("Pegar", act(|v, _, cx| v.paste(cx))).shortcut("⌘V"),
-            Entry::item("Seleccionar todo", act(|v, _, cx| v.select_all(cx))).shortcut("⌘A"),
-            Entry::item("Buscar…", act(|v, w, cx| v.open_search(w, cx))).shortcut("⌘F"),
+            Entry::item(tr!("Paste"), act(|v, _, cx| v.paste(cx))).shortcut("⌘V"),
+            Entry::item(tr!("Select all"), act(|v, _, cx| v.select_all(cx))).shortcut("⌘A"),
+            Entry::item(tr!("Find…"), act(|v, w, cx| v.open_search(w, cx))).shortcut("⌘F"),
             Entry::Separator,
-            Entry::item("Dividir a la derecha", |w, cx| {
-                w.dispatch_action(Box::new(SplitRight), cx)
-            })
-            .shortcut("⌘D"),
-            Entry::item("Dividir abajo", |w, cx| w.dispatch_action(Box::new(SplitDown), cx)).shortcut("⇧⌘D"),
+            Entry::item(tr!("Split right"), |w, cx| w.dispatch_action(Box::new(SplitRight), cx)).shortcut("⌘D"),
+            Entry::item(tr!("Split down"), |w, cx| w.dispatch_action(Box::new(SplitDown), cx)).shortcut("⇧⌘D"),
         ]);
         if let (Some(fw), Some(Launch::Ssh(target))) = (self.session.forwards.clone(), self.session.launch.clone()) {
             let slot = self.session.ssh_handle.clone();
-            entries.push(Entry::item("Redirecciones de puertos…", move |w, cx| {
+            entries.push(Entry::item(tr!("Port forwarding…"), move |w, cx| {
                 let (fw, slot, label) = (fw.clone(), slot.clone(), target.label());
                 w.defer(cx, move |w, cx| crate::forwards_dialog::open(label, fw, slot, w, cx));
             }));
         }
         if self.is_ssh() {
             entries.push(
-                Entry::item("Archivos (SFTP)", |w, cx| w.dispatch_action(Box::new(ToggleSftp), cx)).shortcut("⇧⌘F"),
+                Entry::item(tr!("Files (SFTP)"), |w, cx| w.dispatch_action(Box::new(ToggleSftp), cx)).shortcut("⇧⌘F"),
             );
         }
         entries.extend([
             Entry::Separator,
-            Entry::item("Limpiar", act(|v, _, _| v.clear())).shortcut("⌘K"),
-            Entry::item("Cerrar panel", |w, cx| w.dispatch_action(Box::new(CloseActive), cx))
+            Entry::item(tr!("Clear Buffer"), act(|v, _, _| v.clear())).shortcut("⌘K"),
+            Entry::item(tr!("Close pane"), |w, cx| w.dispatch_action(Box::new(CloseActive), cx))
                 .shortcut("⌘W")
                 .danger(),
         ]);
@@ -1529,7 +1525,7 @@ impl Render for TerminalView {
             let status = if s.regex.is_none() {
                 String::new()
             } else if s.not_found && s.total == 0 {
-                "Sin resultados".into()
+                tr!("No results").into()
             } else {
                 let more = if s.total >= MAX_COUNTED_MATCHES { "+" } else { "" };
                 match s.index {
@@ -1609,7 +1605,7 @@ impl Render for TerminalView {
                 .cursor_pointer()
                 .hover(|d| d.bg(to_hsla(th.surface_hover)))
                 .child(crate::ui::icon("arrow-down", 13., to_hsla(th.accent)))
-                .child("Ir al final")
+                .child(tr!("Jump to bottom"))
                 .on_click(cx.listener(|v, _, _, cx| {
                     v.session.term.lock().scroll_display(Scroll::Bottom);
                     cx.notify();

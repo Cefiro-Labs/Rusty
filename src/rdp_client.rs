@@ -14,7 +14,6 @@ use ironrdp_cliprdr::pdu::{
 use ironrdp_connector::{ClientConnector, Credentials, DesktopSize, ServerName};
 use ironrdp_displaycontrol::client::DisplayControlClient;
 use ironrdp_dvc::DrdynvcClient;
-use ironrdp_svc::SvcMessage;
 use ironrdp_graphics::image_processing::PixelFormat;
 use ironrdp_input::{Database, MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp_pdu::gcc::KeyboardType;
@@ -22,6 +21,7 @@ use ironrdp_pdu::rdp::capability_sets::MajorPlatformType;
 use ironrdp_pdu::rdp::client_info::{PerformanceFlags, TimezoneInfo};
 use ironrdp_session::image::DecodedImage;
 use ironrdp_session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput};
+use ironrdp_svc::SvcMessage;
 use ironrdp_tokio::{FramedWrite, NetworkClient, TokioFramed, split_tokio_framed};
 use serde::{Deserialize, Serialize};
 use sha2::Digest;
@@ -67,10 +67,10 @@ impl ClipboardMode {
     pub const ALL: [ClipboardMode; 4] = [Self::Both, Self::ToRemote, Self::ToLocal, Self::Off];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Both => "Bidireccional",
-            Self::ToRemote => "Del Mac al remoto",
-            Self::ToLocal => "Del remoto al Mac",
-            Self::Off => "Desactivado",
+            Self::Both => tr!("Both ways"),
+            Self::ToRemote => tr!("From the Mac to the remote"),
+            Self::ToLocal => tr!("From the remote to the Mac"),
+            Self::Off => tr!("Disabled"),
         }
     }
     pub fn to_remote(self) -> bool {
@@ -96,10 +96,10 @@ impl LinkSpeed {
     pub const ALL: [LinkSpeed; 4] = [Self::Auto, Self::Lan, Self::Broadband, Self::Slow];
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Detectar",
-            Self::Lan => "Red local",
-            Self::Broadband => "Banda ancha",
-            Self::Slow => "Lenta o móvil",
+            Self::Auto => tr!("Detect"),
+            Self::Lan => tr!("Local network"),
+            Self::Broadband => tr!("Broadband"),
+            Self::Slow => tr!("Slow or mobile"),
         }
     }
 }
@@ -189,24 +189,24 @@ pub const RESOLUTIONS: [(u16, u16); 7] = [
 pub const SCALES: [u32; 8] = [0, 100, 125, 150, 175, 200, 250, 300];
 
 pub const COLOR_DEPTHS: [(u32, &str); 4] = [
-    (32, "Millones (32 bits)"),
-    (24, "Color verdadero (24 bits)"),
-    (16, "Miles (16 bits)"),
+    (32, "Millions (32 bits)"),
+    (24, "True color (24 bits)"),
+    (16, "Thousands (16 bits)"),
     (15, "15 bits"),
 ];
 
 /// Windows keyboard layouts (KLID) offered in the editor.
 pub const KEYBOARD_LAYOUTS: [(u32, &str); 10] = [
-    (0, "La del servidor"),
-    (0x040A, "Español"),
-    (0x0403, "Catalán"),
-    (0x0409, "Inglés (EE. UU.)"),
-    (0x0809, "Inglés (Reino Unido)"),
-    (0x080A, "Español (Latinoamérica)"),
-    (0x040C, "Francés"),
-    (0x0407, "Alemán"),
-    (0x0410, "Italiano"),
-    (0x0816, "Portugués"),
+    (0, "The server's"),
+    (0x040A, "Spanish"),
+    (0x0403, "Catalan"),
+    (0x0409, "English (US)"),
+    (0x0809, "English (UK)"),
+    (0x080A, "Spanish (Latin America)"),
+    (0x040C, "French"),
+    (0x0407, "German"),
+    (0x0410, "Italian"),
+    (0x0816, "Portuguese"),
 ];
 
 impl RdpOptions {
@@ -255,7 +255,11 @@ impl RdpOptions {
         let (w, h, s) = pane;
         let s = s.clamp(1.0, 3.0);
         let auto_scale = if self.retina { (s * 100.0) as u32 } else { 100 };
-        let scale = if self.scale == 0 { auto_scale } else { self.scale.clamp(100, 500) };
+        let scale = if self.scale == 0 {
+            auto_scale
+        } else {
+            self.scale.clamp(100, 500)
+        };
         if self.width >= 200 && self.height >= 200 {
             return ((self.width & !1).min(8192), self.height.min(8192), scale);
         }
@@ -290,9 +294,9 @@ impl NetworkClient for NoNetwork {
         &mut self,
         _req: &ironrdp_connector::sspi::generator::NetworkRequest,
     ) -> ironrdp_connector::ConnectorResult<Vec<u8>> {
-        Err(ironrdp_connector::general_err!(
-            "Kerberos no está soportado; se usa NTLM"
-        ))
+        Err(ironrdp_connector::general_err!(tr!(
+            "Kerberos isn't supported; NTLM is used"
+        )))
     }
 }
 
@@ -341,7 +345,9 @@ impl CliprdrBackend for ClipBackend {
     fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
 
     fn on_remote_copy(&mut self, formats: &[ClipboardFormat]) {
-        let _ = self.tx.send(ClipEvent::RemoteCopy(formats.iter().map(|f| f.id()).collect()));
+        let _ = self
+            .tx
+            .send(ClipEvent::RemoteCopy(formats.iter().map(|f| f.id()).collect()));
     }
 
     fn on_format_data_request(&mut self, request: FormatDataRequest) {
@@ -400,7 +406,7 @@ pub fn connect_session(target: RdpTarget) -> Session {
             let (t, y, rm, i) = (target.clone(), tty.clone(), remote.clone(), input.clone());
             let r = match runtime().spawn(async move { run(&t, &y, &rm, &i).await }).await {
                 Ok(r) => r,
-                Err(e) => Err(anyhow!("error interno de la conexión RDP: {e}")),
+                Err(e) => Err(anyhow!("{}", tr!("internal RDP connection error: {e}", e = e))),
             };
             remote.set_active(false);
             let was_up = remote.link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
@@ -416,12 +422,12 @@ pub fn connect_session(target: RdpTarget) -> Session {
             // A session that was working and dropped comes back on its own,
             // unless the user says no.
             if was_up && target.options.auto_reconnect {
-                tty.info(crate::session::AUTO_RECONNECT_HINT);
+                tty.info(crate::i18n::tr(crate::session::AUTO_RECONNECT_HINT));
                 if crate::session::auto_reconnect_countdown(&tty.keys).await {
                     continue;
                 }
             }
-            tty.info(crate::session::RECONNECT_HINT);
+            tty.info(crate::i18n::tr(crate::session::RECONNECT_HINT));
             if !crate::session::wait_reconnect_choice_async(&tty.keys).await {
                 break;
             }
@@ -459,11 +465,11 @@ async fn check_server_key(
 ) -> Result<()> {
     let clean_host = host.trim().to_ascii_lowercase();
     if clean_host.is_empty() || clean_host.bytes().any(|b| b <= 0x20 || b == 0x7f) {
-        bail!("nombre de host RDP no válido: «{host}»");
+        bail!("{}", tr!("invalid RDP host name: “{host}”", host = host));
     }
     let id = known_hosts_key(gateway, &clean_host, port);
     let fp = fingerprint(key);
-    let path = known_hosts_path().ok_or_else(|| anyhow!("no se pudo localizar el directorio HOME"))?;
+    let path = known_hosts_path().ok_or_else(|| anyhow!("{}", tr!("couldn't find the HOME folder")))?;
     // Earlier versions named a gateway's entries differently: a key trusted
     // there still counts, and is saved again under the current name.
     let legacy_id = gateway.map(|g| format!("{}{clean_host}:{port}", g.legacy_rdp_key_prefix()));
@@ -487,20 +493,26 @@ async fn check_server_key(
             Ok(())
         }
         Some(_) => bail!(
-            "¡ATENCIÓN! LA CLAVE DEL SERVIDOR RDP HA CAMBIADO.\n\
-             Alguien podría estar interceptando la conexión. Si el cambio es legítimo,\n\
-             borra la línea de {id} en {}.",
-            path.display()
+            "{}",
+            tr!(
+                "WARNING! THE RDP SERVER KEY HAS CHANGED.\nSomeone could be intercepting the connection. If the change is legitimate,\ndelete the line for {id} in {}.",
+                id = id,
+                path.display()
+            )
         ),
         None => {
-            tty.print(&format!(
-                "No se conoce el servidor '{clean_host}'.\nHuella SHA256 de su clave:\n{fp}\n"
+            tty.print(&tr!(
+                "The server '{clean_host}' is unknown.\nSHA256 fingerprint of its key:\n{fp}\n",
+                clean_host = clean_host,
+                fp = fp
             ));
             loop {
-                let a = tty.read_line("¿Seguro que quieres conectar? (yes/no): ", true).await?;
+                let a = tty
+                    .read_line(tr!("Are you sure you want to continue connecting (yes/no)? "), true)
+                    .await?;
                 match a.trim().to_ascii_lowercase().as_str() {
                     "yes" | "y" | "si" | "sí" => break,
-                    "no" | "n" => bail!("conexión cancelada"),
+                    "no" | "n" => bail!("{}", tr!("connection cancelled")),
                     _ => {}
                 }
             }
@@ -526,7 +538,10 @@ fn remember_key(path: &std::path::Path, id: &str, fp: &str) -> Result<()> {
     let mut next = std::fs::read_to_string(path).unwrap_or_default();
     match lookup_known(&next, id) {
         Some(known) if known == fp => return Ok(()),
-        Some(_) => bail!("la clave del servidor RDP {id} ha cambiado mientras se conectaba"),
+        Some(_) => bail!(
+            "{}",
+            tr!("the key of RDP server {id} changed while connecting", id = id)
+        ),
         None => {}
     }
     if !next.is_empty() && !next.ends_with('\n') {
@@ -605,7 +620,9 @@ fn config(
         performance_flags: o.performance_flags(),
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
-        compression_type: o.compression.then_some(ironrdp_pdu::rdp::client_info::CompressionType::Rdp61),
+        compression_type: o
+            .compression
+            .then_some(ironrdp_pdu::rdp::client_info::CompressionType::Rdp61),
         enable_server_pointer: true,
         // The pointer is drawn into the image: one cursor, at the right place.
         pointer_software_rendering: true,
@@ -631,7 +648,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
         bail!("{why}");
     }
     let user = if target.user.is_empty() {
-        tty.read_line("Usuario: ", true).await?
+        tty.read_line(tr!("User: "), true).await?
     } else {
         target.user.clone()
     };
@@ -639,7 +656,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     let password = match saved.clone() {
         Some(p) => p,
         None => {
-            tty.read_line(&format!("Contraseña de {user} en {}: ", target.host), false)
+            tty.read_line(&tr!("Password for {user} on {}: ", user = user, target.host), false)
                 .await?
         }
     };
@@ -655,105 +672,114 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     // Give the pane a moment to report its size.
     tokio::time::sleep(Duration::from_millis(100)).await;
     let size = target.options.desktop_size(remote.pane());
-    tty.info(&format!(
-        "Conectando a {}:{} (RDP, {}×{})…",
-        target.host, target.port, size.0, size.1
+    tty.info(&tr!(
+        "Connecting to {}:{} (RDP, {}×{})…",
+        target.host,
+        target.port,
+        size.0,
+        size.1
     ));
 
     // Every network step of the handshake is bounded, and the whole of it is
     // abandoned if the tab closes meanwhile.
     let step = Duration::from_secs(20);
-    let late = || anyhow!("tiempo de espera agotado");
+    let late = || anyhow!("{}", tr!("timed out"));
     let handshake = async {
-    let (stream, client_addr) = match &target.gateway {
-        Some(gw) => {
-            tty.info(&format!("Saliendo por el gateway «{}»…", gw.name));
-            let s = crate::gateway::connect(gw, &target.host, target.port, &user, tty)
+        let (stream, client_addr) = match &target.gateway {
+            Some(gw) => {
+                tty.info(&tr!("Going through the gateway “{}”…", gw.name));
+                let s = crate::gateway::connect(gw, &target.host, target.port, &user, tty)
+                    .await
+                    .map_err(|e| anyhow!("{e}"))?;
+                // Our address on the gateway's network is unknown here; the
+                // server only shows it in its logs.
+                (
+                    crate::gateway::SyncStream::new(s),
+                    std::net::SocketAddr::from(([0, 0, 0, 0], 0)),
+                )
+            }
+            None => {
+                let tcp = tokio::time::timeout(
+                    Duration::from_secs(15),
+                    tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
+                )
                 .await
-                .map_err(|e| anyhow!("{e}"))?;
-            // Our address on the gateway's network is unknown here; the
-            // server only shows it in its logs.
-            (crate::gateway::SyncStream::new(s), std::net::SocketAddr::from(([0, 0, 0, 0], 0)))
-        }
-        None => {
-            let tcp = tokio::time::timeout(
-                Duration::from_secs(15),
-                tokio::net::TcpStream::connect((target.host.as_str(), target.port)),
-            )
-            .await
-            .map_err(|_| late())??;
-            let addr = tcp.local_addr()?;
-            (crate::gateway::SyncStream::new(Box::new(tcp)), addr)
-        }
-    };
-    let mut framed = TokioFramed::new(stream);
-    let mut connector = ClientConnector::new(config(user, password.clone(), domain, size, &target.options), client_addr);
-    attach_channels(&mut connector, &target.options, &clip_tx, &dvc_tx);
-
-    let should_upgrade = tokio::time::timeout(step, ironrdp_tokio::connect_begin(&mut framed, &mut connector))
-        .await
-        .map_err(|_| late())?
-        .map_err(|e| anyhow!("{e}"))?;
-    let (stream, leftover) = framed.into_inner();
-    let (tls, cert) = tokio::time::timeout(step, ironrdp_tls::upgrade(stream, &target.host))
-        .await
-        .map_err(|_| late())?
-        .map_err(|e| anyhow!("TLS: {e}"))?;
-    let key = ironrdp_tls::extract_tls_server_public_key(&cert)
-        .ok_or_else(|| anyhow!("el servidor no presentó una clave pública"))?
-        .to_vec();
-    check_server_key(tty, target.gateway.as_ref(), &target.host, target.port, &key).await?;
-    let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
-    let mut framed = TokioFramed::new_with_leftover(tls, leftover);
-    let mut no_network = NoNetwork;
-    let outcome = tokio::time::timeout(
-        Duration::from_secs(30),
-        ironrdp_tokio::connect_finalize(
-            upgraded,
-            connector,
-            &mut framed,
-            &mut no_network,
-            ServerName::new(target.host.clone()),
-            key,
-            None,
-        ),
-    )
-    .await
-    .map_err(|_| late())?
-    .map_err(|e| {
-        // Forget the saved password only when the server rejected the
-        // credentials, judged by error kind: other CredSSP failures (clock
-        // skew, no domain controller, protocol trouble) say nothing about it.
-        use ironrdp_connector::sspi::ErrorKind as Sspi;
-        use ironrdp_connector::sspi::credssp::NStatusCode as Nt;
-        let is_auth_err = match e.kind() {
-            ironrdp_connector::ConnectorErrorKind::AccessDenied => true,
-            ironrdp_connector::ConnectorErrorKind::Credssp(c) => match c.nstatus {
-                // The server's own verdict, when it sends one.
-                Some(status) => [
-                    Nt::WRONG_PASSWORD,
-                    Nt::LOGON_FAILURE,
-                    Nt::PASSWORD_EXPIRED,
-                    Nt::INVALID_ACCOUNT_NAME,
-                ]
-                .contains(&status),
-                None => matches!(
-                    c.error_type,
-                    Sspi::LogonDenied | Sspi::UnknownCredentials | Sspi::NoCredentials
-                ),
-            },
-            _ => false,
+                .map_err(|_| late())??;
+                let addr = tcp.local_addr()?;
+                (crate::gateway::SyncStream::new(Box::new(tcp)), addr)
+            }
         };
-        if is_auth_err
-            && saved.is_some()
-            && let Some(id) = &target.keychain_id
-        {
-            crate::keychain::forget(id);
-        }
-        anyhow!("RDP: {e}")
-    })?;
-    let result = outcome.into_connected().map_err(|e| anyhow!("RDP: {e}"))?;
-    Ok::<_, anyhow::Error>((framed, result))
+        let mut framed = TokioFramed::new(stream);
+        let mut connector = ClientConnector::new(
+            config(user, password.clone(), domain, size, &target.options),
+            client_addr,
+        );
+        attach_channels(&mut connector, &target.options, &clip_tx, &dvc_tx);
+
+        let should_upgrade = tokio::time::timeout(step, ironrdp_tokio::connect_begin(&mut framed, &mut connector))
+            .await
+            .map_err(|_| late())?
+            .map_err(|e| anyhow!("{e}"))?;
+        let (stream, leftover) = framed.into_inner();
+        let (tls, cert) = tokio::time::timeout(step, ironrdp_tls::upgrade(stream, &target.host))
+            .await
+            .map_err(|_| late())?
+            .map_err(|e| anyhow!("TLS: {e}"))?;
+        let key = ironrdp_tls::extract_tls_server_public_key(&cert)
+            .ok_or_else(|| anyhow!("{}", tr!("the server didn't present a public key")))?
+            .to_vec();
+        check_server_key(tty, target.gateway.as_ref(), &target.host, target.port, &key).await?;
+        let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
+        let mut framed = TokioFramed::new_with_leftover(tls, leftover);
+        let mut no_network = NoNetwork;
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(30),
+            ironrdp_tokio::connect_finalize(
+                upgraded,
+                connector,
+                &mut framed,
+                &mut no_network,
+                ServerName::new(target.host.clone()),
+                key,
+                None,
+            ),
+        )
+        .await
+        .map_err(|_| late())?
+        .map_err(|e| {
+            // Forget the saved password only when the server rejected the
+            // credentials, judged by error kind: other CredSSP failures (clock
+            // skew, no domain controller, protocol trouble) say nothing about it.
+            use ironrdp_connector::sspi::ErrorKind as Sspi;
+            use ironrdp_connector::sspi::credssp::NStatusCode as Nt;
+            let is_auth_err = match e.kind() {
+                ironrdp_connector::ConnectorErrorKind::AccessDenied => true,
+                ironrdp_connector::ConnectorErrorKind::Credssp(c) => match c.nstatus {
+                    // The server's own verdict, when it sends one.
+                    Some(status) => [
+                        Nt::WRONG_PASSWORD,
+                        Nt::LOGON_FAILURE,
+                        Nt::PASSWORD_EXPIRED,
+                        Nt::INVALID_ACCOUNT_NAME,
+                    ]
+                    .contains(&status),
+                    None => matches!(
+                        c.error_type,
+                        Sspi::LogonDenied | Sspi::UnknownCredentials | Sspi::NoCredentials
+                    ),
+                },
+                _ => false,
+            };
+            if is_auth_err
+                && saved.is_some()
+                && let Some(id) = &target.keychain_id
+            {
+                crate::keychain::forget(id);
+            }
+            anyhow!("RDP: {e}")
+        })?;
+        let result = outcome.into_connected().map_err(|e| anyhow!("RDP: {e}"))?;
+        Ok::<_, anyhow::Error>((framed, result))
     };
     let (framed, result) = tokio::select! {
         r = handshake => r?,
@@ -826,7 +852,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                 }
             }
             frame = reader.read_pdu() => {
-                let (action, payload) = frame.map_err(|e| anyhow!("conexión: {e}"))?;
+                let (action, payload) = frame.map_err(|e| anyhow!("{}", tr!("connection: {e}", e = e)))?;
                 stage.process(&mut image, action, &payload, None).map_err(|e| anyhow!("RDP: {e}"))?
             }
             i = input.recv_async() => {
@@ -853,12 +879,12 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                 ActiveStageOutput::ResponseFrame(frame) => {
                     tokio::time::timeout(Duration::from_secs(10), writer.write_all(&frame))
                         .await
-                        .map_err(|_| anyhow!("tiempo de espera agotado enviando trama RDP"))?
-                        .map_err(|e| anyhow!("conexión: {e}"))?;
+                        .map_err(|_| anyhow!("{}", tr!("timed out sending an RDP frame")))?
+                        .map_err(|e| anyhow!("{}", tr!("connection: {e}", e = e)))?;
                 }
                 ActiveStageOutput::GraphicsUpdate(rect) => dirty_rects.push(rect),
                 ActiveStageOutput::Terminate(reason) => {
-                    tty.info(&format!("Sesión RDP terminada: {reason}"));
+                    tty.info(&tr!("RDP session ended: {reason}", reason = reason));
                     return Ok(());
                 }
                 ActiveStageOutput::DeactivateAll => {
@@ -878,7 +904,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                                 writer
                                     .write_all(buf.filled())
                                     .await
-                                    .map_err(|e| anyhow!("conexión: {e}"))?;
+                                    .map_err(|e| anyhow!("{}", tr!("connection: {e}", e = e)))?;
                             }
                             if let Activation::Finalized {
                                 desktop_size,
@@ -900,7 +926,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                         }
                     })
                     .await
-                    .map_err(|_| anyhow!("tiempo de espera agotado reactivando la sesión RDP"))??;
+                    .map_err(|_| anyhow!("{}", tr!("timed out reactivating the RDP session")))??;
                     let (size, share_id, chunk_size, server_pointer, software_pointer) = negotiated;
                     if !stage.reactivate(
                         sequence.io_channel_id(),
@@ -910,7 +936,10 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
                         software_pointer,
                         chunk_size,
                     ) {
-                        bail!("RDP: el servidor negoció un tamaño de canal no válido al reactivar");
+                        bail!(
+                            "{}",
+                            tr!("RDP: the server negotiated an invalid channel size on reactivation")
+                        );
                     }
                     image = DecodedImage::new(PixelFormat::BgrA32, size.width, size.height);
                     remote
@@ -1024,7 +1053,7 @@ fn attach_channels(
         rdpdr = rdpdr.with_drives(Some(vec![(DRIVE_ID, name)]));
     }
     if o.printer {
-        rdpdr = rdpdr.with_printer(PRINTER_ID, "Impresora del Mac".into());
+        rdpdr = rdpdr.with_printer(PRINTER_ID, tr!("Mac printer").into());
     }
     connector.attach_static_channel(rdpdr);
 }
@@ -1069,10 +1098,10 @@ impl ClipState {
         let Some(c) = stage.get_svc_processor_mut::<CliprdrClient>() else {
             return Ok(Vec::new());
         };
-        let messages = f(c).map_err(|e| anyhow!("portapapeles: {e}"))?;
+        let messages = f(c).map_err(|e| anyhow!("{}", tr!("clipboard: {e}", e = e)))?;
         let frame = stage
             .process_svc_processor_messages(messages)
-            .map_err(|e| anyhow!("portapapeles: {e}"))?;
+            .map_err(|e| anyhow!("{}", tr!("clipboard: {e}", e = e)))?;
         Ok(frame_output(frame))
     }
 
@@ -1109,7 +1138,12 @@ impl ClipState {
         })
     }
 
-    fn on_event(&mut self, ev: ClipEvent, mode: ClipboardMode, stage: &mut ActiveStage) -> Result<Vec<ActiveStageOutput>> {
+    fn on_event(
+        &mut self,
+        ev: ClipEvent,
+        mode: ClipboardMode,
+        stage: &mut ActiveStage,
+    ) -> Result<Vec<ActiveStageOutput>> {
         match ev {
             ClipEvent::Ready => {
                 let formats = self.formats(mode);
@@ -1253,8 +1287,14 @@ mod tests {
     fn swapped_buttons() {
         let db = Database::new();
         let ops = operations(&Input::Mouse { x: 1, y: 1, buttons: 1 }, &db, true);
-        assert!(ops.iter().any(|o| matches!(o, Operation::MouseButtonPressed(MouseButton::Right))));
-        assert!(ops.iter().any(|o| matches!(o, Operation::MouseButtonReleased(MouseButton::Left))));
+        assert!(
+            ops.iter()
+                .any(|o| matches!(o, Operation::MouseButtonPressed(MouseButton::Right)))
+        );
+        assert!(
+            ops.iter()
+                .any(|o| matches!(o, Operation::MouseButtonReleased(MouseButton::Left)))
+        );
     }
 
     #[test]
@@ -1408,7 +1448,7 @@ mod real {
             ..Default::default()
         };
         let s = connect_session(target.clone());
-        wait(&s, "Contraseña de ana");
+        wait(&s, "Password for ana");
         s.write(b"s3cr3t\r".to_vec());
         wait(&s, "(yes/no)");
         s.write(b"yes\r".to_vec());
@@ -1474,9 +1514,9 @@ mod real {
         // Second time: same server key, no question; a wrong password is refused.
         drop(s);
         let s = connect_session(target.clone());
-        wait(&s, "Contraseña de ana");
+        wait(&s, "Password for ana");
         s.write(b"mala\r".to_vec());
-        wait(&s, "Pulsa R");
+        wait(&s, "Press R");
         assert!(!screen(&s).contains("(yes/no)"), "{}", screen(&s));
         drop(s);
 
@@ -1488,7 +1528,7 @@ mod real {
             gateway: Some(crate::gateway::testing::socks5_gateway(sport)),
             ..target
         });
-        wait(&s, "Contraseña de ana");
+        wait(&s, "Password for ana");
         s.write(b"s3cr3t\r".to_vec());
         wait(&s, "(yes/no)");
         assert_eq!(seen.lock().unwrap().as_slice(), [format!("rdp-interno:{port}")]);

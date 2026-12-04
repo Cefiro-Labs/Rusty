@@ -24,7 +24,7 @@ impl ForwardKind {
     pub fn label(self) -> &'static str {
         match self {
             ForwardKind::Local => "Local",
-            ForwardKind::Remote => "Remota",
+            ForwardKind::Remote => tr!("Remote"),
             ForwardKind::Dynamic => "SOCKS",
         }
     }
@@ -73,7 +73,7 @@ fn fields(spec: &str) -> Vec<String> {
 impl Forward {
     pub fn parse(&self) -> Result<Parsed, String> {
         let f = fields(self.spec.trim());
-        let port = |s: &str| s.trim().parse::<u16>().map_err(|_| format!("puerto no válido: «{s}»"));
+        let port = |s: &str| s.trim().parse::<u16>().map_err(|_| tr!("invalid port: “{s}”", s = s));
         let default_bind = "127.0.0.1".to_string();
         match (self.kind, f.as_slice()) {
             (ForwardKind::Dynamic, [p]) => Ok(Parsed {
@@ -100,18 +100,18 @@ impl Forward {
                 host: h.clone(),
                 port: port(hp)?,
             }),
-            (ForwardKind::Dynamic, _) => Err("formato: [dirección:]puerto".into()),
-            _ => Err("formato: [dirección:]puerto:destino:puerto".into()),
+            (ForwardKind::Dynamic, _) => Err(tr!("format: [address:]port").into()),
+            _ => Err(tr!("format: [address:]port:destination:port").into()),
         }
     }
 
     /// "localhost:8080 → db:5432" style description.
     pub fn describe(&self) -> String {
         match (self.kind, self.parse()) {
-            (ForwardKind::Dynamic, Ok(p)) => format!("SOCKS en {}:{}", p.bind_addr, p.bind_port),
+            (ForwardKind::Dynamic, Ok(p)) => tr!("SOCKS on {}:{}", p.bind_addr, p.bind_port),
             (ForwardKind::Local, Ok(p)) => format!("{}:{} → {}:{}", p.bind_addr, p.bind_port, p.host, p.port),
             (ForwardKind::Remote, Ok(p)) => {
-                format!("remoto {}:{} → {}:{}", p.bind_addr, p.bind_port, p.host, p.port)
+                tr!("remote {}:{} → {}:{}", p.bind_addr, p.bind_port, p.host, p.port)
             }
             (_, Err(e)) => format!("{} (error: {e})", self.spec),
         }
@@ -339,7 +339,7 @@ impl Forwards {
                         .unwrap_or_else(|e| e.into_inner())
                         .remove(&(p.bind_addr, p.bind_port as u32));
                 }
-                return Err(format!("el servidor no lo permite ({e})"));
+                return Err(tr!("the server doesn't allow it ({e})", e = e));
             }
         };
         let port = if p.bind_port == 0 { bound } else { p.bind_port as u32 };
@@ -378,7 +378,7 @@ type Reply = Box<dyn Fn(bool) -> Vec<u8> + Send>;
 pub async fn socks_handshake(s: &mut TcpStream) -> Result<(String, u16, Reply), String> {
     tokio::time::timeout(std::time::Duration::from_secs(10), socks_handshake_inner(s))
         .await
-        .map_err(|_| "tiempo de espera agotado en handshake SOCKS".to_string())?
+        .map_err(|_| tr!("timed out in the SOCKS handshake").to_string())?
 }
 
 async fn socks_handshake_inner(s: &mut TcpStream) -> Result<(String, u16, Reply), String> {
@@ -391,17 +391,17 @@ async fn socks_handshake_inner(s: &mut TcpStream) -> Result<(String, u16, Reply)
             s.read_exact(&mut methods).await.map_err(e)?;
             if !methods.contains(&0) {
                 let _ = s.write_all(&[5, 0xff]).await;
-                return Err("SOCKS5 sin método admitido".into());
+                return Err(tr!("SOCKS5 without a supported method").into());
             }
             s.write_all(&[5, 0]).await.map_err(e)?;
             let mut hdr = [0u8; 4];
             s.read_exact(&mut hdr).await.map_err(e)?;
             if hdr[0] != 5 {
-                return Err("SOCKS5: versión inválida en petición".into());
+                return Err(tr!("SOCKS5: invalid version in request").into());
             }
             if hdr[1] != 1 {
                 let _ = s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]).await;
-                return Err("solo CONNECT".into());
+                return Err(tr!("CONNECT only").into());
             }
             let host = match hdr[3] {
                 1 => {
@@ -420,7 +420,7 @@ async fn socks_handshake_inner(s: &mut TcpStream) -> Result<(String, u16, Reply)
                     s.read_exact(&mut a).await.map_err(e)?;
                     std::net::Ipv6Addr::from(a).to_string()
                 }
-                _ => return Err("tipo de dirección desconocido".into()),
+                _ => return Err(tr!("unknown address type").into()),
             };
             let port = s.read_u16().await.map_err(e)?;
             Ok((
@@ -439,7 +439,7 @@ async fn socks_handshake_inner(s: &mut TcpStream) -> Result<(String, u16, Reply)
             while s.read_u8().await.map_err(e)? != 0 {
                 uid_len += 1;
                 if uid_len > 255 {
-                    return Err("SOCKS4: user id demasiado largo".into());
+                    return Err(tr!("SOCKS4: user id too long").into());
                 }
             }
             let host = if ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] != 0 {
@@ -451,7 +451,7 @@ async fn socks_handshake_inner(s: &mut TcpStream) -> Result<(String, u16, Reply)
                         break;
                     }
                     if d.len() >= 255 {
-                        return Err("SOCKS4a: dominio demasiado largo".into());
+                        return Err(tr!("SOCKS4a: domain too long").into());
                     }
                     d.push(b);
                 }
@@ -460,7 +460,7 @@ async fn socks_handshake_inner(s: &mut TcpStream) -> Result<(String, u16, Reply)
                 std::net::Ipv4Addr::from(ip).to_string()
             };
             if cmd != 1 {
-                return Err("solo CONNECT".into());
+                return Err(tr!("CONNECT only").into());
             }
             Ok((
                 host,
@@ -468,7 +468,7 @@ async fn socks_handshake_inner(s: &mut TcpStream) -> Result<(String, u16, Reply)
                 Box::new(|ok| vec![0, if ok { 90 } else { 91 }, 0, 0, 0, 0, 0, 0]),
             ))
         }
-        _ => Err("no es SOCKS".into()),
+        _ => Err(tr!("not SOCKS").into()),
     }
 }
 

@@ -50,10 +50,10 @@ impl AuthMethod {
 
     pub fn label(self) -> &'static str {
         match self {
-            AuthMethod::Auto => "Automático",
+            AuthMethod::Auto => tr!("Auto"),
             AuthMethod::Agent => "ssh-agent",
-            AuthMethod::Key => "Clave",
-            AuthMethod::Password => "Contraseña",
+            AuthMethod::Key => tr!("Key"),
+            AuthMethod::Password => tr!("Password"),
         }
     }
 }
@@ -74,9 +74,9 @@ impl HostKeyPolicy {
     pub const ALL: [HostKeyPolicy; 3] = [HostKeyPolicy::Ask, HostKeyPolicy::AcceptNew, HostKeyPolicy::Strict];
     pub fn label(self) -> &'static str {
         match self {
-            HostKeyPolicy::Ask => "Preguntar",
-            HostKeyPolicy::AcceptNew => "Aceptar las nuevas",
-            HostKeyPolicy::Strict => "Solo las conocidas",
+            HostKeyPolicy::Ask => tr!("Ask"),
+            HostKeyPolicy::AcceptNew => tr!("Accept new ones"),
+            HostKeyPolicy::Strict => tr!("Known ones only"),
         }
     }
 }
@@ -487,7 +487,7 @@ impl Client {
             Some(p) => Ok(p.clone()),
             None => dirs::home_dir()
                 .map(|h| h.join(".ssh/known_hosts"))
-                .ok_or_else(|| "no se pudo localizar el directorio HOME".to_string()),
+                .ok_or_else(|| tr!("couldn't find the HOME folder").to_string()),
         }
     }
 
@@ -497,24 +497,24 @@ impl Client {
         let host_key = russh::keys::PublicKey::from(cert.public_key().clone());
         let ca_key = russh::keys::PublicKey::from(cert.signature_key().clone());
         if is_revoked_key(&kh_file, &host_key) || is_revoked_key(&kh_file, &ca_key) {
-            return Err("clave o CA revocada en known_hosts".into());
+            return Err(tr!("key or CA revoked in known_hosts").into());
         }
         if !cert.critical_options().is_empty() {
-            return Err("el certificado contiene opciones críticas no admitidas".into());
+            return Err(tr!("the certificate has unsupported critical options").into());
         }
         let cas = cert_authorities(&kh_file, &self.host, self.port);
         if cas.is_empty() {
-            return Err("ninguna @cert-authority de known_hosts cubre este host".into());
+            return Err(tr!("no @cert-authority in known_hosts covers this host").into());
         }
         if cert.cert_type() != russh::keys::ssh_key::certificate::CertType::Host {
-            return Err("no es un certificado de host".into());
+            return Err(tr!("not a host certificate").into());
         }
         let fps: Vec<_> = cas.iter().map(|k| k.fingerprint(HashAlg::Sha256)).collect();
         cert.validate(fps.iter())
-            .map_err(|e| format!("certificado no válido: {e}"))?;
+            .map_err(|e| tr!("invalid certificate: {e}", e = e))?;
         let principals = cert.valid_principals();
         if !principals.is_empty() && !principals.iter().any(|p| p == &self.host) {
-            return Err(format!("el certificado no es para «{}»", self.host));
+            return Err(tr!("the certificate isn't for “{}”", self.host));
         }
         Ok(())
     }
@@ -529,15 +529,15 @@ impl client::Handler for Client {
             PublicKeyOrCertificate::PublicKey { key, .. } => key,
             PublicKeyOrCertificate::Certificate(cert) => match self.check_certificate(cert) {
                 Ok(()) => {
-                    self.tty.info(&format!(
-                        "Certificado de host válido (firmado por {}).",
+                    self.tty.info(&tr!(
+                        "Valid host certificate (signed by {}).",
                         cert.signature_key().fingerprint(HashAlg::Sha256)
                     ));
                     return Ok(true);
                 }
                 Err(why) => {
                     // Like OpenSSH: fall back to the plain host key.
-                    self.tty.info(&format!("Certificado de host no aceptado: {why}."));
+                    self.tty.info(&tr!("Host certificate not accepted: {why}.", why = why));
                     plain = russh::keys::PublicKey::from(cert.public_key().clone());
                     &plain
                 }
@@ -548,8 +548,8 @@ impl client::Handler for Client {
         match russh::keys::check_known_hosts_path(&self.host, self.port, key, file) {
             Ok(true) => Ok(true),
             Ok(false) if self.host_key == HostKeyPolicy::Strict => {
-                self.tty.error(&format!(
-                    "'{}' no está en known_hosts y el perfil solo admite claves conocidas. Conexión rechazada.",
+                self.tty.error(&tr!(
+                    "'{}' isn't in known_hosts and the connection only accepts known keys. Connection refused.",
                     self.host
                 ));
                 Ok(false)
@@ -557,19 +557,20 @@ impl client::Handler for Client {
             Ok(false) if self.host_key == HostKeyPolicy::AcceptNew => {
                 let fp = key.fingerprint(HashAlg::Sha256);
                 match russh::keys::known_hosts::learn_known_hosts_path(&self.host, self.port, key, file) {
-                    Ok(()) => self.tty.info(&format!(
-                        "'{}' añadido a known_hosts ({} {fp}).",
+                    Ok(()) => self.tty.info(&tr!(
+                        "'{}' added to known_hosts ({} {fp}).",
                         self.host,
-                        key.algorithm().as_str()
+                        key.algorithm().as_str(),
+                        fp = fp
                     )),
-                    Err(e) => self.tty.error(&format!("No se pudo guardar en known_hosts: {e}")),
+                    Err(e) => self.tty.error(&tr!("Couldn't save to known_hosts: {e}", e = e)),
                 }
                 Ok(true)
             }
             Ok(false) => {
                 let fp = key.fingerprint(HashAlg::Sha256);
-                self.tty.print(&format!(
-                    "No se puede verificar la autenticidad de '{}'.\nHuella {} {}.\n",
+                self.tty.print(&tr!(
+                    "The authenticity of '{}' can't be established.\n{} key fingerprint is {}.\n",
                     self.host,
                     key.algorithm().as_str(),
                     fp
@@ -578,16 +579,16 @@ impl client::Handler for Client {
                 loop {
                     let a = self
                         .tty
-                        .read_line("¿Seguro que quieres conectar? (yes/no): ", true)
+                        .read_line(tr!("Are you sure you want to continue connecting (yes/no)? "), true)
                         .await?;
                     match a.trim().to_ascii_lowercase().as_str() {
                         "yes" | "y" | "si" | "sí" => {
                             if let Err(e) =
                                 russh::keys::known_hosts::learn_known_hosts_path(&self.host, self.port, key, file)
                             {
-                                self.tty.error(&format!("No se pudo guardar en known_hosts: {e}"));
+                                self.tty.error(&tr!("Couldn't save to known_hosts: {e}", e = e));
                             } else {
-                                self.tty.info(&format!("'{}' añadido a known_hosts.", self.host));
+                                self.tty.info(&tr!("'{}' added to known_hosts.", self.host));
                             }
                             return Ok(true);
                         }
@@ -597,14 +598,11 @@ impl client::Handler for Client {
                 }
             }
             Err(russh::keys::Error::KeyChanged { line }) => {
-                self.tty.error(&format!(
-                    "¡ATENCIÓN! LA CLAVE DEL HOST HA CAMBIADO (known_hosts línea {line}).\n\
-                     Alguien podría estar interceptando la conexión. Conexión rechazada."
-                ));
+                self.tty.error(&tr!("WARNING! THE HOST KEY HAS CHANGED (known_hosts line {line}).\nSomeone could be intercepting the connection. Connection refused.", line = line));
                 Ok(false)
             }
             Err(e) => {
-                self.tty.error(&format!("Error leyendo known_hosts: {e}"));
+                self.tty.error(&tr!("Error reading known_hosts: {e}", e = e));
                 Ok(false)
             }
         }
@@ -687,10 +685,11 @@ impl client::Handler for Client {
         tokio::spawn(async move {
             if let Err(e) = x11_bridge(&display, channel).await {
                 if e.kind() == std::io::ErrorKind::PermissionDenied {
-                    tty.error(&format!("X11: conexión rechazada ({e})."));
+                    tty.error(&tr!("X11: connection refused ({e}).", e = e));
                 } else {
-                    tty.error(&format!(
-                        "X11: no se pudo abrir el servidor X local ({e}). ¿Está XQuartz abierto?"
+                    tty.error(&tr!(
+                        "X11: couldn't open the local X server ({e}). Is XQuartz running?",
+                        e = e
                     ));
                 }
             }
@@ -707,7 +706,7 @@ async fn x11_bridge(display: &crate::x11::Display, channel: russh::Channel<clien
     let bad = |e: String| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e);
     let mut header = [0u8; crate::x11::SETUP_HEADER];
     remote.read_exact(&mut header).await?;
-    let body_len = crate::x11::setup_body_len(&header).ok_or_else(|| bad("petición X11 mal formada".into()))?;
+    let body_len = crate::x11::setup_body_len(&header).ok_or_else(|| bad(tr!("malformed X11 request").into()))?;
     let mut body = vec![0u8; body_len];
     remote.read_exact(&mut body).await?;
     let setup = display.rewrite_setup(&header, &body).map_err(bad)?;
@@ -810,7 +809,7 @@ fn connect_and_auth<'a>(
 ) -> ConnectFut<'a> {
     Box::pin(async move {
         if depth > 8 {
-            bail!("demasiados saltos ProxyJump");
+            bail!("{}", tr!("too many ProxyJump hops"));
         }
         let user_wait = Arc::new(UserWait::default());
         let handler = Client {
@@ -823,14 +822,14 @@ fn connect_and_auth<'a>(
             known_hosts: target.gateway.as_ref().map(|g| g.known_hosts_path()),
         };
         let timeout = std::time::Duration::from_secs(u64::from(target.options.connect_timeout_secs.max(1)));
-        let late = || anyhow!("tiempo de espera agotado conectando a {}:{}", target.host, target.port);
+        let late = || anyhow!("{}", tr!("timed out connecting to {}:{}", target.host, target.port));
         let mut jumps = Vec::new();
         let mut handle = if let Some(jump) = &target.proxy_jump {
             // "a,b,c" means a -> b -> c -> target: connect to the last hop
             // through the ones before it, which replace its own ProxyJump.
             let hops: Vec<&str> = jump.split(',').map(str::trim).filter(|h| !h.is_empty()).collect();
             let Some((last, earlier)) = hops.split_last() else {
-                bail!("ProxyJump vacío");
+                bail!("{}", tr!("empty ProxyJump"));
             };
             let cfg = tokio::task::spawn_blocking(SshConfig::load_default)
                 .await
@@ -846,12 +845,12 @@ fn connect_and_auth<'a>(
                 env: BTreeMap::new(),
                 ..target.options.clone()
             };
-            tty.info(&format!("Saltando a través de {}…", jt.label()));
+            tty.info(&tr!("Jumping through {}…", jt.label()));
             let (jh, mut inner_jumps) = connect_and_auth(&jt, tty, depth + 1, None).await?;
             let ch = jh
                 .channel_open_direct_tcpip(target.host.clone(), target.port as u32, "127.0.0.1", 0)
                 .await
-                .context("abriendo túnel ProxyJump")?;
+                .context(tr!("opening the ProxyJump tunnel"))?;
             let stream = ch.into_stream();
             jumps.push(jh);
             jumps.append(&mut inner_jumps);
@@ -864,9 +863,9 @@ fn connect_and_auth<'a>(
             .ok_or_else(late)??
         } else if let Some(gw) = &target.gateway {
             if target.proxy.kind != crate::proxy::ProxyKind::None {
-                tty.info("El gateway sustituye al proxy del perfil.");
+                tty.info(tr!("The gateway replaces the connection's proxy."));
             }
-            tty.info(&format!("Saliendo por el gateway «{}»…", gw.name));
+            tty.info(&tr!("Going through the gateway “{}”…", gw.name));
             let stream = crate::gateway::connect_with_policy(
                 gw,
                 &target.host,
@@ -893,7 +892,7 @@ fn connect_and_auth<'a>(
             .await
             .ok_or_else(late)??
         } else {
-            tty.info(&format!("Usando proxy {}…", target.proxy.kind.label()));
+            tty.info(&tr!("Using proxy {}…", target.proxy.kind.label()));
             let stream = tokio::time::timeout(
                 timeout,
                 crate::proxy::connect_logged(&target.proxy, &target.host, target.port, &target.user, {
@@ -931,7 +930,7 @@ pub(crate) async fn open_tunnel(
 ) -> Result<Box<dyn crate::proxy::Stream>> {
     let hops: Vec<&str> = jump.split(',').map(str::trim).filter(|h| !h.is_empty()).collect();
     let Some((last, earlier)) = hops.split_last() else {
-        bail!("falta el servidor SSH del gateway");
+        bail!("{}", tr!("the gateway's SSH server is missing"));
     };
     let cfg = tokio::task::spawn_blocking(SshConfig::load_default)
         .await
@@ -943,15 +942,24 @@ pub(crate) async fn open_tunnel(
     jt.options.host_key = host_key;
     // A jump gateway that hangs from another gateway is reached through it.
     jt.gateway = via.cloned();
-    tty.info(&format!("Saltando a través de {}…", jt.label()));
+    tty.info(&tr!("Jumping through {}…", jt.label()));
     let (jh, hops) = connect_and_auth(&jt, tty, 1, None).await?;
     let ch = tokio::time::timeout(
         std::time::Duration::from_secs(20),
         jh.channel_open_direct_tcpip(host.to_string(), u32::from(port), "127.0.0.1", 0),
     )
     .await
-    .map_err(|_| anyhow!("tiempo de espera agotado abriendo el túnel a {host}:{port}"))?
-    .with_context(|| format!("abriendo el túnel a {host}:{port}"))?;
+    .map_err(|_| {
+        anyhow!(
+            "{}",
+            tr!(
+                "timed out opening the tunnel to {host}:{port}",
+                host = host,
+                port = port
+            )
+        )
+    })?
+    .with_context(|| tr!("opening the tunnel to {host}:{port}", host = host, port = port))?;
     Ok(Box::new(Tunnel {
         stream: ch.into_stream(),
         _jumps: (jh, hops),
@@ -1086,14 +1094,14 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
                 let mut key = None;
                 for _ in 0..3 {
                     let pass = tty
-                        .read_line(&format!("Frase de paso para {}: ", path.display()), false)
+                        .read_line(&tr!("Passphrase for {}: ", path.display()), false)
                         .await?;
                     match russh::keys::load_secret_key(path, Some(&pass)) {
                         Ok(k) => {
                             key = Some(k);
                             break;
                         }
-                        Err(_) => tty.error("Frase de paso incorrecta."),
+                        Err(_) => tty.error(tr!("Wrong passphrase.")),
                     }
                 }
                 match key {
@@ -1111,9 +1119,13 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
 
     if !use_password {
         bail!(
-            "autenticación fallida para {user}@{} (método: {})",
-            target.host,
-            m.label()
+            "{}",
+            tr!(
+                "authentication failed for {user}@{} (method: {})",
+                user = user,
+                target.host,
+                m.label()
+            )
         );
     }
 
@@ -1141,7 +1153,7 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
                         if let Some(id) = &target.keychain_id {
                             crate::keychain::forget(id);
                         }
-                        tty.error("La contraseña guardada ya no es válida.");
+                        tty.error(tr!("The saved password is no longer valid."));
                     }
                     break;
                 }
@@ -1172,7 +1184,7 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
                             if let Some(id) = &target.keychain_id {
                                 crate::keychain::forget(id);
                             }
-                            tty.error("La contraseña guardada ya no es válida.");
+                            tty.error(tr!("The saved password is no longer valid."));
                             retyping = true;
                         }
                     }
@@ -1211,7 +1223,7 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
         if let Some(id) = &target.keychain_id {
             crate::keychain::forget(id);
         }
-        tty.error("La contraseña guardada ya no es válida.");
+        tty.error(tr!("The saved password is no longer valid."));
     }
     for _ in 0..3 {
         let pass = tty
@@ -1221,9 +1233,12 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
             remember(&pass);
             return Ok(());
         }
-        tty.error("Permiso denegado, inténtalo de nuevo.");
+        tty.error(tr!("Permission denied, please try again."));
     }
-    bail!("autenticación fallida para {user}@{}", target.host)
+    bail!(
+        "{}",
+        tr!("authentication failed for {user}@{}", user = user, target.host)
+    )
 }
 
 /// Public key of an identity file, from its `.pub` sibling (no passphrase needed).
@@ -1307,10 +1322,7 @@ pub fn connect_session(target: SshTarget) -> Session {
         use crate::session::{LINK_CONNECTING, LINK_DOWN, set_link};
         loop {
             set_link(&link, LINK_CONNECTING);
-            tty.info(&format!(
-                "Conectando a {}@{}:{}…",
-                target.user, target.host, target.port
-            ));
+            tty.info(&tr!("Connecting to {}@{}:{}…", target.user, target.host, target.port));
             let result = run_shell(&target, &tty, &resize_rx, &handle_slot, &forwards, &link).await;
             if result.is_err() {
                 // Failed after connecting: don't leave listeners or the
@@ -1321,19 +1333,19 @@ pub fn connect_session(target: SshTarget) -> Session {
             let was_up = link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
             let why = match result {
                 Ok(End::Exited) | Ok(End::TabClosed) => break,
-                Ok(End::Lost) => "Se ha perdido la conexión.".to_string(),
+                Ok(End::Lost) => tr!("The connection was lost.").to_string(),
                 Err(e) => format!("{e:#}"),
             };
             set_link(&link, LINK_DOWN);
             tty.error(&format!("\n{why}"));
             if was_up && target.options.auto_reconnect {
-                tty.info(crate::session::AUTO_RECONNECT_HINT);
+                tty.info(crate::i18n::tr(crate::session::AUTO_RECONNECT_HINT));
                 if crate::session::auto_reconnect_countdown(&tty.keys).await {
                     tty.print("\n");
                     continue;
                 }
             }
-            tty.info(crate::session::RECONNECT_HINT);
+            tty.info(crate::i18n::tr(crate::session::RECONNECT_HINT));
             if crate::session::wait_reconnect_choice_async(&tty.keys).await {
                 tty.print("\n");
                 continue;
@@ -1390,7 +1402,7 @@ async fn run_shell(
     crate::session::set_link(link, crate::session::LINK_UP);
     forwards.start_all(&handle);
     for f in forwards.specs() {
-        tty.info(&format!("Redirección: {}", f.describe()));
+        tty.info(&tr!("Forwarding: {}", f.describe()));
     }
 
     // Use the latest known size for the PTY request.

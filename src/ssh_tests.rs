@@ -258,7 +258,7 @@ fn ssh_end_to_end() {
     s.write(b"yes\r".to_vec());
     wait_for(&s, "password:");
     s.write(b"wrong\r".to_vec());
-    wait_for(&s, "Permiso denegado");
+    wait_for(&s, "Permission denied");
     s.write(b"secret\r".to_vec());
     wait_for(&s, "bienvenido");
     s.write("hola ñandú\r".as_bytes().to_vec());
@@ -309,8 +309,8 @@ fn ssh_end_to_end() {
 
     // Connection lost -> offer to reconnect; "r" reconnects on the same tab.
     s2.write(b"corta\r".to_vec());
-    wait_for(&s2, "Pulsa R");
-    assert!(screen(&s2).contains("perdido"), "{}", screen(&s2));
+    wait_for(&s2, "Press R");
+    assert!(screen(&s2).contains("lost"), "{}", screen(&s2));
     assert!(s2.ssh_handle.lock().unwrap().is_none(), "sin conexión mientras espera");
     s2.write(b"r".to_vec());
     wait_count(&s2, "password:", 2);
@@ -322,7 +322,7 @@ fn ssh_end_to_end() {
     // A clean `exit` closes the tab instead of offering to reconnect.
     s2.write(b"exit\r".to_vec());
     wait_exited(&s2);
-    assert_eq!(screen(&s2).matches("Pulsa R").count(), 1, "exit no ofrece reconectar");
+    assert_eq!(screen(&s2).matches("Press R").count(), 1, "exit no ofrece reconectar");
 
     // Through a SOCKS5 gateway: the name is resolved by the proxy, and the
     // host key goes to the gateway's own known_hosts, so the same address
@@ -335,7 +335,7 @@ fn ssh_end_to_end() {
         ..target.clone()
     });
     wait_for(&s3, "(yes/no)");
-    assert!(screen(&s3).contains("gateway «Prueba»"), "{}", screen(&s3));
+    assert!(screen(&s3).contains("gateway “Prueba”"), "{}", screen(&s3));
     s3.write(b"yes\r".to_vec());
     wait_for(&s3, "password:");
     s3.write(b"secret\r".to_vec());
@@ -612,7 +612,7 @@ fn real_openssh_extras() {
         ..Default::default()
     };
     let s = connect_session(target);
-    wait_for(&s, "Certificado de host válido");
+    wait_for(&s, "Valid host certificate");
     assert!(!screen(&s).contains("(yes/no)"), "el certificado evita la pregunta");
     let fw = s.forwards.clone().unwrap();
     let start = Instant::now();
@@ -689,6 +689,6 @@ fn real_openssh_extras() {
         ..Default::default()
     });
     wait_for(&s, "(yes/no)");
-    assert!(screen(&s).contains("no aceptado"), "{}", screen(&s));
+    assert!(screen(&s).contains("not accepted"), "{}", screen(&s));
     let _ = std::fs::remove_file(&sock);
 }

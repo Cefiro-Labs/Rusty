@@ -119,7 +119,13 @@ fn setting_row(title: &'static str, subtitle: Option<&'static str>, control: imp
                         .child(title),
                 )
                 .when_some(subtitle, |d, sub| {
-                    d.child(div().w_full().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(sub))
+                    d.child(
+                        div()
+                            .w_full()
+                            .text_size(px(11.5))
+                            .text_color(to_hsla(t.muted))
+                            .child(sub),
+                    )
                 }),
         )
         .child(div().flex_none().child(control))
@@ -151,7 +157,13 @@ fn setting_row_stacked(title: &'static str, subtitle: Option<&'static str>, cont
                         .child(title),
                 )
                 .when_some(subtitle, |d, sub| {
-                    d.child(div().w_full().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(sub))
+                    d.child(
+                        div()
+                            .w_full()
+                            .text_size(px(11.5))
+                            .text_color(to_hsla(t.muted))
+                            .child(sub),
+                    )
                 }),
         )
         .child(div().w_full().min_w_0().child(control))
@@ -220,17 +232,25 @@ fn query_vm_state() -> VmState {
 fn format_uptime(secs: u64) -> String {
     let mins = secs / 60;
     if mins == 0 {
-        "menos de un minuto".into()
+        tr!("less than a minute").into()
     } else if mins < 60 {
         format!("{mins} min")
     } else if mins < 24 * 60 {
         let h = mins / 60;
         let m = mins % 60;
-        if m == 0 { format!("{h} h") } else { format!("{h} h {m} min") }
+        if m == 0 {
+            format!("{h} h")
+        } else {
+            format!("{h} h {m} min")
+        }
     } else {
         let d = mins / (24 * 60);
         let h = (mins % (24 * 60)) / 60;
-        if h == 0 { format!("{d} d") } else { format!("{d} d {h} h") }
+        if h == 0 {
+            format!("{d} d")
+        } else {
+            format!("{d} d {h} h")
+        }
     }
 }
 
@@ -264,7 +284,7 @@ impl SettingsDialog {
                         }
                         None if typed.is_empty() => d.font_error = None,
                         None => {
-                            d.font_error = Some(format!("«{typed}» no es una fuente monoespaciada instalada."));
+                            d.font_error = Some(tr!("“{typed}” is not an installed monospaced font.", typed = typed));
                         }
                     }
                     cx.notify();
@@ -279,9 +299,7 @@ impl SettingsDialog {
         window.focus(&focus);
         let vm_poll = cx.spawn(async move |this, cx| {
             loop {
-                let on_gateways = this
-                    .read_with(cx, |d, _| d.tab == Tab::Gateways)
-                    .unwrap_or(false);
+                let on_gateways = this.read_with(cx, |d, _| d.tab == Tab::Gateways).unwrap_or(false);
                 if on_gateways {
                     let vm = cx.background_executor().spawn(async { query_vm_state() }).await;
                     if this
@@ -326,54 +344,68 @@ impl SettingsDialog {
         let solid_count = total - grad_count;
 
         let filter_bar = [
-            (ThemeFilter::All, format!("Todos ({total})")),
-            (ThemeFilter::Gradient, format!("Con gradiente ({grad_count})")),
-            (ThemeFilter::Solid, format!("Colores fijos ({solid_count})")),
+            (ThemeFilter::All, tr!("All ({total})", total = total)),
+            (
+                ThemeFilter::Gradient,
+                tr!("Gradient ({grad_count})", grad_count = grad_count),
+            ),
+            (
+                ThemeFilter::Solid,
+                tr!("Solid colors ({solid_count})", solid_count = solid_count),
+            ),
         ]
         .into_iter()
         .fold(div().w_full().flex().flex_wrap().gap(px(6.)), |d, (mode, label)| {
             let on = self.theme_filter == mode;
             d.child(
-                ui::chip(SharedString::from(format!("tf-{label}")), label, on).on_click(
-                    cx.listener(move |dlg, _, _, cx| {
+                ui::chip(SharedString::from(format!("tf-{label}")), label, on).on_click(cx.listener(
+                    move |dlg, _, _, cx| {
                         dlg.theme_filter = mode;
                         cx.notify();
-                    }),
-                ),
+                    },
+                )),
             )
         });
 
         let grad_controls = active_grad.map(|g| {
-            let intensities = [0.15f32, 0.30, 0.45, 0.70, 1.0]
-                .into_iter()
-                .fold(div().w_full().flex().flex_wrap().gap(px(6.)), |d, v| {
+            let intensities = [0.15f32, 0.30, 0.45, 0.70, 1.0].into_iter().fold(
+                div().w_full().flex().flex_wrap().gap(px(6.)),
+                |d, v| {
                     let pct = (v * 100.0).round() as u8;
                     let on = (st.gradient_intensity - v).abs() < 0.03;
                     d.child(
                         ui::chip(SharedString::from(format!("gi-{pct}")), format!("{pct}%"), on)
                             .on_click(move |_, _, cx| change(|s| s.gradient_intensity = v, cx)),
                     )
-                });
+                },
+            );
 
-            let dirs = crate::gradients::Direction::ALL
-                .into_iter()
-                .fold(div().flex().gap(px(6.)), |d, (dir, label)| {
-                    d.child(
-                        ui::chip(
-                            SharedString::from(format!("gdir-{label}")),
-                            label,
-                            st.gradient_direction == dir,
+            let dirs =
+                crate::gradients::Direction::ALL
+                    .into_iter()
+                    .fold(div().flex().gap(px(6.)), |d, (dir, label)| {
+                        d.child(
+                            ui::chip(
+                                SharedString::from(format!("gdir-{label}")),
+                                label,
+                                st.gradient_direction == dir,
+                            )
+                            .on_click(move |_, _, cx| change(|s| s.gradient_direction = dir, cx)),
                         )
-                        .on_click(move |_, _, cx| change(|s| s.gradient_direction = dir, cx)),
-                    )
-                });
+                    });
 
-            let active_meta = format!("{:02}/{} · {} · {}", g.index, crate::gradients::GRADIENTS.len(), g.name, g.effect_label);
+            let active_meta = format!(
+                "{:02}/{} · {} · {}",
+                g.index,
+                crate::gradients::GRADIENTS.len(),
+                g.name,
+                crate::i18n::tr(g.effect_label)
+            );
 
             div()
                 .w_full()
                 .min_w_0()
-                .child(ui::section_heading("AJUSTES DEL GRADIENTE"))
+                .child(ui::section_heading(tr!("GRADIENT SETTINGS")))
                 .child(
                     ui::card()
                         .child(
@@ -420,20 +452,24 @@ impl SettingsDialog {
                         )
                         .child(ui::divider())
                         .child(setting_row_stacked(
-                            "Intensidad en terminal",
-                            Some("Mezcla el gradiente sobre el fondo del tema para mantener contraste al escribir"),
+                            tr!("Intensity in the terminal"),
+                            Some(tr!(
+                                "Blends the gradient over the theme background to keep contrast while typing"
+                            )),
                             intensities,
                         ))
                         .child(ui::divider())
-                        .child(setting_row("Dirección", None, dirs))
+                        .child(setting_row(tr!("Direction"), None, dirs))
                         .child(ui::divider())
                         .child(
                             div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
                                 ui::switch_row(
                                     "grad-effect",
                                     st.gradient_effect,
-                                    "Efecto de textura procedural",
-                                    Some("Trama vectorial nativa de cada tema (fluted glass, CRT, dither, líneas…)"),
+                                    tr!("Procedural texture effect"),
+                                    Some(tr!(
+                                        "Each theme's native vector pattern (fluted glass, CRT, dither, lines…)"
+                                    )),
                                 )
                                 .on_click(|_, _, cx| change(|s| s.gradient_effect = !s.gradient_effect, cx)),
                             ),
@@ -550,13 +586,7 @@ impl SettingsDialog {
                                             .text_ellipsis()
                                             .child(name),
                                     )
-                                    .child(
-                                        div()
-                                            .size(px(6.))
-                                            .flex_shrink_0()
-                                            .rounded_full()
-                                            .bg(to_hsla(th.accent)),
-                                    ),
+                                    .child(div().size(px(6.)).flex_shrink_0().rounded_full().bg(to_hsla(th.accent))),
                             )
                             .child(
                                 div()
@@ -566,7 +596,7 @@ impl SettingsDialog {
                                     .overflow_hidden()
                                     .whitespace_nowrap()
                                     .text_ellipsis()
-                                    .child(g.effect_label),
+                                    .child(crate::i18n::tr(g.effect_label)),
                             ),
                     )
                     .on_click(move |_, _, cx| change(|s| s.theme = name.to_string(), cx));
@@ -635,7 +665,9 @@ impl SettingsDialog {
                                             .flex()
                                             .gap(px(4.))
                                             .child(div().w(px(26.)).h(px(4.)).rounded_full().bg(to_hsla(th.ansi[2])))
-                                            .child(div().w(px(46.)).h(px(4.)).rounded_full().bg(to_hsla(th.foreground))),
+                                            .child(
+                                                div().w(px(46.)).h(px(4.)).rounded_full().bg(to_hsla(th.foreground)),
+                                            ),
                                     )
                                     .child(
                                         div()
@@ -675,9 +707,9 @@ impl SettingsDialog {
             }
         }
 
-        let opacity = [1.0f32, 0.95, 0.9, 0.85, 0.8, 0.7]
-            .into_iter()
-            .fold(div().w_full().flex().flex_wrap().gap(px(6.)), |d, o| {
+        let opacity = [1.0f32, 0.95, 0.9, 0.85, 0.8, 0.7].into_iter().fold(
+            div().w_full().flex().flex_wrap().gap(px(6.)),
+            |d, o| {
                 let label = format!("{}%", (o * 100.0).round());
                 d.child(
                     ui::chip(
@@ -687,7 +719,8 @@ impl SettingsDialog {
                     )
                     .on_click(move |_, _, cx| change(|s| s.opacity = o, cx)),
                 )
-            });
+            },
+        );
 
         div()
             .w_full()
@@ -703,7 +736,10 @@ impl SettingsDialog {
                     div()
                         .w_full()
                         .min_w_0()
-                        .child(ui::section_heading(format!("TEMAS CON GRADIENTE · {}", crate::gradients::GRADIENTS.len())))
+                        .child(ui::section_heading(tr!(
+                            "GRADIENT THEMES · {}",
+                            crate::gradients::GRADIENTS.len()
+                        )))
                         .child(grad_grid),
                 )
             })
@@ -712,14 +748,14 @@ impl SettingsDialog {
                     div()
                         .w_full()
                         .min_w_0()
-                        .child(ui::section_heading("COLORES FIJOS · OSCUROS"))
+                        .child(ui::section_heading(tr!("SOLID COLORS · DARK")))
                         .child(solid_dark_grid),
                 )
                 .child(
                     div()
                         .w_full()
                         .min_w_0()
-                        .child(ui::section_heading("COLORES FIJOS · CLAROS"))
+                        .child(ui::section_heading(tr!("SOLID COLORS · LIGHT")))
                         .child(solid_light_grid),
                 )
             })
@@ -727,12 +763,12 @@ impl SettingsDialog {
                 div()
                     .w_full()
                     .min_w_0()
-                    .child(ui::section_heading("VENTANA"))
+                    .child(ui::section_heading(tr!("WINDOW")))
                     .child(
                         ui::card()
                             .child(setting_row_stacked(
-                                "Opacidad",
-                                Some("Por debajo del 100% activa el desenfoque nativo de macOS"),
+                                tr!("Opacity"),
+                                Some(tr!("Below 100% turns on the native macOS blur")),
                                 opacity,
                             ))
                             .child(ui::divider())
@@ -741,8 +777,8 @@ impl SettingsDialog {
                                     ui::switch_row(
                                         "dim-panes",
                                         st.dim_inactive_panes,
-                                        "Atenuar paneles sin foco",
-                                        Some("Con la pestaña dividida, resalta el panel en el que escribes"),
+                                        tr!("Dim unfocused panes"),
+                                        Some(tr!("With a split tab, highlights the pane you are typing in")),
                                     )
                                     .on_click(|_, _, cx| change(|s| s.dim_inactive_panes = !s.dim_inactive_panes, cx)),
                                 ),
@@ -829,7 +865,7 @@ impl SettingsDialog {
 
         let weight = [
             (FontWeightChoice::Regular, "Normal"),
-            (FontWeightChoice::Medium, "Medio (más nítido)"),
+            (FontWeightChoice::Medium, tr!("Medium (sharper)")),
         ]
         .into_iter()
         .fold(div().w_full().flex().flex_wrap().gap(px(6.)), |d, (w, l)| {
@@ -837,9 +873,9 @@ impl SettingsDialog {
         });
 
         let cursor = [
-            (CursorKind::Block, "Bloque"),
-            (CursorKind::Beam, "Barra"),
-            (CursorKind::Underline, "Subrayado"),
+            (CursorKind::Block, tr!("Block")),
+            (CursorKind::Beam, tr!("Bar")),
+            (CursorKind::Underline, tr!("Underline")),
         ]
         .into_iter()
         .fold(div().flex().gap(px(6.)), |d, (k, l)| {
@@ -853,9 +889,15 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .gap(px(16.))
-            .child(div().w_full().min_w_0().child(ui::section_heading("VISTA PREVIA")).child(preview))
             .child(
-                div().w_full().min_w_0().child(ui::section_heading("FUENTE")).child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .child(ui::section_heading(tr!("PREVIEW")))
+                    .child(preview),
+            )
+            .child(
+                div().w_full().min_w_0().child(ui::section_heading(tr!("FONT"))).child(
                     ui::card()
                         .p(px(14.))
                         .gap(px(10.))
@@ -873,53 +915,62 @@ impl SettingsDialog {
                 ),
             )
             .child(
-                div().w_full().min_w_0().child(ui::section_heading("MÉTRICAS Y CURSOR")).child(
-                    ui::card()
-                        .child(setting_row(
-                            "Tamaño de fuente",
-                            None,
-                            stepper(
-                                "size",
-                                format!("{:.1} pt", st.font_size),
-                                |cx| change(|s| s.font_size = ((s.font_size - 0.5) * 2.0).round() / 2.0, cx),
-                                |cx| change(|s| s.font_size = ((s.font_size + 0.5) * 2.0).round() / 2.0, cx),
-                            ),
-                        ))
-                        .child(ui::divider())
-                        .child(setting_row(
-                            "Interlineado",
-                            None,
-                            stepper(
-                                "lh",
-                                format!("{:.2}", st.line_height),
-                                |cx| change(|s| s.line_height = ((s.line_height - 0.05) * 100.0).round() / 100.0, cx),
-                                |cx| change(|s| s.line_height = ((s.line_height + 0.05) * 100.0).round() / 100.0, cx),
-                            ),
-                        ))
-                        .child(ui::divider())
-                        .child(setting_row_stacked(
-                            "Grosor del trazo",
-                            Some("Recomendado «Medio» para máximo contraste en pantallas oscuras"),
-                            weight,
-                        ))
-                        .child(ui::divider())
-                        .child(setting_row("Cursor", None, cursor)),
-                ),
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .child(ui::section_heading(tr!("METRICS AND CURSOR")))
+                    .child(
+                        ui::card()
+                            .child(setting_row(
+                                tr!("Font size"),
+                                None,
+                                stepper(
+                                    "size",
+                                    format!("{:.1} pt", st.font_size),
+                                    |cx| change(|s| s.font_size = ((s.font_size - 0.5) * 2.0).round() / 2.0, cx),
+                                    |cx| change(|s| s.font_size = ((s.font_size + 0.5) * 2.0).round() / 2.0, cx),
+                                ),
+                            ))
+                            .child(ui::divider())
+                            .child(setting_row(
+                                tr!("Line spacing"),
+                                None,
+                                stepper(
+                                    "lh",
+                                    format!("{:.2}", st.line_height),
+                                    |cx| {
+                                        change(|s| s.line_height = ((s.line_height - 0.05) * 100.0).round() / 100.0, cx)
+                                    },
+                                    |cx| {
+                                        change(|s| s.line_height = ((s.line_height + 0.05) * 100.0).round() / 100.0, cx)
+                                    },
+                                ),
+                            ))
+                            .child(ui::divider())
+                            .child(setting_row_stacked(
+                                tr!("Stroke weight"),
+                                Some(tr!("“Medium” is recommended for the best contrast on dark screens")),
+                                weight,
+                            ))
+                            .child(ui::divider())
+                            .child(setting_row("Cursor", None, cursor)),
+                    ),
             )
     }
 
     fn render_behavior(&self, st: &Settings) -> Div {
-        let right_click = [(RightClick::Menu, "Menú contextual"), (RightClick::Paste, "Pegar")]
-            .into_iter()
-            .fold(div().flex().gap(px(6.)), |d, (k, l)| {
-                d.child(
-                    ui::chip(l, l, st.right_click == k).on_click(move |_, _, cx| change(|s| s.right_click = k, cx)),
-                )
-            });
+        let right_click = [
+            (RightClick::Menu, tr!("Context menu")),
+            (RightClick::Paste, tr!("Paste")),
+        ]
+        .into_iter()
+        .fold(div().flex().gap(px(6.)), |d, (k, l)| {
+            d.child(ui::chip(l, l, st.right_click == k).on_click(move |_, _, cx| change(|s| s.right_click = k, cx)))
+        });
 
-        let scrollback = [1_000usize, 5_000, 10_000, 50_000, 100_000]
-            .into_iter()
-            .fold(div().w_full().flex().flex_wrap().gap(px(6.)), |d, n| {
+        let scrollback = [1_000usize, 5_000, 10_000, 50_000, 100_000].into_iter().fold(
+            div().w_full().flex().flex_wrap().gap(px(6.)),
+            |d, n| {
                 let label = if n >= 1000 {
                     format!("{}k", n / 1000)
                 } else {
@@ -929,11 +980,29 @@ impl SettingsDialog {
                     ui::chip(SharedString::from(format!("sb-{n}")), label, st.scrollback == n)
                         .on_click(move |_, _, cx| change(|s| s.scrollback = n, cx)),
                 )
+            },
+        );
+
+        let current = crate::i18n::Lang::from_code(&st.language);
+        let languages = crate::i18n::Lang::ALL
+            .into_iter()
+            .fold(div().flex().flex_wrap().gap(px(6.)), |d, lang| {
+                d.child(
+                    ui::chip(("lang", lang as usize), lang.name(), current == lang).on_click(move |_, _, cx| {
+                        // English is the default, so it leaves no line in settings.toml.
+                        let code = if lang == crate::i18n::Lang::English {
+                            ""
+                        } else {
+                            lang.code()
+                        };
+                        change(|s| s.language = code.to_string(), cx);
+                    }),
+                )
             });
 
         let t = theme();
         let sys_shell = settings::system_shell();
-        let sys_label = format!("Sistema ({})", crate::profiles::shell_short_name(&sys_shell));
+        let sys_label = tr!("System ({})", crate::profiles::shell_short_name(&sys_shell));
         let mut shell_chips = div().flex().flex_wrap().gap(px(6.)).child(
             ui::chip("sh-sys", sys_label, st.default_shell.trim().is_empty())
                 .on_click(|_, _, cx| change(|s| s.default_shell.clear(), cx)),
@@ -942,12 +1011,10 @@ impl SettingsDialog {
             let label = crate::profiles::shell_chip_label(path, &self.shells);
             let on = st.default_shell.trim() == path;
             let p = path.clone();
-            shell_chips = shell_chips.child(
-                ui::chip(("sh", i), label, on).on_click(move |_, _, cx| {
-                    let p = p.clone();
-                    change(|s| s.default_shell = p, cx);
-                }),
-            );
+            shell_chips = shell_chips.child(ui::chip(("sh", i), label, on).on_click(move |_, _, cx| {
+                let p = p.clone();
+                change(|s| s.default_shell = p, cx);
+            }));
         }
 
         div()
@@ -958,7 +1025,14 @@ impl SettingsDialog {
             .flex_col()
             .gap(px(18.))
             .child(
-                div().w_full().min_w_0().child(ui::section_heading("TERMINAL LOCAL")).child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .child(ui::section_heading(tr!("LANGUAGE")))
+                    .child(ui::card().child(setting_row(tr!("Interface language"), None, languages))),
+            )
+            .child(
+                div().w_full().min_w_0().child(ui::section_heading(tr!("LOCAL TERMINAL"))).child(
                     ui::card().p(px(14.)).gap(px(10.)).child(
                         div()
                             .w_full()
@@ -972,47 +1046,47 @@ impl SettingsDialog {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(to_hsla(t.foreground))
-                                    .child("Shell por defecto"),
+                                    .child(tr!("Default shell")),
                             )
                             .child(
                                 div()
                                     .w_full()
                                     .text_size(px(11.5))
                                     .text_color(to_hsla(t.muted))
-                                    .child("Se usa al abrir nuevas pestañas locales (⌘T, + o Terminal local)"),
+                                    .child(tr!("Used when opening new local tabs (⌘T, + or Local terminal)")),
                             ),
                     )
                     .child(shell_chips),
                 ),
             )
             .child(
-                div().w_full().min_w_0().child(ui::section_heading("RATÓN Y PORTAPAPELES")).child(
+                div().w_full().min_w_0().child(ui::section_heading(tr!("MOUSE AND CLIPBOARD"))).child(
                     ui::card()
                         .child(
                             div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
                                 ui::switch_row(
                                     "copy-sel",
                                     st.copy_on_select,
-                                    "Copiar al seleccionar",
-                                    Some("Copia automáticamente cualquier texto seleccionado en el terminal"),
+                                    tr!("Copy on select"),
+                                    Some(tr!("Copies any text selected in the terminal automatically")),
                                 )
                                 .on_click(|_, _, cx| change(|s| s.copy_on_select = !s.copy_on_select, cx)),
                             ),
                         )
                         .child(ui::divider())
-                        .child(setting_row("Clic derecho", None, right_click)),
+                        .child(setting_row(tr!("Right click"), None, right_click)),
                 ),
             )
             .child(
-                div().w_full().min_w_0().child(ui::section_heading("SESIÓN E HISTORIAL")).child(
+                div().w_full().min_w_0().child(ui::section_heading(tr!("SESSION AND SCROLLBACK"))).child(
                     ui::card()
                         .child(
                             div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
                                 ui::switch_row(
                                     "restore",
                                     st.restore_session,
-                                    "Restaurar sesión anterior",
-                                    Some("Reabre ventanas, pestañas, divisiones y directorios al iniciar"),
+                                    tr!("Restore previous session"),
+                                    Some(tr!("Reopens windows, tabs, splits and folders on launch")),
                                 )
                                 .on_click(|_, _, cx| change(|s| s.restore_session = !s.restore_session, cx)),
                             ),
@@ -1023,29 +1097,29 @@ impl SettingsDialog {
                                 ui::switch_row(
                                     "confirm-close",
                                     st.confirm_close,
-                                    "Confirmar antes de cerrar",
-                                    Some("Pregunta al cerrar una pestaña, ventana o Rusty con conexiones o programas en marcha"),
+                                    tr!("Confirm before closing"),
+                                    Some(tr!("Asks before closing a tab, window or Rusty with connections or programs running")),
                                 )
                                 .on_click(|_, _, cx| change(|s| s.confirm_close = !s.confirm_close, cx)),
                             ),
                         )
                         .child(ui::divider())
                         .child(setting_row_stacked(
-                            "Líneas de historial",
-                            Some("Memoria de desplazamiento hacia atrás por panel"),
+                            tr!("Scrollback lines"),
+                            Some(tr!("Scrollback memory per pane")),
                             scrollback,
                         )),
                 ),
             )
             .child(
-                div().w_full().min_w_0().child(ui::section_heading("TECLADO")).child(
+                div().w_full().min_w_0().child(ui::section_heading(tr!("KEYBOARD"))).child(
                     ui::card().child(
                         div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
                             ui::switch_row(
                                 "option-meta",
                                 st.option_as_meta,
-                                "Option como tecla Meta",
-                                Some("⌥B, ⌥F, ⌥. en bash, zsh, emacs o tmux. Desactívalo para escribir @ # | con Option"),
+                                tr!("Option as Meta key"),
+                                Some(tr!("⌥B, ⌥F, ⌥. in bash, zsh, emacs or tmux. Turn it off to type @ # | with Option")),
                             )
                             .on_click(|_, _, cx| change(|s| s.option_as_meta = !s.option_as_meta, cx)),
                         ),
@@ -1061,20 +1135,23 @@ impl SettingsDialog {
             return;
         }
         let detail = if active_count > 0 {
-            format!(
-                "Hay {} túnel{} VPN activo{} dentro de la VM. Al apagarla se cerrarán esas conexiones.",
-                active_count,
-                if active_count == 1 { "" } else { "es" },
-                if active_count == 1 { "" } else { "s" },
-            )
+            if active_count == 1 {
+                tr!("There is 1 active VPN tunnel in the VM. Shutting it down will close those connections.")
+                    .to_string()
+            } else {
+                tr!(
+                    "There are {active_count} active VPN tunnels in the VM. Shutting it down will close those connections.",
+                    active_count = active_count
+                )
+            }
         } else {
-            "La micro-VM se volverá a arrancar automáticamente al abrir un perfil que use una VPN.".to_string()
+            tr!("The micro-VM starts again automatically when you open a connection that uses a VPN.").to_string()
         };
         let answer = window.prompt(
             PromptLevel::Warning,
-            "¿Apagar la micro-VM de gateways?",
+            tr!("Shut down the gateway micro-VM?"),
             Some(&detail),
-            &["Apagar la VM", "Cancelar"],
+            &[tr!("Shut down VM"), tr!("Cancel")],
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -1111,14 +1188,14 @@ impl SettingsDialog {
         let t = theme();
         let (status, dot, running, active_tunnels, resources_changed) = match &self.vm {
             VmState::Loading => (
-                "Comprobando el estado de la micro-VM…".to_string(),
+                tr!("Checking the micro-VM status…").to_string(),
                 div().flex_none().size(px(8.)).rounded_full().bg(to_hsla(t.ansi[3])),
                 false,
                 Vec::new(),
                 false,
             ),
             VmState::Off => (
-                "Apagada. Arranca sola al conectar por un gateway VPN (WireGuard, OpenVPN, openconnect, FortiGate o IPsec)."
+                tr!("Off. It starts by itself when you connect through a VPN gateway (WireGuard, OpenVPN, openconnect, FortiGate or IPsec).")
                     .to_string(),
                 div()
                     .flex_none()
@@ -1135,11 +1212,12 @@ impl SettingsDialog {
                 let up = format_uptime(v["uptime_s"].as_u64().unwrap_or(0));
                 let cur_cpus = v["cpus"].as_u64().unwrap_or(st.vm_cpus as u64) as usize;
                 let cur_mem = v["memory_mib"].as_u64().unwrap_or(st.vm_memory_mib);
-                let text = format!(
-                    "En marcha desde hace {up} · {n} túnel{} · imagen {} · {cur_cpus} CPU · {cur_mem} MiB",
-                    if n == 1 { "" } else { "es" },
-                    v["image"].as_str().unwrap_or("?"),
-                );
+                let image = v["image"].as_str().unwrap_or("?");
+                let text = if n == 1 {
+                    tr!("Running for {up} · 1 tunnel · image {image} · {cur_cpus} CPU · {cur_mem} MiB", up = up, image = image, cur_cpus = cur_cpus, cur_mem = cur_mem)
+                } else {
+                    tr!("Running for {up} · {n} tunnels · image {image} · {cur_cpus} CPU · {cur_mem} MiB", up = up, n = n, image = image, cur_cpus = cur_cpus, cur_mem = cur_mem)
+                };
                 let dot = div()
                     .flex_none()
                     .size(px(8.))
@@ -1174,14 +1252,18 @@ impl SettingsDialog {
                 d.child(
                     ui::btn(
                         "vm-stop",
-                        if self.vm_busy { "Apagando…" } else { "Apagar la VM" },
+                        if self.vm_busy {
+                            tr!("Shutting down…")
+                        } else {
+                            tr!("Shut down VM")
+                        },
                         ButtonKind::Danger,
                     )
                     .on_click(cx.listener(move |d, _, window, cx| d.stop_vm(active_count, window, cx))),
                 )
             })
             .child(
-                ui::btn("vm-logs", "Ver registros", ButtonKind::Secondary).on_click(|_, _, cx| {
+                ui::btn("vm-logs", tr!("View logs"), ButtonKind::Secondary).on_click(|_, _, cx| {
                     cx.background_executor()
                         .spawn(async {
                             let dir = crate::vmd::logs_dir();
@@ -1192,51 +1274,57 @@ impl SettingsDialog {
                 }),
             );
 
-        let mut vm_card = ui::card()
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px(px(14.))
-                    .py(px(11.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
+        let mut vm_card = ui::card().child(
+            div()
+                .w_full()
+                .min_w_0()
+                .px(px(14.))
+                .py(px(11.))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(
+                    div().flex().items_center().gap(px(8.)).child(dot).child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.))
-                            .child(dot)
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(to_hsla(t.foreground))
-                                    .child(if self.vm_busy { "Apagando…" } else { "Estado" }),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .text_size(px(11.5))
-                            .text_color(to_hsla(t.muted))
-                            .child(status),
-                    )
-                    .when_some(self.vm_error.clone(), |d, err| {
-                        d.child(div().text_size(px(11.5)).text_color(to_hsla(t.ansi[1])).child(err))
-                    }),
-            );
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(to_hsla(t.foreground))
+                            .child(if self.vm_busy {
+                                tr!("Shutting down…")
+                            } else {
+                                tr!("Status")
+                            }),
+                    ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .text_color(to_hsla(t.muted))
+                        .child(status),
+                )
+                .when_some(self.vm_error.clone(), |d, err| {
+                    d.child(div().text_size(px(11.5)).text_color(to_hsla(t.ansi[1])).child(err))
+                }),
+        );
 
         if !active_tunnels.is_empty() {
             vm_card = vm_card.child(ui::divider());
-            let mut list = div().w_full().min_w_0().px(px(14.)).py(px(8.)).flex().flex_col().gap(px(6.));
+            let mut list = div()
+                .w_full()
+                .min_w_0()
+                .px(px(14.))
+                .py(px(8.))
+                .flex()
+                .flex_col()
+                .gap(px(6.));
             for (idx, (gid, name, state)) in active_tunnels.into_iter().enumerate() {
-                let st_label = crate::vmd::human_state(&state);
-                let dot_color = match st_label {
-                    "conectada" => t.ansi[2],
-                    "conectando" => t.ansi[3],
+                let st_state = crate::vmd::human_state(&state);
+                let st_label = crate::i18n::tr(st_state);
+                let dot_color = match st_state {
+                    "connected" => t.ansi[2],
+                    "connecting" => t.ansi[3],
                     _ => t.ansi[1],
                 };
                 list = list.child(
@@ -1261,7 +1349,7 @@ impl SettingsDialog {
                         .child(
                             ui::btn(
                                 SharedString::from(format!("vm-disc-{idx}")),
-                                "Desconectar",
+                                tr!("Disconnect"),
                                 ButtonKind::Ghost,
                             )
                             .h(px(24.))
@@ -1309,17 +1397,17 @@ impl SettingsDialog {
                 div()
                     .w_full()
                     .min_w_0()
-                    .child(ui::section_heading("MICRO-VM DE GATEWAYS"))
+                    .child(ui::section_heading(tr!("GATEWAY MICRO-VM")))
                     .child(vm_card),
             )
             .child(
-                div().w_full().min_w_0().child(ui::section_heading("RECURSOS")).child(
+                div().w_full().min_w_0().child(ui::section_heading(tr!("RESOURCES"))).child(
                     ui::card()
-                        .child(setting_row("Procesadores", Some("Se aplica la próxima vez que arranque la VM"), cpus))
+                        .child(setting_row(tr!("Processors"), Some(tr!("Applies the next time the VM starts")), cpus))
                         .child(ui::divider())
                         .child(setting_row(
-                            "Memoria",
-                            Some("512 MiB bastan para varias VPN; se aplica al volver a arrancar"),
+                            tr!("Memory"),
+                            Some(tr!("512 MiB is enough for several VPNs; applies on the next start")),
                             memory,
                         ))
                         .when(resources_changed, |d| {
@@ -1331,7 +1419,7 @@ impl SettingsDialog {
                                     .py(px(9.))
                                     .text_size(px(11.5))
                                     .text_color(to_hsla(t.ansi[3]))
-                                    .child("Los recursos han cambiado respecto a la VM en marcha. Apágala para aplicar los nuevos valores."),
+                                    .child(tr!("The resources differ from the running VM. Shut it down to apply the new values.")),
                             )
                         }),
                 ),
@@ -1389,7 +1477,10 @@ impl Render for SettingsDialog {
                 .when(!on, |d| {
                     d.text_color(to_hsla(t.muted))
                         .font_weight(FontWeight::MEDIUM)
-                        .hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.65)).text_color(to_hsla(t.foreground)))
+                        .hover(|d| {
+                            d.bg(to_hsla(t.surface_hover).opacity(0.65))
+                                .text_color(to_hsla(t.foreground))
+                        })
                 })
                 .child(ui::icon(
                     icon_name,
@@ -1443,12 +1534,12 @@ impl Render for SettingsDialog {
                                     .text_size(px(15.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(to_hsla(t.foreground))
-                                    .child("Ajustes"),
+                                    .child(tr!("Settings")),
                             )
-                            .child(nav_item("nav-app", Tab::Appearance, "palette", "Apariencia"))
-                            .child(nav_item("nav-typ", Tab::Typography, "type", "Tipografía"))
-                            .child(nav_item("nav-beh", Tab::Behavior, "sliders", "Comportamiento"))
-                            .child(nav_item("nav-gw", Tab::Gateways, "gateway", "Gateways VPN"))
+                            .child(nav_item("nav-app", Tab::Appearance, "palette", tr!("Appearance")))
+                            .child(nav_item("nav-typ", Tab::Typography, "type", tr!("Typography")))
+                            .child(nav_item("nav-beh", Tab::Behavior, "sliders", tr!("Behavior")))
+                            .child(nav_item("nav-gw", Tab::Gateways, "gateway", tr!("VPN gateways")))
                             .child(div().flex_1())
                             .child(
                                 div()
@@ -1488,11 +1579,20 @@ impl Render for SettingsDialog {
                     .border_t_1()
                     .border_color(hairline(t))
                     .child(
-                        ui::btn("reset", "Restablecer valores", ButtonKind::Ghost).on_click(cx.listener(
+                        ui::btn("reset", tr!("Reset to defaults"), ButtonKind::Ghost).on_click(cx.listener(
                             |d, _, _, cx| {
                                 d.font_error = None;
                                 let def = Settings::default();
-                                change(|s| *s = Settings::default(), cx);
+                                // The language is not a look-and-feel value: keep it.
+                                change(
+                                    |s| {
+                                        *s = Settings {
+                                            language: std::mem::take(&mut s.language),
+                                            ..Settings::default()
+                                        }
+                                    },
+                                    cx,
+                                );
                                 d.font.update(cx, |i, cx| {
                                     i.set_text(def.font_family);
                                     cx.notify();
@@ -1502,7 +1602,7 @@ impl Render for SettingsDialog {
                     )
                     .child(div().flex_1())
                     .child(
-                        ui::btn("close", "Listo", ButtonKind::Primary)
+                        ui::btn("close", tr!("Done"), ButtonKind::Primary)
                             .on_click(|_, window, cx| ui::close_active_modal(window, cx)),
                     ),
             )

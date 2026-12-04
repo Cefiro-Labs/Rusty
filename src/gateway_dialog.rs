@@ -117,14 +117,14 @@ impl Kind {
     fn page_label(self, p: Page) -> &'static str {
         match (self, p) {
             (_, Page::General) => "General",
-            (Kind::Wireguard, Page::Server) => "Interfaz",
-            (Kind::Openvpn, Page::Server) => "Perfil",
-            (Kind::Openvpn, Page::Advanced) => "Conexión",
-            (_, Page::Server) => "Servidor",
-            (_, Page::Auth) => "Autenticación",
-            (_, Page::Security) => "Seguridad",
-            (_, Page::Advanced) => "Avanzado",
-            (_, Page::Peers) => "Pares",
+            (Kind::Wireguard, Page::Server) => tr!("Interface"),
+            (Kind::Openvpn, Page::Server) => tr!("Profile"),
+            (Kind::Openvpn, Page::Advanced) => tr!("Connection"),
+            (_, Page::Server) => tr!("Server"),
+            (_, Page::Auth) => tr!("Authentication"),
+            (_, Page::Security) => tr!("Security"),
+            (_, Page::Advanced) => tr!("Advanced"),
+            (_, Page::Peers) => tr!("Peers"),
         }
     }
 
@@ -132,8 +132,8 @@ impl Kind {
         match self {
             Kind::Socks5 => "SOCKS5",
             Kind::Http => "HTTP CONNECT",
-            Kind::Command => "Comando",
-            Kind::Ssh => "Salto SSH",
+            Kind::Command => tr!("Command"),
+            Kind::Ssh => tr!("SSH jump"),
             Kind::Wireguard => "WireGuard",
             Kind::Openvpn => "OpenVPN",
             Kind::Openconnect => "OpenConnect",
@@ -151,34 +151,34 @@ impl Kind {
 
     fn field(self) -> &'static str {
         match self {
-            Kind::Socks5 | Kind::Http => "Dirección del proxy",
-            Kind::Command => "Comando",
-            Kind::Ssh => "Servidor SSH",
-            Kind::Wireguard => "Configuración",
-            Kind::Openvpn => "Usuario",
-            Kind::Openconnect | Kind::Fortivpn | Kind::Ipsec => "Servidor",
+            Kind::Socks5 | Kind::Http => tr!("Proxy address"),
+            Kind::Command => tr!("Command"),
+            Kind::Ssh => tr!("SSH server"),
+            Kind::Wireguard => tr!("Configuration"),
+            Kind::Openvpn => tr!("User"),
+            Kind::Openconnect | Kind::Fortivpn | Kind::Ipsec => tr!("Server"),
         }
     }
 
     fn placeholder(self) -> &'static str {
         match self {
-            Kind::Socks5 => "127.0.0.1:1080 o usuario:clave@proxy:1080",
+            Kind::Socks5 => tr!("127.0.0.1:1080 or user:password@proxy:1080"),
             Kind::Http => "proxy.empresa.lan:3128",
             Kind::Command => "nc -X 5 -x 127.0.0.1:1080 %h %p",
-            Kind::Ssh => "bastion, usuario@salto.empresa.com:22 o a,b",
+            Kind::Ssh => tr!("bastion, user@jump.example.com:22 or a,b"),
             Kind::Wireguard => "",
-            Kind::Openvpn => "Solo si el servidor pide usuario y contraseña",
-            Kind::Openconnect => "vpn.empresa.com o vpn.empresa.com/grupo",
+            Kind::Openvpn => tr!("Only if the server asks for a user and password"),
+            Kind::Openconnect => tr!("vpn.example.com or vpn.example.com/group"),
             Kind::Fortivpn => "vpn.empresa.com:10443",
-            Kind::Ipsec => "vpn.empresa.com o 203.0.113.5",
+            Kind::Ipsec => tr!("vpn.example.com or 203.0.113.5"),
         }
     }
 
     /// A short format reminder under the address of a jump gateway.
     fn hint(self) -> Option<&'static str> {
         match self {
-            Kind::Command => Some("%h, %p y %r se sustituyen por host, puerto y usuario."),
-            Kind::Ssh => Some("Alias de ~/.ssh/config o usuario@host[:puerto]."),
+            Kind::Command => Some(tr!("%h, %p and %r are replaced with host, port and user.")),
+            Kind::Ssh => Some(tr!("An alias from ~/.ssh/config or user@host[:port].")),
             _ => None,
         }
     }
@@ -250,23 +250,26 @@ impl Kind {
     fn user_field(self, cert: bool) -> (&'static str, &'static str) {
         match self {
             Kind::Ipsec if cert => (
-                "Identidad del certificado",
-                "ana@empresa.com (vacío: la del certificado)",
+                tr!("Certificate identity"),
+                tr!("ana@example.com (empty: the certificate's)"),
             ),
-            Kind::Ipsec => ("Usuario", "Usuario EAP o XAuth"),
-            _ => ("Usuario", "Vacío: se pregunta al conectar"),
+            Kind::Ipsec => (tr!("User"), tr!("EAP or XAuth user")),
+            _ => (tr!("User"), tr!("Empty: asked when connecting")),
         }
     }
 
     /// Label and placeholder of the third field, if the kind has one.
     fn extra_field(self) -> Option<(&'static str, &'static str)> {
         match self {
-            Kind::Openconnect => Some(("Grupo (opcional)", "El grupo o perfil que elegirías en el cliente")),
-            Kind::Fortivpn => Some((
-                "Certificado de confianza (opcional)",
-                "Huella SHA-256 que muestra openfortivpn si el certificado no es de una CA",
+            Kind::Openconnect => Some((
+                tr!("Group (optional)"),
+                tr!("The group or profile you would pick in the client"),
             )),
-            Kind::Ipsec => Some(("Identidad del servidor (opcional)", "Vacío: el nombre del servidor")),
+            Kind::Fortivpn => Some((
+                tr!("Trusted certificate (optional)"),
+                tr!("SHA-256 fingerprint openfortivpn shows when the certificate is not from a CA"),
+            )),
+            Kind::Ipsec => Some((tr!("Server identity (optional)"), tr!("Empty: the server name"))),
             _ => None,
         }
     }
@@ -275,30 +278,34 @@ impl Kind {
 /// Text fields of the VPN pages: key, placeholder, and whether it holds a
 /// secret (masked, with a button to show it).
 const INPUTS: &[(&str, &str, bool)] = &[
-    ("ovpn_server", "Vacío: el del perfil · vpn.empresa.com:443", false),
-    ("ovpn_timeout", "Vacío: el de OpenVPN (120 s)", false),
-    ("ovpn_mtu", "Vacío: el del perfil", false),
-    ("key_password", "Solo si la clave privada del perfil está cifrada", true),
-    ("usergroup", "GlobalProtect: portal o gateway", false),
-    ("servercert", "pin-sha256:… (vacío: las CA del sistema)", false),
-    ("useragent", "Vacío: el de openconnect", false),
-    ("version_string", "Vacío: el de openconnect · 5.1.04052", false),
-    ("local_hostname", "Vacío: el de la VM", false),
-    ("oc_mtu", "Vacío: negociado", false),
-    ("token", "Base32 (JBSWY3DP…) o hexadecimal con 0x", true),
-    ("cert_password", "Vacío si no tiene", true),
-    ("realm", "Vacío si el FortiGate no usa realms", false),
-    ("local_id", "Vacío: automática", false),
-    ("psk", "Clave compartida (pre-shared key)", true),
-    ("ike", "Vacío: las de strongSwan · aes256-sha256-modp2048", false),
-    ("esp", "Vacío: las de strongSwan · aes256gcm16", false),
+    ("ovpn_server", "Empty: the profile's · vpn.example.com:443", false),
+    ("ovpn_timeout", "Empty: OpenVPN's (120 s)", false),
+    ("ovpn_mtu", "Empty: the profile's", false),
+    ("key_password", "Only if the profile's private key is encrypted", true),
+    ("usergroup", "GlobalProtect: portal or gateway", false),
+    ("servercert", "pin-sha256:… (empty: the system CAs)", false),
+    ("useragent", "Empty: openconnect's", false),
+    ("version_string", "Empty: openconnect's · 5.1.04052", false),
+    ("local_hostname", "Empty: the VM's", false),
+    ("oc_mtu", "Empty: negotiated", false),
+    ("token", "Base32 (JBSWY3DP…) or hex with 0x", true),
+    ("cert_password", "Empty if it has none", true),
+    ("realm", "Empty if the FortiGate uses no realms", false),
+    ("local_id", "Empty: automatic", false),
+    ("psk", "Pre-shared key (PSK)", true),
+    ("ike", "Empty: strongSwan's · aes256-sha256-modp2048", false),
+    ("esp", "Empty: strongSwan's · aes256gcm16", false),
     ("dpd", "30", false),
-    ("routes", "Vacío: todo por el túnel · 10.0.0.0/8, 192.168.1.0/24", false),
-    ("wg_private", "Clave privada en base64", true),
+    (
+        "routes",
+        "Empty: everything through the tunnel · 10.0.0.0/8, 192.168.1.0/24",
+        false,
+    ),
+    ("wg_private", "Private key in base64", true),
     ("wg_address", "10.0.0.2/32, fd00::2/128", false),
-    ("wg_dns", "Vacío: el de la red · 10.0.0.1, empresa.lan", false),
-    ("wg_mtu", "Vacío: automático", false),
-    ("wg_port", "Vacío: aleatorio", false),
+    ("wg_dns", "Empty: the network's · 10.0.0.1, example.lan", false),
+    ("wg_mtu", "Empty: automatic", false),
+    ("wg_port", "Empty: random", false),
 ];
 
 /// What the VPN pages hold, read when saving.
@@ -337,11 +344,11 @@ impl PeerInputs {
             })
         };
         PeerInputs {
-            public_key: input("Clave pública del servidor", &p.public_key, false, cx),
-            preshared_key: input("Vacío: sin clave precompartida", &p.preshared_key, true, cx),
+            public_key: input(tr!("Server public key"), &p.public_key, false, cx),
+            preshared_key: input(tr!("Empty: no preshared key"), &p.preshared_key, true, cx),
             endpoint: input("vpn.empresa.com:51820", &p.endpoint, false, cx),
             allowed_ips: input("0.0.0.0/0, ::/0 o 10.0.0.0/8", &p.allowed_ips, false, cx),
-            keepalive: input("Vacío: 25 s", &p.keepalive, false, cx),
+            keepalive: input(tr!("Empty: 25 s"), &p.keepalive, false, cx),
             extra: p.extra.clone(),
         }
     }
@@ -373,10 +380,10 @@ enum FileTarget {
 impl FileTarget {
     fn prompt(self) -> &'static str {
         match self {
-            FileTarget::IpsecCa => "Importar CA (.pem o .crt)",
-            FileTarget::IpsecP12 => "Importar certificado (.p12)",
-            FileTarget::ClientCert => "Importar certificado de cliente",
-            FileTarget::ClientKey => "Importar clave privada (.key o .pem)",
+            FileTarget::IpsecCa => tr!("Import CA (.pem or .crt)"),
+            FileTarget::IpsecP12 => tr!("Import certificate (.p12)"),
+            FileTarget::ClientCert => tr!("Import client certificate"),
+            FileTarget::ClientKey => tr!("Import private key (.key or .pem)"),
         }
     }
 }
@@ -486,7 +493,7 @@ fn number(what: &str, text: &str) -> Result<u32, String> {
         return Ok(0);
     }
     t.parse::<u32>()
-        .map_err(|_| format!("{what} debe ser un número entero."))
+        .map_err(|_| tr!("{what} must be a whole number.", what = what))
 }
 
 impl GatewayDialog {
@@ -515,7 +522,7 @@ impl GatewayDialog {
             .unwrap_or_default();
         let initial_was_vpn = is_existing && gw.kind.in_vm();
         let (kind, value) = Kind::of(&gw.kind);
-        let name = cx.new(|cx| TextInput::new("Cliente A, Oficina, Laboratorio…", cx).with_text(gw.name.clone()));
+        let name = cx.new(|cx| TextInput::new(tr!("Client A, Office, Lab…"), cx).with_text(gw.name.clone()));
         let value = cx.new(|cx| TextInput::new(kind.placeholder(), cx).with_text(value));
         let on_event = |d: &mut Self,
                         _: &Entity<TextInput>,
@@ -529,7 +536,7 @@ impl GatewayDialog {
                 _ => {}
             }
         };
-        let password = cx.new(|cx| TextInput::new("Contraseña", cx).masked().revealable());
+        let password = cx.new(|cx| TextInput::new(tr!("Password"), cx).masked().revealable());
         let saml = matches!(
             gw.kind,
             GatewayKind::Openconnect { saml: true, .. } | GatewayKind::Fortivpn { saml: true, .. }
@@ -588,7 +595,7 @@ impl GatewayDialog {
         let user_hint = kind.user_field(cert_id_mode).1;
         let user = cx.new(|cx| TextInput::new(user_hint, cx).with_text(user));
         let extra = cx.new(|cx| TextInput::new(kind.extra_field().map_or("", |(_, p)| p), cx).with_text(extra));
-        let keychain_filter = cx.new(|cx| TextInput::new("Filtrar certificados…", cx));
+        let keychain_filter = cx.new(|cx| TextInput::new(tr!("Filter certificates…"), cx));
         let mut subs = vec![
             cx.subscribe_in(&name, window, on_event),
             cx.subscribe_in(&value, window, on_event),
@@ -609,7 +616,7 @@ impl GatewayDialog {
         for &(key, placeholder, masked) in INPUTS {
             let text = initial_text(key, &gw.kind);
             let input = cx.new(|cx| {
-                let i = TextInput::new(placeholder, cx).with_text(text);
+                let i = TextInput::new(crate::i18n::tr(placeholder), cx).with_text(text);
                 if masked { i.masked().revealable() } else { i }
             });
             subs.push(cx.subscribe_in(&input, window, on_event));
@@ -658,8 +665,9 @@ impl GatewayDialog {
                     ] {
                         d.set_input(key, text, cx);
                     }
-                    d.cert_from_keychain =
-                        !secrets.cert_label.is_empty() && !secrets.cert_label.starts_with("Archivo ");
+                    d.cert_from_keychain = !secrets.cert_label.is_empty()
+                        && !secrets.cert_label.starts_with("File ")
+                        && !secrets.cert_label.starts_with("Archivo ");
                     d.secrets = VpnSecrets {
                         cert: secrets.cert,
                         key: secrets.key,
@@ -668,7 +676,7 @@ impl GatewayDialog {
                     };
                     if has_pw && !d.clear_password {
                         d.password.update(cx, |i, cx| {
-                            i.set_placeholder("•••••• (guardada)");
+                            i.set_placeholder(tr!("•••••• (saved)"));
                             cx.notify();
                         });
                     }
@@ -876,9 +884,9 @@ impl GatewayDialog {
         }
         let answer = window.prompt(
             PromptLevel::Warning,
-            "¿Descartar los cambios?",
-            Some("Has modificado este gateway y no lo has guardado."),
-            &["Descartar", "Seguir editando"],
+            tr!("Discard changes?"),
+            Some(tr!("You changed this gateway and haven't saved it.")),
+            &[tr!("Discard"), tr!("Keep editing")],
             cx,
         );
         cx.spawn_in(window, async move |d, cx| {
@@ -944,16 +952,15 @@ impl GatewayDialog {
     fn vpn_fields(&self, cx: &App) -> Result<VpnFields, (Page, String)> {
         let mut ovpn = self.ovpn.clone();
         ovpn.server = self.text("ovpn_server", cx);
-        ovpn.timeout =
-            number("El tiempo de espera", &self.text("ovpn_timeout", cx)).map_err(|e| (Page::Advanced, e))?;
-        ovpn.mtu = number("El MTU", &self.text("ovpn_mtu", cx)).map_err(|e| (Page::Advanced, e))?;
+        ovpn.timeout = number(tr!("The timeout"), &self.text("ovpn_timeout", cx)).map_err(|e| (Page::Advanced, e))?;
+        ovpn.mtu = number(tr!("The MTU"), &self.text("ovpn_mtu", cx)).map_err(|e| (Page::Advanced, e))?;
         let mut oc = self.oc.clone();
         oc.usergroup = self.text("usergroup", cx);
         oc.servercert = self.text("servercert", cx);
         oc.useragent = self.text("useragent", cx);
         oc.version_string = self.text("version_string", cx);
         oc.local_hostname = self.text("local_hostname", cx);
-        oc.mtu = number("El MTU", &self.text("oc_mtu", cx)).map_err(|e| (Page::Advanced, e))?;
+        oc.mtu = number(tr!("The MTU"), &self.text("oc_mtu", cx)).map_err(|e| (Page::Advanced, e))?;
         let mut forti = self.forti.clone();
         forti.realm = self.text("realm", cx);
         let mut ipsec = self.ipsec.clone();
@@ -961,7 +968,7 @@ impl GatewayDialog {
         ipsec.local_id = self.text("local_id", cx);
         ipsec.ike = self.text("ike", cx);
         ipsec.esp = self.text("esp", cx);
-        ipsec.dpd = number("El intervalo DPD", &self.text("dpd", cx)).map_err(|e| (Page::Advanced, e))?;
+        ipsec.dpd = number(tr!("The DPD interval"), &self.text("dpd", cx)).map_err(|e| (Page::Advanced, e))?;
         ipsec.routes = self.text("routes", cx);
         // Only the secrets this kind uses, so switching types leaves nothing behind.
         let raw = |k: &str| self.inputs[k].read(cx).text().to_string();
@@ -1046,10 +1053,10 @@ impl GatewayDialog {
         let name = self.name.read(cx).text().trim().to_string();
         let value = self.value.read(cx).text().trim().to_string();
         if name.is_empty() {
-            return self.fail(Page::General, "Escribe un nombre para el gateway.".into(), cx);
+            return self.fail(Page::General, tr!("Type a name for the gateway.").into(), cx);
         }
         if name == DIRECT {
-            return self.fail(Page::General, format!("«{DIRECT}» está reservado."), cx);
+            return self.fail(Page::General, tr!("“{DIRECT}” is reserved.", DIRECT = DIRECT), cx);
         }
         if value.is_empty() && (!self.kind.is_vpn() || !self.kind.has_config()) {
             let page = if self.kind.is_vpn() {
@@ -1057,7 +1064,7 @@ impl GatewayDialog {
             } else {
                 Page::General
             };
-            return self.fail(page, format!("Falta: {}.", self.kind.field().to_lowercase()), cx);
+            return self.fail(page, tr!("Missing: {}.", self.kind.field().to_lowercase()), cx);
         }
         let fields = match self.vpn_fields(cx) {
             Ok(f) => f,
@@ -1074,7 +1081,7 @@ impl GatewayDialog {
             if doc == WgDoc::default() {
                 return self.fail(
                     Page::Server,
-                    "Importa la configuración (archivo o portapapeles) o rellena la interfaz y los pares.".into(),
+                    tr!("Import the configuration (file or clipboard) or fill in the interface and peers.").into(),
                     cx,
                 );
             }
@@ -1093,7 +1100,7 @@ impl GatewayDialog {
         if kind.has_config() && imported.is_none() && !has_saved_for_kind {
             return self.fail(
                 Page::Server,
-                "Importa la configuración de la VPN (archivo o portapapeles).".into(),
+                tr!("Import the VPN configuration (file or clipboard).").into(),
                 cx,
             );
         }
@@ -1112,7 +1119,7 @@ impl GatewayDialog {
             if let Some(parent) = &gw.group
                 && store.is_descendant(parent, &gw.id)
             {
-                return self.fail(Page::General, "Un gateway no puede ir dentro de sí mismo.".into(), cx);
+                return self.fail(Page::General, tr!("A gateway can't go inside itself.").into(), cx);
             }
             let outer = store.gateway_chain(gw.group.as_deref());
             if let Some(why) = crate::profiles::nesting_problem(&gw.kind, outer.as_ref()) {
@@ -1140,9 +1147,8 @@ impl GatewayDialog {
                     if kind.has_config() {
                         let config = match imported.clone() {
                             Some(c) => c,
-                            None => crate::keychain::get(&crate::vmd::config_account(&gw.id)).ok_or_else(|| {
-                                "Importa la configuración de la VPN (archivo o portapapeles).".to_string()
-                            })?,
+                            None => crate::keychain::get(&crate::vmd::config_account(&gw.id))
+                                .ok_or_else(|| tr!("Import the VPN configuration (file or clipboard).").to_string())?,
                         };
                         if let GatewayKind::Openvpn { options, .. } = &gw.kind {
                             let clean = rusty_vmm::vpn::sanitize_ovpn(&config, false)?;
@@ -1150,7 +1156,7 @@ impl GatewayDialog {
                             if rusty_vmm::vpn::ovpn_needs_password(&config)
                                 && (value.is_empty() || (password.is_empty() && !effective_has_pw))
                             {
-                                return Err("Este servidor OpenVPN pide usuario y contraseña.".into());
+                                return Err(tr!("This OpenVPN server asks for a user and password.").into());
                             }
                         }
                     }
@@ -1172,7 +1178,7 @@ impl GatewayDialog {
                     }
                     Store::load().and_then(|mut s| {
                         if s.gateways.iter().any(|g| g.name == name && g.id != gw.id) {
-                            return Err(format!("Ya existe un gateway «{name}»."));
+                            return Err(tr!("A gateway named “{name}” already exists.", name = name));
                         }
 
                         s.upsert_gateway(gw.clone());
@@ -1287,12 +1293,12 @@ impl GatewayDialog {
                 let p12 = [0u8];
                 let auth = if v.ipsec.ikev1 {
                     if v.ipsec.local_id.is_empty() {
-                        return Some((Page::Auth, "Escribe el nombre del grupo.".into()));
+                        return Some((Page::Auth, tr!("Type the group name.").into()));
                     }
                     if !has_password {
                         return Some((
                             Page::Auth,
-                            "Escribe la contraseña (IPsec no la pregunta al conectar).".into(),
+                            tr!("Type the password (IPsec doesn't ask for it when connecting).").into(),
                         ));
                     }
                     vpn::IpsecAuth::Xauth {
@@ -1303,15 +1309,15 @@ impl GatewayDialog {
                 } else if v.ipsec.psk {
                     vpn::IpsecAuth::Psk { secret: &v.secrets.psk }
                 } else if v.cert && self.ipsec_files.p12.is_empty() {
-                    return Some((Page::Auth, "Elige o importa el certificado.".into()));
+                    return Some((Page::Auth, tr!("Pick or import the certificate.").into()));
                 } else if v.cert && v.ipsec.cert_eap {
                     if v.user.is_empty() {
-                        return Some((Page::Auth, "Escribe el usuario.".into()));
+                        return Some((Page::Auth, tr!("Type the user.").into()));
                     }
                     if !has_password {
                         return Some((
                             Page::Auth,
-                            "Escribe la contraseña (IPsec no la pregunta al conectar).".into(),
+                            tr!("Type the password (IPsec doesn't ask for it when connecting).").into(),
                         ));
                     }
                     vpn::IpsecAuth::CertificateEap {
@@ -1329,12 +1335,12 @@ impl GatewayDialog {
                     }
                 } else {
                     if v.user.is_empty() {
-                        return Some((Page::Auth, "Escribe el usuario.".into()));
+                        return Some((Page::Auth, tr!("Type the user.").into()));
                     }
                     if !has_password {
                         return Some((
                             Page::Auth,
-                            "Escribe la contraseña (IPsec no la pregunta al conectar).".into(),
+                            tr!("Type the password (IPsec doesn't ask for it when connecting).").into(),
                         ));
                     }
                     vpn::IpsecAuth::Eap {
@@ -1383,35 +1389,36 @@ impl GatewayDialog {
                     .background_executor()
                     .spawn(async move { std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display())) })
                     .await;
-                let _ = this.update(cx, |d, cx| {
-                    use base64::Engine;
-                    let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
-                    let pem = |b: &[u8], marker: &str| std::str::from_utf8(b).is_ok_and(|s| s.contains(marker));
-                    d.error = None;
-                    match (target, read) {
+                let _ =
+                    this.update(cx, |d, cx| {
+                        use base64::Engine;
+                        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+                        let pem = |b: &[u8], marker: &str| std::str::from_utf8(b).is_ok_and(|s| s.contains(marker));
+                        d.error = None;
+                        match (target, read) {
                         (_, Err(e)) => d.error = Some(e),
                         (FileTarget::IpsecP12, Ok(bytes)) => {
                             if d.cert_from_keychain {
                                 d.set_input("cert_password", "", cx);
                             }
                             d.cert_from_keychain = false;
-                            d.secrets.cert_label = format!("Archivo {file_name}");
+                            d.secrets.cert_label = format!("File {file_name}");
                             d.ipsec_files.p12 = b64(&bytes);
                         }
                         (FileTarget::IpsecCa, Ok(bytes)) => match String::from_utf8(bytes) {
                             Ok(pem) if pem.contains("BEGIN CERTIFICATE") => d.ipsec_files.ca = pem,
-                            _ => d.error = Some("La CA debe ser un certificado PEM (.pem o .crt en texto).".into()),
+                            _ => d.error = Some(tr!("The CA must be a PEM certificate (.pem or .crt as text).").into()),
                         },
                         (FileTarget::ClientCert, Ok(bytes))
                             if d.kind == Kind::Fortivpn && !pem(&bytes, "BEGIN CERTIFICATE") =>
                         {
                             d.error = Some(
-                                "El certificado debe estar en PEM (.pem o .crt en texto), o elígelo del Llavero."
+                                tr!("The certificate must be PEM (.pem or .crt as text), or pick it from the Keychain.")
                                     .into(),
                             )
                         }
                         (FileTarget::ClientCert, Ok(bytes)) if d.kind == Kind::Openvpn && pem(&bytes, "-----BEGIN") => {
-                            d.error = Some("Para OpenVPN el certificado debe ser .p12 o .pfx.".into())
+                            d.error = Some(tr!("For OpenVPN the certificate must be .p12 or .pfx.").into())
                         }
                         (FileTarget::ClientCert, Ok(bytes)) => {
                             if d.cert_from_keychain {
@@ -1422,16 +1429,16 @@ impl GatewayDialog {
                                 }
                             }
                             d.cert_from_keychain = false;
-                            d.secrets.cert_label = format!("Archivo {file_name}");
+                            d.secrets.cert_label = format!("File {file_name}");
                             d.secrets.cert = b64(&bytes);
                         }
                         (FileTarget::ClientKey, Ok(bytes)) if !pem(&bytes, "PRIVATE KEY") => {
-                            d.error = Some("La clave privada debe estar en PEM (BEGIN … PRIVATE KEY).".into())
+                            d.error = Some(tr!("The private key must be PEM (BEGIN … PRIVATE KEY).").into())
                         }
                         (FileTarget::ClientKey, Ok(bytes)) => d.secrets.key = b64(&bytes),
                     }
-                    cx.notify();
-                });
+                        cx.notify();
+                    });
             }
         })
         .detach();
@@ -1505,9 +1512,7 @@ impl GatewayDialog {
                             }
                             None => {
                                 d.error = Some(
-                                    "macOS no deja sacar la clave de este certificado en el formato que necesita \
-                                     openfortivpn (PEM). Expórtalo a .p12 desde Acceso a Llaveros y convierte \
-                                     certificado y clave a PEM."
+                                    tr!("macOS won't export this certificate's key in the format openfortivpn needs (PEM). Export it to .p12 from Keychain Access and convert the certificate and key to PEM.")
                                         .into(),
                                 )
                             }
@@ -1557,13 +1562,13 @@ impl GatewayDialog {
             match rusty_vmm::vpn::validate(&text, true) {
                 Ok(()) => {
                     self.set_wireguard(WgDoc::parse(&text), window, cx);
-                    self.notice = Some(format!(
-                        "Importada: {}. Revisa la interfaz y los pares, y guarda.",
+                    self.notice = Some(tr!(
+                        "Imported: {}. Check the interface and peers, and save.",
                         rusty_vmm::vpn::summary(&text)
                     ));
                     self.error = None;
                 }
-                Err(e) => self.error = Some(format!("No se puede usar: {e}.")),
+                Err(e) => self.error = Some(tr!("Can't be used: {e}.", e = e)),
             }
             cx.notify();
             return;
@@ -1590,7 +1595,7 @@ impl GatewayDialog {
                 self.notice = None;
                 self.error = None;
             }
-            Err(e) => self.error = Some(format!("No se puede usar: {e}.")),
+            Err(e) => self.error = Some(tr!("Can't be used: {e}.", e = e)),
         }
         cx.notify();
     }
@@ -1602,9 +1607,9 @@ impl GatewayDialog {
             multiple: false,
             prompt: Some(
                 if self.kind == Kind::Wireguard {
-                    "Importar .conf de WireGuard"
+                    tr!("Import WireGuard .conf")
                 } else {
-                    "Importar .ovpn"
+                    tr!("Import .ovpn")
                 }
                 .into(),
             ),
@@ -1634,7 +1639,7 @@ impl GatewayDialog {
         match cx.read_from_clipboard().and_then(|c| c.text()) {
             Some(text) => self.take_config(text, None, window, cx),
             None => {
-                self.error = Some("El portapapeles no tiene texto.".into());
+                self.error = Some(tr!("The clipboard has no text.").into());
                 cx.notify();
             }
         }
@@ -1758,9 +1763,9 @@ impl GatewayDialog {
         }
         let chips = choices.into_iter().fold(div().flex().flex_wrap().gap(px(6.)), |d, m| {
             let label = match m {
-                0 => "Nunca".to_string(),
+                0 => tr!("Never").to_string(),
                 m if m % 60 == 0 => format!("{} h", m / 60),
-                m => format!("{m} min"),
+                m => tr!("{m} min", m = m),
             };
             d.child(
                 crate::ui::chip(
@@ -1774,7 +1779,7 @@ impl GatewayDialog {
                 })),
             )
         });
-        field("Desconectar si no se usa", chips)
+        field(tr!("Disconnect when idle"), chips)
     }
 
     fn password_field(&self, label: &'static str, cx: &mut Context<Self>) -> Div {
@@ -1788,13 +1793,13 @@ impl GatewayDialog {
                 .child(div().flex_1().min_w_0().child(self.password.clone()))
                 .when(has_saved, |d| {
                     d.child(
-                        crate::ui::btn("gw-pw-clear", "Borrar", crate::ui::ButtonKind::Secondary)
-                            .tooltip(crate::ui::tooltip("Borrar la contraseña guardada en el Llavero"))
+                        crate::ui::btn("gw-pw-clear", tr!("Clear"), crate::ui::ButtonKind::Secondary)
+                            .tooltip(crate::ui::tooltip(tr!("Delete the password saved in the Keychain")))
                             .on_click(cx.listener(|d, _, _, cx| {
                                 d.clear_password = true;
                                 d.password.update(cx, |i, cx| {
                                     i.set_text("");
-                                    i.set_placeholder("Contraseña");
+                                    i.set_placeholder(tr!("Password"));
                                     cx.notify();
                                 });
                                 cx.notify();
@@ -1835,11 +1840,11 @@ impl GatewayDialog {
     fn client_cert(&self, has: bool, file_label: &'static str, file: FileTarget, cx: &mut Context<Self>) -> Div {
         let t = theme();
         let status = if self.exporting {
-            "Exportando del Llavero… (macOS puede pedir permiso)".to_string()
+            tr!("Exporting from the Keychain… (macOS may ask for permission)").to_string()
         } else if !has {
-            "Sin certificado".to_string()
+            tr!("No certificate").to_string()
         } else if self.secrets.cert_label.is_empty() {
-            "Certificado guardado".to_string()
+            tr!("Certificate saved").to_string()
         } else {
             self.secrets.cert_label.clone()
         };
@@ -1857,12 +1862,16 @@ impl GatewayDialog {
             .when(has, |d| d.tooltip(crate::ui::tooltip(status)));
         let keychain_btn = crate::ui::btn(
             "cert-keychain",
-            if busy { "Exportando…" } else { "Elegir del Llavero…" },
+            if busy {
+                tr!("Exporting…")
+            } else {
+                tr!("Choose from Keychain…")
+            },
             crate::ui::ButtonKind::Secondary,
         )
-        .tooltip(crate::ui::tooltip(
-            "Certificados electrónicos instalados en el Mac (FNMT, de la empresa…)",
-        ))
+        .tooltip(crate::ui::tooltip(tr!(
+            "Digital certificates installed on the Mac (FNMT, your company's…)"
+        )))
         .when(busy, |d| d.opacity(0.55).cursor_default())
         .on_click(cx.listener(|d, _, window, cx| d.toggle_keychain(window, cx)));
         let file_btn = crate::ui::btn("cert-file", file_label, crate::ui::ButtonKind::Ghost)
@@ -1893,7 +1902,7 @@ impl GatewayDialog {
                     .child(file_btn)
                     .when(has, |d| {
                         d.child(
-                            crate::ui::btn("cert-clear", "Quitar", crate::ui::ButtonKind::Ghost)
+                            crate::ui::btn("cert-clear", tr!("Remove"), crate::ui::ButtonKind::Ghost)
                                 .when(busy, |d| d.opacity(0.55).cursor_default())
                                 .on_click(cx.listener(|d, _, _, cx| d.clear_client_cert(cx))),
                         )
@@ -1913,7 +1922,7 @@ impl GatewayDialog {
             None => div()
                 .px(px(18.))
                 .py(px(16.))
-                .child(note("Leyendo el Llavero…"))
+                .child(note(tr!("Reading the Keychain…")))
                 .into_any_element(),
             Some(Err(e)) => div()
                 .px(px(18.))
@@ -1926,8 +1935,7 @@ impl GatewayDialog {
                 .px(px(18.))
                 .py(px(16.))
                 .child(note(
-                    "No hay certificados con clave privada en el Llavero. Instala el tuyo (doble clic en el .p12) \
-                     y vuelve a abrir la lista.",
+                    tr!("There are no certificates with a private key in the Keychain. Install yours (double-click the .p12) and open the list again."),
                 ))
                 .into_any_element(),
             Some(Ok(ids)) => {
@@ -1944,7 +1952,7 @@ impl GatewayDialog {
                     div()
                         .px(px(18.))
                         .py(px(16.))
-                        .child(note("Ningún certificado coincide con el filtro."))
+                        .child(note(tr!("No certificate matches the filter.")))
                         .into_any_element()
                 } else {
                     filtered
@@ -1965,9 +1973,9 @@ impl GatewayDialog {
                                 let expiry = if id.expires.is_empty() {
                                     None
                                 } else if id.expired {
-                                    Some((format!("Caducado · {}", id.expires), to_hsla(t.ansi[1])))
+                                    Some((tr!("Expired · {}", id.expires), to_hsla(t.ansi[1])))
                                 } else {
-                                    Some((format!("Válido hasta {}", id.expires), to_hsla(t.muted)))
+                                    Some((tr!("Valid until {}", id.expires), to_hsla(t.muted)))
                                 };
                                 let subtitle = match (id.detail.is_empty(), expiry) {
                                     (false, Some((exp, color))) => Some(
@@ -2048,12 +2056,12 @@ impl GatewayDialog {
                                 div()
                                     .text_size(px(14.5))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Certificados del Llavero"),
+                                    .child(tr!("Keychain certificates")),
                             )
                             .child(note(if busy {
-                                "Exportando del Llavero… (macOS puede pedir permiso)"
+                                tr!("Exporting from the Keychain… (macOS may ask for permission)")
                             } else {
-                                "Elige el certificado electrónico para esta VPN."
+                                tr!("Choose the digital certificate for this VPN.")
                             })),
                     )
                     .when(show_filter, |d| d.child(self.keychain_filter.clone())),
@@ -2084,7 +2092,7 @@ impl GatewayDialog {
                     .border_color(crate::theme::hairline(t))
                     .child(div().flex_1())
                     .child(
-                        crate::ui::btn("cert-picker-cancel", "Cancelar", crate::ui::ButtonKind::Ghost)
+                        crate::ui::btn("cert-picker-cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost)
                             .when(busy, |d| d.opacity(0.55).cursor_default())
                             .on_click(cx.listener(|d, _, window, cx| {
                                 if !d.exporting {
@@ -2185,33 +2193,37 @@ impl GatewayDialog {
             cx,
         );
         let body = div()
-            .child(field("Nombre", self.name.clone()))
-            .child(field("Ubicación", folder))
+            .child(field(tr!("Name"), self.name.clone()))
+            .child(field(tr!("Location"), folder))
             .when(!self.kind.is_vpn(), |d| match self.kind.hint() {
                 Some(hint) => d.child(field_hint(self.kind.field(), self.value.clone(), hint)),
                 None => d.child(field(self.kind.field(), self.value.clone())),
             })
             .when(self.kind.is_vpn(), |d| d.child(self.idle_field(cx)))
             .child(field("Color", colors));
-        div().flex().flex_col().gap(px(12.)).child(section("GENERAL", body))
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(section(tr!("GENERAL"), body))
     }
 
     /// Import buttons and what was imported.
     fn config_import(&self, cx: &mut Context<Self>) -> Div {
         let t = theme();
         let summary = match &self.imported {
-            Some((k, c)) if *k == self.kind => Some(format!("Importada: {}", rusty_vmm::vpn::summary(c))),
+            Some((k, c)) if *k == self.kind => Some(tr!("Imported: {}", rusty_vmm::vpn::summary(c))),
             _ => match &self.saved_config {
-                Some((k, s)) if *k == self.kind => Some(format!("Guardada: {s}")),
+                Some((k, s)) if *k == self.kind => Some(tr!("Saved: {s}", s = s)),
                 _ => None,
             },
         };
         let status = if self.loading_secrets {
-            Some("Comprobando Llavero…".to_string())
+            Some(tr!("Checking Keychain…").to_string())
         } else if self.kind == Kind::Wireguard {
             self.notice.clone()
         } else {
-            Some(summary.unwrap_or_else(|| "Sin configuración todavía.".into()))
+            Some(summary.unwrap_or_else(|| tr!("No configuration yet.").into()))
         };
         div()
             .flex()
@@ -2222,11 +2234,11 @@ impl GatewayDialog {
                     .flex()
                     .gap(px(8.))
                     .child(
-                        crate::ui::btn("gw-import", "Importar archivo…", crate::ui::ButtonKind::Secondary)
+                        crate::ui::btn("gw-import", tr!("Import file…"), crate::ui::ButtonKind::Secondary)
                             .on_click(cx.listener(|d, _, window, cx| d.import_config_file(window, cx))),
                     )
                     .child(
-                        crate::ui::btn("gw-paste", "Pegar", crate::ui::ButtonKind::Secondary)
+                        crate::ui::btn("gw-paste", tr!("Paste"), crate::ui::ButtonKind::Secondary)
                             .on_click(cx.listener(|d, _, window, cx| d.paste_config(window, cx))),
                     ),
             )
@@ -2246,8 +2258,8 @@ impl GatewayDialog {
             .gap(px(8.))
             .child(div().flex_1().min_w_0().child(self.input("wg_private")))
             .child(
-                crate::ui::btn("wg-genkey", "Generar", crate::ui::ButtonKind::Secondary)
-                    .tooltip(crate::ui::tooltip("Crea un par de claves nuevo, como wg genkey"))
+                crate::ui::btn("wg-genkey", tr!("Generate"), crate::ui::ButtonKind::Secondary)
+                    .tooltip(crate::ui::tooltip(tr!("Creates a new key pair, like wg genkey")))
                     .on_click(cx.listener(|d, _, _, cx| match rusty_vmm::vpn::wg_generate_key() {
                         Ok(k) => {
                             d.copied_pub = false;
@@ -2281,13 +2293,13 @@ impl GatewayDialog {
                 d.child(
                     crate::ui::btn(
                         "wg-copy-pub",
-                        if copied { "Copiada" } else { "Copiar" },
+                        if copied { tr!("Copied") } else { tr!("Copy") },
                         crate::ui::ButtonKind::Ghost,
                     )
                     .when(copied, |d| d.text_color(to_hsla(t.accent)))
-                    .tooltip(crate::ui::tooltip(
-                        "Copia la clave pública para darla de alta en el servidor",
-                    ))
+                    .tooltip(crate::ui::tooltip(tr!(
+                        "Copies the public key to register it on the server"
+                    )))
                     .on_click(cx.listener(move |d, _, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(k.clone()));
                         d.copied_pub = true;
@@ -2310,30 +2322,30 @@ impl GatewayDialog {
             .flex_col()
             .gap(px(16.))
             .child(section(
-                "CONFIGURACIÓN",
-                div().child(field("Archivo .conf", self.config_import(cx))),
+                tr!("CONFIGURATION"),
+                div().child(field(tr!(".conf file"), self.config_import(cx))),
             ))
             .child(section(
-                "INTERFAZ",
+                tr!("INTERFACE"),
                 div()
-                    .child(field("Clave privada", key_row))
-                    .child(field("Clave pública", public_row))
+                    .child(field(tr!("Private key"), key_row))
+                    .child(field(tr!("Public key"), public_row))
                     .child(field_hint(
-                        "Direcciones",
+                        tr!("Addresses"),
                         self.input("wg_address"),
-                        "Separadas por comas, con prefijo.",
+                        tr!("Comma-separated, with prefix."),
                     ))
                     .child(field_hint(
-                        "Servidores DNS",
+                        tr!("DNS servers"),
                         self.input("wg_dns"),
-                        "Direcciones IP y, si quieres, dominios de búsqueda.",
+                        tr!("IP addresses and, optionally, search domains."),
                     ))
                     .child(
                         div()
                             .flex()
                             .gap(px(12.))
                             .child(div().flex_1().child(field("MTU", self.input("wg_mtu"))))
-                            .child(div().flex_1().child(field("Puerto de escucha", self.input("wg_port")))),
+                            .child(div().flex_1().child(field(tr!("Listen port"), self.input("wg_port")))),
                     ),
             ))
     }
@@ -2342,7 +2354,7 @@ impl GatewayDialog {
         let t = theme();
         let mut col = div().flex().flex_col().gap(px(16.));
         if self.peers.is_empty() {
-            col = col.child(note("Sin pares todavía. Importa una configuración o añade uno."));
+            col = col.child(note(tr!("No peers yet. Import a configuration or add one.")));
         }
         for (i, p) in self.peers.iter().enumerate() {
             let card = crate::ui::card()
@@ -2358,10 +2370,10 @@ impl GatewayDialog {
                                 .text_size(px(13.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(to_hsla(t.foreground))
-                                .child(format!("Par {}", i + 1)),
+                                .child(tr!("Peer {}", i + 1)),
                         )
                         .child(
-                            crate::ui::btn(("wg-peer-del", i), "Quitar", crate::ui::ButtonKind::Ghost).on_click(
+                            crate::ui::btn(("wg-peer-del", i), tr!("Remove"), crate::ui::ButtonKind::Ghost).on_click(
                                 cx.listener(move |d, _, window, cx| {
                                     if i < d.peers.len() {
                                         d.peers.remove(i);
@@ -2372,11 +2384,11 @@ impl GatewayDialog {
                             ),
                         ),
                 )
-                .child(field("Clave pública", p.public_key.clone()))
+                .child(field(tr!("Public key"), p.public_key.clone()))
                 .child(field_hint(
-                    "IP permitidas",
+                    tr!("Allowed IPs"),
                     p.allowed_ips.clone(),
-                    "Redes que van por este par. 0.0.0.0/0, ::/0 para todo.",
+                    tr!("Networks routed to this peer. 0.0.0.0/0, ::/0 for everything."),
                 ))
                 .child(field("Endpoint", p.endpoint.clone()))
                 .child(
@@ -2386,14 +2398,14 @@ impl GatewayDialog {
                         .child(
                             div()
                                 .flex_1()
-                                .child(field("Clave precompartida", p.preshared_key.clone())),
+                                .child(field(tr!("Preshared key"), p.preshared_key.clone())),
                         )
                         .child(div().w(px(150.)).child(field("Keepalive (s)", p.keepalive.clone()))),
                 );
             col = col.child(card);
         }
         col.child(div().child(
-            crate::ui::btn("wg-peer-add", "Añadir par", crate::ui::ButtonKind::Secondary).on_click(cx.listener(
+            crate::ui::btn("wg-peer-add", tr!("Add peer"), crate::ui::ButtonKind::Secondary).on_click(cx.listener(
                 |d, _, window, cx| {
                     let peer = PeerInputs::new(&WgPeer::default(), cx);
                     d.subscribe_peer(&peer, window, cx);
@@ -2413,28 +2425,28 @@ impl GatewayDialog {
             .flex_col()
             .gap(px(16.))
             .child(section(
-                "PERFIL",
-                div().child(field("Archivo .ovpn", self.config_import(cx))),
+                tr!("PROFILE"),
+                div().child(field(tr!(".ovpn file"), self.config_import(cx))),
             ))
             .child(section(
-                "CREDENCIALES",
+                tr!("CREDENTIALS"),
                 div()
-                    .child(field("Usuario", self.value.clone()))
-                    .child(self.password_field("Contraseña", cx))
+                    .child(field(tr!("User"), self.value.clone()))
+                    .child(self.password_field(tr!("Password"), cx))
                     .when(!(self.ovpn.cert && self.cert_from_keychain), |d| {
                         d.child(field_hint(
-                            "Contraseña de la clave privada",
+                            tr!("Private key password"),
                             self.input("key_password"),
-                            "Solo si la clave privada del perfil o del .p12 está cifrada.",
+                            tr!("Only if the profile's or the .p12's private key is encrypted."),
                         ))
                     }),
             ))
-            .child(section("CERTIFICADO", {
+            .child(section(tr!("CERTIFICATE"), {
                 let mut cert = div().child(self.toggle(
                     "ovpn-cert",
                     self.ovpn.cert,
-                    "Usar otro certificado de cliente",
-                    "Sustituye al certificado y la clave del .ovpn: tu certificado electrónico del Llavero o un .p12.",
+                    tr!("Use another client certificate"),
+                    tr!("Replaces the .ovpn's certificate and key: your digital certificate from the Keychain or a .p12."),
                     |d| {
                         d.ovpn.cert = !d.ovpn.cert;
                         if !d.ovpn.cert {
@@ -2446,7 +2458,7 @@ impl GatewayDialog {
                 if self.ovpn.cert {
                     cert = cert.child(self.client_cert(
                         !self.secrets.cert.is_empty(),
-                        "Importar archivo (.p12 o .pfx)…",
+                        tr!("Import file (.p12 or .pfx)…"),
                         FileTarget::ClientCert,
                         cx,
                     ));
@@ -2458,7 +2470,7 @@ impl GatewayDialog {
     fn page_ovpn_connection(&mut self, cx: &mut Context<Self>) -> Div {
         let proto = self.choices(
             "ovpn-proto",
-            &[("", "Del perfil"), ("udp", "UDP"), ("tcp", "TCP")],
+            &[("", tr!("From profile")), ("udp", "UDP"), ("tcp", "TCP")],
             &self.ovpn.proto.clone(),
             |d, v| d.ovpn.proto = v.into(),
             cx,
@@ -2466,8 +2478,8 @@ impl GatewayDialog {
         let ipv6 = self.toggle(
             "ovpn-no-ipv6",
             self.ovpn.no_ipv6,
-            "Ignorar IPv6 del servidor",
-            "No usa las direcciones ni rutas IPv6 que envía el servidor.",
+            tr!("Ignore the server's IPv6"),
+            tr!("Doesn't use the IPv6 addresses or routes the server sends."),
             |d| d.ovpn.no_ipv6 = !d.ovpn.no_ipv6,
             cx,
         );
@@ -2476,19 +2488,21 @@ impl GatewayDialog {
             .flex_col()
             .gap(px(16.))
             .child(section(
-                "SERVIDOR",
+                tr!("SERVER"),
                 div()
                     .child(field_hint(
-                        "Servidor",
+                        tr!("Server"),
                         self.input("ovpn_server"),
-                        "Sustituye a los servidores (remote) del perfil.",
+                        tr!("Replaces the profile's servers (remote)."),
                     ))
-                    .child(field("Protocolo", proto))
-                    .child(field("Tiempo de espera por servidor (s)", self.input("ovpn_timeout"))),
+                    .child(field(tr!("Protocol"), proto))
+                    .child(field(tr!("Timeout per server (s)"), self.input("ovpn_timeout"))),
             ))
             .child(section(
-                "TÚNEL",
-                div().child(field("MTU del túnel", self.input("ovpn_mtu"))).child(ipv6),
+                tr!("TUNNEL"),
+                div()
+                    .child(field(tr!("Tunnel MTU"), self.input("ovpn_mtu")))
+                    .child(ipv6),
             ))
     }
 
@@ -2496,7 +2510,7 @@ impl GatewayDialog {
         let tls = self.choices(
             "ovpn-tls",
             &[
-                ("", "Del perfil"),
+                ("", tr!("From profile")),
                 ("1.0", "1.0"),
                 ("1.1", "1.1"),
                 ("1.2", "1.2"),
@@ -2509,23 +2523,23 @@ impl GatewayDialog {
         let legacy = self.toggle(
             "ovpn-legacy",
             self.ovpn.legacy,
-            "Permitir cifrados antiguos",
-            "BF-CBC, canales CBC y certificados débiles, para servidores antiguos (nivel «inseguro» de OpenVPN Connect).",
+            tr!("Allow legacy ciphers"),
+            tr!("BF-CBC, CBC channels and weak certificates, for old servers (OpenVPN Connect's “insecure” level)."),
             |d| d.ovpn.legacy = !d.ovpn.legacy,
             cx,
         );
         let compression = self.toggle(
             "ovpn-comp",
             self.ovpn.compression,
-            "Permitir compresión",
-            "Solo si el servidor la exige: la compresión con cifrado puede filtrar datos (VORACLE).",
+            tr!("Allow compression"),
+            tr!("Only if the server requires it: compression with encryption can leak data (VORACLE)."),
             |d| d.ovpn.compression = !d.ovpn.compression,
             cx,
         );
         section(
             "TLS",
             div()
-                .child(field("Versión mínima de TLS", tls))
+                .child(field(tr!("Minimum TLS version"), tls))
                 .child(legacy)
                 .child(compression),
         )
@@ -2549,15 +2563,15 @@ impl GatewayDialog {
                     )
                 });
         section(
-            "SERVIDOR",
+            tr!("SERVER"),
             div()
-                .child(field("Protocolo", protocols))
-                .child(field("Servidor", self.value.clone()))
-                .child(field("Grupo (opcional)", self.extra.clone()))
+                .child(field(tr!("Protocol"), protocols))
+                .child(field(tr!("Server"), self.value.clone()))
+                .child(field(tr!("Group (optional)"), self.extra.clone()))
                 .child(field_hint(
-                    "Grupo de usuario (opcional)",
+                    tr!("User group (optional)"),
                     self.input("usergroup"),
-                    "GlobalProtect: portal o gateway para conectar directamente a uno. AnyConnect: la ruta del grupo.",
+                    tr!("GlobalProtect: portal or gateway, to connect straight to one. AnyConnect: the group path."),
                 )),
         )
     }
@@ -2568,45 +2582,44 @@ impl GatewayDialog {
         let mut login = div();
         if saml_capable {
             login = login.child(field(
-                "Método",
+                tr!("Method"),
                 self.choices(
                     "oc-auth",
-                    &[("password", "Usuario y contraseña"), ("saml", "SAML (navegador)")],
+                    &[("password", tr!("User and password")), ("saml", tr!("SAML (browser)"))],
                     if self.saml { "saml" } else { "password" },
                     |d, v| d.saml = v == "saml",
                     cx,
                 ),
             ));
         }
-        login = login.child(field("Usuario", self.user.clone()));
+        login = login.child(field(tr!("User"), self.user.clone()));
         if saml {
             login = login.child(note(
-                "Al conectar se abre el inicio de sesión en tu navegador (passkey, YubiKey…). \
-                 El ASA debe tener activado el navegador externo para SAML (saml external-browser).",
+                tr!("Connecting opens the sign-in in your browser (passkey, YubiKey…). The ASA must have the external browser enabled for SAML (saml external-browser)."),
             ));
         } else {
-            login = login.child(self.password_field("Contraseña", cx));
+            login = login.child(self.password_field(tr!("Password"), cx));
         }
         let token_mode = self.choices(
             "oc-token",
-            &[("", "Preguntar al conectar"), ("totp", "TOTP"), ("hotp", "HOTP")],
+            &[("", tr!("Ask when connecting")), ("totp", "TOTP"), ("hotp", "HOTP")],
             &self.oc.token.clone(),
             |d, v| d.oc.token = v.into(),
             cx,
         );
         let mut otp = div().child(field_hint(
-            "Códigos de un solo uso",
+            tr!("One-time codes"),
             token_mode,
-            "Con la semilla del token, Rusty genera los códigos como el autenticador del móvil. Sin ella, los códigos y las aprobaciones push se piden en la pestaña al conectar.",
+            tr!("With the token seed, Rusty generates the codes like your phone's authenticator. Without it, codes and push approvals are asked in the tab when connecting."),
         ));
         if !self.oc.token.is_empty() {
-            otp = otp.child(field("Semilla del token", self.input("token")));
+            otp = otp.child(field(tr!("Token seed"), self.input("token")));
         }
         let cert_switch = self.toggle(
             "oc-cert",
             self.oc.cert,
-            "Usar certificado de cliente",
-            "Para servidores que autentican el equipo o el usuario con certificado.",
+            tr!("Use client certificate"),
+            tr!("For servers that authenticate the machine or the user with a certificate."),
             |d| {
                 d.oc.cert = !d.oc.cert;
                 if !d.oc.cert {
@@ -2620,15 +2633,15 @@ impl GatewayDialog {
             let has_cert = !self.secrets.cert.is_empty();
             cert = cert.child(self.client_cert(
                 has_cert,
-                "Importar archivo (.p12, .pfx o .pem)…",
+                tr!("Import file (.p12, .pfx or .pem)…"),
                 FileTarget::ClientCert,
                 cx,
             ));
             if !(self.cert_from_keychain && has_cert) {
                 cert = cert.child(field_hint(
-                    "Contraseña del certificado",
+                    tr!("Certificate password"),
                     self.input("cert_password"),
-                    "Solo si el archivo está cifrado.",
+                    tr!("Only if the file is encrypted."),
                 ));
             }
         }
@@ -2636,34 +2649,36 @@ impl GatewayDialog {
             .flex()
             .flex_col()
             .gap(px(16.))
-            .child(section("INICIO DE SESIÓN", login))
+            .child(section(tr!("SIGN-IN"), login))
             .child(section("TOKEN OTP", otp))
-            .child(section("CERTIFICADO", cert))
+            .child(section(tr!("CERTIFICATE"), cert))
     }
 
     fn page_oc_security(&mut self, cx: &mut Context<Self>) -> Div {
         let insecure = self.toggle(
             "oc-insecure",
             self.oc.insecure_crypto,
-            "Permitir cifrados antiguos",
-            "3DES, RC4 y TLS antiguos, para concentradores viejos.",
+            tr!("Allow legacy ciphers"),
+            tr!("3DES, RC4 and old TLS, for old concentrators."),
             |d| d.oc.insecure_crypto = !d.oc.insecure_crypto,
             cx,
         );
         section(
-            "CERTIFICADO DEL SERVIDOR",
+            tr!("SERVER CERTIFICATE"),
             div()
                 .child(field_hint(
-                    "Certificado de confianza",
+                    tr!("Trusted certificate"),
                     self.input("servercert"),
-                    "La huella que muestra openconnect cuando el certificado no es de una CA conocida (pin-sha256:…).",
+                    tr!(
+                        "The fingerprint openconnect shows when the certificate is not from a known CA (pin-sha256:…)."
+                    ),
                 ))
                 .child(insecure),
         )
     }
 
     fn page_oc_advanced(&mut self, cx: &mut Context<Self>) -> Div {
-        let mut os_choices: Vec<(&'static str, &'static str)> = vec![("", "Linux (predeterminado)")];
+        let mut os_choices: Vec<(&'static str, &'static str)> = vec![("", tr!("Linux (default)"))];
         os_choices.extend(
             rusty_vmm::vpn::OPENCONNECT_OS
                 .iter()
@@ -2674,16 +2689,16 @@ impl GatewayDialog {
         let dtls = self.toggle(
             "oc-no-dtls",
             self.oc.no_dtls,
-            "Solo TLS (sin DTLS/UDP)",
-            "Para redes que bloquean UDP o lo pierden: más lento pero más fiable.",
+            tr!("TLS only (no DTLS/UDP)"),
+            tr!("For networks that block or drop UDP: slower but more reliable."),
             |d| d.oc.no_dtls = !d.oc.no_dtls,
             cx,
         );
         let ipv6 = self.toggle(
             "oc-no-ipv6",
             self.oc.no_ipv6,
-            "Sin IPv6 en el túnel",
-            "No pide direcciones IPv6 al servidor.",
+            tr!("No IPv6 in the tunnel"),
+            tr!("Doesn't ask the server for IPv6 addresses."),
             |d| d.oc.no_ipv6 = !d.oc.no_ipv6,
             cx,
         );
@@ -2692,23 +2707,23 @@ impl GatewayDialog {
             .flex_col()
             .gap(px(16.))
             .child(section(
-                "IDENTIDAD DEL CLIENTE",
+                tr!("CLIENT IDENTITY"),
                 div()
                     .child(field_hint(
-                        "Sistema operativo",
+                        tr!("Operating system"),
                         os,
-                        "El que se comunica al servidor, para políticas HIP/posture que solo aceptan ciertos sistemas.",
+                        tr!("The one reported to the server, for HIP/posture policies that only accept some systems."),
                     ))
-                    .child(field("Versión del cliente", self.input("version_string")))
+                    .child(field(tr!("Client version"), self.input("version_string")))
                     .child(field_hint(
                         "User-Agent",
                         self.input("useragent"),
-                        "Para servidores que solo aceptan el cliente oficial (p. ej. «AnyConnect Darwin_i386 5.1.04052»).",
+                        tr!("For servers that only accept the official client (e.g. “AnyConnect Darwin_i386 5.1.04052”)."),
                     ))
-                    .child(field("Nombre del equipo", self.input("local_hostname"))),
+                    .child(field(tr!("Computer name"), self.input("local_hostname"))),
             ))
             .child(section(
-                "TÚNEL",
+                tr!("TUNNEL"),
                 div().child(dtls).child(field("MTU", self.input("oc_mtu"))).child(ipv6),
             ))
     }
@@ -2717,27 +2732,27 @@ impl GatewayDialog {
 
     fn page_forti_server(&mut self, _cx: &mut Context<Self>) -> Div {
         section(
-            "SERVIDOR",
+            tr!("SERVER"),
             div()
                 .child(field_hint(
-                    "Servidor",
+                    tr!("Server"),
                     self.value.clone(),
-                    "Con el puerto si no es el 443, como en FortiClient.",
+                    tr!("With the port if it isn't 443, as in FortiClient."),
                 ))
                 .child(field_hint(
-                    "Realm (opcional)",
+                    tr!("Realm (optional)"),
                     self.input("realm"),
-                    "La parte final de la URL de FortiClient (vpn.empresa.com:10443/realm).",
+                    tr!("The last part of the FortiClient URL (vpn.example.com:10443/realm)."),
                 )),
         )
     }
 
     fn page_forti_auth(&mut self, cx: &mut Context<Self>) -> Div {
         let mut login = div().child(field(
-            "Método",
+            tr!("Method"),
             self.choices(
                 "forti-auth",
-                &[("password", "Usuario y contraseña"), ("saml", "SAML (navegador)")],
+                &[("password", tr!("User and password")), ("saml", tr!("SAML (browser)"))],
                 if self.saml { "saml" } else { "password" },
                 |d, v| d.saml = v == "saml",
                 cx,
@@ -2745,28 +2760,27 @@ impl GatewayDialog {
         ));
         if self.saml {
             login = login.child(note(
-                "Al conectar se abre el inicio de sesión en tu navegador (passkey, YubiKey…). \
-                 El FortiGate debe redirigir a 127.0.0.1:8020, como para FortiClient.",
+                tr!("Connecting opens the sign-in in your browser (passkey, YubiKey…). The FortiGate must redirect to 127.0.0.1:8020, as for FortiClient."),
             ));
         } else {
             let push = self.toggle(
                 "forti-no-push",
                 self.forti.no_ftm_push,
-                "Escribir el código de FortiToken",
-                "En vez de esperar la aprobación push en el móvil. Los códigos se piden en la pestaña al conectar.",
+                tr!("Type the FortiToken code"),
+                tr!("Instead of waiting for the push approval on your phone. Codes are asked in the tab when connecting."),
                 |d| d.forti.no_ftm_push = !d.forti.no_ftm_push,
                 cx,
             );
             login = login
-                .child(field("Usuario", self.user.clone()))
-                .child(self.password_field("Contraseña", cx))
+                .child(field(tr!("User"), self.user.clone()))
+                .child(self.password_field(tr!("Password"), cx))
                 .child(push);
         }
         let cert_switch = self.toggle(
             "forti-cert",
             self.forti.cert,
-            "Usar certificado de cliente",
-            "Si el FortiGate pide certificado además de (o en vez de) la contraseña.",
+            tr!("Use client certificate"),
+            tr!("If the FortiGate asks for a certificate besides (or instead of) the password."),
             |d| {
                 d.forti.cert = !d.forti.cert;
                 if !d.forti.cert {
@@ -2780,15 +2794,15 @@ impl GatewayDialog {
             let has_cert = !self.secrets.cert.is_empty();
             let has_key = !self.secrets.key.is_empty();
             let key_status = if has_key {
-                "Clave privada guardada"
+                tr!("Private key saved")
             } else if has_cert {
-                "Falta importar la clave privada"
+                tr!("Private key not imported yet")
             } else {
-                "Sin clave privada"
+                tr!("No private key")
             };
             let busy = self.exporting;
             cert = cert
-                .child(self.client_cert(has_cert, "Certificado (.pem o .crt)…", FileTarget::ClientCert, cx))
+                .child(self.client_cert(has_cert, tr!("Certificate (.pem or .crt)…"), FileTarget::ClientCert, cx))
                 .child(
                     div()
                         .flex()
@@ -2798,7 +2812,7 @@ impl GatewayDialog {
                         .child(
                             crate::ui::btn(
                                 "forti-key-import",
-                                "Clave privada (.key o .pem)…",
+                                tr!("Private key (.key or .pem)…"),
                                 crate::ui::ButtonKind::Ghost,
                             )
                             .when(busy, |d| d.opacity(0.55).cursor_default())
@@ -2820,15 +2834,15 @@ impl GatewayDialog {
             .flex()
             .flex_col()
             .gap(px(16.))
-            .child(section("INICIO DE SESIÓN", login))
-            .child(section("CERTIFICADO", cert))
+            .child(section(tr!("SIGN-IN"), login))
+            .child(section(tr!("CERTIFICATE"), cert))
     }
 
     fn page_forti_security(&mut self, cx: &mut Context<Self>) -> Div {
         let tls = self.choices(
             "forti-tls",
             &[
-                ("", "Predeterminada"),
+                ("", tr!("Default")),
                 ("1.0", "1.0"),
                 ("1.1", "1.1"),
                 ("1.2", "1.2"),
@@ -2841,28 +2855,28 @@ impl GatewayDialog {
         let seclevel = self.toggle(
             "forti-seclevel",
             self.forti.seclevel1,
-            "Nivel de seguridad 1 de OpenSSL",
-            "Para FortiGates con claves o firmas antiguas (SHA-1, RSA de 1024 bits).",
+            tr!("OpenSSL security level 1"),
+            tr!("For FortiGates with old keys or signatures (SHA-1, 1024-bit RSA)."),
             |d| d.forti.seclevel1 = !d.forti.seclevel1,
             cx,
         );
         let insecure = self.toggle(
             "forti-insecure",
             self.forti.insecure_ssl,
-            "Permitir protocolos inseguros",
-            "SSLv3/TLS antiguos y cifrados débiles, para FortiOS anteriores a 5.6.",
+            tr!("Allow insecure protocols"),
+            tr!("SSLv3/old TLS and weak ciphers, for FortiOS before 5.6."),
             |d| d.forti.insecure_ssl = !d.forti.insecure_ssl,
             cx,
         );
         section(
-            "CERTIFICADO Y TLS",
+            tr!("CERTIFICATE AND TLS"),
             div()
                 .child(field_hint(
-                    "Certificado de confianza (opcional)",
+                    tr!("Trusted certificate (optional)"),
                     self.extra.clone(),
-                    "Huellas SHA-256 que muestra openfortivpn si el certificado no es de una CA, separadas por comas.",
+                    tr!("SHA-256 fingerprints openfortivpn shows when the certificate is not from a CA, comma-separated."),
                 ))
-                .child(field("Versión mínima de TLS", tls))
+                .child(field(tr!("Minimum TLS version"), tls))
                 .child(seclevel)
                 .child(insecure),
         )
@@ -2892,22 +2906,22 @@ impl GatewayDialog {
             },
         );
         section(
-            "SERVIDOR",
+            tr!("SERVER"),
             div()
                 .child(field_hint(
-                    "Tipo",
+                    tr!("Type"),
                     version,
                     if self.ipsec.ikev1 {
-                        "Lo que macOS llama «Cisco IPSec»: clave de grupo más usuario y contraseña (ASA, Meraki, muchos firewalls)."
+                        tr!("What macOS calls “Cisco IPSec”: group key plus user and password (ASA, Meraki, many firewalls).")
                     } else {
-                        "IKEv2, como la VPN «IKEv2» de macOS y la app de strongSwan."
+                        tr!("IKEv2, like macOS's “IKEv2” VPN and the strongSwan app.")
                     },
                 ))
-                .child(field("Servidor", self.value.clone()))
+                .child(field(tr!("Server"), self.value.clone()))
                 .child(field_hint(
-                    "Identidad del servidor (opcional)",
+                    tr!("Server identity (optional)"),
                     self.extra.clone(),
-                    "Remote ID. Vacío: el nombre del servidor (cualquiera, con clave compartida).",
+                    tr!("Remote ID. Empty: the server name (any, with a pre-shared key)."),
                 )),
         )
     }
@@ -2915,16 +2929,16 @@ impl GatewayDialog {
     fn page_ipsec_auth(&mut self, cx: &mut Context<Self>) -> Div {
         let files = &self.ipsec_files;
         let ca_status = if files.ca.is_empty() {
-            "CA del sistema"
+            tr!("System CAs")
         } else {
-            "CA propia"
+            tr!("Own CA")
         }
         .to_string();
         let ca = self
-            .file_row("gw-ca", "Importar CA…", FileTarget::IpsecCa, ca_status, cx)
+            .file_row("gw-ca", tr!("Import CA…"), FileTarget::IpsecCa, ca_status, cx)
             .when(!files.ca.is_empty(), |d| {
                 d.child(
-                    crate::ui::btn("gw-ca-clear", "Usar CA del sistema", crate::ui::ButtonKind::Ghost).on_click(
+                    crate::ui::btn("gw-ca-clear", tr!("Use system CAs"), crate::ui::ButtonKind::Ghost).on_click(
                         cx.listener(|d, _, _, cx| {
                             d.ipsec_files.ca.clear();
                             cx.notify();
@@ -2934,16 +2948,16 @@ impl GatewayDialog {
             });
         if self.ipsec.ikev1 {
             return div().flex().flex_col().gap(px(16.)).child(section(
-                "GRUPO Y USUARIO",
+                tr!("GROUP AND USER"),
                 div()
                     .child(field_hint(
-                        "Nombre del grupo",
+                        tr!("Group name"),
                         self.input("local_id"),
-                        "El «Group Name» de la configuración de Cisco IPSec.",
+                        tr!("The “Group Name” of the Cisco IPSec configuration."),
                     ))
-                    .child(field("Clave compartida del grupo", self.input("psk")))
-                    .child(field("Usuario", self.user.clone()))
-                    .child(self.password_field("Contraseña", cx)),
+                    .child(field(tr!("Group pre-shared key"), self.input("psk")))
+                    .child(field(tr!("User"), self.user.clone()))
+                    .child(self.password_field(tr!("Password"), cx)),
             ));
         }
         let mode = if self.ipsec.psk {
@@ -2956,10 +2970,10 @@ impl GatewayDialog {
             "eap"
         };
         let method = [
-            ("eap", "Usuario y contraseña (EAP)"),
-            ("cert", "Certificado"),
-            ("certeap", "Certificado + usuario"),
-            ("psk", "Clave compartida"),
+            ("eap", tr!("User and password (EAP)")),
+            ("cert", tr!("Certificate")),
+            ("certeap", tr!("Certificate + user")),
+            ("psk", tr!("Pre-shared key")),
         ]
         .iter()
         .fold(div().flex().flex_wrap().gap(px(6.)), |d, &(value, label)| {
@@ -2977,51 +2991,51 @@ impl GatewayDialog {
                 ),
             )
         });
-        let mut creds = div().child(field("Método", method));
+        let mut creds = div().child(field(tr!("Method"), method));
         match mode {
             "psk" => {
                 creds = creds
-                    .child(field("Clave compartida", self.input("psk")))
+                    .child(field(tr!("Pre-shared key"), self.input("psk")))
                     .child(field_hint(
-                        "Identidad local (opcional)",
+                        tr!("Local identity (optional)"),
                         self.input("local_id"),
-                        "Local ID. Vacío: la dirección de la VM.",
+                        tr!("Local ID. Empty: the VM's address."),
                     ));
             }
             "cert" | "certeap" => {
                 let has_p12 = !files.p12.is_empty();
                 creds = creds.child(field(
-                    "Certificado",
-                    self.client_cert(has_p12, "Importar archivo (.p12)…", FileTarget::IpsecP12, cx),
+                    tr!("Certificate"),
+                    self.client_cert(has_p12, tr!("Import file (.p12)…"), FileTarget::IpsecP12, cx),
                 ));
                 if !(self.cert_from_keychain && has_p12) {
                     creds = creds.child(field_hint(
-                        "Contraseña del certificado (opcional)",
+                        tr!("Certificate password (optional)"),
                         self.input("cert_password"),
-                        "Solo si el archivo .p12 está cifrado.",
+                        tr!("Only if the .p12 file is encrypted."),
                     ));
                 }
                 if mode == "certeap" {
                     creds = creds
                         .child(field_hint(
-                            "Identidad del certificado (opcional)",
+                            tr!("Certificate identity (optional)"),
                             self.input("local_id"),
-                            "Vacío: la del certificado.",
+                            tr!("Empty: the certificate's."),
                         ))
-                        .child(field("Usuario", self.user.clone()))
-                        .child(self.password_field("Contraseña", cx));
+                        .child(field(tr!("User"), self.user.clone()))
+                        .child(self.password_field(tr!("Password"), cx));
                 } else {
-                    creds = creds.child(field("Identidad del certificado", self.user.clone()));
+                    creds = creds.child(field(tr!("Certificate identity"), self.user.clone()));
                 }
             }
             _ => {
                 creds = creds
-                    .child(field("Usuario", self.user.clone()))
-                    .child(self.password_field("Contraseña", cx))
+                    .child(field(tr!("User"), self.user.clone()))
+                    .child(self.password_field(tr!("Password"), cx))
                     .child(field_hint(
-                        "Identidad local (opcional)",
+                        tr!("Local identity (optional)"),
                         self.input("local_id"),
-                        "Local ID, si el servidor espera una distinta del usuario.",
+                        tr!("Local ID, if the server expects one other than the user."),
                     ));
             }
         }
@@ -3029,14 +3043,14 @@ impl GatewayDialog {
             .flex()
             .flex_col()
             .gap(px(16.))
-            .child(section("CREDENCIALES", creds));
+            .child(section(tr!("CREDENTIALS"), creds));
         if mode != "psk" {
             col = col.child(section(
-                "CERTIFICADO DEL SERVIDOR",
+                tr!("SERVER CERTIFICATE"),
                 div().child(field_hint(
-                    "Autoridad de certificación",
+                    tr!("Certificate authority"),
                     ca,
-                    "Vacío: las CA del sistema, como un navegador.",
+                    tr!("Empty: the system CAs, like a browser."),
                 )),
             ));
         }
@@ -3046,17 +3060,17 @@ impl GatewayDialog {
     fn page_ipsec_advanced(&mut self, cx: &mut Context<Self>) -> Div {
         let mut tunnel = div()
             .child(field_hint(
-                "Redes por el túnel",
+                tr!("Networks through the tunnel"),
                 self.input("routes"),
-                "Solo estas redes; el resto no sale. Vacío: todo.",
+                tr!("Only these networks; the rest doesn't go out. Empty: everything."),
             ))
-            .child(field("Intervalo DPD (s)", self.input("dpd")));
+            .child(field(tr!("DPD interval (s)"), self.input("dpd")));
         if !self.ipsec.ikev1 {
             tunnel = tunnel.child(self.toggle(
                 "ipsec-no-mobike",
                 self.ipsec.no_mobike,
-                "Desactivar MOBIKE",
-                "Para servidores que fallan cuando cambia la dirección del cliente.",
+                tr!("Disable MOBIKE"),
+                tr!("For servers that fail when the client's address changes."),
                 |d| d.ipsec.no_mobike = !d.ipsec.no_mobike,
                 cx,
             ));
@@ -3066,20 +3080,20 @@ impl GatewayDialog {
             .flex_col()
             .gap(px(16.))
             .child(section(
-                "CIFRADO",
+                tr!("ENCRYPTION"),
                 div()
                     .child(field_hint(
-                        "Propuestas IKE",
+                        tr!("IKE proposals"),
                         self.input("ike"),
-                        "Cifrado-integridad-grupo DH, separadas por comas. Vacío: las de strongSwan.",
+                        tr!("Cipher-integrity-DH group, comma-separated. Empty: strongSwan's."),
                     ))
                     .child(field_hint(
-                        "Propuestas ESP",
+                        tr!("ESP proposals"),
                         self.input("esp"),
-                        "Las del túnel de datos (aes256gcm16, aes256-sha256…).",
+                        tr!("The data tunnel's (aes256gcm16, aes256-sha256…)."),
                     )),
             ))
-            .child(section("TÚNEL", tunnel))
+            .child(section(tr!("TUNNEL"), tunnel))
     }
 
     /// How many non-default options (or peers) are configured on `page`, for its tab label.
@@ -3208,7 +3222,7 @@ impl Render for GatewayDialog {
             .flex()
             .gap(px(8.))
             .child(
-                family("gw-family-vpn", "key", "VPN", "Aislada en la micro-VM", is_vpn).on_click(cx.listener(
+                family("gw-family-vpn", "key", "VPN", tr!("Isolated in the micro-VM"), is_vpn).on_click(cx.listener(
                     |d, _, window, cx| {
                         let k = d.last_vpn;
                         d.switch_kind(k, window, cx)
@@ -3216,12 +3230,17 @@ impl Render for GatewayDialog {
                 )),
             )
             .child(
-                family("gw-family-jump", "link", "Salto", "Proxy o servidor SSH", !is_vpn).on_click(cx.listener(
-                    |d, _, window, cx| {
-                        let k = d.last_jump;
-                        d.switch_kind(k, window, cx)
-                    },
-                )),
+                family(
+                    "gw-family-jump",
+                    "link",
+                    tr!("Jump"),
+                    tr!("Proxy or SSH server"),
+                    !is_vpn,
+                )
+                .on_click(cx.listener(|d, _, window, cx| {
+                    let k = d.last_jump;
+                    d.switch_kind(k, window, cx)
+                })),
             );
         let items: &[Kind] = if is_vpn { &Kind::VPN_KINDS } else { &Kind::PROXY_KINDS };
         let kinds = items
@@ -3260,7 +3279,7 @@ impl Render for GatewayDialog {
                 |d, p| {
                     let count = self.page_count(p, cx);
                     let label = if count > 0 {
-                        format!("{} ({count})", kind.page_label(p))
+                        tr!("{} ({count})", kind.page_label(p), count = count)
                     } else {
                         kind.page_label(p).to_string()
                     };
@@ -3282,19 +3301,19 @@ impl Render for GatewayDialog {
         let body = self.render_page(page, cx);
         let save_busy = self.saving || self.loading_secrets || self.exporting;
         let save_label = if self.saving {
-            "Guardando…"
+            tr!("Saving…")
         } else if self.loading_secrets {
-            "Cargando…"
+            tr!("Loading…")
         } else if self.exporting {
-            "Exportando…"
+            tr!("Exporting…")
         } else {
-            "Guardar"
+            tr!("Save")
         };
         let picker_overlay = self.render_keychain_picker(cx);
         let show_main_error = picker_overlay.is_none();
         let folder_overlay = self.folder_picker.as_ref().map(|picker| {
             render_folder_picker(
-                "Elegir carpeta",
+                tr!("Choose location"),
                 &self.groups,
                 None,
                 picker,
@@ -3351,14 +3370,14 @@ impl Render for GatewayDialog {
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(if self.existing {
-                                "Editar gateway"
+                                tr!("Edit gateway")
                             } else {
-                                "Nuevo gateway"
+                                tr!("New gateway")
                             }),
                     )
-                    .child(field("Tipo", families))
+                    .child(field(tr!("Type"), families))
                     .child(crate::ui::divider())
-                    .child(field(if is_vpn { "Cliente VPN" } else { "Tipo de salto" }, kinds)),
+                    .child(field(if is_vpn { tr!("VPN client") } else { tr!("Jump type") }, kinds)),
             )
             // The pages of the chosen type, under the header's separator.
             .when_some(tab_bar, |d, bar| {
@@ -3414,7 +3433,7 @@ impl Render for GatewayDialog {
                     .border_color(crate::theme::hairline(t))
                     .when_some(delete_gw, |d, g| {
                         d.child(
-                            crate::ui::btn("gw-delete", "Borrar…", crate::ui::ButtonKind::Danger).on_click(
+                            crate::ui::btn("gw-delete", tr!("Delete…"), crate::ui::ButtonKind::Danger).on_click(
                                 cx.listener(move |d, _, window, cx| {
                                     let g = g.clone();
                                     if let Some(ws) = d.workspace.upgrade() {
@@ -3429,7 +3448,7 @@ impl Render for GatewayDialog {
                     })
                     .child(div().flex_1())
                     .child(
-                        crate::ui::btn("gw-cancel", "Cancelar", crate::ui::ButtonKind::Ghost)
+                        crate::ui::btn("gw-cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost)
                             .when(self.saving, |d| d.opacity(0.55).cursor_default())
                             .on_click(cx.listener(|d, _, window, cx| d.request_close(window, cx))),
                     )

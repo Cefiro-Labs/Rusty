@@ -21,9 +21,9 @@ impl Bell {
     pub const ALL: [Bell; 3] = [Bell::Off, Bell::Sound, Bell::Visual];
     pub fn label(self) -> &'static str {
         match self {
-            Bell::Off => "Nada",
-            Bell::Sound => "Sonido",
-            Bell::Visual => "Destello",
+            Bell::Off => tr!("Nothing"),
+            Bell::Sound => tr!("Sound"),
+            Bell::Visual => tr!("Flash"),
         }
     }
 }
