@@ -665,7 +665,7 @@ mod tests {
             text.contains("idle_minutes = 30") && text.matches("idle_minutes").count() == 1,
             "{text}"
         );
-        assert_eq!(gws[2].subtitle(), "GlobalProtect vpn.cliente.com en la VM");
+        assert_eq!(gws[2].subtitle(), "GlobalProtect vpn.cliente.com in the VM");
         assert!(gws[2].kind.in_vm() && gws[3].kind.in_vm() && gws[4].kind.in_vm());
         assert!(gws[0].problem().is_none());
         assert!(Gateway::missing("x").problem().is_some());
