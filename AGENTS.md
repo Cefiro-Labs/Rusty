@@ -80,7 +80,7 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
 | `zmodem.rs` | `sz`/`rz` sobre el hilo lector de la sesión |
 | `script.rs` | Scripts de inicio «espera → escribe» |
 | `term_options.rs` | Opciones de terminal por perfil (tema, fuente, log, campana…) |
-| `profiles.rs` | Perfiles y carpetas en `~/.config/rusty/profiles.toml` |
+| `profiles.rs` | Perfiles, carpetas y gateways en `~/.config/rusty/profiles.toml`; carpetas y gateways son contenedores del árbol, y una conexión sale por la cadena de gateways que tiene encima (`gateway_chain`) |
 | `profile_editor.rs` | Editor modal de perfiles (el archivo más grande) |
 | `sidebar.rs` | Barra lateral de perfiles y hosts de `~/.ssh/config` |
 | `settings.rs` / `settings_dialog.rs` | Ajustes globales (`settings.toml`) y su hoja ⌘, |

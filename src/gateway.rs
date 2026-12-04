@@ -48,6 +48,11 @@ pub struct Gateway {
     pub idle_minutes: u32,
     #[serde(flatten)]
     pub kind: GatewayKind,
+    /// The gateway this one is reached through, when it hangs from another
+    /// in the sidebar. Filled in when a connection resolves its gateways
+    /// (see `Store::gateway_chain`); never set in `profiles.toml`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<Box<Gateway>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -179,6 +184,7 @@ impl Gateway {
             name: String::new(),
             color: None,
             group: None,
+            via: None,
             idle_minutes: 0,
             kind: GatewayKind::Proxy {
                 proxy: Proxy {
@@ -196,6 +202,7 @@ impl Gateway {
             name: id.to_string(),
             color: None,
             group: None,
+            via: None,
             idle_minutes: 0,
             kind: GatewayKind::Missing,
         }
@@ -239,7 +246,7 @@ impl Gateway {
                 Some(format!("El gateway «{}» no tiene servidor VPN.", self.name))
             }
             GatewayKind::Missing => Some(format!(
-                "El gateway «{}» ya no existe. Elige otro en el perfil o en su carpeta.",
+                "El gateway «{}» ya no existe: mueve la conexión a otro sitio de la barra lateral.",
                 self.id
             )),
             _ => None,
@@ -341,8 +348,22 @@ pub async fn connect_with_policy(
     if let Some(why) = gw.problem() {
         return Err(why);
     }
-    match &gw.kind {
-        GatewayKind::Proxy { proxy } => {
+    match (&gw.kind, gw.via.as_deref()) {
+        (GatewayKind::Proxy { proxy }, Some(outer)) => {
+            if proxy.kind == ProxyKind::Command {
+                return Err(format!(
+                    "el gateway «{}» es un comando y no puede salir por el gateway «{}»",
+                    gw.name, outer.name
+                ));
+            }
+            let (ph, pp) = crate::proxy::proxy_addr(proxy).map_err(|e| format!("gateway «{}»: {e}", gw.name))?;
+            let s = Box::pin(connect_with_policy(outer, &ph, pp, user, host_key, tty)).await?;
+            tokio::time::timeout(PROXY_TIMEOUT, crate::proxy::connect_over(proxy, s, host, port))
+                .await
+                .map_err(|_| format!("el gateway «{}» no respondió a tiempo", gw.name))?
+                .map_err(|e| format!("gateway «{}»: {e}", gw.name))
+        }
+        (GatewayKind::Proxy { proxy }, None) => {
             let tty2 = tty.clone();
             let open = crate::proxy::connect_logged(proxy, host, port, user, move |line| {
                 tty2.error(&format!("Gateway: {}", crate::ssh::sanitize_server_text(&line)))
@@ -352,12 +373,16 @@ pub async fn connect_with_policy(
                 .map_err(|_| format!("el gateway «{}» no respondió a tiempo", gw.name))?
                 .map_err(|e| format!("gateway «{}»: {e}", gw.name))
         }
-        GatewayKind::Ssh { jump } => crate::ssh::open_tunnel(jump, host, port, host_key, tty)
+        (GatewayKind::Ssh { jump }, outer) => crate::ssh::open_tunnel(jump, host, port, host_key, outer, tty)
             .await
             .map_err(|e| format!("gateway «{}»: {e:#}", gw.name)),
-        GatewayKind::Missing => Err(gw.problem().unwrap_or_default()),
+        (GatewayKind::Missing, _) => Err(gw.problem().unwrap_or_default()),
         // The VPNs of the micro-VM
-        _ => crate::vmd::connect(gw, host, port, tty).await,
+        (_, None) => crate::vmd::connect(gw, host, port, tty).await,
+        (_, Some(outer)) => Err(format!(
+            "la VPN «{}» está dentro del gateway «{}»: una VPN aún no puede salir por otro gateway",
+            gw.name, outer.name
+        )),
     }
 }
 
@@ -518,6 +543,7 @@ pub(crate) mod testing {
             name: "Prueba".into(),
             color: None,
             group: None,
+            via: None,
             idle_minutes: 0,
             kind: super::GatewayKind::Proxy {
                 proxy: crate::proxy::Proxy {
@@ -542,6 +568,7 @@ mod tests {
                 name: "Cliente A".into(),
                 color: Some("green".into()),
                 group: None,
+                via: None,
                 idle_minutes: 0,
                 kind: GatewayKind::Proxy {
                     proxy: Proxy {
@@ -555,6 +582,7 @@ mod tests {
                 name: "Bastión".into(),
                 color: None,
                 group: None,
+                via: None,
                 idle_minutes: 0,
                 kind: GatewayKind::Ssh {
                     jump: "ana@bastion:2222".into(),
@@ -565,6 +593,7 @@ mod tests {
                 name: "Cliente GP".into(),
                 color: None,
                 group: None,
+                via: None,
                 idle_minutes: 30,
                 kind: GatewayKind::Openconnect {
                     protocol: "gp".into(),
@@ -584,6 +613,7 @@ mod tests {
                 name: "IKEv2".into(),
                 color: None,
                 group: None,
+                via: None,
                 idle_minutes: 0,
                 kind: GatewayKind::Ipsec {
                     server: "1.2.3.4".into(),
@@ -598,6 +628,7 @@ mod tests {
                 name: "Forti".into(),
                 color: None,
                 group: None,
+                via: None,
                 idle_minutes: 0,
                 kind: GatewayKind::Fortivpn {
                     server: "fw:10443".into(),
@@ -743,5 +774,65 @@ mod tests {
         let mut b = [0u8; 4];
         sock.read_exact(&mut b).unwrap();
         assert_eq!(&b, b"pong");
+    }
+
+    /// A gateway that hangs from another is reached through it: the inner
+    /// proxy's own name is resolved by the outer one, and the target's by the
+    /// inner one.
+    #[test]
+    fn nested_gateways_chain() {
+        let echo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let eport = echo.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for s in echo.incoming().flatten() {
+                std::thread::spawn(move || {
+                    let mut r = s.try_clone().unwrap();
+                    let mut w = s;
+                    let _ = std::io::copy(&mut r, &mut w);
+                });
+            }
+        });
+        let (outer_port, outer_seen) = testing::socks5_server("proxy-interno.invalid");
+        let (inner_port, inner_seen) = testing::socks5_server("destino.invalid");
+        let outer = testing::socks5_gateway(outer_port);
+        let mut inner = Gateway {
+            id: "gwinner".into(),
+            name: "Interno".into(),
+            via: Some(Box::new(outer.clone())),
+            ..testing::socks5_gateway(0)
+        };
+        if let GatewayKind::Proxy { proxy } = &mut inner.kind {
+            proxy.value = format!("proxy-interno.invalid:{inner_port}");
+        }
+        let (tx, _rx) = flume::unbounded();
+        let (_ktx, krx) = flume::unbounded();
+        let tty = Tty::new(tx, krx);
+        let mut s = crate::ssh::runtime()
+            .block_on(connect(&inner, "destino.invalid", eport, "u", &tty))
+            .unwrap();
+        crate::ssh::runtime().block_on(async {
+            s.write_all(b"ping").await.unwrap();
+            let mut b = [0u8; 4];
+            s.read_exact(&mut b).await.unwrap();
+            assert_eq!(&b, b"ping");
+        });
+        assert_eq!(
+            outer_seen.lock().unwrap().as_slice(),
+            [format!("proxy-interno.invalid:{inner_port}")]
+        );
+        assert_eq!(
+            inner_seen.lock().unwrap().as_slice(),
+            [format!("destino.invalid:{eport}")]
+        );
+
+        // A VPN cannot go out through another gateway (yet): it refuses
+        // instead of connecting some other way.
+        let vpn = Gateway {
+            kind: GatewayKind::Wireguard {},
+            via: Some(Box::new(outer)),
+            ..testing::socks5_gateway(0)
+        };
+        let r = crate::ssh::runtime().block_on(connect(&vpn, "destino.invalid", eport, "u", &tty));
+        assert!(r.is_err());
     }
 }

@@ -1,7 +1,10 @@
 //! Connection profiles, folders and gateways, stored in ~/.config/rusty/profiles.toml.
-//! Six kinds: local shell, SSH, Telnet, serial port, VNC and RDP. Profiles and
-//! folders may name a gateway (see `gateway.rs`); a profile without one uses
-//! the nearest folder's.
+//! Six kinds: local shell, SSH, Telnet, serial port, VNC and RDP.
+//!
+//! Folders and gateways are both containers: profiles, folders and gateways
+//! hang from either. A connection goes out through the nearest gateway above
+//! it, which in turn goes out through the next gateway above that one (see
+//! [`Store::gateway_chain`]).
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -29,7 +32,8 @@ pub struct Group {
     /// Parent folder id (None = root folder). Backwards-compatible with flat groups.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent: Option<String>,
-    /// Gateway for what it contains (id, or `gateway::DIRECT`); `None` = the parent's.
+    /// Gateway chosen by earlier versions for what it contains; moved into
+    /// the tree on load (see [`Store::migrate_gateway_choices`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<String>,
 }
@@ -48,7 +52,8 @@ pub struct Profile {
     /// Theme, font, log... for text tabs (local, SSH, Telnet, serial).
     #[serde(default, skip_serializing_if = "crate::term_options::TermOptions::is_default")]
     pub terminal: crate::term_options::TermOptions,
-    /// Gateway id, or `gateway::DIRECT`; `None` = the folder's.
+    /// Gateway chosen by earlier versions; moved into the tree on load (see
+    /// [`Store::migrate_gateway_choices`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub gateway: Option<String>,
     #[serde(flatten)]
@@ -632,6 +637,32 @@ pub fn launch_of(p: &Profile) -> Launch {
     store.launch(p, &SshConfig::load_default())
 }
 
+/// Gateway ids start with `gw` (folders with `g` and a hex digit), so an id
+/// that names nothing can still be told apart: a deleted gateway must not
+/// let what hung from it go direct.
+pub fn is_gateway_id(id: &str) -> bool {
+    id.starts_with("gw")
+}
+
+/// Why a gateway of this kind cannot go out through `outer`, if it cannot:
+/// a command runs on the Mac, and a VPN starts in the micro-VM.
+pub fn nesting_problem(kind: &crate::gateway::GatewayKind, outer: Option<&Gateway>) -> Option<String> {
+    let outer = outer?;
+    match kind {
+        crate::gateway::GatewayKind::Proxy { proxy } if proxy.kind == crate::proxy::ProxyKind::Command => {
+            Some(format!(
+                "Un gateway de tipo comando no puede ir dentro del gateway «{}».",
+                outer.name
+            ))
+        }
+        k if k.in_vm() => Some(format!(
+            "Una VPN aún no puede ir dentro de otro gateway («{}»).",
+            outer.name
+        )),
+        _ => None,
+    }
+}
+
 pub fn new_id(prefix: &str) -> String {
     use std::sync::atomic::{AtomicU32, Ordering};
     static N: AtomicU32 = AtomicU32::new(0);
@@ -691,7 +722,11 @@ impl Store {
     /// Load profiles.toml; on first run (NotFound only), import hosts from the old config.toml.
     pub fn load() -> Result<Store, String> {
         match std::fs::read_to_string(path()) {
-            Ok(text) => toml::from_str(&text).map_err(|e| format!("profiles.toml: {e}")),
+            Ok(text) => {
+                let mut store: Store = toml::from_str(&text).map_err(|e| format!("profiles.toml: {e}"))?;
+                store.migrate_gateway_choices();
+                Ok(store)
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let store = Store::import_legacy();
                 if !store.profiles.is_empty() {
@@ -743,48 +778,151 @@ impl Store {
         store
     }
 
-    /// How a profile opens, with the gateway it or its folders choose.
+    /// How a profile opens, with the gateways it hangs from.
     pub fn launch(&self, p: &Profile, ssh: &SshConfig) -> Launch {
         let mut l = p.launch(ssh);
         if p.kind.tag().uses_gateway() {
-            l.set_gateway(self.gateway_for(p.gateway.as_deref(), p.group.as_deref()));
+            l.set_gateway(self.gateway_chain(p.group.as_deref()));
         }
         l
     }
 
-    /// The gateway that applies to something with its own choice `own` in
-    /// `folder`: its own, else the nearest folder's. An id that names no
-    /// gateway gives a `Missing` one, which refuses to connect.
-    pub fn gateway_for(&self, own: Option<&str>, folder: Option<&str>) -> Option<Gateway> {
-        let chosen = own.map(str::to_string).or_else(|| self.folder_gateway(folder));
-        match chosen.as_deref() {
-            None | Some(crate::gateway::DIRECT) => None,
-            Some(id) => Some(
-                self.gateways
-                    .iter()
-                    .find(|g| g.id == id)
-                    .cloned()
-                    .unwrap_or_else(|| Gateway::missing(id)),
-            ),
+    /// True if `id` names a folder or a gateway, the two things others hang from.
+    pub fn container_exists(&self, id: &str) -> bool {
+        self.groups.iter().any(|g| g.id == id) || self.gateways.iter().any(|g| g.id == id)
+    }
+
+    /// What the container `id` hangs from, if that exists (else the root).
+    pub fn container_parent(&self, id: &str) -> Option<String> {
+        let up = match self.gateways.iter().find(|g| g.id == id) {
+            Some(g) => g.group.clone(),
+            None => self.groups.iter().find(|g| g.id == id)?.parent.clone(),
+        };
+        up.filter(|p| self.container_exists(p))
+    }
+
+    /// Folders and gateways as one list of containers, for the tree pickers
+    /// (a gateway shows as a container whose `parent` is its `group`).
+    pub fn containers(&self) -> Vec<Group> {
+        let mut v = self.groups.clone();
+        v.extend(self.gateways.iter().map(|g| Group {
+            id: g.id.clone(),
+            name: g.name.clone(),
+            parent: g.group.clone(),
+            gateway: None,
+        }));
+        v
+    }
+
+    /// The gateway something in `container` goes out through: the nearest
+    /// gateway above it, with `via` set to the next one above that, and so
+    /// on. A container id that names nothing but looks like a gateway's gives
+    /// a `Missing` one, which refuses to connect instead of going direct.
+    pub fn gateway_chain(&self, container: Option<&str>) -> Option<Gateway> {
+        let mut chain: Vec<Gateway> = Vec::new();
+        let mut cur = container.map(str::to_string);
+        let mut hops = 0usize;
+        while let Some(id) = cur {
+            hops += 1;
+            if hops > self.groups.len() + self.gateways.len() + 1 {
+                break;
+            }
+            if let Some(g) = self.gateways.iter().find(|g| g.id == id) {
+                chain.push(Gateway { via: None, ..g.clone() });
+                cur = g.group.clone();
+            } else if let Some(f) = self.groups.iter().find(|g| g.id == id) {
+                cur = f.parent.clone();
+            } else {
+                if is_gateway_id(&id) {
+                    chain.push(Gateway::missing(&id));
+                }
+                break;
+            }
+        }
+        let mut via: Option<Box<Gateway>> = None;
+        for mut g in chain.into_iter().rev() {
+            g.via = via.take();
+            via = Some(Box::new(g));
+        }
+        via.map(|b| *b)
+    }
+
+    /// Earlier versions chose a gateway in the profile or folder editor; now
+    /// what hangs from a gateway goes through it. Each choice becomes a place
+    /// in the tree: a folder (outermost first) or profile that chose gateway X
+    /// moves under X, and X takes the place of the first one that moves if it
+    /// was still at the root. "Direct" choices are dropped.
+    pub fn migrate_gateway_choices(&mut self) {
+        let mut placed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Outermost folders first, so inner ones that chose the same gateway are already under it.
+        let mut order: Vec<(usize, String)> = self
+            .groups
+            .iter()
+            .filter(|g| g.gateway.is_some())
+            .map(|g| {
+                let mut depth = 0;
+                let mut cur = g.parent.clone();
+                while let Some(p) = cur {
+                    depth += 1;
+                    if depth > self.groups.len() {
+                        break;
+                    }
+                    cur = self.groups.iter().find(|x| x.id == p).and_then(|x| x.parent.clone());
+                }
+                (depth, g.id.clone())
+            })
+            .collect();
+        order.sort();
+        for (_, fid) in order {
+            let Some(choice) = self
+                .groups
+                .iter_mut()
+                .find(|g| g.id == fid)
+                .and_then(|g| g.gateway.take())
+            else {
+                continue;
+            };
+            let parent = self.groups.iter().find(|g| g.id == fid).and_then(|g| g.parent.clone());
+            self.place_under_gateway(&choice, parent, &mut placed, |s, gw| {
+                if let Some(f) = s.groups.iter_mut().find(|g| g.id == fid) {
+                    f.parent = Some(gw.to_string());
+                }
+            });
+        }
+        for i in 0..self.profiles.len() {
+            let Some(choice) = self.profiles[i].gateway.take() else {
+                continue;
+            };
+            let parent = self.profiles[i].group.clone();
+            self.place_under_gateway(&choice, parent, &mut placed, |s, gw| {
+                s.profiles[i].group = Some(gw.to_string());
+            });
         }
     }
 
-    /// The gateway id chosen by `folder` or the nearest folder above it.
-    pub fn folder_gateway(&self, folder: Option<&str>) -> Option<String> {
-        let mut cur = folder;
-        let mut hops = 0usize;
-        while let Some(id) = cur {
-            let g = self.groups.iter().find(|g| g.id == id)?;
-            if let Some(gw) = &g.gateway {
-                return Some(gw.clone());
-            }
-            hops += 1;
-            if hops > self.groups.len() {
-                break;
-            }
-            cur = g.parent.as_deref();
+    /// Part of [`Self::migrate_gateway_choices`]: put something that was in
+    /// `parent` under gateway `choice`, unless it already goes through it.
+    fn place_under_gateway(
+        &mut self,
+        choice: &str,
+        parent: Option<String>,
+        placed: &mut std::collections::HashSet<String>,
+        apply: impl FnOnce(&mut Self, &str),
+    ) {
+        if choice == crate::gateway::DIRECT || self.gateway_chain(parent.as_deref()).is_some_and(|g| g.id == choice) {
+            return;
         }
-        None
+        let exists = self.gateways.iter().any(|g| g.id == choice);
+        if exists && placed.insert(choice.to_string()) {
+            let at_root = self.gateways.iter().any(|g| g.id == choice && g.group.is_none());
+            if at_root
+                && parent.as_deref().is_none_or(|p| !self.is_descendant(p, choice))
+                && let Some(g) = self.gateways.iter_mut().find(|g| g.id == choice)
+            {
+                g.group = parent;
+            }
+        }
+        apply(self, choice);
     }
 
     pub fn upsert_gateway(&mut self, g: Gateway) {
@@ -794,17 +932,30 @@ impl Store {
         }
     }
 
-    /// Delete a gateway; profiles and folders that chose it go back to inheriting.
+    /// Delete a gateway; what hung from it moves up to its parent, and
+    /// choices of earlier versions that named it are dropped.
     pub fn remove_gateway(&mut self, id: &str) {
+        let parent = self.gateways.iter().find(|g| g.id == id).and_then(|g| g.group.clone());
         self.gateways.retain(|g| g.id != id);
         for p in &mut self.profiles {
             if p.gateway.as_deref() == Some(id) {
                 p.gateway = None;
             }
+            if p.group.as_deref() == Some(id) {
+                p.group = parent.clone();
+            }
         }
         for g in &mut self.groups {
             if g.gateway.as_deref() == Some(id) {
                 g.gateway = None;
+            }
+            if g.parent.as_deref() == Some(id) {
+                g.parent = parent.clone();
+            }
+        }
+        for g in &mut self.gateways {
+            if g.group.as_deref() == Some(id) {
+                g.group = parent.clone();
             }
         }
     }
@@ -819,7 +970,7 @@ impl Store {
 
     /// Create a new folder (root or subfolder).
     pub fn create_folder(&mut self, name: &str, parent: Option<String>) -> String {
-        let valid_parent = parent.filter(|pid| self.groups.iter().any(|g| &g.id == pid));
+        let valid_parent = parent.filter(|pid| self.container_exists(pid));
         let id = new_id("g");
         self.groups.push(Group {
             id: id.clone(),
@@ -830,42 +981,43 @@ impl Store {
         id
     }
 
-    /// True if `candidate` equals `ancestor` or sits somewhere inside `ancestor`.
+    /// True if `candidate` equals `ancestor` or sits somewhere inside
+    /// `ancestor` (folders and gateways alike).
     pub fn is_descendant(&self, candidate: &str, ancestor: &str) -> bool {
-        let mut cur = Some(candidate);
+        let mut cur = Some(candidate.to_string());
         let mut hops = 0usize;
         while let Some(id) = cur {
             if id == ancestor {
                 return true;
             }
             hops += 1;
-            if hops > self.groups.len() {
+            if hops > self.groups.len() + self.gateways.len() {
                 break;
             }
-            cur = self
-                .groups
-                .iter()
-                .find(|g| g.id == id)
-                .and_then(|g| g.parent.as_deref());
+            cur = self.container_parent(&id);
         }
         false
     }
 
-    /// Full path label for a folder, e.g. "Producción / Europa / Web".
+    /// Full path label for a folder or gateway, e.g. "Producción / VPN / Web".
     pub fn folder_path(&self, id: &str) -> String {
         let mut parts = Vec::new();
-        let mut cur = Some(id);
+        let mut cur = Some(id.to_string());
         let mut hops = 0usize;
         while let Some(cid) = cur {
-            let Some(g) = self.groups.iter().find(|g| g.id == cid) else {
-                break;
+            let name = match self.groups.iter().find(|g| g.id == cid) {
+                Some(g) => g.name.clone(),
+                None => match self.gateways.iter().find(|g| g.id == cid) {
+                    Some(g) => g.name.clone(),
+                    None => break,
+                },
             };
-            parts.push(g.name.as_str());
+            parts.push(name);
             hops += 1;
-            if hops > self.groups.len() {
+            if hops > self.groups.len() + self.gateways.len() {
                 break;
             }
-            cur = g.parent.as_deref();
+            cur = self.container_parent(&cid);
         }
         parts.reverse();
         parts.join(" / ")
@@ -905,34 +1057,52 @@ impl Store {
         out
     }
 
-    /// Move a profile into `target_folder` (or root when `None`).
-    pub fn move_profile(&mut self, profile_id: &str, target_folder: Option<String>) -> bool {
-        let valid_target = target_folder.filter(|fid| self.groups.iter().any(|g| &g.id == fid));
-        if let Some(p) = self.profiles.iter_mut().find(|p| p.id == profile_id) {
-            if p.group == valid_target {
-                return false;
-            }
-            p.group = valid_target;
-            return true;
+    /// Move a profile into the folder or gateway `target` (or the root when `None`).
+    pub fn move_profile(&mut self, profile_id: &str, target: Option<String>) -> Result<bool, String> {
+        let valid_target = target.filter(|t| self.container_exists(t));
+        let through_gateway = self.gateway_chain(valid_target.as_deref()).is_some();
+        let Some(p) = self.profiles.iter_mut().find(|p| p.id == profile_id) else {
+            return Ok(false);
+        };
+        if p.group == valid_target {
+            return Ok(false);
         }
-        false
+        if through_gateway && !p.kind.tag().uses_gateway() {
+            return Err(format!(
+                "«{}» no puede ir dentro de un gateway: no es una conexión remota.",
+                p.name
+            ));
+        }
+        p.group = valid_target;
+        Ok(true)
     }
 
-    /// Move a gateway into `target_folder` (or root when `None`).
-    pub fn move_gateway(&mut self, gateway_id: &str, target_folder: Option<String>) -> bool {
-        let valid_target = target_folder.filter(|fid| self.groups.iter().any(|g| &g.id == fid));
-        match self.gateways.iter_mut().find(|g| g.id == gateway_id) {
-            Some(g) if g.group != valid_target => {
-                g.group = valid_target;
-                true
-            }
-            _ => false,
+    /// Move a gateway into the folder or gateway `target` (or the root when `None`).
+    pub fn move_gateway(&mut self, gateway_id: &str, target: Option<String>) -> Result<bool, String> {
+        let valid_target = target.filter(|t| self.container_exists(t));
+        if let Some(t) = &valid_target
+            && self.is_descendant(t, gateway_id)
+        {
+            return Err("No puedes mover un gateway dentro de sí mismo.".into());
         }
+        let outer = self.gateway_chain(valid_target.as_deref());
+        let Some(g) = self.gateways.iter_mut().find(|g| g.id == gateway_id) else {
+            return Ok(false);
+        };
+        if g.group == valid_target {
+            return Ok(false);
+        }
+        if let Some(why) = nesting_problem(&g.kind, outer.as_ref()) {
+            return Err(why);
+        }
+        g.group = valid_target;
+        Ok(true)
     }
 
-    /// Move a folder under `target_parent` (or root when `None`), guarding against cycles.
+    /// Move a folder under the folder or gateway `target_parent` (or the
+    /// root when `None`), guarding against cycles.
     pub fn move_folder(&mut self, folder_id: &str, target_parent: Option<String>) -> Result<bool, String> {
-        let valid_parent = target_parent.filter(|pid| self.groups.iter().any(|g| &g.id == pid));
+        let valid_parent = target_parent.filter(|pid| self.container_exists(pid));
         if let Some(ref pid) = valid_parent
             && self.is_descendant(pid, folder_id)
         {
@@ -947,6 +1117,17 @@ impl Store {
             .any(|g| g.id != folder_id && g.parent == valid_parent && g.name == name)
         {
             return Err(format!("Ya existe una carpeta «{name}» en ese destino."));
+        }
+        if valid_parent.is_some()
+            && self.gateway_chain(valid_parent.as_deref()).is_some()
+            && let Some(p) = self.profiles.iter().find(|p| {
+                !p.kind.tag().uses_gateway() && p.group.as_deref().is_some_and(|g| self.is_descendant(g, folder_id))
+            })
+        {
+            return Err(format!(
+                "«{}» no puede ir dentro de un gateway: no es una conexión remota.",
+                p.name
+            ));
         }
         if let Some(g) = self.groups.iter_mut().find(|g| g.id == folder_id) {
             if g.parent == valid_parent {
@@ -1221,95 +1402,130 @@ mod tests {
         }
     }
 
+    fn gw(id: &str, group: Option<&str>) -> crate::gateway::Gateway {
+        crate::gateway::Gateway {
+            id: id.into(),
+            name: format!("GW {id}"),
+            group: group.map(str::to_string),
+            ..crate::gateway::Gateway::new_socks5()
+        }
+    }
+
+    /// A connection goes out through the nearest gateway above it, which
+    /// goes out through the next one above, folders in between or not.
     #[test]
-    fn gateway_inherited_from_folders() {
+    fn gateway_chain_follows_the_tree() {
         let mut s = Store::default();
-        let a = crate::gateway::Gateway {
-            id: "gwa".into(),
-            name: "Cliente A".into(),
-            ..crate::gateway::Gateway::new_socks5()
+        let top = s.create_folder("Cliente A", None);
+        s.upsert_gateway(gw("gwjump", Some(&top)));
+        let inner = s.create_folder("Detrás del salto", Some("gwjump".into()));
+        s.upsert_gateway(gw("gwproxy", Some(&inner)));
+        let ssh = SshConfig::default();
+        let chain = |s: &Store, p: &Profile| -> Vec<String> {
+            let mut v = Vec::new();
+            let mut g = s.launch(p, &ssh).gateway().cloned();
+            while let Some(x) = g {
+                v.push(x.id.clone());
+                g = x.via.map(|b| *b);
+            }
+            v
         };
-        let b = crate::gateway::Gateway {
-            id: "gwb".into(),
-            name: "Cliente B".into(),
-            ..crate::gateway::Gateway::new_socks5()
-        };
-        s.upsert_gateway(a.clone());
-        s.upsert_gateway(b.clone());
+        assert!(chain(&s, &telnet("p0", Some(top.clone()), None)).is_empty());
+        assert_eq!(chain(&s, &telnet("p1", Some(inner.clone()), None)), ["gwjump"]);
+        assert_eq!(
+            chain(&s, &telnet("p2", Some("gwproxy".into()), None)),
+            ["gwproxy", "gwjump"]
+        );
+        assert_eq!(
+            s.folder_path("gwproxy"),
+            "Cliente A / GW gwjump / Detrás del salto / GW gwproxy"
+        );
+        // A gateway that is gone refuses to connect instead of going direct.
+        let gone = s.launch(&telnet("p3", Some("gwzz".into()), None), &ssh);
+        assert_eq!(gone.gateway().unwrap().kind, crate::gateway::GatewayKind::Missing);
+        // Local shells never use one, and cannot be moved under one.
+        let mut local = Profile::new_local(Some(inner.clone()));
+        assert!(s.launch(&local, &ssh).gateway().is_none());
+        local.group = None;
+        s.profiles.push(local.clone());
+        assert!(s.move_profile(&local.id, Some("gwjump".into())).is_err());
+        assert!(s.move_profile(&local.id, Some(top.clone())).unwrap());
+        // No cycles, and a VPN cannot go inside another gateway yet.
+        assert!(s.move_gateway("gwjump", Some("gwproxy".into())).is_err());
+        s.upsert_gateway(crate::gateway::Gateway {
+            kind: crate::gateway::GatewayKind::Wireguard {},
+            ..gw("gwvpn", None)
+        });
+        assert!(s.move_gateway("gwvpn", Some(inner.clone())).is_err());
+        assert!(s.move_gateway("gwvpn", Some(top.clone())).unwrap());
+    }
+
+    /// Gateway and profile choices of earlier versions become places in the tree.
+    #[test]
+    fn migrates_gateway_choices() {
+        let mut s = Store::default();
+        s.upsert_gateway(gw("gwa", None));
+        s.upsert_gateway(gw("gwb", None));
         let top = s.create_folder("Cliente A", None);
         let sub = s.create_folder("Routers", Some(top.clone()));
+        let other = s.create_folder("Otros", None);
         s.groups.iter_mut().find(|g| g.id == top).unwrap().gateway = Some("gwa".into());
+        s.groups.iter_mut().find(|g| g.id == sub).unwrap().gateway = Some("gwa".into());
+        s.groups.iter_mut().find(|g| g.id == other).unwrap().gateway = Some(crate::gateway::DIRECT.into());
+        s.profiles.push(telnet("p1", Some(sub.clone()), None));
+        s.profiles.push(telnet("p2", Some(sub.clone()), Some("gwb")));
+        s.profiles.push(telnet("p3", None, Some("gwa")));
+        s.migrate_gateway_choices();
         let ssh = SshConfig::default();
-        let gw_of = |s: &Store, p: &Profile| s.launch(p, &ssh).gateway().map(|g| g.id.clone());
-
-        // Two levels down, the top folder's gateway applies.
+        let via = |s: &Store, id: &str| {
+            let p = s.profiles.iter().find(|p| p.id == id).unwrap();
+            s.launch(p, &ssh).gateway().map(|g| g.id.clone())
+        };
+        // The gateway takes the folder's place, and the folder moves under it.
+        assert_eq!(s.gateways[0].group, None);
         assert_eq!(
-            gw_of(&s, &telnet("p1", Some(sub.clone()), None)).as_deref(),
+            s.groups.iter().find(|g| g.id == top).unwrap().parent.as_deref(),
             Some("gwa")
         );
-        // The profile's own choice wins, including "direct".
+        // The subfolder already went through it, so it stays where it was.
         assert_eq!(
-            gw_of(&s, &telnet("p2", Some(sub.clone()), Some("gwb"))).as_deref(),
-            Some("gwb")
+            s.groups.iter().find(|g| g.id == sub).unwrap().parent.as_deref(),
+            Some(top.as_str())
         );
+        assert_eq!(via(&s, "p1").as_deref(), Some("gwa"));
+        // A profile's own choice: gwb takes its place, and it moves under gwb.
+        assert_eq!(s.gateways[1].group.as_deref(), Some(sub.as_str()));
+        assert_eq!(via(&s, "p2").as_deref(), Some("gwb"));
+        assert_eq!(via(&s, "p3").as_deref(), Some("gwa"));
+        assert!(s.groups.iter().all(|g| g.gateway.is_none()) && s.profiles.iter().all(|p| p.gateway.is_none()));
+        // Running it again changes nothing.
+        let once = s.clone();
+        s.migrate_gateway_choices();
+        assert_eq!(s, once);
+    }
+
+    /// Deleting a gateway or a folder hands what hung from it to its parent.
+    #[test]
+    fn removing_containers_moves_children_up() {
+        let mut s = Store::default();
+        let top = s.create_folder("Cliente A", None);
+        s.upsert_gateway(gw("gwa", Some(&top)));
+        let f = s.create_folder("Web", Some("gwa".into()));
+        s.upsert_gateway(gw("gwb", Some("gwa")));
+        s.profiles.push(telnet("p1", Some("gwa".into()), None));
+        s.remove_gateway("gwa");
         assert_eq!(
-            gw_of(&s, &telnet("p3", Some(sub.clone()), Some(crate::gateway::DIRECT))),
-            None
+            s.groups.iter().find(|g| g.id == f).unwrap().parent.as_deref(),
+            Some(top.as_str())
         );
-        // A subfolder can opt out for everything inside it.
-        s.groups.iter_mut().find(|g| g.id == sub).unwrap().gateway = Some(crate::gateway::DIRECT.into());
-        assert_eq!(gw_of(&s, &telnet("p4", Some(sub.clone()), None)), None);
-        // Outside any folder: direct.
-        assert_eq!(gw_of(&s, &telnet("p5", None, None)), None);
-        // A gateway that is gone refuses to connect instead of going direct.
-        let gone = s.launch(&telnet("p6", None, Some("gwz")), &ssh);
-        assert_eq!(gone.gateway().unwrap().kind, crate::gateway::GatewayKind::Missing);
-        // Local shells never use one.
-        let mut local = Profile::new_local(Some(top.clone()));
-        local.gateway = Some("gwa".into());
-        assert!(s.launch(&local, &ssh).gateway().is_none());
-
-        // Deleting a gateway sends its users back to inheriting.
-        s.profiles.push(telnet("p7", Some(sub.clone()), Some("gwb")));
-        s.remove_gateway("gwb");
-        assert_eq!(s.profiles[0].gateway, None);
-        assert_eq!(s.gateways, vec![a]);
-
+        assert_eq!(s.gateways[0].group.as_deref(), Some(top.as_str()));
+        assert_eq!(s.profiles[0].group.as_deref(), Some(top.as_str()));
+        s.remove_group(&top);
+        assert_eq!(s.gateways[0].group, None);
         // Saved and loaded back intact.
         let text = toml::to_string_pretty(&s).unwrap();
         let back: Store = toml::from_str(&text).unwrap();
         assert_eq!(back, s, "{text}");
-    }
-
-    /// Gateways live in folders like profiles: they move, and a deleted
-    /// folder hands them to its parent.
-    #[test]
-    fn gateways_in_folders() {
-        let mut s = Store::default();
-        s.upsert_gateway(crate::gateway::Gateway {
-            id: "gwa".into(),
-            name: "Cliente A".into(),
-            ..crate::gateway::Gateway::new_socks5()
-        });
-        let top = s.create_folder("Clientes", None);
-        let sub = s.create_folder("A", Some(top.clone()));
-        assert!(s.move_gateway("gwa", Some(sub.clone())));
-        assert!(!s.move_gateway("gwa", Some(sub.clone())));
-        assert!(!s.move_gateway("nope", None));
-        // A folder that does not exist means the root.
-        assert!(s.move_gateway("gwa", Some("zz".into())));
-        assert_eq!(s.gateways[0].group, None);
-        assert!(s.move_gateway("gwa", Some(sub.clone())));
-        let text = toml::to_string_pretty(&s).unwrap();
-        assert!(text.contains(&format!("group = \"{sub}\"")), "{text}");
-        s.remove_group(&sub);
-        assert_eq!(s.gateways[0].group.as_deref(), Some(top.as_str()));
-        s.remove_group(&top);
-        assert_eq!(s.gateways[0].group, None);
-        // Gateways saved without a folder still load, at the root.
-        let old: Store =
-            toml::from_str("[[gateways]]\nid = \"g\"\nname = \"n\"\ntype = \"ssh\"\njump = \"b\"\n").unwrap();
-        assert_eq!(old.gateways[0].group, None);
     }
 
     /// Open tabs are saved with their gateway (session.toml) and come back with it.

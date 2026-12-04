@@ -174,15 +174,12 @@ impl Kind {
         }
     }
 
-    fn hint(self) -> &'static str {
+    /// A short format reminder under the address of a jump gateway.
+    fn hint(self) -> Option<&'static str> {
         match self {
-            Kind::Socks5 => "Los nombres se resuelven en el proxy, no en el Mac.",
-            Kind::Http => "El proxy debe permitir CONNECT al puerto de cada protocolo.",
-            Kind::Command => "Debe conectar su entrada y salida con %h:%p (%r es el usuario).",
-            Kind::Ssh => "Un alias de ~/.ssh/config o usuario@host[:puerto]. Abre un túnel por conexión, como ssh -J.",
-            Kind::Wireguard | Kind::Openvpn | Kind::Openconnect | Kind::Fortivpn | Kind::Ipsec => {
-                "Se conecta dentro de la VM de gateways: no cambia las rutas ni el DNS del Mac, y si el túnel cae nada sale por la red normal."
-            }
+            Kind::Command => Some("%h, %p y %r se sustituyen por host, puerto y usuario."),
+            Kind::Ssh => Some("Alias de ~/.ssh/config o usuario@host[:puerto]."),
+            _ => None,
         }
     }
 
@@ -396,7 +393,7 @@ pub struct GatewayDialog {
     last_jump: Kind,
     page: Page,
     color: Option<String>,
-    /// Sidebar folder (`None`: the root) and the folders to choose from.
+    /// Folder or gateway it hangs from (`None`: the root), and those to choose from.
     group: Option<String>,
     groups: Vec<Group>,
     folder_picker: Option<FolderPicker>,
@@ -507,7 +504,15 @@ impl GatewayDialog {
             group: folder,
             ..Gateway::new_socks5()
         });
-        let groups = Store::load().map(|s| s.groups).unwrap_or_default();
+        // Folders and gateways it can hang from (not itself or what hangs from it).
+        let groups: Vec<Group> = Store::load()
+            .map(|s| {
+                s.containers()
+                    .into_iter()
+                    .filter(|c| !is_existing || !s.is_descendant(&c.id, &gw.id))
+                    .collect()
+            })
+            .unwrap_or_default();
         let initial_was_vpn = is_existing && gw.kind.in_vm();
         let (kind, value) = Kind::of(&gw.kind);
         let name = cx.new(|cx| TextInput::new("Cliente A, Oficina, Laboratorio…", cx).with_text(gw.name.clone()));
@@ -1097,9 +1102,23 @@ impl GatewayDialog {
             name: name.clone(),
             color: self.color.clone(),
             group: self.group.clone(),
+            via: None,
             idle_minutes: if kind.is_vpn() { self.idle_minutes } else { 0 },
             kind: kind.build(value.clone(), &fields),
         };
+        // Where it hangs: never inside itself, and not every kind can go
+        // out through another gateway. Checked before any secret is written.
+        if let Ok(store) = Store::load() {
+            if let Some(parent) = &gw.group
+                && store.is_descendant(parent, &gw.id)
+            {
+                return self.fail(Page::General, "Un gateway no puede ir dentro de sí mismo.".into(), cx);
+            }
+            let outer = store.gateway_chain(gw.group.as_deref());
+            if let Some(why) = crate::profiles::nesting_problem(&gw.kind, outer.as_ref()) {
+                return self.fail(Page::General, why, cx);
+            }
+        }
         let secrets = fields.secrets;
         let ipsec_files = crate::vmd::IpsecFiles {
             ca: self.ipsec_files.ca.clone(),
@@ -1155,6 +1174,7 @@ impl GatewayDialog {
                         if s.gateways.iter().any(|g| g.name == name && g.id != gw.id) {
                             return Err(format!("Ya existe un gateway «{name}»."));
                         }
+
                         s.upsert_gateway(gw.clone());
                         s.save()
                     })?;
@@ -1754,11 +1774,7 @@ impl GatewayDialog {
                 })),
             )
         });
-        field_hint(
-            "Desconectar si no se usa",
-            chips,
-            "Tiempo sin ninguna conexión abierta por la VPN. Vuelve a conectar sola al abrir un perfil que la use.",
-        )
+        field("Desconectar si no se usa", chips)
     }
 
     fn password_field(&self, label: &'static str, cx: &mut Context<Self>) -> Div {
@@ -2170,21 +2186,14 @@ impl GatewayDialog {
         );
         let body = div()
             .child(field("Nombre", self.name.clone()))
-            .child(field("Carpeta", folder))
-            .when(!self.kind.is_vpn(), |d| {
-                d.child(field_hint(self.kind.field(), self.value.clone(), self.kind.hint()))
+            .child(field("Ubicación", folder))
+            .when(!self.kind.is_vpn(), |d| match self.kind.hint() {
+                Some(hint) => d.child(field_hint(self.kind.field(), self.value.clone(), hint)),
+                None => d.child(field(self.kind.field(), self.value.clone())),
             })
             .when(self.kind.is_vpn(), |d| d.child(self.idle_field(cx)))
             .child(field("Color", colors));
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(12.))
-            .child(section("GENERAL", body))
-            .when(self.kind.is_vpn(), |d| d.child(note(self.kind.hint())))
-            .child(note(
-                "Las claves de los servidores alcanzados por este gateway se guardan aparte, porque la misma dirección puede ser otra máquina en cada red.",
-            ))
+        div().flex().flex_col().gap(px(12.)).child(section("GENERAL", body))
     }
 
     /// Import buttons and what was imported.
@@ -2302,21 +2311,13 @@ impl GatewayDialog {
             .gap(px(16.))
             .child(section(
                 "CONFIGURACIÓN",
-                div().child(field_hint(
-                    "Archivo .conf",
-                    self.config_import(cx),
-                    "Importar rellena estos campos y los pares. Lo que guardas es lo que ves aquí.",
-                )),
+                div().child(field("Archivo .conf", self.config_import(cx))),
             ))
             .child(section(
                 "INTERFAZ",
                 div()
                     .child(field("Clave privada", key_row))
-                    .child(field_hint(
-                        "Clave pública",
-                        public_row,
-                        "Se calcula de la privada: es la que hay que dar de alta en el servidor.",
-                    ))
+                    .child(field("Clave pública", public_row))
                     .child(field_hint(
                         "Direcciones",
                         self.input("wg_address"),
@@ -2413,11 +2414,7 @@ impl GatewayDialog {
             .gap(px(16.))
             .child(section(
                 "PERFIL",
-                div().child(field_hint(
-                    "Archivo .ovpn",
-                    self.config_import(cx),
-                    "Los certificados y claves que nombra se guardan dentro, en el Llavero.",
-                )),
+                div().child(field("Archivo .ovpn", self.config_import(cx))),
             ))
             .child(section(
                 "CREDENCIALES",
@@ -2453,11 +2450,6 @@ impl GatewayDialog {
                         FileTarget::ClientCert,
                         cx,
                     ));
-                    if self.cert_from_keychain && !self.secrets.cert.is_empty() {
-                        cert = cert.child(note(
-                            "La contraseña del certificado del Llavero se gestiona automáticamente.",
-                        ));
-                    }
                 }
                 cert
             }))
@@ -2492,11 +2484,7 @@ impl GatewayDialog {
                         "Sustituye a los servidores (remote) del perfil.",
                     ))
                     .child(field("Protocolo", proto))
-                    .child(field_hint(
-                        "Tiempo de espera por servidor (s)",
-                        self.input("ovpn_timeout"),
-                        "Cuánto espera a cada servidor antes de probar el siguiente.",
-                    )),
+                    .child(field("Tiempo de espera por servidor (s)", self.input("ovpn_timeout"))),
             ))
             .child(section(
                 "TÚNEL",
@@ -2636,16 +2624,11 @@ impl GatewayDialog {
                 FileTarget::ClientCert,
                 cx,
             ));
-            if self.cert_from_keychain && has_cert {
-                cert = cert.child(note(
-                    "La contraseña del certificado del Llavero se gestiona automáticamente. \
-                     El usuario y la contraseña siguen pidiéndose si el servidor los usa.",
-                ));
-            } else {
+            if !(self.cert_from_keychain && has_cert) {
                 cert = cert.child(field_hint(
                     "Contraseña del certificado",
                     self.input("cert_password"),
-                    "Solo si el archivo está cifrado. El usuario y la contraseña siguen pidiéndose si el servidor los usa.",
+                    "Solo si el archivo está cifrado.",
                 ));
             }
         }
@@ -2831,11 +2814,7 @@ impl GatewayDialog {
                                 }))
                                 .child(key_status),
                         ),
-                )
-                .child(note(
-                    "Del Llavero se toman certificado y clave a la vez. Desde archivos, en PEM \
-                     (de un .p12: openssl pkcs12 -in cert.p12 -nokeys / -nocerts -nodes).",
-                ));
+                );
         }
         div()
             .flex()
@@ -3015,11 +2994,7 @@ impl GatewayDialog {
                     "Certificado",
                     self.client_cert(has_p12, "Importar archivo (.p12)…", FileTarget::IpsecP12, cx),
                 ));
-                if self.cert_from_keychain && has_p12 {
-                    creds = creds.child(note(
-                        "La contraseña del certificado del Llavero se gestiona automáticamente.",
-                    ));
-                } else {
+                if !(self.cert_from_keychain && has_p12) {
                     creds = creds.child(field_hint(
                         "Contraseña del certificado (opcional)",
                         self.input("cert_password"),
@@ -3475,117 +3450,4 @@ impl Render for GatewayDialog {
             .children(picker_overlay)
             .children(folder_overlay)
     }
-}
-
-/// Chips to choose a gateway: inherit (naming what that gives), direct, or
-/// one of `gateways`. `chosen` is `None` to inherit, `gateway::DIRECT`, or an id.
-pub fn gateway_chips<V: 'static>(
-    id: &'static str,
-    chosen: Option<&str>,
-    inherited: Option<&Gateway>,
-    gateways: &[Gateway],
-    pick: fn(&mut V, Option<String>),
-    cx: &mut Context<V>,
-) -> Div {
-    let t = theme();
-    let inherit_label = match inherited {
-        Some(g) => format!("Heredar · {}", g.name),
-        None => "Heredar · directo".to_string(),
-    };
-    let mut row = div().flex().flex_wrap().gap(px(6.));
-    row = row.child(
-        crate::ui::chip(
-            SharedString::from(format!("{id}-inherit")),
-            inherit_label,
-            chosen.is_none(),
-        )
-        .max_w(px(200.))
-        .overflow_hidden()
-        .on_click(cx.listener(move |v, _, _, cx| {
-            pick(v, None);
-            cx.notify();
-        })),
-    );
-    row = row.child(
-        crate::ui::chip(
-            SharedString::from(format!("{id}-direct")),
-            "Directo",
-            chosen == Some(DIRECT),
-        )
-        .on_click(cx.listener(move |v, _, _, cx| {
-            pick(v, Some(DIRECT.to_string()));
-            cx.notify();
-        })),
-    );
-    for g in gateways {
-        let gid = g.id.clone();
-        let on = chosen == Some(g.id.as_str());
-        let dot = div()
-            .flex_none()
-            .size(px(7.))
-            .rounded_full()
-            .bg(to_hsla(g.color.as_deref().map(color_by_name).unwrap_or(t.accent)));
-        let label = div()
-            .min_w_0()
-            .overflow_hidden()
-            .whitespace_nowrap()
-            .text_ellipsis()
-            .child(g.name.clone());
-        row = row.child(
-            div()
-                .id(SharedString::from(format!("{id}-gw-{}", g.id)))
-                .flex_none()
-                .max_w(px(190.))
-                .px(px(10.))
-                .h(px(26.))
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .rounded(px(5.))
-                .text_size(px(12.))
-                .cursor_pointer()
-                .border_1()
-                .when(on, |d| {
-                    d.border_color(to_hsla(t.accent).opacity(0.75))
-                        .bg(to_hsla(t.accent).opacity(0.12))
-                        .text_color(to_hsla(t.foreground))
-                        .font_weight(FontWeight::MEDIUM)
-                })
-                .when(!on, |d| {
-                    d.border_color(crate::theme::hairline(t))
-                        .bg(crate::theme::surface_elevated(t))
-                        .text_color(to_hsla(t.muted))
-                        .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
-                })
-                .child(dot)
-                .child(label)
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    pick(v, Some(gid.clone()));
-                    cx.notify();
-                })),
-        );
-    }
-    // A choice that names a gateway that is gone (edited by hand, say).
-    if let Some(c) = chosen.filter(|c| *c != DIRECT && !gateways.iter().any(|g| g.id == *c)) {
-        row = row.child(
-            crate::ui::chip(
-                SharedString::from(format!("{id}-missing")),
-                format!("{c} (no existe)"),
-                true,
-            )
-            .border_color(to_hsla(t.ansi[1]).opacity(0.7))
-            .bg(to_hsla(t.ansi[1]).opacity(0.12))
-            .text_color(to_hsla(t.ansi[1])),
-        );
-    }
-    if gateways.is_empty() {
-        row = row.child(
-            div()
-                .w_full()
-                .text_size(px(11.5))
-                .text_color(to_hsla(t.muted))
-                .child("Crea gateways desde la barra lateral (botón Gateway)."),
-        );
-    }
-    row
 }

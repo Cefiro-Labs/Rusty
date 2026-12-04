@@ -1135,18 +1135,27 @@ impl Workspace {
     }
 
     pub fn delete_gateway(&mut self, g: crate::gateway::Gateway, window: &mut Window, cx: &mut Context<Self>) {
-        let (prof_n, grp_n) = Store::load()
+        // What hangs from it moves up a level, and stops going out through it.
+        let inside = Store::load()
             .map(|s| {
-                let p = s.profiles.iter().filter(|p| p.gateway.as_deref() == Some(g.id.as_str())).count();
-                let f = s.groups.iter().filter(|f| f.gateway.as_deref() == Some(g.id.as_str())).count();
-                (p, f)
+                s.profiles
+                    .iter()
+                    .filter(|p| p.group.as_deref() == Some(g.id.as_str()))
+                    .count()
+                    + s.groups
+                        .iter()
+                        .filter(|f| f.parent.as_deref() == Some(g.id.as_str()))
+                        .count()
+                    + s.gateways
+                        .iter()
+                        .filter(|x| x.group.as_deref() == Some(g.id.as_str()))
+                        .count()
             })
-            .unwrap_or((0, 0));
-        let usage = if prof_n > 0 || grp_n > 0 {
+            .unwrap_or(0);
+        let usage = if inside > 0 {
             format!(
-                "Lo usan {prof_n} perfil{} y {grp_n} carpeta{} (pasarán a heredar el de su carpeta). ",
-                if prof_n == 1 { "" } else { "es" },
-                if grp_n == 1 { "" } else { "s" },
+                "Lo que contiene ({inside} elemento{}) sube un nivel y deja de salir por él. ",
+                if inside == 1 { "" } else { "s" }
             )
         } else {
             String::new()
