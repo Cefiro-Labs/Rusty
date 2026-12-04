@@ -766,20 +766,55 @@ impl Sidebar {
             }
             ContextTarget::Gateway(g) => {
                 let g = *g;
-                let (w1, w2) = (weak.clone(), weak.clone());
+                let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
                 let in_vm = g.kind.in_vm();
-                let connected = in_vm && crate::vmd::state(&g.id) != crate::vmd::TunnelState::Off;
-                let (g1, g2, g3) = (g.clone(), g.clone(), g);
-                let mut entries = vec![MenuEntry::item("Editar gateway…", move |window, cx| {
-                    let g = g1.clone();
-                    let _ = w1.update(cx, |sb, cx| {
-                        sb.with_ws(cx, |ws, cx| ws.gateway_dialog(Some(g), window, cx))
-                    });
-                })];
+                let st = in_vm.then(|| crate::vmd::state(&g.id));
+                let can_connect = matches!(st, Some(crate::vmd::TunnelState::Off | crate::vmd::TunnelState::Down(_)));
+                let connected = matches!(
+                    st,
+                    Some(
+                        crate::vmd::TunnelState::Up
+                            | crate::vmd::TunnelState::Connecting
+                            | crate::vmd::TunnelState::Down(_)
+                    )
+                );
+                let (g1, g2, g3, g4) = (g.clone(), g.clone(), g.clone(), g);
+                let mut entries = Vec::new();
+                if can_connect {
+                    let label = if matches!(st, Some(crate::vmd::TunnelState::Down(_))) {
+                        "Reconectar la VPN"
+                    } else {
+                        "Conectar la VPN"
+                    };
+                    entries.push(MenuEntry::item(label, move |window, cx| {
+                        let id = g4.id.clone();
+                        let _ = w3.update(cx, |sb, cx| {
+                            sb.with_ws(cx, |ws, cx| ws.connect_gateway(&id, window, cx))
+                        });
+                    }));
+                }
                 if connected {
                     entries.push(MenuEntry::item("Desconectar la VPN", move |_, _| {
                         let g = g3.clone();
                         std::thread::spawn(move || crate::vmd::disconnect(&g));
+                    }));
+                }
+                if can_connect || connected {
+                    entries.push(MenuEntry::Separator);
+                }
+                entries.push(MenuEntry::item("Editar gateway…", move |window, cx| {
+                    let g = g1.clone();
+                    let _ = w1.update(cx, |sb, cx| {
+                        sb.with_ws(cx, |ws, cx| ws.gateway_dialog(Some(g), window, cx))
+                    });
+                }));
+                if in_vm {
+                    entries.push(MenuEntry::item("Ver registros de la VM", move |_, _| {
+                        std::thread::spawn(|| {
+                            let dir = crate::vmd::logs_dir();
+                            let _ = std::fs::create_dir_all(&dir);
+                            let _ = std::process::Command::new("open").arg(dir).status();
+                        });
                     }));
                 }
                 entries.extend([
@@ -900,21 +935,47 @@ impl Sidebar {
         let t = theme();
         let color = g.color.as_deref().map(color_by_name).unwrap_or(t.accent);
         let (edit, menu) = (g.clone(), g.clone());
-        let mut subtitle = g.subtitle();
-        // VPN gateways: the tunnel's state, with a dot.
+        let raw_subtitle = g.subtitle();
+        let mut subtitle = raw_subtitle.clone();
+        // VPN gateways: the tunnel's state, with a high-contrast dot (or hollow ring when off).
         let tunnel = g.kind.in_vm().then(|| crate::vmd::state(&g.id));
+        let mut tip = format!("{}\n{}", g.name, raw_subtitle);
         let dot = tunnel.as_ref().map(|st| {
-            let (c, label) = match st {
-                crate::vmd::TunnelState::Up => (t.ansi[2], "conectada"),
-                crate::vmd::TunnelState::Connecting => (t.ansi[3], "conectando"),
-                crate::vmd::TunnelState::Down(_) => (t.ansi[1], "caída"),
-                crate::vmd::TunnelState::Off => (t.muted, "desconectada"),
+            let (label, indicator) = match st {
+                crate::vmd::TunnelState::Up => (
+                    "conectada",
+                    div().flex_none().size(px(7.)).rounded_full().bg(to_hsla(t.ansi[2])),
+                ),
+                crate::vmd::TunnelState::Connecting => (
+                    "conectando",
+                    div().flex_none().size(px(7.)).rounded_full().bg(to_hsla(t.ansi[3])),
+                ),
+                crate::vmd::TunnelState::Down(reason) => {
+                    tip = format!("{}\n{}\nEstado: {}", g.name, raw_subtitle, reason);
+                    (
+                        "caída",
+                        div().flex_none().size(px(7.)).rounded_full().bg(to_hsla(t.ansi[1])),
+                    )
+                }
+                crate::vmd::TunnelState::Off => (
+                    "desconectada",
+                    div()
+                        .flex_none()
+                        .size(px(7.))
+                        .rounded_full()
+                        .border_1()
+                        .border_color(to_hsla(t.muted).opacity(0.8)),
+                ),
             };
             subtitle = format!("{} · {label}", g.kind.label());
-            div().flex_none().size(px(7.)).rounded_full().bg(to_hsla(c))
+            if !matches!(st, crate::vmd::TunnelState::Down(_)) {
+                tip = format!("{}\n{}\nEstado: {label}", g.name, raw_subtitle);
+            }
+            indicator
         });
         div()
             .id(("gateway", i))
+            .tooltip(crate::ui::tooltip(tip))
             .flex_none()
             .mx(px(8.))
             .pl(px(10.))
@@ -1239,7 +1300,39 @@ impl Render for Sidebar {
                         })),
                 );
             }
-            if vis.is_empty() {
+            let q = self.query.to_lowercase();
+            let matching_gws: Vec<crate::gateway::Gateway> = self
+                .gateways
+                .iter()
+                .filter(|g| {
+                    g.name.to_lowercase().contains(&q)
+                        || g.subtitle().to_lowercase().contains(&q)
+                        || g.kind.label().to_lowercase().contains(&q)
+                })
+                .cloned()
+                .collect();
+            if !matching_gws.is_empty() {
+                list = self.counted(list).child(
+                    div()
+                        .px(px(16.))
+                        .pt(px(8.))
+                        .pb(px(2.))
+                        .font_family(mono_font())
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_hsla(t.muted))
+                        .child("GATEWAYS"),
+                );
+                for (i, g) in matching_gws.into_iter().enumerate() {
+                    let row = self.gateway_row(10_000 + i, g, cx);
+                    list = self.counted(list).child(row);
+                }
+            }
+            if vis.is_empty() && !self.gateways.iter().any(|g| {
+                g.name.to_lowercase().contains(&q)
+                    || g.subtitle().to_lowercase().contains(&q)
+                    || g.kind.label().to_lowercase().contains(&q)
+            }) {
                 list = self.counted(list).child(
                     div()
                         .px(px(14.))
@@ -1541,20 +1634,29 @@ impl Render for Sidebar {
             div()
                 .id(id)
                 .flex_1()
-                .px(px(8.))
+                .min_w_0()
+                .overflow_hidden()
+                .px(px(5.))
                 .h(px(26.))
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(5.))
+                .gap(px(4.))
                 .rounded(px(5.))
                 .cursor_pointer()
-                .text_size(px(12.))
+                .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(to_hsla(t.muted))
                 .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
-                .child(crate::ui::icon(icon_name, 13., to_hsla(t.muted)))
-                .child(label)
+                .child(crate::ui::icon(icon_name, 12.5, to_hsla(t.muted)))
+                .child(
+                    div()
+                        .min_w_0()
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
+                        .child(label),
+                )
         };
         let selected_folder = || match &self.selected_node {
             Some(SelectedNode::Folder(id)) => Some(id.clone()),
@@ -1563,10 +1665,14 @@ impl Render for Sidebar {
         let sel_f1 = selected_folder();
         let sel_f2 = selected_folder();
         let footer = div()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
             .flex()
             .items_center()
-            .gap(px(4.))
-            .px(px(8.))
+            .gap(px(2.))
+            .px(px(6.))
             .py(px(7.))
             .border_t_1()
             .border_color(hairline(t))
@@ -1586,7 +1692,7 @@ impl Render for Sidebar {
             .child(
                 footer_btn("new-gateway", "gateway", "Gateway")
                     .tooltip(crate::ui::tooltip(
-                        "Nuevo gateway: un proxy o servidor SSH por el que salen las conexiones",
+                        "Nuevo gateway: VPN aislada, proxy o salto SSH por el que salen las conexiones",
                     ))
                     .on_click(cx.listener(move |sb, _, window, cx| {
                         sb.with_ws(cx, |ws, cx| ws.gateway_dialog(None, window, cx));
@@ -1634,6 +1740,7 @@ impl Render for Sidebar {
             .w(px(crate::settings::get().sidebar_width))
             .flex_none()
             .h_full()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(crate::theme::chrome_bg(t))

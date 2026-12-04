@@ -4,6 +4,7 @@
 
 use std::ops::Range;
 
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::theme::{theme, to_hsla};
@@ -35,6 +36,8 @@ pub struct TextInput {
     marked: Option<String>,
     placeholder: SharedString,
     masked: bool,
+    revealable: bool,
+    revealed: bool,
     scroll_x: Pixels,
     /// Last painted layout, for mouse hit-testing.
     layout: Option<(ShapedLine, Point<Pixels>)>,
@@ -73,6 +76,8 @@ impl TextInput {
             marked: None,
             placeholder: placeholder.into(),
             masked: false,
+            revealable: false,
+            revealed: false,
             scroll_x: px(0.),
             layout: None,
         }
@@ -87,6 +92,16 @@ impl TextInput {
     pub fn masked(mut self) -> Self {
         self.masked = true;
         self
+    }
+
+    /// Adds a subtle eye button on masked fields to toggle visibility.
+    pub fn revealable(mut self) -> Self {
+        self.revealable = true;
+        self
+    }
+
+    fn is_masked(&self) -> bool {
+        self.masked && !self.revealed
     }
 
     pub fn select_all(&mut self) {
@@ -329,7 +344,7 @@ impl TextInput {
                 }
             }
             "c" | "x" if cmd => {
-                if let Some(sel) = self.selection().filter(|_| !self.masked) {
+                if let Some(sel) = self.selection().filter(|_| !self.is_masked()) {
                     let picked: String = self.text.chars().skip(sel.start).take(sel.len()).collect();
                     cx.write_to_clipboard(ClipboardItem::new_string(picked));
                     if k.key == "x" && self.edit(false, |this| {
@@ -399,7 +414,7 @@ impl TextInput {
     }
 
     fn display_text(&self) -> String {
-        if self.masked {
+        if self.is_masked() {
             "•".repeat(self.len())
         } else {
             self.text.clone()
@@ -541,6 +556,14 @@ impl Render for TextInput {
             .map(|sel| byte_at(&display, sel.start)..byte_at(&display, sel.end));
         let scroll_x = self.scroll_x;
 
+        let show_eye = self.masked && self.revealable;
+        let eye_icon = if self.revealed { "eye-off" } else { "eye" };
+        let eye_tip = if self.revealed {
+            "Ocultar contraseña"
+        } else {
+            "Mostrar contraseña"
+        };
+
         div()
             .id("text-input")
             .key_context("TextInput")
@@ -551,7 +574,11 @@ impl Render for TextInput {
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_mouse_up))
             .h(px(32.))
             .w_full()
-            .px(px(10.))
+            .flex()
+            .items_center()
+            .pl(px(10.))
+            .pr(px(if show_eye { 4. } else { 10. }))
+            .gap(px(4.))
             .rounded(px(8.))
             .bg(crate::theme::surface_input(t))
             .border_1()
@@ -564,96 +591,119 @@ impl Render for TextInput {
             .cursor(CursorStyle::IBeam)
             .overflow_hidden()
             .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, cx| {
-                        window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
-                        let style = window.text_style();
-                        let font_size = px(13.);
-                        let line_h = px(18.);
-                        let run = |len: usize, color: Hsla, underline: bool| TextRun {
-                            len,
-                            font: style.font(),
-                            color,
-                            background_color: None,
-                            underline: underline.then(|| UnderlineStyle {
-                                thickness: px(1.),
-                                color: Some(color),
-                                wavy: false,
-                            }),
-                            strikethrough: None,
-                        };
-                        let y = bounds.top() + (bounds.size.height - line_h) / 2.;
-                        if empty {
-                            let line = window.text_system().shape_line(
-                                placeholder.clone(),
-                                font_size,
-                                &[run(placeholder.len(), to_hsla(theme().muted), false)],
-                                None,
-                            );
-                            let _ = line.paint(point(bounds.left(), y), line_h, window, cx);
-                            if focused {
+                div().flex_1().min_w_0().h_full().child(
+                    canvas(
+                        |_, _, _| (),
+                        move |bounds, _, window, cx| {
+                            window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                            let style = window.text_style();
+                            let font_size = px(13.);
+                            let line_h = px(18.);
+                            let run = |len: usize, color: Hsla, underline: bool| TextRun {
+                                len,
+                                font: style.font(),
+                                color,
+                                background_color: None,
+                                underline: underline.then(|| UnderlineStyle {
+                                    thickness: px(1.),
+                                    color: Some(color),
+                                    wavy: false,
+                                }),
+                                strikethrough: None,
+                            };
+                            let y = bounds.top() + (bounds.size.height - line_h) / 2.;
+                            if empty {
+                                let line = window.text_system().shape_line(
+                                    placeholder.clone(),
+                                    font_size,
+                                    &[run(placeholder.len(), to_hsla(theme().muted), false)],
+                                    None,
+                                );
+                                let _ = line.paint(point(bounds.left(), y), line_h, window, cx);
+                                if focused {
+                                    window.paint_quad(fill(
+                                        Bounds::new(point(bounds.left(), y), size(px(1.5), line_h)),
+                                        to_hsla(theme().accent),
+                                    ));
+                                }
+                                entity.update(cx, |this, _| {
+                                    this.scroll_x = px(0.);
+                                    this.layout = Some((line, point(bounds.left(), y)));
+                                });
+                                return;
+                            }
+                            // Composition text is shown inline at the cursor, underlined.
+                            let (before, after) = display.split_at(cursor_byte);
+                            let m = marked.clone().unwrap_or_default();
+                            let full = format!("{before}{m}{after}");
+                            let fg = to_hsla(theme().foreground);
+                            let mut runs = vec![run(before.len(), fg, false)];
+                            if !m.is_empty() {
+                                runs.push(run(m.len(), fg, true));
+                            }
+                            if !after.is_empty() {
+                                runs.push(run(after.len(), fg, false));
+                            }
+                            runs.retain(|r| r.len > 0);
+                            let line = window.text_system().shape_line(full.into(), font_size, &runs, None);
+                            let caret = line.x_for_index(before.len() + m.len());
+
+                            // Keep the caret visible by scrolling horizontally.
+                            let width = bounds.size.width - px(2.);
+                            let mut sx = if line.width <= width { px(0.) } else { scroll_x };
+                            if caret - sx > width {
+                                sx = caret - width;
+                            }
+                            if caret < sx {
+                                sx = caret;
+                            }
+                            let origin = point(bounds.left() - sx, y);
+                            // No selection exists while composing, so its offsets
+                            // are not shifted by the inline composition text.
+                            if let Some(sel) = selection.as_ref().filter(|_| m.is_empty()) {
+                                let (x0, x1) = (line.x_for_index(sel.start), line.x_for_index(sel.end));
                                 window.paint_quad(fill(
-                                    Bounds::new(point(bounds.left(), y), size(px(1.5), line_h)),
+                                    Bounds::new(point(origin.x + x0, y), size(x1 - x0, line_h)),
+                                    to_hsla(theme().selection),
+                                ));
+                            }
+                            let _ = line.paint(origin, line_h, window, cx);
+                            if focused && selection.is_none() {
+                                window.paint_quad(fill(
+                                    Bounds::new(point(origin.x + caret, y), size(px(1.5), line_h)),
                                     to_hsla(theme().accent),
                                 ));
                             }
                             entity.update(cx, |this, _| {
-                                this.scroll_x = px(0.);
-                                this.layout = Some((line, point(bounds.left(), y)));
+                                this.scroll_x = sx;
+                                this.layout = Some((line, origin));
                             });
-                            return;
-                        }
-                        // Composition text is shown inline at the cursor, underlined.
-                        let (before, after) = display.split_at(cursor_byte);
-                        let m = marked.clone().unwrap_or_default();
-                        let full = format!("{before}{m}{after}");
-                        let fg = to_hsla(theme().foreground);
-                        let mut runs = vec![run(before.len(), fg, false)];
-                        if !m.is_empty() {
-                            runs.push(run(m.len(), fg, true));
-                        }
-                        if !after.is_empty() {
-                            runs.push(run(after.len(), fg, false));
-                        }
-                        runs.retain(|r| r.len > 0);
-                        let line = window.text_system().shape_line(full.into(), font_size, &runs, None);
-                        let caret = line.x_for_index(before.len() + m.len());
-
-                        // Keep the caret visible by scrolling horizontally.
-                        let width = bounds.size.width - px(2.);
-                        let mut sx = if line.width <= width { px(0.) } else { scroll_x };
-                        if caret - sx > width {
-                            sx = caret - width;
-                        }
-                        if caret < sx {
-                            sx = caret;
-                        }
-                        let origin = point(bounds.left() - sx, y);
-                        // No selection exists while composing, so its offsets
-                        // are not shifted by the inline composition text.
-                        if let Some(sel) = selection.as_ref().filter(|_| m.is_empty()) {
-                            let (x0, x1) = (line.x_for_index(sel.start), line.x_for_index(sel.end));
-                            window.paint_quad(fill(
-                                Bounds::new(point(origin.x + x0, y), size(x1 - x0, line_h)),
-                                to_hsla(theme().selection),
-                            ));
-                        }
-                        let _ = line.paint(origin, line_h, window, cx);
-                        if focused && selection.is_none() {
-                            window.paint_quad(fill(
-                                Bounds::new(point(origin.x + caret, y), size(px(1.5), line_h)),
-                                to_hsla(theme().accent),
-                            ));
-                        }
-                        entity.update(cx, |this, _| {
-                            this.scroll_x = sx;
-                            this.layout = Some((line, origin));
-                        });
-                    },
-                )
-                .size_full(),
+                        },
+                    )
+                    .size_full(),
+                ),
             )
+            .when(show_eye, |d| {
+                d.child(
+                    div()
+                        .id("toggle-reveal")
+                        .flex_none()
+                        .size(px(22.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                        .tooltip(crate::ui::tooltip(eye_tip))
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.revealed = !this.revealed;
+                            cx.notify();
+                        }))
+                        .child(crate::ui::icon(eye_icon, 13.5, to_hsla(t.muted))),
+                )
+            })
     }
 }
 
