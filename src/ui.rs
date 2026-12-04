@@ -246,6 +246,36 @@ pub fn sheet_frame(width: f32) -> Div {
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
 }
 
+/// Error message of a dialog: a bar pinned above the footer, outside the
+/// scrolling body, so it shows wherever the body is scrolled.
+pub fn error_bar(message: impl Into<SharedString>) -> Div {
+    let red = to_hsla(theme().ansi[1]);
+    div()
+        .flex_none()
+        .px(px(18.))
+        .py(px(8.))
+        .border_t_1()
+        .border_color(red.opacity(0.3))
+        .bg(red.opacity(0.08))
+        .text_size(px(12.))
+        .text_color(red)
+        .child(message.into())
+}
+
+/// Footer of a dialog: its buttons in a row over a hairline, never scrolled away.
+pub fn sheet_footer() -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .px(px(18.))
+        .py(px(12.))
+        .border_t_1()
+        .border_color(hairline(theme()))
+}
+
+/// Close the modal open over this window's workspace.
 pub fn close_active_modal(window: &mut Window, cx: &mut App) {
     if let Some(Some(ws)) = window.root::<Workspace>() {
         ws.update(cx, |ws, cx| ws.close_modal(window, cx));

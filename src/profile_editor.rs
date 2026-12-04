@@ -516,14 +516,7 @@ pub(crate) fn render_folder_picker<V: 'static>(
         )
         .child(tree)
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .px(px(18.))
-                .py(px(12.))
-                .border_t_1()
-                .border_color(crate::theme::hairline(t))
+            crate::ui::sheet_footer()
                 .child(div().flex_1())
                 .child(
                     crate::ui::btn("fp-cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost).on_click(cx.listener(
@@ -672,7 +665,7 @@ fn small_x(id: impl Into<ElementId>) -> Stateful<Div> {
 fn proxy_placeholder(k: ProxyKind) -> &'static str {
     match k {
         ProxyKind::Command => "nc -X connect -x proxy:3128 %h %p",
-        _ => "[usuario:clave@]proxy.lan:1080",
+        _ => tr!("[user:password@]proxy.lan:1080"),
     }
 }
 
@@ -951,9 +944,7 @@ impl ProfileEditor {
                     ed.request_close(window, cx);
                 }
             }
-            InputEvent::Changed if ed.error.take().is_some() => {
-                cx.notify();
-            }
+            InputEvent::Changed if ed.error.take().is_some() => cx.notify(),
             _ => {}
         });
         self._subs.push(sub);
@@ -1063,7 +1054,7 @@ impl ProfileEditor {
         out
     }
 
-    /// Cancelar / Esc: asks before throwing away unsaved edits.
+    /// Cancel / Esc: asks before throwing away unsaved edits.
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.fingerprint(cx) == self.initial {
             close_modal(&self.workspace, window, cx);
@@ -1109,20 +1100,25 @@ impl ProfileEditor {
         e.read(cx).text().trim().to_string()
     }
 
-    fn build(&self, cx: &App) -> Result<Profile, String> {
-        let parse_port = |s: String, default: u16| -> Result<u16, String> {
+    /// The profile the form describes, or the error to show and the page of
+    /// the field that causes it.
+    fn build(&self, cx: &App) -> Result<Profile, (EditorTab, String)> {
+        use EditorTab as Tab;
+        let on = |tab: EditorTab| move |e: String| (tab, e);
+        let missing_host = || (Tab::General, tr!("The host is missing.").to_string());
+        let parse_port = |s: String, default: u16| -> Result<u16, (EditorTab, String)> {
             if s.is_empty() {
                 Ok(default)
             } else {
-                s.parse().map_err(|_| tr!("Invalid port: “{s}”", s = s))
+                s.parse().map_err(|_| (Tab::General, tr!("Invalid port: “{s}”", s = s)))
             }
         };
         let kind = match self.kind {
             KindTag::Local => {
-                let env = parse_env(&self.text(&self.env, cx))?;
+                let env = parse_env(&self.text(&self.env, cx)).map_err(on(Tab::General))?;
                 ProfileKind::Local {
                     shell: self.text(&self.shell, cx),
-                    args: split_words(&self.text(&self.args, cx))?,
+                    args: split_words(&self.text(&self.args, cx)).map_err(on(Tab::General))?,
                     cwd: self.text(&self.cwd, cx),
                     env,
                     options: crate::profiles::LocalOptions {
@@ -1134,7 +1130,7 @@ impl ProfileEditor {
             KindTag::Ssh => {
                 let host = self.text(&self.host, cx);
                 if host.is_empty() {
-                    return Err(tr!("The host is missing.").into());
+                    return Err(missing_host());
                 }
                 let mut forwards = Vec::new();
                 for (kind, input) in &self.forwards {
@@ -1143,7 +1139,8 @@ impl ProfileEditor {
                         continue;
                     }
                     let f = Forward { kind: *kind, spec };
-                    f.parse().map_err(|e| tr!("Forwarding “{}”: {e}", f.spec, e = e))?;
+                    f.parse()
+                        .map_err(|e| (Tab::Forwards, tr!("Forwarding “{}”: {e}", f.spec, e = e)))?;
                     forwards.push(f);
                 }
                 let proxy = Proxy {
@@ -1151,7 +1148,7 @@ impl ProfileEditor {
                     value: self.text(&self.proxy, cx),
                 };
                 if proxy.kind != ProxyKind::None && proxy.value.is_empty() {
-                    return Err(tr!("The proxy address or command is missing.").into());
+                    return Err((Tab::Network, tr!("The proxy address or command is missing.").into()));
                 }
                 ProfileKind::Ssh {
                     host,
@@ -1168,7 +1165,7 @@ impl ProfileEditor {
                     proxy,
                     shell: self.text(&self.ssh_shell, cx),
                     options: crate::ssh::SshOptions {
-                        env: parse_env(&self.text(&self.env, cx))?,
+                        env: parse_env(&self.text(&self.env, cx)).map_err(on(Tab::Session))?,
                         term: self.text(&self.term, cx),
                         sftp: crate::sftp_panel::SftpOptions {
                             remote_dir: self.text(&self.sftp_remote, cx),
@@ -1182,7 +1179,7 @@ impl ProfileEditor {
             KindTag::Telnet => {
                 let host = self.text(&self.host, cx);
                 if host.is_empty() {
-                    return Err(tr!("The host is missing.").into());
+                    return Err(missing_host());
                 }
                 ProfileKind::Telnet {
                     host,
@@ -1196,13 +1193,14 @@ impl ProfileEditor {
             KindTag::Serial => {
                 let device = self.text(&self.device, cx);
                 if device.is_empty() {
-                    return Err(tr!("The device is missing.").into());
+                    return Err((Tab::General, tr!("The device is missing.").into()));
                 }
                 let b = self.text(&self.baud, cx);
                 let baud = if b.is_empty() {
                     115_200
                 } else {
-                    b.parse().map_err(|_| tr!("Invalid baud rate: “{b}”", b = b))?
+                    b.parse()
+                        .map_err(|_| (Tab::General, tr!("Invalid baud rate: “{b}”", b = b)))?
                 };
                 ProfileKind::Serial {
                     device,
@@ -1213,7 +1211,7 @@ impl ProfileEditor {
             KindTag::Vnc => {
                 let host = self.text(&self.host, cx);
                 if host.is_empty() {
-                    return Err(tr!("The host is missing.").into());
+                    return Err(missing_host());
                 }
                 ProfileKind::Vnc {
                     host,
@@ -1226,19 +1224,22 @@ impl ProfileEditor {
             KindTag::Rdp => {
                 let host = self.text(&self.host, cx);
                 if host.is_empty() {
-                    return Err(tr!("The host is missing.").into());
+                    return Err(missing_host());
                 }
                 let mut options = self.rdp.clone();
                 options.shared_folder = self.text(&self.rdp_folder, cx);
                 if self.rdp_custom {
-                    let dim = |e: &Entity<TextInput>, what: &str| -> Result<u16, String> {
+                    let dim = |e: &Entity<TextInput>, what: &str| -> Result<u16, (EditorTab, String)> {
                         let t = self.text(e, cx);
                         match t.parse::<u16>() {
                             Ok(v) if (200..=8192).contains(&v) => Ok(v),
-                            _ => Err(tr!(
-                                "Invalid {what}: “{t}” (between 200 and 8192 pixels)",
-                                what = what,
-                                t = t
+                            _ => Err((
+                                Tab::Display,
+                                tr!(
+                                    "Invalid {what}: “{t}” (between 200 and 8192 pixels)",
+                                    what = what,
+                                    t = t
+                                ),
                             )),
                         }
                     };
@@ -1256,9 +1257,12 @@ impl ProfileEditor {
             }
         };
         if !self.kind.uses_gateway() && self.through_gateway() {
-            return Err(tr!(
-                "“{}” can't go through a gateway: choose a remote connection or another folder.",
-                self.kind.label()
+            return Err((
+                Tab::General,
+                tr!(
+                    "“{}” can't go through a gateway: choose a remote connection or another folder.",
+                    self.kind.label()
+                ),
             ));
         }
         let mut name = self.text(&self.name, cx);
@@ -1287,7 +1291,7 @@ impl ProfileEditor {
             })
             .filter(|st| !st.expect.is_empty() || !st.send.is_empty())
             .collect();
-        crate::script::Runner::new(&login_script).map_err(|e| tr!("Login script: {e}", e = e))?;
+        crate::script::Runner::new(&login_script).map_err(|e| (Tab::Login, tr!("Login script: {e}", e = e)))?;
         Ok(Profile {
             id: self.id.clone(),
             name,
@@ -1309,14 +1313,19 @@ impl ProfileEditor {
         })
     }
 
+    /// Show a validation error on the page of the field that causes it.
+    fn invalid(&mut self, (tab, error): (EditorTab, String), cx: &mut Context<Self>) {
+        if EditorTab::for_kind(self.kind).contains(&tab) {
+            self.tab = tab;
+        }
+        self.error = Some(error);
+        cx.notify();
+    }
+
     fn save(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
         let profile = match self.build(cx) {
             Ok(p) => p,
-            Err(e) => {
-                self.error = Some(e);
-                cx.notify();
-                return;
-            }
+            Err(e) => return self.invalid(e, cx),
         };
         fn auth_target(k: &ProfileKind) -> (&'static str, &str, &str) {
             match k {
@@ -1375,11 +1384,7 @@ impl ProfileEditor {
     fn duplicate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut p = match self.build(cx) {
             Ok(p) => p,
-            Err(e) => {
-                self.error = Some(e);
-                cx.notify();
-                return;
-            }
+            Err(e) => return self.invalid(e, cx),
         };
         p.id = new_id("p");
         p.name = tr!("{} (copy)", p.name);
@@ -1389,7 +1394,7 @@ impl ProfileEditor {
             s.save()
         });
         if let Err(e) = res {
-            self.error = Some(e);
+            self.error = Some(tr!("Couldn't save: {e}", e = e));
             cx.notify();
             return;
         }
@@ -1412,14 +1417,22 @@ impl ProfileEditor {
         );
         let id = self.id.clone();
         let ws = self.workspace.clone();
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |ed, cx| {
             if answer.await != Ok(0) {
                 return;
             }
-            let _ = Store::load().and_then(|mut s| {
+            let res = Store::load().and_then(|mut s| {
                 s.remove_profile(&id);
                 s.save()
             });
+            if let Err(e) = res {
+                // Still in the file: keep the editor open and say why.
+                let _ = ed.update(cx, |ed, cx| {
+                    ed.error = Some(tr!("Couldn't save: {e}", e = e));
+                    cx.notify();
+                });
+                return;
+            }
             let _ = cx.update(|window, cx| {
                 if let Some(ws) = ws.upgrade() {
                     ws.update(cx, |ws, cx| {
@@ -1599,7 +1612,7 @@ impl ProfileEditor {
                             .flex_none()
                             .text_size(px(11.5))
                             .text_color(to_hsla(t.muted))
-                            .child("escribe"),
+                            .child(tr!("type")),
                     )
                     .child(div().flex_1().min_w_0().child(s.clone()))
                     .child(small_x(("step-del", i)).on_click(cx.listener(move |ed, _, _, cx| {
@@ -1957,7 +1970,7 @@ impl ProfileEditor {
                 cx.notify();
             }))
         }
-        let page = match tab {
+        match tab {
             EditorTab::Port => {
                 let bits = DATA_BITS.iter().copied().fold(row(), |d, b| {
                     d.child(pick(
@@ -2094,9 +2107,8 @@ impl ProfileEditor {
                     ))
                     .child(hint(tr!("BREAK: Edit menu › Send BREAK (⇧⌘B) with the tab open.")))
             }
-            _ => return col,
-        };
-        page
+            _ => col,
+        }
     }
 
     /// Chips that write the TERM input.
@@ -3190,17 +3202,10 @@ impl Render for ProfileEditor {
             )
         });
 
-        let footer = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .px(px(18.))
-            .py(px(12.))
-            .border_t_1()
-            .border_color(crate::theme::hairline(t))
+        let footer = crate::ui::sheet_footer()
             .when(self.existing, |d| {
                 d.child(
-                    crate::ui::btn("delete", tr!("Delete"), crate::ui::ButtonKind::Danger)
+                    crate::ui::btn("delete", tr!("Delete…"), crate::ui::ButtonKind::Danger)
                         .on_click(cx.listener(|ed, _, window, cx| ed.delete(window, cx))),
                 )
                 .child(
@@ -3303,7 +3308,8 @@ impl Render for ProfileEditor {
             })
             .child(
                 div()
-                    .id("editor-body")
+                    // Keyed by page, so a change of page starts at the top.
+                    .id(("editor-body", (self.kind as usize) * 32 + tab as usize))
                     .flex_1()
                     .min_h_0()
                     .flex()
@@ -3314,14 +3320,12 @@ impl Render for ProfileEditor {
                     .when(tab == EditorTab::General, |d| {
                         d.child(field(tr!("Name"), self.name.clone()))
                             .child(field(tr!("Location"), folder_field))
-                            .child(field("Color", colors))
+                            .child(field(tr!("Color"), colors))
                             .child(crate::ui::divider())
                     })
-                    .child(self.render_tab_page(tab, cx))
-                    .when_some(self.error.clone(), |d, e| {
-                        d.child(div().text_size(px(12.5)).text_color(to_hsla(t.ansi[1])).child(e))
-                    }),
+                    .child(self.render_tab_page(tab, cx)),
             )
+            .when_some(self.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
             .child(footer);
 
         div()
@@ -3530,20 +3534,11 @@ impl Render for GroupDialog {
                     .flex_col()
                     .gap(px(14.))
                     .child(field(tr!("Name"), self.name.clone()))
-                    .child(field(tr!("Location"), location_field))
-                    .when_some(self.error.clone(), |d, e| {
-                        d.child(div().text_size(px(12.)).text_color(to_hsla(t.ansi[1])).child(e))
-                    }),
+                    .child(field(tr!("Location"), location_field)),
             )
+            .when_some(self.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
             .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .gap(px(8.))
-                    .px(px(18.))
-                    .py(px(12.))
-                    .border_t_1()
-                    .border_color(crate::theme::hairline(t))
+                crate::ui::sheet_footer()
                     .child(div().flex_1())
                     .child(
                         crate::ui::btn("g-cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost)

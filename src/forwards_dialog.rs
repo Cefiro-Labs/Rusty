@@ -23,12 +23,6 @@ pub struct ForwardsDialog {
     _poll: Task<()>,
 }
 
-fn close(window: &mut Window, cx: &mut App) {
-    if let Some(Some(ws)) = window.root::<Workspace>() {
-        ws.update(cx, |ws, cx| ws.close_modal(window, cx));
-    }
-}
-
 fn placeholder(k: ForwardKind) -> &'static str {
     match k {
         ForwardKind::Local => tr!("local port:destination:port  (8080:localhost:80)"),
@@ -49,7 +43,8 @@ pub fn open(title: String, forwards: Arc<Forwards>, slot: HandleSlot, window: &m
             window,
             |d: &mut ForwardsDialog, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Submit => d.add(cx),
-                InputEvent::Cancel => close(window, cx),
+                InputEvent::Cancel => crate::ui::close_active_modal(window, cx),
+                InputEvent::Changed if d.error.take().is_some() => cx.notify(),
                 _ => {}
             },
         );
@@ -102,7 +97,14 @@ impl Render for ForwardsDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
         let connected = self.slot.lock().unwrap_or_else(|e| e.into_inner()).is_some();
-        let mut list = div().flex().flex_col().gap(px(6.));
+        // Scrolls by itself, so many forwards never push the buttons out.
+        let mut list = div()
+            .id("fw-list")
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .max_h(px(260.))
+            .overflow_y_scroll();
         let entries = self.forwards.list();
         if entries.is_empty() {
             list = list.child(
@@ -117,7 +119,7 @@ impl Render for ForwardsDialog {
                 Status::Active => (tr!("active").to_string(), t.ansi[2]),
                 Status::Pending if connected => (tr!("starting…").into(), t.muted),
                 Status::Pending => (tr!("on connect").into(), t.muted),
-                Status::Failed(err) => (format!("error: {err}"), t.ansi[1]),
+                Status::Failed(err) => (tr!("error: {err}", err = err), t.ansi[1]),
             };
             let id = e.id;
             list = list.child(
@@ -159,27 +161,19 @@ impl Render for ForwardsDialog {
             .fold(div().flex().flex_none().gap(px(4.)), |d, k| {
                 let on = self.kind == k;
                 d.child(
-                    div()
-                        .id(SharedString::from(format!("k-{}", k.label())))
-                        .px(px(9.))
-                        .h(px(24.))
-                        .flex()
-                        .items_center()
-                        .rounded(px(6.))
-                        .text_size(px(12.))
-                        .border_1()
-                        .border_color(to_hsla(if on { t.accent } else { t.border }))
-                        .when(on, |d| d.bg(to_hsla(t.accent).opacity(0.15)))
-                        .when(!on, |d| d.text_color(to_hsla(t.muted)))
-                        .child(k.label())
-                        .on_click(cx.listener(move |d, _, _, cx| {
+                    crate::ui::chip(("fw-kind", k as usize), k.label(), on).on_click(cx.listener(
+                        move |d, _, window, cx| {
                             d.kind = k;
+                            d.error = None;
                             d.input.update(cx, |i, cx| {
                                 i.set_placeholder(placeholder(k));
                                 cx.notify();
                             });
+                            // Back to the field, so typing and Return keep working.
+                            d.input.read(cx).focus(window);
                             cx.notify();
-                        })),
+                        },
+                    )),
                 )
             });
 
@@ -217,28 +211,12 @@ impl Render for ForwardsDialog {
                             .on_click(cx.listener(|d, _, _, cx| d.add(cx))),
                     ),
             )
-            .when_some(self.error.clone(), |d, e| {
-                d.child(
-                    div()
-                        .px(px(16.))
-                        .pb(px(10.))
-                        .text_size(px(12.))
-                        .text_color(to_hsla(t.ansi[1]))
-                        .child(e),
-                )
-            })
+            .when_some(self.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
             .child(
-                div()
-                    .flex()
-                    .px(px(18.))
-                    .py(px(12.))
-                    .border_t_1()
-                    .border_color(crate::theme::hairline(t))
-                    .child(div().flex_1())
-                    .child(
-                        crate::ui::btn("fw-close", tr!("Close"), crate::ui::ButtonKind::Secondary)
-                            .on_click(|_, window, cx| close(window, cx)),
-                    ),
+                crate::ui::sheet_footer().child(div().flex_1()).child(
+                    crate::ui::btn("fw-close", tr!("Close"), crate::ui::ButtonKind::Secondary)
+                        .on_click(|_, window, cx| crate::ui::close_active_modal(window, cx)),
+                ),
             )
     }
 }

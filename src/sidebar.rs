@@ -1482,7 +1482,8 @@ impl Render for Sidebar {
                 })
                 .cloned()
                 .collect();
-            if !matching_gws.is_empty() {
+            let no_gateways = matching_gws.is_empty();
+            if !no_gateways {
                 list = self.counted(list).child(
                     div()
                         .px(px(16.))
@@ -1499,13 +1500,7 @@ impl Render for Sidebar {
                     list = self.counted(list).child(row);
                 }
             }
-            if vis.is_empty()
-                && !self.gateways.iter().any(|g| {
-                    g.name.to_lowercase().contains(&q)
-                        || g.subtitle().to_lowercase().contains(&q)
-                        || g.kind.label().to_lowercase().contains(&q)
-                })
-            {
+            if vis.is_empty() && no_gateways {
                 list = self.counted(list).child(
                     div()
                         .px(px(14.))
@@ -1631,7 +1626,7 @@ impl Render for Sidebar {
                 list = self.counted(list).child(row);
             }
 
-            // Root "CONEXIONES" header — drop zone for moving folders/profiles back to root.
+            // Root "CONNECTIONS" header — drop zone for moving folders/profiles back to root.
             let root_profiles: Vec<(usize, Item)> = self
                 .items
                 .iter()

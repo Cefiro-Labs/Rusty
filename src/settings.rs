@@ -186,7 +186,7 @@ pub fn load() {
                     keep.push(".invalid");
                     let _ = std::fs::copy(&p, &keep);
                     eprintln!(
-                        "rusty: {} no se pudo leer ({e}); se usan los valores por defecto. Copia en {}",
+                        "rusty: could not read {} ({e}); using the defaults. Copy kept at {}",
                         p.display(),
                         std::path::Path::new(&keep).display()
                     );

@@ -183,6 +183,12 @@ mod tests {
     }
 
     #[test]
+    fn finds_texts_in_source() {
+        let src = "a(tr!(\"One\")); b(tr!(\n    \"Two {}\",\n    x\n)); tr!(not_a_text); tr!(\"say \\\"hi\\\"\")";
+        assert_eq!(tr_literals(src), ["One", "Two {}", "say \"hi\""]);
+    }
+
+    #[test]
     fn languages_round_trip() {
         for l in Lang::ALL {
             assert_eq!(Lang::from_code(l.code()), l);
@@ -248,8 +254,11 @@ mod tests {
     fn tr_literals(src: &str) -> Vec<String> {
         let mut out = Vec::new();
         let mut rest = src;
-        while let Some(i) = rest.find("tr!(\"") {
-            rest = &rest[i + 5..];
+        while let Some(i) = rest.find("tr!(") {
+            // rustfmt may leave a long text on the line after `tr!(`.
+            rest = rest[i + 4..].trim_start();
+            let Some(text) = rest.strip_prefix('"') else { continue };
+            rest = text;
             let mut s = String::new();
             let mut chars = rest.chars();
             while let Some(c) = chars.next() {

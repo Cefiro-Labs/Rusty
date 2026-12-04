@@ -179,7 +179,7 @@ mod tests {
             fake_cookie: "ffeeddccbbaa99887766554433221100".into(),
         };
         let fake = unhex(&d.fake_cookie).unwrap();
-        for order in [b'l', b'B'] {
+        for order in *b"lB" {
             let u16b = |n: u16| {
                 if order == b'B' {
                     n.to_be_bytes()

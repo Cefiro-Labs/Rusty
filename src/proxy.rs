@@ -41,8 +41,11 @@ pub struct Proxy {
 pub trait Stream: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 
+/// Host, port and credentials (user, password) of a proxy address.
+type ProxyAddr = (String, u16, Option<(String, String)>);
+
 /// "[user:pass@]host:port" -> (host, port, credentials).
-fn split_addr(v: &str) -> Result<(String, u16, Option<(String, String)>), String> {
+fn split_addr(v: &str) -> Result<ProxyAddr, String> {
     let (cred, addr) = match v.rsplit_once('@') {
         Some((c, a)) => (Some(c), a),
         None => (None, v),

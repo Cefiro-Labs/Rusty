@@ -812,7 +812,7 @@ impl SftpPanel {
             }
         });
 
-        let path_input = cx.new(|cx| TextInput::new("/ruta/remota", cx));
+        let path_input = cx.new(|cx| TextInput::new(tr!("/remote/path"), cx));
         let sub = cx.subscribe_in(&path_input, window, |p, input, ev: &InputEvent, _, cx| match ev {
             InputEvent::Submit => {
                 let path = input.read(cx).text().trim().to_string();
@@ -1692,6 +1692,11 @@ impl Render for SftpPanel {
                         )
                         .child(
                             crate::ui::icon_btn("hidden", if hidden { "eye" } else { "eye-off" }, 26., hidden)
+                                .tooltip(crate::ui::tooltip(if hidden {
+                                    tr!("Hide hidden files")
+                                } else {
+                                    tr!("Show hidden files")
+                                }))
                                 .on_click(cx.listener(|p, _, _, cx| {
                                     p.show_hidden = !p.show_hidden;
                                     cx.notify();
@@ -1990,7 +1995,7 @@ impl Render for SftpPanel {
                         }
                     }
                     Some(Err(e)) if e == CANCELLED => (tr!("Cancelled").to_string(), t.muted),
-                    Some(Err(e)) => (format!("Error: {e}"), t.ansi[1]),
+                    Some(Err(e)) => (tr!("Error: {e}", e = e), t.ansi[1]),
                 };
                 let reveal = tr
                     .local

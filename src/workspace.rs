@@ -2213,6 +2213,7 @@ impl Workspace {
         }
         let new_tab_btn = div().flex_none().pl(px(4.)).child(
             crate::ui::icon_btn("newtab", "plus", 26., false)
+                .tooltip(crate::ui::tooltip(tr!("New local tab (⌘T) · right click for more")))
                 .on_click(cx.listener(|ws, _, window, cx| {
                     let launch = ws.local_here(window, cx);
                     ws.open_tab(launch, window, cx)
@@ -2236,10 +2237,12 @@ impl Workspace {
         };
         let is_ssh = self.active_is_ssh(window, cx);
         let make_sidebar_btn = |cx: &mut Context<Self>| {
-            crate::ui::icon_btn("sidebar-toggle", "sidebar", 26., false).on_click(cx.listener(|ws, _, _, cx| {
-                ws.show_sidebar = !ws.show_sidebar;
-                cx.notify();
-            }))
+            crate::ui::icon_btn("sidebar-toggle", "sidebar", 26., false)
+                .tooltip(crate::ui::tooltip(tr!("Show or hide the sidebar (⌘B)")))
+                .on_click(cx.listener(|ws, _, _, cx| {
+                    ws.show_sidebar = !ws.show_sidebar;
+                    cx.notify();
+                }))
         };
 
         let sidebar_header = self.show_sidebar.then(|| {
@@ -2314,11 +2317,13 @@ impl Workspace {
                             },
                         ))
                         .child("SFTP")
+                        .tooltip(crate::ui::tooltip(tr!("Files of this connection over SFTP (⇧⌘F)")))
                         .on_click(cx.listener(|ws, _, window, cx| ws.toggle_sftp(window, cx))),
                 )
             })
             .child(
                 crate::ui::icon_btn("settings", "settings", 26., false)
+                    .tooltip(crate::ui::tooltip(tr!("Settings (⌘,)")))
                     .on_click(cx.listener(|ws, _, window, cx| ws.open_settings(window, cx))),
             );
 

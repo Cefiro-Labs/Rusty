@@ -409,7 +409,7 @@ fn rgb565() -> PixelFormat {
 /// RGB565 (little endian) to BGRA.
 fn rgb565_to_bgra(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() * 2);
-    for px in data.chunks_exact(2) {
+    for px in data.as_chunks::<2>().0 {
         let v = u16::from_le_bytes([px[0], px[1]]);
         let (r, g, b) = ((v >> 11) & 0x1f, (v >> 5) & 0x3f, v & 0x1f);
         // Spread to 8 bits so white stays white.
@@ -456,7 +456,7 @@ fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool, pf: Pixels
             let mut slot = remote.cursor.lock().unwrap_or_else(|e| e.into_inner());
             let generation = slot.as_ref().map_or(0, |c| c.generation) + 1;
             let (w, h) = (r.width as u32, r.height as u32);
-            *slot = (w > 0 && h > 0 && data.len() == (w * h * 4) as usize).then(|| crate::remote::RemoteCursor {
+            *slot = (w > 0 && h > 0 && data.len() == (w * h * 4) as usize).then_some(crate::remote::RemoteCursor {
                 width: w,
                 height: h,
                 hot_x: r.x as u32,
@@ -633,7 +633,7 @@ mod tests {
             .port();
         let (server, mut events) = VncServer::new(w, h, "prueba".into(), None);
         let mut rgba = vec![0u8; w as usize * h as usize * 4];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[240, 120, 16, 255]);
         }
         let server = std::sync::Arc::new(server);
