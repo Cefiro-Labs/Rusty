@@ -40,10 +40,15 @@ const OVPN_OPAQUE_TAGS: &[&str] = &[
     "dh",
     "secret",
     "crl-verify",
+    "pkcs12",
 ];
 
-/// Harmless boilerplate directives stripped because Rusty runs OpenVPN with its
-/// own namespace hooks (`--up`, `--down`, `--up-restart`).
+/// Directives dropped from imported configurations: hooks, logging and
+/// process management that Rusty does itself (`--up`, `--down`, its own log),
+/// or that only make sense on the machine the profile was exported for.
+/// Common in real profiles (`setenv FORWARD_COMPATIBLE 1` in OpenVPN Access
+/// Server ones, `script-security 2` + `up update-resolv-conf` on Linux), so
+/// they are removed rather than refused.
 const STRIPPED_OVPN_DIRECTIVES: &[&str] = &[
     "script-security",
     "up",
@@ -51,15 +56,25 @@ const STRIPPED_OVPN_DIRECTIVES: &[&str] = &[
     "down-pre",
     "up-delay",
     "up-restart",
-    "user",
-    "group",
-];
-
-/// Dangerous OpenVPN directives rejected outright.
-const FORBIDDEN_OVPN_DIRECTIVES: &[&str] = &[
     "route-up",
     "route-pre-down",
     "ipchange",
+    "user",
+    "group",
+    "setenv",
+    "setenv-safe",
+    "log",
+    "log-append",
+    "status",
+    "writepid",
+    "daemon",
+    "cd",
+    "tmp-dir",
+];
+
+/// Directives that load code, run commands, read other files of the VM or
+/// open a control channel: a profile with them is refused.
+const FORBIDDEN_OVPN_DIRECTIVES: &[&str] = &[
     "client-connect",
     "client-disconnect",
     "learn-address",
@@ -71,20 +86,10 @@ const FORBIDDEN_OVPN_DIRECTIVES: &[&str] = &[
     "config",
     "management",
     "askpass",
-    "cd",
     "chroot",
-    "writepid",
-    "log",
-    "log-append",
-    "status",
     "ifconfig-pool-persist",
     "replay-persist",
-    "tmp-dir",
-    "daemon",
     "inetd",
-    "setenv",
-    "setenv-safe",
-    "pkcs12",
 ];
 
 const MAX_INLINE_FILE_BYTES: u64 = 1 << 20;
@@ -143,6 +148,18 @@ fn tokenize_ovpn_line(line: &str) -> Vec<String> {
 /// Reads an external file referenced by a `.ovpn`, confined strictly within `dir`
 /// (rejecting absolute paths, `..`, symlink escapes, oversized files and `</` tags).
 fn read_confined_ovpn_file(dir: &Path, file: &str) -> Result<String, String> {
+    let bytes = read_confined_ovpn_bytes(dir, file)?;
+    let body = String::from_utf8(bytes).map_err(|_| format!("{file}: no es un archivo de texto"))?;
+    if body.contains("</") {
+        return Err(format!(
+            "el archivo {file} contiene una etiqueta de cierre `</` no válida"
+        ));
+    }
+    Ok(body)
+}
+
+/// The bytes of a file a `.ovpn` names, confined like [`read_confined_ovpn_file`].
+fn read_confined_ovpn_bytes(dir: &Path, file: &str) -> Result<Vec<u8>, String> {
     let rel = Path::new(file);
     if file.is_empty()
         || rel.is_absolute()
@@ -164,13 +181,7 @@ fn read_confined_ovpn_file(dir: &Path, file: &str) -> Result<String, String> {
     if meta.len() > MAX_INLINE_FILE_BYTES {
         return Err(format!("el archivo {file} supera el límite de 1 MiB"));
     }
-    let body = std::fs::read_to_string(&target).map_err(|e| format!("{file}: {e}"))?;
-    if body.contains("</") {
-        return Err(format!(
-            "el archivo {file} contiene una etiqueta de cierre `</` no válida"
-        ));
-    }
-    Ok(body)
+    std::fs::read(&target).map_err(|e| format!("{file}: {e}"))
 }
 
 /// Inlines the files a `.ovpn` refers to (relative to `dir`, when importing
@@ -223,6 +234,27 @@ pub fn inline_ovpn(text: &str, dir: Option<&Path>) -> Result<(String, Option<(St
             {
                 out.push_str(&format!("key-direction {dirn}\n"));
             }
+            continue;
+        }
+        // A PKCS#12 bundle (pfSense and others export it as a file) is binary:
+        // OpenVPN takes it inline in base64.
+        if directive == "pkcs12"
+            && let Some(file) = words.get(1)
+            && file != "[inline]"
+        {
+            let Some(base) = dir else {
+                return Err(format!(
+                    "la configuración referencia el archivo externo «{file}»; impórtala desde su carpeta con «Importar…»"
+                ));
+            };
+            use base64::Engine;
+            let body = base64::engine::general_purpose::STANDARD.encode(read_confined_ovpn_bytes(base, file)?);
+            out.push_str("<pkcs12>\n");
+            for chunk in body.as_bytes().chunks(64) {
+                out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+                out.push('\n');
+            }
+            out.push_str("</pkcs12>\n");
             continue;
         }
         if directive == "auth-user-pass"
@@ -316,8 +348,10 @@ pub fn sanitize_ovpn(config: &str, with_auth_file: bool) -> Result<String, Strin
                 "la configuración OpenVPN contiene una directiva no permitida por seguridad: {directive}"
             ));
         }
-        if directive == "crl-verify" && words.get(1).is_some_and(|a| a != "[inline]") {
-            return Err("la directiva `crl-verify` con ruta externa no está permitida".into());
+        if matches!(directive.as_str(), "crl-verify" | "pkcs12") && words.get(1).is_some_and(|a| a != "[inline]") {
+            return Err(format!(
+                "la directiva `{directive}` con un archivo externo no está permitida: vuelve a importar el .ovpn desde su carpeta"
+            ));
         }
         if STRIPPED_OVPN_DIRECTIVES.contains(&directive.as_str()) {
             continue;
@@ -720,12 +754,24 @@ mod tests {
         assert!(inline_ovpn("ca ../secret.key\n", Some(&dir)).is_err());
         assert!(inline_ovpn("ca ca.crt\n", None).is_err());
         assert!(inline_ovpn("ca evil.crt\n", Some(&dir)).is_err());
+        // A binary PKCS#12 bundle goes inline in base64, and then passes the sanitizer.
+        std::fs::write(dir.join("client.p12"), [0u8, 1, 2, 0xff]).unwrap();
+        let (out, _) = inline_ovpn("remote a 1\npkcs12 client.p12\n", Some(&dir)).unwrap();
+        assert_eq!(out, "remote a 1\n<pkcs12>\nAAEC/w==\n</pkcs12>\n");
+        assert!(sanitize_ovpn(&out, false).is_ok());
+        assert!(sanitize_ovpn("pkcs12 client.p12\n", false).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn openvpn_password_and_sanitization() {
-        let r = openvpn_request("remote a 1\nuser nobody\nscript-security 2\nup /etc/openvpn/up\nauth-user-pass\n", "ana", "x").unwrap();
+        let r = openvpn_request(
+            "remote a 1\nuser nobody\nscript-security 2\nup /etc/openvpn/up\nsetenv FORWARD_COMPATIBLE 1\n\
+             setenv-safe UV_X y\nstatus st.log\nauth-user-pass\n",
+            "ana",
+            "x",
+        )
+        .unwrap();
         assert_eq!(r["config"], "remote a 1\nauth-user-pass auth.txt\n");
         assert_eq!(r["files"]["auth.txt"], "ana\nx\n");
         assert!(openvpn_request("remote a 1\nauth-user-pass\n", "", "").is_err());

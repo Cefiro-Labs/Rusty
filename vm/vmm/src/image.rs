@@ -52,7 +52,12 @@ fn github_token() -> Option<String> {
     if let Some(t) = std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty()) {
         return Some(t);
     }
-    for gh in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"] {
+    for gh in [
+        "/opt/homebrew/bin/gh",
+        "/usr/local/bin/gh",
+        "/opt/local/bin/gh",
+        "/usr/bin/gh",
+    ] {
         if Path::new(gh).is_file()
             && let Ok(out) = Command::new(gh).args(["auth", "token"]).output()
             && out.status.success()

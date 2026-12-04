@@ -1039,8 +1039,12 @@ impl Workspace {
 
     /// Reload the sidebar in every window and refresh live gateway snapshots.
     pub fn profiles_changed(&mut self, cx: &mut Context<Self>) {
-        let latest_gws = Store::load().map(|s| s.gateways).unwrap_or_default();
-        self.sync_pane_gateways(&latest_gws, cx);
+        // A failed read (e.g. another window saving right now) must not turn
+        // every open tab's gateway into a missing one: keep the snapshots.
+        let latest_gws = Store::load().ok().map(|s| s.gateways);
+        if let Some(gws) = &latest_gws {
+            self.sync_pane_gateways(gws, cx);
+        }
         let me = cx.entity_id();
         // Deferred: this is often reached from inside a sidebar handler, where
         // the sidebar entity is already leased and a nested update would panic.
@@ -1056,7 +1060,9 @@ impl Workspace {
             let gws = latest_gws.clone();
             cx.defer(move |cx| {
                 ws.update(cx, |ws, cx| {
-                    ws.sync_pane_gateways(&gws, cx);
+                    if let Some(gws) = &gws {
+                        ws.sync_pane_gateways(gws, cx);
+                    }
                     if let Some(sb) = &ws.sidebar {
                         sb.update(cx, |sb, cx| {
                             sb.reload();

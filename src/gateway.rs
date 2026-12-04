@@ -242,17 +242,56 @@ impl Gateway {
         format!("{prefix}-{suffix}")
     }
 
-    /// SSH `known_hosts` for the hosts reached through this gateway.
+    /// The file name earlier versions used (letters, digits, `-` and `_`;
+    /// distinct ids could share it). Only read, to migrate trusted keys.
+    fn legacy_file_id(&self) -> String {
+        let id: String = self
+            .id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        if id.is_empty() { "_".into() } else { id }
+    }
+
+    fn known_hosts_dir() -> std::path::PathBuf {
+        dirs::home_dir().unwrap_or_default().join(".config/rusty/known_hosts.d")
+    }
+
+    /// SSH `known_hosts` for the hosts reached through this gateway. The
+    /// first time, it starts as a copy of the file earlier versions kept
+    /// under the old name, so no trusted key is lost (a copy, not a move:
+    /// two gateways may have shared that file).
     pub fn known_hosts_path(&self) -> std::path::PathBuf {
-        dirs::home_dir()
-            .unwrap_or_default()
-            .join(".config/rusty/known_hosts.d")
-            .join(self.file_id())
+        self.known_hosts_path_in(&Self::known_hosts_dir())
+    }
+
+    fn known_hosts_path_in(&self, dir: &std::path::Path) -> std::path::PathBuf {
+        let path = dir.join(self.file_id());
+        if !path.exists() {
+            let legacy = dir.join(self.legacy_file_id());
+            if legacy.is_file() && std::fs::copy(&legacy, &path).is_ok() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+        path
     }
 
     /// Prefix of this gateway's entries in `rdp_known_hosts`.
     pub fn rdp_key_prefix(&self) -> String {
         format!("gw/{}/", self.file_id())
+    }
+
+    /// The prefix earlier versions used in `rdp_known_hosts` (see
+    /// [`Gateway::legacy_file_id`]); read only, to migrate trusted keys.
+    pub fn legacy_rdp_key_prefix(&self) -> String {
+        format!("gw/{}/", self.legacy_file_id())
     }
 }
 
@@ -563,6 +602,31 @@ mod tests {
         let c = Gateway { id: "Corp_A".into(), ..gws[1].clone() };
         assert_ne!(a.known_hosts_path(), b.known_hosts_path());
         assert_ne!(b.known_hosts_path(), c.known_hosts_path());
+    }
+
+    /// Keys trusted under the file name of earlier versions carry over.
+    #[test]
+    fn known_hosts_migrate_from_legacy_name() {
+        let dir = std::env::temp_dir().join(format!("rusty-kh-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let gw = Gateway {
+            id: "corp.a".into(),
+            ..Gateway::new_socks5()
+        };
+        std::fs::write(dir.join("corp_a"), "host ssh-ed25519 AAAA\n").unwrap();
+        let path = gw.known_hosts_path_in(&dir);
+        assert_ne!(path, dir.join("corp_a"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "host ssh-ed25519 AAAA\n");
+        // The old file stays for any other gateway that shared it, and an
+        // existing new file is never overwritten.
+        assert!(dir.join("corp_a").exists());
+        std::fs::write(&path, "nuevo\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(gw.known_hosts_path_in(&dir)).unwrap(),
+            "nuevo\n"
+        );
+        assert_eq!(gw.legacy_rdp_key_prefix(), "gw/corp_a/");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

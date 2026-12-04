@@ -225,9 +225,26 @@ pub fn ppp_up() -> Result<(), String> {
         let body: String = servers.iter().map(|s| format!("nameserver {s}\n")).collect();
         let _ = std::fs::write(DNS_FILE, body);
     }
+    // pppd runs this hook as soon as IPCP is up, before openfortivpn adds
+    // the tunnel's routes: marking it up now would send the first connection
+    // into the kill switch. pppd does not wait for the hook, so wait here.
+    let dev = std::env::var("IFNAME").unwrap_or_else(|_| "ppp0".into());
+    let start = std::time::Instant::now();
+    while start.elapsed() < std::time::Duration::from_secs(15) {
+        if run(&["ip", "route", "show", "dev", &dev]).is_ok_and(|r| has_tunnel_routes(&r)) {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
     marker(true);
     println!("rusty-agent: túnel FortiGate activo");
     Ok(())
+}
+
+/// Whether `ip route show dev X` lists a route besides the kernel's one to
+/// the PPP peer, i.e. openfortivpn has set the tunnel's routes.
+fn has_tunnel_routes(routes: &str) -> bool {
+    routes.lines().any(|l| !l.trim().is_empty() && !l.contains("proto kernel"))
 }
 
 /// `rusty-agent ppp-down`: `/etc/ppp/ip-down` hook for openfortivpn's pppd.
@@ -794,5 +811,15 @@ mod tests {
         assert!(validate_swanctl_conf("include /etc/shadow", "/usr/sbin/rusty-agent ipsec-updown").is_err());
         assert!(validate_swanctl_conf("updown = /bin/sh", "/usr/sbin/rusty-agent ipsec-updown").is_err());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn fortigate_routes_wait_for_openfortivpn() {
+        assert!(!has_tunnel_routes(""));
+        assert!(!has_tunnel_routes("169.254.2.1 proto kernel scope link src 10.212.134.200 \n"));
+        assert!(has_tunnel_routes(
+            "10.0.0.0/8 scope link \n169.254.2.1 proto kernel scope link src 10.212.134.200 \n"
+        ));
+        assert!(has_tunnel_routes("default scope link \n"));
     }
 }
