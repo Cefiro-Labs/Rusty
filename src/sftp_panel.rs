@@ -530,7 +530,16 @@ macro_rules! run_jobs {
                 }
             }
         };
-        let r = tokio::join!(worker(0), worker(1), worker(2), worker(3), worker(4), worker(5), worker(6), worker(7));
+        let r = tokio::join!(
+            worker(0),
+            worker(1),
+            worker(2),
+            worker(3),
+            worker(4),
+            worker(5),
+            worker(6),
+            worker(7)
+        );
         let all = [r.0, r.1, r.2, r.3, r.4, r.5, r.6, r.7];
         // The first real error wins over the stop the others saw.
         let first = all
@@ -574,8 +583,13 @@ pub async fn upload_dir(
             return Err(tr!("couldn't create {target}", target = target));
         }
     }
-    let jobs: Vec<(PathBuf, String)> = files.into_iter().map(|(p, rel, _)| (p, join_remote(&base, &rel))).collect();
-    run_jobs!(jobs, x, cancel, on_bytes, |(path, remote), report| upload_file(sftp, &path, remote, cancel, x, report))
+    let jobs: Vec<(PathBuf, String)> = files
+        .into_iter()
+        .map(|(p, rel, _)| (p, join_remote(&base, &rel)))
+        .collect();
+    run_jobs!(jobs, x, cancel, on_bytes, |(path, remote), report| upload_file(
+        sftp, &path, remote, cancel, x, report
+    ))
 }
 
 /// Validate a single remote filename before joining it onto any local path.
@@ -662,7 +676,9 @@ pub async fn download_dir(
             .map_err(|e| e.to_string())?;
     }
     let jobs: Vec<(String, PathBuf)> = files.into_iter().map(|(p, rel, _)| (p, local.join(rel))).collect();
-    let skipped: usize = run_jobs!(jobs, x, cancel, on_bytes, |(path, dst), report| download_file(sftp, path, &dst, cancel, x, report))?;
+    let skipped: usize = run_jobs!(jobs, x, cancel, on_bytes, |(path, dst), report| download_file(
+        sftp, path, &dst, cancel, x, report
+    ))?;
     Ok(DirDownload {
         symlinks: symlinks.len(),
         skipped,
@@ -861,7 +877,12 @@ impl SftpPanel {
     }
 
     fn current_handle(&self) -> Option<SshHandle> {
-        self.source.as_ref()?.slot.lock().unwrap_or_else(|e| e.into_inner()).clone()
+        self.source
+            .as_ref()?
+            .slot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Open SFTP on the tab's connection, waiting for it to authenticate.
@@ -942,7 +963,13 @@ impl SftpPanel {
     fn terminal_dir(&self, cx: &App) -> Option<String> {
         let term = self.source.as_ref()?.terminal.upgrade()?;
         let v = term.read(cx);
-        if let Some(d) = v.session().reported_cwd.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if let Some(d) = v
+            .session()
+            .reported_cwd
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
             return Some(d);
         }
         dir_from_title(&v.title, &self.home)
@@ -1770,7 +1797,11 @@ impl Render for SftpPanel {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .font_weight(if e.is_dir { FontWeight::MEDIUM } else { FontWeight::NORMAL })
+                            .font_weight(if e.is_dir {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
                             .child(e.name.clone()),
                     )
                     .child(
@@ -1942,7 +1973,10 @@ impl Render for SftpPanel {
                         } else {
                             String::new()
                         };
-                        (format!("{} · {}/s{eta}", human_size(tr.done), human_size(rate as u64)), t.accent)
+                        (
+                            format!("{} · {}/s{eta}", human_size(tr.done), human_size(rate as u64)),
+                            t.accent,
+                        )
                     }
                     Some(Ok(())) => {
                         let done = if tr.dir == Dir::Down && tr.local.is_some() {
@@ -2008,7 +2042,9 @@ impl Render for SftpPanel {
                                 .bg(to_hsla(t.surface_hover))
                                 .child(div().h_full().w(relative(frac)).rounded_full().bg(to_hsla(color))),
                         )
-                        .when_some(reveal, |d, path| d.cursor_pointer().on_click(move |_, _, cx| cx.reveal_path(&path))),
+                        .when_some(reveal, |d, path| {
+                            d.cursor_pointer().on_click(move |_, _, cx| cx.reveal_path(&path))
+                        }),
                 );
             }
             col
@@ -2026,9 +2062,11 @@ impl Render for SftpPanel {
             .bg(crate::theme::chrome_bg(t))
             .border_l_1()
             .border_color(crate::theme::hairline(t))
-            .on_drop(cx.listener(|p, paths: &ExternalPaths, window, cx| {
-                p.confirm_upload(paths.paths().to_vec(), window, cx)
-            }))
+            .on_drop(
+                cx.listener(|p, paths: &ExternalPaths, window, cx| {
+                    p.confirm_upload(paths.paths().to_vec(), window, cx)
+                }),
+            )
             .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(to_hsla(theme().surface_hover)))
             .child(header)
             .child(list)

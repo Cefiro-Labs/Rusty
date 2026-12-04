@@ -141,12 +141,7 @@ pub fn chip(id: impl Into<ElementId>, label: impl Into<SharedString>, on: bool) 
 }
 
 /// macOS-style switch control.
-pub fn switch_row(
-    id: &'static str,
-    on: bool,
-    title: &'static str,
-    subtitle: Option<&'static str>,
-) -> Stateful<Div> {
+pub fn switch_row(id: &'static str, on: bool, title: &'static str, subtitle: Option<&'static str>) -> Stateful<Div> {
     let t = theme();
     div()
         .id(id)
@@ -173,7 +168,13 @@ pub fn switch_row(
                         .child(title),
                 )
                 .when_some(subtitle, |d, sub| {
-                    d.child(div().w_full().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(sub))
+                    d.child(
+                        div()
+                            .w_full()
+                            .text_size(px(11.5))
+                            .text_color(to_hsla(t.muted))
+                            .child(sub),
+                    )
                 }),
         )
         .child(

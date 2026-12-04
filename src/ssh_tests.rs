@@ -463,13 +463,27 @@ fn real_openssh_transfers() {
             .map_err(|e| e.to_string())?;
         let remote = d.join("up.bin").to_string_lossy().to_string();
         let mut up = 0;
-        upload_file(&sftp, &d.join("src.bin"), remote.clone(), &Default::default(), &Default::default(), |n| up += n)
-            .await
-            .map_err(|e| format!("upload: {e}"))?;
+        upload_file(
+            &sftp,
+            &d.join("src.bin"),
+            remote.clone(),
+            &Default::default(),
+            &Default::default(),
+            |n| up += n,
+        )
+        .await
+        .map_err(|e| format!("upload: {e}"))?;
         let mut down = 0;
-        download_file(&sftp, remote, &d.join("down.bin"), &Default::default(), &Default::default(), |n| down += n)
-            .await
-            .map_err(|e| format!("download: {e}"))?;
+        download_file(
+            &sftp,
+            remote,
+            &d.join("down.bin"),
+            &Default::default(),
+            &Default::default(),
+            |n| down += n,
+        )
+        .await
+        .map_err(|e| format!("download: {e}"))?;
         Ok::<_, String>((up, down))
     });
     eprintln!("{r:?}");
@@ -496,7 +510,16 @@ fn real_openssh_transfers() {
                 .await
                 .map_err(|e| e.to_string())?;
             let mut total = 0;
-            upload_dir(&sftp, &t, &rr, &Default::default(), &Default::default(), |n| total = n, |_| {}).await?;
+            upload_dir(
+                &sftp,
+                &t,
+                &rr,
+                &Default::default(),
+                &Default::default(),
+                |n| total = n,
+                |_| {},
+            )
+            .await?;
             assert_eq!(total, 9);
             // Again, several at once and skipping what is there: nothing is copied,
             // but the progress still adds up.
@@ -523,7 +546,16 @@ fn real_openssh_transfers() {
                 .await
                 .map_err(|e| e.to_string())?;
             assert_eq!(m.permissions.map(|p| p & 0o777), Some(0o600), "chmod aplicado");
-            download_dir(&sftp, &format!("{rr}/árbol"), &d.join("bajado"), &Default::default(), &Default::default(), |_| {}, |_| {}).await?;
+            download_dir(
+                &sftp,
+                &format!("{rr}/árbol"),
+                &d.join("bajado"),
+                &Default::default(),
+                &Default::default(),
+                |_| {},
+                |_| {},
+            )
+            .await?;
             remove_dir_all(&sftp, &format!("{rr}/árbol")).await?;
             Ok::<_, String>(())
         })

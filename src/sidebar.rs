@@ -21,7 +21,6 @@ use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{color_by_name, hairline, kind_color, mono_font, surface_elevated, theme, to_hsla};
 use crate::workspace::Workspace;
 
-
 const UNGROUPED: &str = "_none";
 const SSH_CONFIG: &str = "_ssh_config";
 /// Interval between background checks for changes to profiles.toml and ~/.ssh/config.
@@ -212,8 +211,7 @@ impl Sidebar {
         let watch = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(AUTO_RELOAD_INTERVAL).await;
-                let Ok((paths, prev_sig)) =
-                    this.update(cx, |sb, _| (sb.watch_paths.clone(), sb.watch_sig.clone()))
+                let Ok((paths, prev_sig)) = this.update(cx, |sb, _| (sb.watch_paths.clone(), sb.watch_sig.clone()))
                 else {
                     break;
                 };
@@ -677,9 +675,7 @@ impl Sidebar {
                     MenuEntry::Separator,
                     MenuEntry::item(tr!("Delete connection…"), move |window, cx| {
                         let p = p5.clone();
-                        let _ = w5.update(cx, |sb, cx| {
-                            sb.with_ws(cx, |ws, cx| ws.delete_profile(p, window, cx))
-                        });
+                        let _ = w5.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.delete_profile(p, window, cx)));
                     })
                     .danger(),
                 ]
@@ -769,9 +765,7 @@ impl Sidebar {
                     MenuEntry::Separator,
                     MenuEntry::item(tr!("Delete…"), move |window, cx| {
                         let p = p5.clone();
-                        let _ = w6.update(cx, |sb, cx| {
-                            sb.with_ws(cx, |ws, cx| ws.delete_profile(p, window, cx))
-                        });
+                        let _ = w6.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.delete_profile(p, window, cx)));
                     })
                     .danger(),
                 ]
@@ -781,7 +775,10 @@ impl Sidebar {
                 let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
                 let in_vm = g.kind.in_vm();
                 let st = in_vm.then(|| crate::vmd::state(&g.id));
-                let can_connect = matches!(st, Some(crate::vmd::TunnelState::Off | crate::vmd::TunnelState::Down(_)));
+                let can_connect = matches!(
+                    st,
+                    Some(crate::vmd::TunnelState::Off | crate::vmd::TunnelState::Down(_))
+                );
                 let connected = matches!(
                     st,
                     Some(
@@ -923,9 +920,7 @@ impl Sidebar {
                         .bg(to_hsla(t.accent)),
                 )
             })
-            .when(!selected, |d| {
-                d.hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.75)))
-            })
+            .when(!selected, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.75))))
             .child(kind_icon(item.kind, item.color))
             .child(
                 div()
@@ -1165,7 +1160,8 @@ impl Sidebar {
                 id: p.id.clone(),
                 label: p.name.clone(),
             };
-            base.on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone())).into_any_element()
+            base.on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
+                .into_any_element()
         } else {
             base.into_any_element()
         }
@@ -1465,13 +1461,15 @@ impl Render for Sidebar {
             let vis = self.visible();
             for (i, item) in vis.iter().enumerate() {
                 let it = item.clone();
-                list = self.counted(list).child(
-                    self.row(("hit", i), item, i == self.selected, 0.0, true)
-                        .on_click(cx.listener(move |sb, _, window, cx| {
-                            cx.stop_propagation();
-                            sb.open(&it, window, cx);
-                        })),
-                );
+                list = self
+                    .counted(list)
+                    .child(
+                        self.row(("hit", i), item, i == self.selected, 0.0, true)
+                            .on_click(cx.listener(move |sb, _, window, cx| {
+                                cx.stop_propagation();
+                                sb.open(&it, window, cx);
+                            })),
+                    );
             }
             let q = self.query.to_lowercase();
             let matching_gws: Vec<crate::gateway::Gateway> = self
@@ -1501,11 +1499,13 @@ impl Render for Sidebar {
                     list = self.counted(list).child(row);
                 }
             }
-            if vis.is_empty() && !self.gateways.iter().any(|g| {
-                g.name.to_lowercase().contains(&q)
-                    || g.subtitle().to_lowercase().contains(&q)
-                    || g.kind.label().to_lowercase().contains(&q)
-            }) {
+            if vis.is_empty()
+                && !self.gateways.iter().any(|g| {
+                    g.name.to_lowercase().contains(&q)
+                        || g.subtitle().to_lowercase().contains(&q)
+                        || g.kind.label().to_lowercase().contains(&q)
+                })
+            {
                 list = self.counted(list).child(
                     div()
                         .px(px(14.))
@@ -1524,9 +1524,11 @@ impl Render for Sidebar {
                 .filter(|(_, i)| i.group == UNGROUPED && i.kind == KindTag::Local)
                 .map(|(i, x)| (i, x.clone()))
                 .collect();
-            let covers_default = root_locals
-                .iter()
-                .any(|(_, item)| item.profile.as_ref().is_some_and(|p| p.is_plain_default_shell(&default_shell)));
+            let covers_default = root_locals.iter().any(|(_, item)| {
+                item.profile
+                    .as_ref()
+                    .is_some_and(|p| p.is_plain_default_shell(&default_shell))
+            });
 
             if !root_locals.is_empty() {
                 list = self.counted(list).child(

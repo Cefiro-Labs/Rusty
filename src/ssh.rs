@@ -1026,49 +1026,53 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
     // is capped, leaving room for the key files and the password.
     const MAX_AGENT_TRIES: usize = 5;
     let config_name = target.alias.clone().unwrap_or_else(|| target.host.clone());
-    let identities_only = tokio::task::spawn_blocking(move || {
-        SshConfig::load_default().resolve(&config_name).identities_only
-    })
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or(false)
-        || target.options.identities_only;
+    let identities_only =
+        tokio::task::spawn_blocking(move || SshConfig::load_default().resolve(&config_name).identities_only)
+            .await
+            .ok()
+            .flatten()
+            .unwrap_or(false)
+            || target.options.identities_only;
     let configured: Vec<russh::keys::PublicKey> = if use_keys {
         target.identity_files.iter().filter_map(|p| public_half(p)).collect()
     } else {
         Vec::new()
     };
-    let is_configured =
-        |k: &russh::keys::PublicKey| configured.iter().any(|c| c.key_data() == k.key_data());
+    let is_configured = |k: &russh::keys::PublicKey| configured.iter().any(|c| c.key_data() == k.key_data());
     // Keys the server already turned down through the agent.
     let mut rejected: Vec<russh::keys::PublicKey> = Vec::new();
 
     // 1. ssh-agent
-    if use_agent && let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_env().await
-        && let Ok(ids) = agent.request_identities().await {
-            let mut keys: Vec<russh::keys::PublicKey> = ids
-                .into_iter()
-                .filter_map(|id| match id {
-                    russh::keys::agent::AgentIdentity::PublicKey { key, .. } => Some(key),
-                    _ => None,
-                })
-                .collect();
-            if identities_only {
-                keys.retain(|k| is_configured(k));
-            }
-            keys.sort_by_key(|k| !is_configured(k));
-            let limit = if m == AuthMethod::Agent { keys.len() } else { MAX_AGENT_TRIES };
-            for key in keys.into_iter().take(limit) {
-                if let Ok(AuthResult::Success) = handle
-                    .authenticate_publickey_with(&user, key.clone(), rsa_hash, &mut agent)
-                    .await
-                {
-                    return Ok(());
-                }
-                rejected.push(key);
-            }
+    if use_agent
+        && let Ok(mut agent) = russh::keys::agent::client::AgentClient::connect_env().await
+        && let Ok(ids) = agent.request_identities().await
+    {
+        let mut keys: Vec<russh::keys::PublicKey> = ids
+            .into_iter()
+            .filter_map(|id| match id {
+                russh::keys::agent::AgentIdentity::PublicKey { key, .. } => Some(key),
+                _ => None,
+            })
+            .collect();
+        if identities_only {
+            keys.retain(|k| is_configured(k));
         }
+        keys.sort_by_key(|k| !is_configured(k));
+        let limit = if m == AuthMethod::Agent {
+            keys.len()
+        } else {
+            MAX_AGENT_TRIES
+        };
+        for key in keys.into_iter().take(limit) {
+            if let Ok(AuthResult::Success) = handle
+                .authenticate_publickey_with(&user, key.clone(), rsa_hash, &mut agent)
+                .await
+            {
+                return Ok(());
+            }
+            rejected.push(key);
+        }
+    }
 
     // 2. Key files (configured ones, else the usual defaults)
     let mut files = if use_keys {
@@ -1174,8 +1178,7 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
                     }
                     let looks_like_password = prompts.len() == 1
                         && !prompts[0].echo
-                        && (prompts[0].prompt.is_empty()
-                            || prompts[0].prompt.to_ascii_lowercase().contains("pass"));
+                        && (prompts[0].prompt.is_empty() || prompts[0].prompt.to_ascii_lowercase().contains("pass"));
                     let mut retyping = false;
                     if used_saved && !saved_judged {
                         saved_judged = true;
@@ -1189,7 +1192,8 @@ async fn authenticate(handle: &mut Handle<Client>, target: &SshTarget, tty: &Tty
                         }
                     }
                     let mut answers = Vec::new();
-                    if looks_like_password && rounds == 1
+                    if looks_like_password
+                        && rounds == 1
                         && let Some(p) = saved.take()
                     {
                         used_saved = true;

@@ -37,8 +37,12 @@ impl Screen {
         let cw = w.min(sw - x) as usize;
         let ch = h.min(sh - y) as usize;
         let Some(row_bytes) = cw.checked_mul(4) else { return };
-        let Some(src_stride) = (w as usize).checked_mul(4) else { return };
-        let Some(dst_stride) = (sw as usize).checked_mul(4) else { return };
+        let Some(src_stride) = (w as usize).checked_mul(4) else {
+            return;
+        };
+        let Some(dst_stride) = (sw as usize).checked_mul(4) else {
+            return;
+        };
         for row in 0..ch {
             let Some(src) = row.checked_mul(src_stride) else { break };
             let Some(dst) = (y as usize + row)

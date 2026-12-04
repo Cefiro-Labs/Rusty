@@ -453,7 +453,11 @@ impl Profile {
     /// redundant.
     pub fn is_plain_default_shell(&self, default_shell: &str) -> bool {
         let ProfileKind::Local {
-            shell, args, cwd, options, ..
+            shell,
+            args,
+            cwd,
+            options,
+            ..
         } = &self.kind
         else {
             return false;
@@ -1147,11 +1151,7 @@ impl Store {
 
     /// Delete a folder; its direct profiles, gateways and subfolders move up to its parent folder.
     pub fn remove_group(&mut self, id: &str) {
-        let parent = self
-            .groups
-            .iter()
-            .find(|g| g.id == id)
-            .and_then(|g| g.parent.clone());
+        let parent = self.groups.iter().find(|g| g.id == id).and_then(|g| g.parent.clone());
         self.groups.retain(|g| g.id != id);
         for g in &mut self.groups {
             if g.parent.as_deref() == Some(id) {

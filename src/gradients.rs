@@ -19,9 +19,9 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use alacritty_terminal::vte::ansi::Rgb;
 use gpui::{
-    App, BorderStyle, Bounds, ColorSpace, ContentMask, Corners, Edges, FontWeight, Hsla, Path,
-    Pixels, Point, RenderImage, Rgba, TextRun, Window, fill, font, linear_color_stop,
-    linear_gradient, point, px, quad, size, transparent_black,
+    App, BorderStyle, Bounds, ColorSpace, ContentMask, Corners, Edges, FontWeight, Hsla, Path, Pixels, Point,
+    RenderImage, Rgba, TextRun, Window, fill, font, linear_color_stop, linear_gradient, point, px, quad, size,
+    transparent_black,
 };
 use serde::{Deserialize, Serialize};
 
@@ -260,7 +260,13 @@ pub const GRADIENTS: &[GradientPreset] = &[
         name: "Snow country",
         effect: Effect::Ascii,
         effect_label: "ASCII",
-        stops: [hex(0xD6D9DE), hex(0xC6CDD5), hex(0x9BA2AC), hex(0x595F6B), hex(0x252932)],
+        stops: [
+            hex(0xD6D9DE),
+            hex(0xC6CDD5),
+            hex(0x9BA2AC),
+            hex(0x595F6B),
+            hex(0x252932),
+        ],
     },
     GradientPreset {
         id: "lantern-dusk",
@@ -268,7 +274,13 @@ pub const GRADIENTS: &[GradientPreset] = &[
         name: "Lantern dusk",
         effect: Effect::Braille,
         effect_label: "Braille",
-        stops: [hex(0x28334F), hex(0x65637A), hex(0xC1AC99), hex(0xBEA6A4), hex(0x8F939E)],
+        stops: [
+            hex(0x28334F),
+            hex(0x65637A),
+            hex(0xC1AC99),
+            hex(0xBEA6A4),
+            hex(0x8F939E),
+        ],
     },
     GradientPreset {
         id: "tottori-dunes",
@@ -455,8 +467,7 @@ fn shift_lightness(c: Lab, delta_l: f32) -> Lab {
 
 #[inline]
 fn hash2(x: i32, y: i32) -> f32 {
-    let mut h = (x.wrapping_mul(374_761_393))
-        .wrapping_add(y.wrapping_mul(668_265_263)) as u32;
+    let mut h = (x.wrapping_mul(374_761_393)).wrapping_add(y.wrapping_mul(668_265_263)) as u32;
     h = (h ^ (h >> 13)).wrapping_mul(1_274_126_177);
     h ^= h >> 16;
     (h & 0x00FF_FFFF) as f32 / 16_777_215.0
@@ -648,8 +659,7 @@ fn paint_base_gradient(ctx: &PaintCtx, window: &mut Window) {
                 if bw < 0.25 || bh < 0.25 {
                     continue;
                 }
-                let (angle, p0, p1) =
-                    diagonal_linear_gradient_params((min_x, min_y, bw, bh), grad_rect, t0, t1);
+                let (angle, p0, p1) = diagonal_linear_gradient_params((min_x, min_y, bw, bh), grad_rect, t0, t1);
                 let mut path = Path::new(point(px(poly[0].0), px(poly[0].1)));
                 let p_anchor = point(px(poly[0].0), px(poly[0].1));
                 for k in 1..(poly.len() - 1) {
@@ -759,8 +769,11 @@ fn diagonal_linear_gradient_params(
 
 // ---- Geometry helpers for batched GPU Paths -----------------------------------
 
-const SOLID_ST: (Point<f32>, Point<f32>, Point<f32>) =
-    (Point { x: 0.0, y: 1.0 }, Point { x: 0.0, y: 1.0 }, Point { x: 0.0, y: 1.0 });
+const SOLID_ST: (Point<f32>, Point<f32>, Point<f32>) = (
+    Point { x: 0.0, y: 1.0 },
+    Point { x: 0.0, y: 1.0 },
+    Point { x: 0.0, y: 1.0 },
+);
 
 /// Lightweight direct-triangle path builder (avoids Lyon tessellation overhead
 /// and u16 index caps while keeping hardware MSAA on Metal).
@@ -898,8 +911,24 @@ fn paint_hatching(ctx: &PaintCtx, window: &mut Window) {
         light.push_segment((a.0 + off, a.1), (b.0 + off, b.1), half_w * 0.65);
         s += step;
     }
-    dark.paint(Hsla::from(Rgba { r: 0.04, g: 0.04, b: 0.12, a: ctx.effect_alpha(0.22) }), window);
-    light.paint(Hsla::from(Rgba { r: 1.0, g: 0.96, b: 0.92, a: ctx.effect_alpha(0.08) }), window);
+    dark.paint(
+        Hsla::from(Rgba {
+            r: 0.04,
+            g: 0.04,
+            b: 0.12,
+            a: ctx.effect_alpha(0.22),
+        }),
+        window,
+    );
+    light.paint(
+        Hsla::from(Rgba {
+            r: 1.0,
+            g: 0.96,
+            b: 0.92,
+            a: ctx.effect_alpha(0.08),
+        }),
+        window,
+    );
 }
 
 /// 02 Cedar smoke — 12 px organic undulating horizontal flow lines.
@@ -938,8 +967,24 @@ fn paint_flow_lines(ctx: &PaintCtx, window: &mut Window) {
         light.push_polyline(&pts_hi, half_w * 0.65);
     }
 
-    dark.paint(Hsla::from(Rgba { r: 0.05, g: 0.04, b: 0.03, a: ctx.effect_alpha(0.24) }), window);
-    light.paint(Hsla::from(Rgba { r: 1.0, g: 0.96, b: 0.90, a: ctx.effect_alpha(0.11) }), window);
+    dark.paint(
+        Hsla::from(Rgba {
+            r: 0.05,
+            g: 0.04,
+            b: 0.03,
+            a: ctx.effect_alpha(0.24),
+        }),
+        window,
+    );
+    light.paint(
+        Hsla::from(Rgba {
+            r: 1.0,
+            g: 0.96,
+            b: 0.90,
+            a: ctx.effect_alpha(0.11),
+        }),
+        window,
+    );
 }
 
 /// 04 Kyoto dusk — 16 px vector CoreText digits (`0–9`).
@@ -980,9 +1025,19 @@ fn paint_digits(ctx: &PaintCtx, window: &mut Window, cx: &mut App) {
                 run_is_light = is_light;
             } else if is_light != run_is_light {
                 let color = if run_is_light {
-                    Hsla::from(Rgba { r: 1.0, g: 0.97, b: 0.92, a: alpha_light })
+                    Hsla::from(Rgba {
+                        r: 1.0,
+                        g: 0.97,
+                        b: 0.92,
+                        a: alpha_light,
+                    })
                 } else {
-                    Hsla::from(Rgba { r: 0.06, g: 0.08, b: 0.14, a: alpha_dark })
+                    Hsla::from(Rgba {
+                        r: 0.06,
+                        g: 0.08,
+                        b: 0.14,
+                        a: alpha_dark,
+                    })
                 };
                 runs.push(TextRun {
                     len: row_text.len() - run_start,
@@ -1000,9 +1055,19 @@ fn paint_digits(ctx: &PaintCtx, window: &mut Window, cx: &mut App) {
 
         if row_text.len() > run_start {
             let color = if run_is_light {
-                Hsla::from(Rgba { r: 1.0, g: 0.97, b: 0.92, a: alpha_light })
+                Hsla::from(Rgba {
+                    r: 1.0,
+                    g: 0.97,
+                    b: 0.92,
+                    a: alpha_light,
+                })
             } else {
-                Hsla::from(Rgba { r: 0.06, g: 0.08, b: 0.14, a: alpha_dark })
+                Hsla::from(Rgba {
+                    r: 0.06,
+                    g: 0.08,
+                    b: 0.14,
+                    a: alpha_dark,
+                })
             };
             runs.push(TextRun {
                 len: row_text.len() - run_start,
@@ -1074,11 +1139,7 @@ fn paint_engraving(ctx: &PaintCtx, window: &mut Window) {
     let k_max = (ctx.vy1 - slope1 * ctx.vx0) + dy_step1;
     let mut k = (k_min / dy_step1).floor() * dy_step1;
     while k <= k_max {
-        layer1.push_segment(
-            (ctx.vx0, slope1 * ctx.vx0 + k),
-            (ctx.vx1, slope1 * ctx.vx1 + k),
-            half_w,
-        );
+        layer1.push_segment((ctx.vx0, slope1 * ctx.vx0 + k), (ctx.vx1, slope1 * ctx.vx1 + k), half_w);
         k += dy_step1;
     }
 
@@ -1124,10 +1185,27 @@ fn paint_engraving(ctx: &PaintCtx, window: &mut Window) {
         k3 += dy_step3;
     }
 
-    let ink = Rgba { r: 0.04, g: 0.08, b: 0.05, a: ctx.effect_alpha(0.24) };
+    let ink = Rgba {
+        r: 0.04,
+        g: 0.08,
+        b: 0.05,
+        a: ctx.effect_alpha(0.24),
+    };
     layer1.paint(Hsla::from(ink), window);
-    layer2.paint(Hsla::from(Rgba { a: ctx.effect_alpha(0.22), ..ink }), window);
-    layer3.paint(Hsla::from(Rgba { a: ctx.effect_alpha(0.20), ..ink }), window);
+    layer2.paint(
+        Hsla::from(Rgba {
+            a: ctx.effect_alpha(0.22),
+            ..ink
+        }),
+        window,
+    );
+    layer3.paint(
+        Hsla::from(Rgba {
+            a: ctx.effect_alpha(0.20),
+            ..ink
+        }),
+        window,
+    );
 }
 
 /// 07 Yuzu grove — 18 px downward-pointing equilateral vector triangles.
@@ -1153,10 +1231,22 @@ fn paint_triangle_dots(ctx: &PaintCtx, window: &mut Window) {
             let half_base = rad * 0.96;
             let top_y = cy - rad * 0.56;
             let bot_y = cy + rad * 0.78;
-            tris.push_tri((cx_pos - half_base, top_y), (cx_pos + half_base, top_y), (cx_pos, bot_y));
+            tris.push_tri(
+                (cx_pos - half_base, top_y),
+                (cx_pos + half_base, top_y),
+                (cx_pos, bot_y),
+            );
         }
     }
-    tris.paint(Hsla::from(Rgba { r: 0.14, g: 0.20, b: 0.07, a: ctx.effect_alpha(0.26) }), window);
+    tris.paint(
+        Hsla::from(Rgba {
+            r: 0.14,
+            g: 0.20,
+            b: 0.07,
+            a: ctx.effect_alpha(0.26),
+        }),
+        window,
+    );
 }
 
 /// 08 Aurora field — 13 px LED matrix with crisp grid housing and glowing dots.
@@ -1178,7 +1268,15 @@ fn paint_led_matrix(ctx: &PaintCtx, window: &mut Window) {
         let y = ctx.oy + r as f32 * pitch;
         grid.push_segment((ctx.vx0, y), (ctx.vx1, y), bezel_hw);
     }
-    grid.paint(Hsla::from(Rgba { r: 0.02, g: 0.04, b: 0.03, a: ctx.effect_alpha(0.30) }), window);
+    grid.paint(
+        Hsla::from(Rgba {
+            r: 0.02,
+            g: 0.04,
+            b: 0.03,
+            a: ctx.effect_alpha(0.30),
+        }),
+        window,
+    );
 
     // Luminous SDF circular LED emitters inside each cell.
     let dot_alpha = ctx.effect_alpha(0.38);
@@ -1241,10 +1339,25 @@ fn paint_fluted_glass(ctx: &PaintCtx, window: &mut Window) {
     let c0 = ((ctx.vx0 - ctx.ox) / rib).floor() as i32;
     let c1 = ((ctx.vx1 - ctx.ox) / rib).ceil() as i32;
 
-    let hi = Hsla::from(Rgba { r: 1.0, g: 0.99, b: 0.94, a: ctx.effect_alpha(0.17) });
+    let hi = Hsla::from(Rgba {
+        r: 1.0,
+        g: 0.99,
+        b: 0.94,
+        a: ctx.effect_alpha(0.17),
+    });
     let clear = transparent_black();
-    let shadow = Hsla::from(Rgba { r: 0.01, g: 0.04, b: 0.03, a: ctx.effect_alpha(0.28) });
-    let ridge_line = Hsla::from(Rgba { r: 0.01, g: 0.03, b: 0.02, a: ctx.effect_alpha(0.22) });
+    let shadow = Hsla::from(Rgba {
+        r: 0.01,
+        g: 0.04,
+        b: 0.03,
+        a: ctx.effect_alpha(0.28),
+    });
+    let ridge_line = Hsla::from(Rgba {
+        r: 0.01,
+        g: 0.03,
+        b: 0.02,
+        a: ctx.effect_alpha(0.22),
+    });
 
     let left_bg = linear_gradient(90.0, linear_color_stop(shadow, 0.0), linear_color_stop(hi, 1.0));
     let right_bg = linear_gradient(90.0, linear_color_stop(hi, 0.0), linear_color_stop(clear, 0.65));
@@ -1305,8 +1418,24 @@ fn paint_wave_lines(ctx: &PaintCtx, window: &mut Window) {
         crest.push_polyline(&pts_hi, half_w * 0.65);
     }
 
-    trough.paint(Hsla::from(Rgba { r: 0.02, g: 0.09, b: 0.13, a: ctx.effect_alpha(0.24) }), window);
-    crest.paint(Hsla::from(Rgba { r: 0.88, g: 0.96, b: 0.95, a: ctx.effect_alpha(0.16) }), window);
+    trough.paint(
+        Hsla::from(Rgba {
+            r: 0.02,
+            g: 0.09,
+            b: 0.13,
+            a: ctx.effect_alpha(0.24),
+        }),
+        window,
+    );
+    crest.paint(
+        Hsla::from(Rgba {
+            r: 0.88,
+            g: 0.96,
+            b: 0.95,
+            a: ctx.effect_alpha(0.16),
+        }),
+        window,
+    );
 }
 
 /// 12 Fuji morning — 5.5% lightness topographic vector contour bands + ridge strokes.
@@ -1354,9 +1483,33 @@ fn paint_contour_bands(ctx: &PaintCtx, window: &mut Window) {
         hi_ridge.push_polyline(&pts_hi, half_w * 0.65);
     }
 
-    step_band.paint(Hsla::from(Rgba { r: 0.10, g: 0.14, b: 0.25, a: ctx.effect_alpha(0.065) }), window);
-    ridge.paint(Hsla::from(Rgba { r: 0.14, g: 0.18, b: 0.30, a: ctx.effect_alpha(0.22) }), window);
-    hi_ridge.paint(Hsla::from(Rgba { r: 1.0, g: 0.98, b: 0.96, a: ctx.effect_alpha(0.14) }), window);
+    step_band.paint(
+        Hsla::from(Rgba {
+            r: 0.10,
+            g: 0.14,
+            b: 0.25,
+            a: ctx.effect_alpha(0.065),
+        }),
+        window,
+    );
+    ridge.paint(
+        Hsla::from(Rgba {
+            r: 0.14,
+            g: 0.18,
+            b: 0.30,
+            a: ctx.effect_alpha(0.22),
+        }),
+        window,
+    );
+    hi_ridge.paint(
+        Hsla::from(Rgba {
+            r: 1.0,
+            g: 0.98,
+            b: 0.96,
+            a: ctx.effect_alpha(0.14),
+        }),
+        window,
+    );
 }
 
 /// 13 Snow country — `.:-=+*#%@` CoreText vector ASCII ramp.
@@ -1376,8 +1529,18 @@ fn paint_ascii(ctx: &PaintCtx, window: &mut Window, cx: &mut App) {
         return;
     }
 
-    let ink_dark = Hsla::from(Rgba { r: 0.10, g: 0.12, b: 0.18, a: ctx.effect_alpha(0.26) });
-    let ink_light = Hsla::from(Rgba { r: 0.94, g: 0.96, b: 0.99, a: ctx.effect_alpha(0.24) });
+    let ink_dark = Hsla::from(Rgba {
+        r: 0.10,
+        g: 0.12,
+        b: 0.18,
+        a: ctx.effect_alpha(0.26),
+    });
+    let ink_light = Hsla::from(Rgba {
+        r: 0.94,
+        g: 0.96,
+        b: 0.99,
+        a: ctx.effect_alpha(0.24),
+    });
     let mut row_text = String::with_capacity((c1 - c0) as usize);
     let mut runs: Vec<TextRun> = Vec::with_capacity(6);
 
@@ -1448,8 +1611,18 @@ fn paint_braille(ctx: &PaintCtx, window: &mut Window, cx: &mut App) {
         return;
     }
 
-    let glow = Hsla::from(Rgba { r: 1.0, g: 0.95, b: 0.88, a: ctx.effect_alpha(0.28) });
-    let ink = Hsla::from(Rgba { r: 0.12, g: 0.14, b: 0.24, a: ctx.effect_alpha(0.24) });
+    let glow = Hsla::from(Rgba {
+        r: 1.0,
+        g: 0.95,
+        b: 0.88,
+        a: ctx.effect_alpha(0.28),
+    });
+    let ink = Hsla::from(Rgba {
+        r: 0.12,
+        g: 0.14,
+        b: 0.24,
+        a: ctx.effect_alpha(0.24),
+    });
     let mut row_text = String::with_capacity(((c1 - c0) as usize) * 3);
     let mut runs: Vec<TextRun> = Vec::with_capacity(6);
 
@@ -1526,7 +1699,15 @@ fn paint_diamond_dots(ctx: &PaintCtx, window: &mut Window) {
             );
         }
     }
-    batch.paint(Hsla::from(Rgba { r: 1.0, g: 0.90, b: 0.72, a: ctx.effect_alpha(0.28) }), window);
+    batch.paint(
+        Hsla::from(Rgba {
+            r: 1.0,
+            g: 0.90,
+            b: 0.72,
+            a: ctx.effect_alpha(0.28),
+        }),
+        window,
+    );
 }
 
 /// 17 Persimmon haze — 8×8 Bayer ordered dither vector squares (`5 px`).
@@ -1630,7 +1811,15 @@ fn paint_pixel_dither(ctx: &PaintCtx, window: &mut Window) {
         let y = ctx.oy + r as f32 * cell;
         grid.push_segment((ctx.vx0, y), (ctx.vx1, y), line_hw);
     }
-    grid.paint(Hsla::from(Rgba { r: 0.04, g: 0.01, b: 0.03, a: ctx.effect_alpha(0.24) }), window);
+    grid.paint(
+        Hsla::from(Rgba {
+            r: 0.04,
+            g: 0.01,
+            b: 0.03,
+            a: ctx.effect_alpha(0.24),
+        }),
+        window,
+    );
 }
 
 /// 19 Shrine gate — 18 px RGB CRT phosphor triads + horizontal scanlines.
@@ -1641,9 +1830,24 @@ fn paint_crt_scanlines(ctx: &PaintCtx, window: &mut Window) {
     let c1 = ((ctx.vx1 - ctx.ox) / triad).ceil() as i32;
 
     let a_rgb = ctx.effect_alpha(0.11);
-    let r_col = Hsla::from(Rgba { r: 1.0, g: 0.16, b: 0.12, a: a_rgb });
-    let g_col = Hsla::from(Rgba { r: 0.22, g: 1.0, b: 0.30, a: a_rgb * 0.85 });
-    let b_col = Hsla::from(Rgba { r: 0.26, g: 0.45, b: 1.0, a: a_rgb * 0.95 });
+    let r_col = Hsla::from(Rgba {
+        r: 1.0,
+        g: 0.16,
+        b: 0.12,
+        a: a_rgb,
+    });
+    let g_col = Hsla::from(Rgba {
+        r: 0.22,
+        g: 1.0,
+        b: 0.30,
+        a: a_rgb * 0.85,
+    });
+    let b_col = Hsla::from(Rgba {
+        r: 0.26,
+        g: 0.45,
+        b: 1.0,
+        a: a_rgb * 0.95,
+    });
 
     // Full-height vertical R/G/B phosphor strips (~250 GPU quads across a full screen).
     let mut mask = TriBatch::new();
@@ -1670,7 +1874,12 @@ fn paint_crt_scanlines(ctx: &PaintCtx, window: &mut Window) {
     let scan_h = (1.5 * ctx.scale).max(1.0);
     let r0 = ((ctx.vy0 - ctx.oy) / scan_pitch).floor() as i32;
     let r1 = ((ctx.vy1 - ctx.oy) / scan_pitch).ceil() as i32;
-    let scan_col = Hsla::from(Rgba { r: 0.02, g: 0.01, b: 0.04, a: ctx.effect_alpha(0.32) });
+    let scan_col = Hsla::from(Rgba {
+        r: 0.02,
+        g: 0.01,
+        b: 0.04,
+        a: ctx.effect_alpha(0.32),
+    });
     for r in r0..=r1 {
         let y = ctx.oy + r as f32 * scan_pitch;
         window.paint_quad(fill(
@@ -1679,7 +1888,15 @@ fn paint_crt_scanlines(ctx: &PaintCtx, window: &mut Window) {
         ));
     }
 
-    mask.paint(Hsla::from(Rgba { r: 0.02, g: 0.01, b: 0.04, a: ctx.effect_alpha(0.26) }), window);
+    mask.paint(
+        Hsla::from(Rgba {
+            r: 0.02,
+            g: 0.01,
+            b: 0.04,
+            a: ctx.effect_alpha(0.26),
+        }),
+        window,
+    );
 }
 
 /// 20 Red horizon — 14 px · 45° rotated halftone screen (Metal SDF circles).
@@ -1711,7 +1928,12 @@ fn paint_halftone(ctx: &PaintCtx, window: &mut Window) {
     let iv0 = (v_min / pitch).floor() as i32 - 1;
     let iv1 = (v_max / pitch).ceil() as i32 + 1;
 
-    let dot_ink = Hsla::from(Rgba { r: 0.06, g: 0.01, b: 0.02, a: ctx.effect_alpha(0.32) });
+    let dot_ink = Hsla::from(Rgba {
+        r: 0.06,
+        g: 0.01,
+        b: 0.02,
+        a: ctx.effect_alpha(0.32),
+    });
     for iv in iv0..=iv1 {
         let v = (iv as f32 + 0.5) * pitch;
         for iu in iu0..=iu1 {
@@ -1789,10 +2011,7 @@ fn paint_grain_tile(ctx: &PaintCtx, kind: GrainKind, window: &mut Window) {
         let ty = ctx.oy + r as f32 * logical_tile;
         for c in c0..c1 {
             let tx = ctx.ox + c as f32 * logical_tile;
-            let tile_bounds = Bounds::new(
-                point(px(tx), px(ty)),
-                size(px(logical_tile), px(logical_tile)),
-            );
+            let tile_bounds = Bounds::new(point(px(tx), px(ty)), size(px(logical_tile), px(logical_tile)));
             let _ = window.paint_image(tile_bounds, Corners::default(), img.clone(), 0, false);
         }
     }
@@ -1935,13 +2154,7 @@ mod tests {
     #[test]
     fn diagonal_metal_gradient_math_is_exact() {
         // Faithful replica of GPUI's `shaders.metal::fill_color` case 1 (LinearGradient).
-        fn eval_metal_shader(
-            angle: f32,
-            p0: f32,
-            p1: f32,
-            bounds: (f32, f32, f32, f32),
-            pos: (f32, f32),
-        ) -> f32 {
+        fn eval_metal_shader(angle: f32, p0: f32, p1: f32, bounds: (f32, f32, f32, f32), pos: (f32, f32)) -> f32 {
             let (bx, by, bw, bh) = bounds;
             let radians = (angle.rem_euclid(360.0) - 90.0).to_radians();
             let mut dx = radians.cos();

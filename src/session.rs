@@ -265,7 +265,11 @@ impl Session {
             ui: ui_tx.clone(),
             to_backend: backend_tx.clone(),
         };
-        let term = Arc::new(FairMutex::new(Term::new(term_config(&Default::default()), &size, listener)));
+        let term = Arc::new(FairMutex::new(Term::new(
+            term_config(&Default::default()),
+            &size,
+            listener,
+        )));
         let reported_cwd: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
         let cwd_r = reported_cwd.clone();
         let shared: Arc<Shared> = Arc::default();
@@ -528,8 +532,11 @@ impl Session {
             .filter(|s| !s.is_empty())
             .map(String::from)
             .or_else(|| {
-                (!configured_default.is_empty())
-                    .then(|| crate::ssh_config::expand_tilde(configured_default).to_string_lossy().to_string())
+                (!configured_default.is_empty()).then(|| {
+                    crate::ssh_config::expand_tilde(configured_default)
+                        .to_string_lossy()
+                        .to_string()
+                })
             });
         let mut cmd = match shell_override.as_deref() {
             Some(shell) => {
@@ -621,10 +628,7 @@ impl Session {
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
         let bytes = bytes.into();
         if self.shared.zmodem_active.load(std::sync::atomic::Ordering::Relaxed) {
-            let confirming = self
-                .shared
-                .zmodem_confirm
-                .load(std::sync::atomic::Ordering::Relaxed);
+            let confirming = self.shared.zmodem_confirm.load(std::sync::atomic::Ordering::Relaxed);
             if confirming && !bytes.contains(&0x03) {
                 // Intro accepts the incoming transfer; Esc declines it.
                 if bytes.contains(&b'\r') || bytes.contains(&b'\n') {
@@ -642,9 +646,7 @@ impl Session {
                 self.shared
                     .zmodem_cancel
                     .store(true, std::sync::atomic::Ordering::Relaxed);
-                let _ = self
-                    .to_backend
-                    .send(BackendMsg::Data(crate::zmodem::CANCEL.to_vec()));
+                let _ = self.to_backend.send(BackendMsg::Data(crate::zmodem::CANCEL.to_vec()));
             }
             return;
         }

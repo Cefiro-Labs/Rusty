@@ -557,26 +557,237 @@ pub const THEMES: &[Theme] = &[
         gradient: None,
     },
     // ---- 20 Harmonized Procedural Gradient Themes ----
-    dark_grad_theme("Indigo hour", "indigo-hour", 0x191c38, 0x202446, 0x30335c, 0x333761, 0xf2eef7, 0xa39fc2, 0xe3a79c, 0x3f3b6b),
-    dark_grad_theme("Cedar smoke", "cedar-smoke", 0x191613, 0x221e1a, 0x332c26, 0x38312a, 0xf2ede7, 0xa59a8e, 0xcabfae, 0x453b32),
-    dark_grad_theme("Moon haze", "moon-haze", 0x1d222e, 0x262c3a, 0x353c4d, 0x383f50, 0xf0f1f4, 0x9fa4b0, 0xdfd6c5, 0x3c4354),
-    dark_grad_theme("Kyoto dusk", "kyoto-dusk", 0x0b1530, 0x121f42, 0x1d315e, 0x223663, 0xf3efe9, 0x8ea0bc, 0xe76c27, 0x274073),
-    dark_grad_theme("Harbor dawn", "harbor-dawn", 0x0f1a30, 0x16243e, 0x243652, 0x283a56, 0xf2eef0, 0x919db3, 0xd9ab9e, 0x2e4260),
-    dark_grad_theme("Moss light", "moss-light", 0x0e1610, 0x152118, 0x233426, 0x27392b, 0xedf1e7, 0x8fa390, 0xa7b79b, 0x2c4230),
-    light_grad_theme("Yuzu grove", "yuzu-grove", 0xf4f0d8, 0xe9e3c4, 0xdbd3ad, 0xcfc69c, 0x232917, 0x5e6747, 0x6d7f3d, 0xe0d8a8),
-    dark_grad_theme("Aurora field", "aurora-field", 0x0a140e, 0x102017, 0x1b3324, 0x1f3a2a, 0xedf5ef, 0x89aa93, 0x92c89b, 0x22422d),
-    dark_grad_theme("Sage horizon", "sage-horizon", 0x0e192e, 0x152540, 0x22395d, 0x263e63, 0xeef3f7, 0x8ca2bc, 0x9dbb87, 0x2a466e),
-    dark_grad_theme("Kelp forest", "kelp-forest", 0x091410, 0x10221c, 0x1b362d, 0x203e34, 0xeff2ea, 0x87a193, 0xc9c27f, 0x224237),
-    dark_grad_theme("Low tide", "low-tide", 0x0b1c26, 0x122836, 0x1d3b4d, 0x224256, 0xebf3f4, 0x82a3ae, 0x87b1ad, 0x21485c),
-    light_grad_theme("Fuji morning", "fuji-morning", 0xf5ece4, 0xebe0d7, 0xded0c6, 0xd1c2b8, 0x1e2436, 0x5d6375, 0x4b5f90, 0xe3d1c8),
-    light_grad_theme("Snow country", "snow-country", 0xe2e5ea, 0xd6dae1, 0xc7ccd5, 0xbac0ca, 0x1b1f27, 0x585e6c, 0x434b5c, 0xcdd2dc),
-    dark_grad_theme("Lantern dusk", "lantern-dusk", 0x1d253a, 0x262f49, 0x36405e, 0x3b4564, 0xf3f0ec, 0xa2a5b8, 0xd9bf9c, 0x404968),
-    dark_grad_theme("Tottori dunes", "tottori-dunes", 0x15233c, 0x1e3050, 0x2c436b, 0x314870, 0xf3f0ea, 0x94a4bd, 0xd4a46d, 0x324d78),
-    dark_grad_theme("Autumn ridge", "autumn-ridge", 0x1c110b, 0x291810, 0x3d2519, 0x442a1c, 0xf5efe8, 0xb09482, 0xe09c63, 0x52311f),
-    light_grad_theme("Persimmon haze", "persimmon-haze", 0xe8e4e1, 0xddd6d0, 0xd0c6be, 0xc4b8af, 0x241c19, 0x675a53, 0xc94d29, 0xe6c8ba),
-    dark_grad_theme("Plum ember", "plum-ember", 0x1f0c11, 0x2d131a, 0x421d26, 0x4a212b, 0xf5eef0, 0xb3949b, 0xd6896d, 0x57242e),
-    dark_grad_theme("Shrine gate", "shrine-gate", 0x11121d, 0x1c1926, 0x2e2230, 0x342636, 0xf4eeed, 0xa8979d, 0xcb6a63, 0x47252e),
-    dark_grad_theme("Red horizon", "red-horizon", 0x0e0d0e, 0x1a1516, 0x2d1f21, 0x342325, 0xf5efef, 0xab9799, 0xdf5c63, 0x4a2022),
+    dark_grad_theme(
+        "Indigo hour",
+        "indigo-hour",
+        0x191c38,
+        0x202446,
+        0x30335c,
+        0x333761,
+        0xf2eef7,
+        0xa39fc2,
+        0xe3a79c,
+        0x3f3b6b,
+    ),
+    dark_grad_theme(
+        "Cedar smoke",
+        "cedar-smoke",
+        0x191613,
+        0x221e1a,
+        0x332c26,
+        0x38312a,
+        0xf2ede7,
+        0xa59a8e,
+        0xcabfae,
+        0x453b32,
+    ),
+    dark_grad_theme(
+        "Moon haze",
+        "moon-haze",
+        0x1d222e,
+        0x262c3a,
+        0x353c4d,
+        0x383f50,
+        0xf0f1f4,
+        0x9fa4b0,
+        0xdfd6c5,
+        0x3c4354,
+    ),
+    dark_grad_theme(
+        "Kyoto dusk",
+        "kyoto-dusk",
+        0x0b1530,
+        0x121f42,
+        0x1d315e,
+        0x223663,
+        0xf3efe9,
+        0x8ea0bc,
+        0xe76c27,
+        0x274073,
+    ),
+    dark_grad_theme(
+        "Harbor dawn",
+        "harbor-dawn",
+        0x0f1a30,
+        0x16243e,
+        0x243652,
+        0x283a56,
+        0xf2eef0,
+        0x919db3,
+        0xd9ab9e,
+        0x2e4260,
+    ),
+    dark_grad_theme(
+        "Moss light",
+        "moss-light",
+        0x0e1610,
+        0x152118,
+        0x233426,
+        0x27392b,
+        0xedf1e7,
+        0x8fa390,
+        0xa7b79b,
+        0x2c4230,
+    ),
+    light_grad_theme(
+        "Yuzu grove",
+        "yuzu-grove",
+        0xf4f0d8,
+        0xe9e3c4,
+        0xdbd3ad,
+        0xcfc69c,
+        0x232917,
+        0x5e6747,
+        0x6d7f3d,
+        0xe0d8a8,
+    ),
+    dark_grad_theme(
+        "Aurora field",
+        "aurora-field",
+        0x0a140e,
+        0x102017,
+        0x1b3324,
+        0x1f3a2a,
+        0xedf5ef,
+        0x89aa93,
+        0x92c89b,
+        0x22422d,
+    ),
+    dark_grad_theme(
+        "Sage horizon",
+        "sage-horizon",
+        0x0e192e,
+        0x152540,
+        0x22395d,
+        0x263e63,
+        0xeef3f7,
+        0x8ca2bc,
+        0x9dbb87,
+        0x2a466e,
+    ),
+    dark_grad_theme(
+        "Kelp forest",
+        "kelp-forest",
+        0x091410,
+        0x10221c,
+        0x1b362d,
+        0x203e34,
+        0xeff2ea,
+        0x87a193,
+        0xc9c27f,
+        0x224237,
+    ),
+    dark_grad_theme(
+        "Low tide", "low-tide", 0x0b1c26, 0x122836, 0x1d3b4d, 0x224256, 0xebf3f4, 0x82a3ae, 0x87b1ad, 0x21485c,
+    ),
+    light_grad_theme(
+        "Fuji morning",
+        "fuji-morning",
+        0xf5ece4,
+        0xebe0d7,
+        0xded0c6,
+        0xd1c2b8,
+        0x1e2436,
+        0x5d6375,
+        0x4b5f90,
+        0xe3d1c8,
+    ),
+    light_grad_theme(
+        "Snow country",
+        "snow-country",
+        0xe2e5ea,
+        0xd6dae1,
+        0xc7ccd5,
+        0xbac0ca,
+        0x1b1f27,
+        0x585e6c,
+        0x434b5c,
+        0xcdd2dc,
+    ),
+    dark_grad_theme(
+        "Lantern dusk",
+        "lantern-dusk",
+        0x1d253a,
+        0x262f49,
+        0x36405e,
+        0x3b4564,
+        0xf3f0ec,
+        0xa2a5b8,
+        0xd9bf9c,
+        0x404968,
+    ),
+    dark_grad_theme(
+        "Tottori dunes",
+        "tottori-dunes",
+        0x15233c,
+        0x1e3050,
+        0x2c436b,
+        0x314870,
+        0xf3f0ea,
+        0x94a4bd,
+        0xd4a46d,
+        0x324d78,
+    ),
+    dark_grad_theme(
+        "Autumn ridge",
+        "autumn-ridge",
+        0x1c110b,
+        0x291810,
+        0x3d2519,
+        0x442a1c,
+        0xf5efe8,
+        0xb09482,
+        0xe09c63,
+        0x52311f,
+    ),
+    light_grad_theme(
+        "Persimmon haze",
+        "persimmon-haze",
+        0xe8e4e1,
+        0xddd6d0,
+        0xd0c6be,
+        0xc4b8af,
+        0x241c19,
+        0x675a53,
+        0xc94d29,
+        0xe6c8ba,
+    ),
+    dark_grad_theme(
+        "Plum ember",
+        "plum-ember",
+        0x1f0c11,
+        0x2d131a,
+        0x421d26,
+        0x4a212b,
+        0xf5eef0,
+        0xb3949b,
+        0xd6896d,
+        0x57242e,
+    ),
+    dark_grad_theme(
+        "Shrine gate",
+        "shrine-gate",
+        0x11121d,
+        0x1c1926,
+        0x2e2230,
+        0x342636,
+        0xf4eeed,
+        0xa8979d,
+        0xcb6a63,
+        0x47252e,
+    ),
+    dark_grad_theme(
+        "Red horizon",
+        "red-horizon",
+        0x0e0d0e,
+        0x1a1516,
+        0x2d1f21,
+        0x342325,
+        0xf5efef,
+        0xab9799,
+        0xdf5c63,
+        0x4a2022,
+    ),
 ];
 
 /// Procedural gradient preset attached to the active theme (if any).
@@ -615,18 +826,42 @@ pub fn is_light(t: &Theme) -> bool {
 /// Crisp, subtle 1px hairline border tuned for both dark and light surfaces.
 pub fn hairline(t: &Theme) -> Hsla {
     if is_light(t) {
-        Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.09 }.into()
+        Rgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.09,
+        }
+        .into()
     } else {
-        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.08 }.into()
+        Rgba {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.08,
+        }
+        .into()
     }
 }
 
 /// Slightly stronger 1px border for elevated cards, sheets, and active tabs.
 pub fn hairline_strong(t: &Theme) -> Hsla {
     if is_light(t) {
-        Rgba { r: 0.0, g: 0.0, b: 0.0, a: 0.14 }.into()
+        Rgba {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 0.14,
+        }
+        .into()
     } else {
-        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 0.14 }.into()
+        Rgba {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 0.14,
+        }
+        .into()
     }
 }
 
@@ -671,9 +906,21 @@ pub fn chrome_bg(t: &Theme) -> Hsla {
 pub fn on_accent(t: &Theme) -> Hsla {
     let lum = 0.2126 * (t.accent.r as f32) + 0.7152 * (t.accent.g as f32) + 0.0722 * (t.accent.b as f32);
     if lum > 155.0 {
-        Rgba { r: 0.07, g: 0.08, b: 0.11, a: 1.0 }.into()
+        Rgba {
+            r: 0.07,
+            g: 0.08,
+            b: 0.11,
+            a: 1.0,
+        }
+        .into()
     } else {
-        Rgba { r: 1.0, g: 1.0, b: 1.0, a: 1.0 }.into()
+        Rgba {
+            r: 1.0,
+            g: 1.0,
+            b: 1.0,
+            a: 1.0,
+        }
+        .into()
     }
 }
 
@@ -776,7 +1023,11 @@ mod tests {
         let lum = |c: Rgb| {
             let f = |v: u8| {
                 let v = v as f32 / 255.0;
-                if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+                if v <= 0.03928 {
+                    v / 12.92
+                } else {
+                    ((v + 0.055) / 1.055).powf(2.4)
+                }
             };
             0.2126 * f(c.r) + 0.7152 * f(c.g) + 0.0722 * f(c.b)
         };

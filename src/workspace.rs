@@ -120,11 +120,14 @@ fn saved_bounds(initial: &Initial, cx: &App) -> Option<WindowBounds> {
     let b = Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
     // Enough of the title bar must be visible to grab it.
     let grab = Bounds::new(b.origin, size(b.size.width.min(px(200.)), px(30.)));
-    cx.displays().iter().any(|d| d.bounds().intersects(&grab)).then_some(if w.maximized {
-        WindowBounds::Maximized(b)
-    } else {
-        WindowBounds::Windowed(b)
-    })
+    cx.displays()
+        .iter()
+        .any(|d| d.bounds().intersects(&grab))
+        .then_some(if w.maximized {
+            WindowBounds::Maximized(b)
+        } else {
+            WindowBounds::Windowed(b)
+        })
 }
 
 pub fn open_window(initial: Initial, cx: &mut App) {
@@ -281,7 +284,10 @@ fn close_detail(reasons: &[String]) -> String {
 
 /// Everything open in every window that quitting would interrupt.
 fn busy_everywhere(cx: &App) -> Vec<String> {
-    workspaces(cx).iter().flat_map(|ws| ws.read(cx).busy_in_window(cx)).collect()
+    workspaces(cx)
+        .iter()
+        .flat_map(|ws| ws.read(cx).busy_in_window(cx))
+        .collect()
 }
 
 /// Quit, asking first if connections or programs are still running.
@@ -1218,12 +1224,7 @@ impl Workspace {
         self.open_settings_tab(crate::settings_dialog::Tab::Appearance, window, cx);
     }
 
-    pub fn open_settings_tab(
-        &mut self,
-        tab: crate::settings_dialog::Tab,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub fn open_settings_tab(&mut self, tab: crate::settings_dialog::Tab, window: &mut Window, cx: &mut Context<Self>) {
         let d = cx.new(|cx| crate::settings_dialog::SettingsDialog::new_on(tab, window, cx));
         self.open_modal(d.into(), cx);
     }
@@ -1466,7 +1467,9 @@ impl Workspace {
     /// Index of the tab holding pane `id`.
     fn tab_index_of(&self, id: Option<EntityId>) -> Option<usize> {
         let id = id?;
-        self.tabs.iter().position(|t| t.leaves().iter().any(|l| l.entity_id() == id))
+        self.tabs
+            .iter()
+            .position(|t| t.leaves().iter().any(|l| l.entity_id() == id))
     }
 
     pub fn close_pane(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
@@ -2223,7 +2226,14 @@ impl Workspace {
                 ),
         );
 
-        let vsep = || div().flex_none().w(px(1.)).h(px(14.)).mx(px(3.)).bg(crate::theme::hairline(t));
+        let vsep = || {
+            div()
+                .flex_none()
+                .w(px(1.))
+                .h(px(14.))
+                .mx(px(3.))
+                .bg(crate::theme::hairline(t))
+        };
         let is_ssh = self.active_is_ssh(window, cx);
         let make_sidebar_btn = |cx: &mut Context<Self>| {
             crate::ui::icon_btn("sidebar-toggle", "sidebar", 26., false).on_click(cx.listener(|ws, _, _, cx| {
@@ -2347,7 +2357,11 @@ impl Workspace {
                 .font_family(mono_font())
                 .text_size(px(11.5))
                 .text_color(to_hsla(t.muted))
-                .child(crate::ui::icon("terminal", 12., to_hsla(if profile { t.accent } else { t.muted })))
+                .child(crate::ui::icon(
+                    "terminal",
+                    12.,
+                    to_hsla(if profile { t.accent } else { t.muted }),
+                ))
                 .child(label.into())
         }
 
@@ -2420,19 +2434,18 @@ impl Workspace {
             for (i, path) in self.shells.iter().take(5).enumerate() {
                 let label = crate::profiles::shell_chip_label(path, &self.shells);
                 let shell = path.clone();
-                shell_strip = shell_strip.child(
-                    shell_chip(("welcome-sh", i), label, false)
-                        .on_click(cx.listener(move |ws, _, window, cx| {
-                            ws.open_tab(
-                                Launch::Local(LocalOpts {
-                                    shell: Some(shell.clone()),
-                                    ..Default::default()
-                                }),
-                                window,
-                                cx,
-                            );
-                        })),
-                );
+                shell_strip = shell_strip.child(shell_chip(("welcome-sh", i), label, false).on_click(cx.listener(
+                    move |ws, _, window, cx| {
+                        ws.open_tab(
+                            Launch::Local(LocalOpts {
+                                shell: Some(shell.clone()),
+                                ..Default::default()
+                            }),
+                            window,
+                            cx,
+                        );
+                    },
+                )));
             }
         }
 
@@ -2740,19 +2753,15 @@ impl Render for Workspace {
                 intensity,
                 scale: 1.0,
             };
-            div()
-                .absolute()
-                .inset_0()
-                .opacity(opacity)
-                .child(
-                    canvas(
-                        |_, _, _| {},
-                        move |bounds, _, window, cx| {
-                            crate::gradients::paint_gradient(bounds, paint_cfg, window, cx);
-                        },
-                    )
-                    .size_full(),
+            div().absolute().inset_0().opacity(opacity).child(
+                canvas(
+                    |_, _, _| {},
+                    move |bounds, _, window, cx| {
+                        crate::gradients::paint_gradient(bounds, paint_cfg, window, cx);
+                    },
                 )
+                .size_full(),
+            )
         });
         let sftp = if self.sftp_open && self.active_is_ssh(window, cx) {
             self.sftp_panel(window, cx)

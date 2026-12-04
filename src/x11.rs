@@ -81,7 +81,11 @@ impl Display {
         };
         let len = u16::try_from(real.len()).map_err(|_| tr!("X11 cookie too long"))?;
         let mut out = header.to_vec();
-        let len_bytes = if header[0] == b'B' { len.to_be_bytes() } else { len.to_le_bytes() };
+        let len_bytes = if header[0] == b'B' {
+            len.to_be_bytes()
+        } else {
+            len.to_le_bytes()
+        };
         out[8..10].copy_from_slice(&len_bytes);
         out.extend_from_slice(&body[..pad4(name_len)]);
         out.extend_from_slice(&real);
@@ -176,7 +180,13 @@ mod tests {
         };
         let fake = unhex(&d.fake_cookie).unwrap();
         for order in [b'l', b'B'] {
-            let u16b = |n: u16| if order == b'B' { n.to_be_bytes() } else { n.to_le_bytes() };
+            let u16b = |n: u16| {
+                if order == b'B' {
+                    n.to_be_bytes()
+                } else {
+                    n.to_le_bytes()
+                }
+            };
             let mut header = [0u8; SETUP_HEADER];
             header[0] = order;
             header[2..4].copy_from_slice(&u16b(11));

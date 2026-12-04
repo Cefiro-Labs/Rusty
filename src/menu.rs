@@ -155,7 +155,9 @@ pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Call
         .iter()
         .enumerate()
         .filter_map(|(i, e)| match e {
-            Entry::Item { enabled: true, action, .. } => Some((i, action.clone())),
+            Entry::Item {
+                enabled: true, action, ..
+            } => Some((i, action.clone())),
             _ => None,
         })
         .collect();
@@ -229,7 +231,9 @@ pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Call
                             d.child(
                                 div()
                                     .text_color(if lit { hot_fg.opacity(0.8) } else { to_hsla(t.muted) })
-                                    .when(enabled, |d| d.group_hover(group, move |d| d.text_color(hot_fg.opacity(0.8))))
+                                    .when(enabled, |d| {
+                                        d.group_hover(group, move |d| d.text_color(hot_fg.opacity(0.8)))
+                                    })
                                     .child(s),
                             )
                         })

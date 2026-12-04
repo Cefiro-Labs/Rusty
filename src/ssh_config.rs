@@ -33,9 +33,10 @@ pub struct Resolved {
 
 pub fn expand_tilde(p: &str) -> PathBuf {
     if let Some(rest) = p.strip_prefix("~/")
-        && let Some(home) = dirs::home_dir() {
-            return home.join(rest);
-        }
+        && let Some(home) = dirs::home_dir()
+    {
+        return home.join(rest);
+    }
     PathBuf::from(p)
 }
 
@@ -338,7 +339,11 @@ Host *
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(base.join("extra"), "Host other\n    HostName 10.0.0.9\n").unwrap();
         let main = base.join("config");
-        std::fs::write(&main, "Host mine\n    Include extra\n    User me\n    IdentitiesOnly yes\n").unwrap();
+        std::fs::write(
+            &main,
+            "Host mine\n    Include extra\n    User me\n    IdentitiesOnly yes\n",
+        )
+        .unwrap();
 
         let mut cfg = SshConfig::default();
         cfg.load_file(&main, 0);
