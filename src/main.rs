@@ -13,6 +13,7 @@ mod profiles;
 mod proxy;
 mod rdp_client;
 mod remote;
+mod saml;
 mod script;
 mod serial;
 mod session;

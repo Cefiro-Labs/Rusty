@@ -52,6 +52,8 @@ fn main() -> ExitCode {
         Some("vpnc-script") => clients::vpnc_script(),
         Some("ipsec-run") => clients::ipsec_run(&args[1..]),
         Some("ipsec-updown") => clients::ipsec_updown(),
+        // openconnect's `--external-browser`: run with the login URL.
+        Some(url) if url.starts_with("https://") && args.len() == 1 => clients::saml_browser(url),
         Some("--version") => {
             println!("rusty-agent {}", env!("CARGO_PKG_VERSION"));
             Ok(())

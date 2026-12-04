@@ -83,6 +83,9 @@ pub enum GatewayKind {
         user: String,
         #[serde(default, skip_serializing_if = "String::is_empty")]
         authgroup: String,
+        /// Single sign-on (SAML) in the Mac's browser; Cisco AnyConnect only.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        saml: bool,
     },
     /// openfortivpn (FortiGate SSL VPN) inside the micro-VM.
     Fortivpn {
@@ -93,6 +96,9 @@ pub enum GatewayKind {
         /// SHA-256 digests of server certificates to trust.
         #[serde(default, skip_serializing_if = "String::is_empty")]
         trusted_cert: String,
+        /// Single sign-on (SAML) in the Mac's browser instead of a password.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        saml: bool,
     },
     /// IPsec IKEv2 (strongSwan) inside the micro-VM. With `cert`, `user` is
     /// the identity of a PKCS#12 certificate kept in the Keychain; otherwise
@@ -541,6 +547,7 @@ mod tests {
                     server: "vpn.cliente.com".into(),
                     user: "ana".into(),
                     authgroup: String::new(),
+                    saml: false,
                 },
             },
             Gateway {
@@ -564,6 +571,7 @@ mod tests {
                     server: "fw:10443".into(),
                     user: "ana".into(),
                     trusted_cert: String::new(),
+                    saml: true,
                 },
             },
         ];

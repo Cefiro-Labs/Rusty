@@ -156,6 +156,13 @@ fn read_client_dns(pid: u32) -> dns::DnsConfig {
     dns::DnsConfig::default()
 }
 
+/// The single sign-on URL openconnect handed to `rusty-agent` as its browser.
+fn client_saml_url(pid: u32) -> Option<String> {
+    let url = std::fs::read_to_string(format!("/proc/{pid}/root{}", clients::SAML_URL_FILE)).ok()?;
+    let url = url.trim();
+    (url.starts_with("https://") && !url.contains(char::is_whitespace)).then(|| url.to_string())
+}
+
 fn client_marker_exists(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}/root{UP_MARKER}")).exists()
         || std::path::Path::new(&format!("/proc/{pid}/root/etc/rusty-vpn-up")).exists()
@@ -790,6 +797,7 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
                 usergroup,
                 servercert,
                 cookie,
+                saml,
             } => {
                 let opts = clients::Openconnect {
                     protocol,
@@ -800,6 +808,7 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
                     usergroup,
                     servercert,
                     cookie,
+                    saml: *saml,
                 };
                 let (argv, first) = clients::openconnect_argv(&opts)?;
                 Ok(client_only(spawn_client(
@@ -815,9 +824,11 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
                 user,
                 password,
                 trusted_cert,
+                cookie,
             } => {
-                let argv = clients::openfortivpn_argv(&client_dir(index)?, server, user, password, trusted_cert)?;
-                Ok(client_only(spawn_client(index, id, &argv, None, client)?))
+                let (argv, first) =
+                    clients::openfortivpn_argv(&client_dir(index)?, server, user, password, trusted_cert, cookie)?;
+                Ok(client_only(spawn_client(index, id, &argv, first.as_deref(), client)?))
             }
             Vpn::Ipsec { config, files } => {
                 let argv = clients::ipsec_argv(&client_dir(index)?, config, files)?;
@@ -956,6 +967,12 @@ pub fn list() -> Vec<GatewayInfo> {
                 None => s.static_dns,
             };
             let prompt_id = s.prompt.text.as_ref().map(|_| s.prompt.id);
+            // A login waiting in the browser: only while the client runs and
+            // the tunnel is not up yet.
+            let saml_url = match s.client_pid {
+                Some(pid) if state == "starting" => client_saml_url(pid),
+                _ => None,
+            };
             GatewayInfo {
                 id: s.id,
                 index: s.index,
@@ -964,6 +981,7 @@ pub fn list() -> Vec<GatewayInfo> {
                 dns: dns.iter().map(IpAddr::to_string).collect(),
                 prompt: s.prompt.text,
                 prompt_id,
+                saml_url,
             }
         })
         .collect();

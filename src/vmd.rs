@@ -319,11 +319,26 @@ fn vpn_request(gw: &Gateway) -> Result<Value, String> {
             server,
             user,
             authgroup,
-        } => vpn::openconnect_request(protocol, server, user, &password(), authgroup),
+            saml,
+        } => {
+            let req = vpn::openconnect_request(protocol, server, user, &password(), authgroup)?;
+            if *saml {
+                vpn::openconnect_saml(req)
+            } else {
+                Ok(req)
+            }
+        }
+        GatewayKind::Fortivpn {
+            server,
+            trusted_cert,
+            saml: true,
+            ..
+        } => vpn::openfortivpn_request(server, "", "", trusted_cert),
         GatewayKind::Fortivpn {
             server,
             user,
             trusted_cert,
+            saml: false,
         } => vpn::openfortivpn_request(server, user, &password(), trusted_cert),
         GatewayKind::Ipsec {
             server,
@@ -548,8 +563,23 @@ fn gateway_up_leader(
     }
     let we_started = !present;
     if !present {
+        let mut up_req = req;
+        // FortiGate SAML: log in in the browser first; openfortivpn only
+        // takes the resulting cookie. The VM id stays the one without it.
+        if let GatewayKind::Fortivpn {
+            server,
+            trusted_cert,
+            saml: true,
+            ..
+        } = &gw.kind
+        {
+            match crate::saml::fortinet_cookie(server, trusted_cert, progress, cancelled) {
+                Ok(cookie) => up_req["cookie"] = Value::String(cookie),
+                Err(e) => return (Err(format!("VPN «{}»: {e}", gw.name)), false),
+            }
+        }
         progress(&format!("Conectando la VPN «{}»…", gw.name));
-        if let Err(e) = request(&json!({ "op": "gw_up", "id": id, "vpn": req })) {
+        if let Err(e) = request(&json!({ "op": "gw_up", "id": id, "vpn": up_req })) {
             return (Err(e), false);
         }
     }
@@ -557,6 +587,7 @@ fn gateway_up_leader(
     let mut last = String::new();
     let mut last_prompt_id: Option<u64> = None;
     let mut last_answered_legacy: Option<(String, usize, Instant)> = None;
+    let mut last_saml_url: Option<String> = None;
     loop {
         if cancelled() {
             let other_waiters = matches!(
@@ -578,6 +609,24 @@ fn gateway_up_leader(
             let idle_s = u64::from(gw.idle_minutes) * 60;
             let _ = request_timeout(&json!({ "op": "vmd_idle", "id": id, "idle_s": idle_s }), FAST_TIMEOUT);
             return (Ok(id), false);
+        }
+        // AnyConnect SAML: openconnect gave a login URL for the browser.
+        if let Some(url) = g.as_ref().and_then(|g| g["saml_url"].as_str())
+            && last_saml_url.as_deref() != Some(url)
+        {
+            last_saml_url = Some(url.to_string());
+            if let Err(e) = crate::saml::anyconnect_login(&id, url, progress, cancelled) {
+                let other_waiters = matches!(
+                    *flight.state.lock().unwrap_or_else(|e| e.into_inner()),
+                    FlightState::Running { waiters } if waiters > 1
+                );
+                if we_started && !other_waiters {
+                    let _ = request(&json!({ "op": "gw_down", "id": id }));
+                }
+                return (Err(format!("VPN «{}»: {e}", gw.name)), other_waiters);
+            }
+            start = Instant::now(); // the user's time does not count
+            continue;
         }
         if let Some(prompt) = g.as_ref().and_then(|g| g["prompt"].as_str()) {
             let pid = g.as_ref().and_then(|g| g["prompt_id"].as_u64());
@@ -745,33 +794,35 @@ pub async fn connect(gw: &Gateway, host: &str, port: u16, tty: &Tty) -> Result<B
     let (gw, host, tty2) = (gw.clone(), host.to_string(), tty.clone());
     let std_stream = tokio::task::spawn_blocking(move || -> Result<UnixStream, String> {
         let id = bring_up(&gw, &tty2)?;
-        let mut s = UnixStream::connect(control()).map_err(|e| e.to_string())?;
-        s.set_read_timeout(Some(CMD_TIMEOUT)).ok();
-        s.set_write_timeout(Some(Duration::from_secs(10))).ok();
-        writeln!(
-            s,
-            "{}",
-            json!({ "op": "connect", "gw": id, "host": host, "port": port })
-        )
-        .map_err(|e| e.to_string())?;
-        let line = rusty_vmm::bridge::read_line_unbuffered(&mut s).map_err(|e| e.to_string())?;
-        let v: Value = serde_json::from_str(&line).map_err(|_| "respuesta no válida de la VM".to_string())?;
-        if v["ok"] != true {
-            return Err(format!(
-                "gateway «{}»: {}",
-                gw.name,
-                v["error"].as_str().unwrap_or("error desconocido")
-            ));
-        }
-        s.set_read_timeout(None).ok();
-        s.set_write_timeout(None).ok();
-        Ok(s)
+        open_stream(&id, &host, port).map_err(|e| format!("gateway «{}»: {e}", gw.name))
     })
     .await
     .map_err(|e| e.to_string())??;
     std_stream.set_nonblocking(true).map_err(|e| e.to_string())?;
     let s = tokio::net::UnixStream::from_std(std_stream).map_err(|e| e.to_string())?;
     Ok(Box::new(s))
+}
+
+/// A blocking stream to `host:port` from inside the VM gateway with VM id
+/// `vm_id` (as `gateway_up` returns it). Blocking: not from an async task.
+pub fn open_stream(vm_id: &str, host: &str, port: u16) -> Result<UnixStream, String> {
+    let mut s = UnixStream::connect(control()).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(CMD_TIMEOUT)).ok();
+    s.set_write_timeout(Some(Duration::from_secs(10))).ok();
+    writeln!(
+        s,
+        "{}",
+        json!({ "op": "connect", "gw": vm_id, "host": host, "port": port })
+    )
+    .map_err(|e| e.to_string())?;
+    let line = rusty_vmm::bridge::read_line_unbuffered(&mut s).map_err(|e| e.to_string())?;
+    let v: Value = serde_json::from_str(&line).map_err(|_| "respuesta no válida de la VM".to_string())?;
+    if v["ok"] != true {
+        return Err(v["error"].as_str().unwrap_or("error desconocido").to_string());
+    }
+    s.set_read_timeout(None).ok();
+    s.set_write_timeout(None).ok();
+    Ok(s)
 }
 
 /// Short Spanish label of an agent state.

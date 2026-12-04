@@ -159,11 +159,13 @@ impl Kind {
                 server: value,
                 user: v.user.clone(),
                 authgroup: v.extra.clone(),
+                saml: v.saml && v.protocol == "anyconnect",
             },
             Kind::Fortivpn => GatewayKind::Fortivpn {
                 server: value,
                 user: v.user.clone(),
                 trusted_cert: v.extra.clone(),
+                saml: v.saml,
             },
             Kind::Ipsec => GatewayKind::Ipsec {
                 server: value,
@@ -206,6 +208,8 @@ struct VpnFields {
     user: String,
     extra: String,
     cert: bool,
+    /// Single sign-on in the browser (FortiGate, Cisco AnyConnect).
+    saml: bool,
 }
 
 pub struct GatewayDialog {
@@ -229,6 +233,8 @@ pub struct GatewayDialog {
     protocol: &'static str,
     /// IPsec with a client certificate instead of EAP.
     cert: bool,
+    /// FortiGate and Cisco AnyConnect: SAML login in the browser.
+    saml: bool,
     /// VPNs: minutes without connections before it disconnects (0: never).
     idle_minutes: u32,
     /// IPsec CA and certificate (saved on Guardar).
@@ -277,6 +283,10 @@ impl GatewayDialog {
             }
         };
         let password = cx.new(|cx| TextInput::new("Contraseña", cx).masked().revealable());
+        let saml = matches!(
+            gw.kind,
+            GatewayKind::Openconnect { saml: true, .. } | GatewayKind::Fortivpn { saml: true, .. }
+        );
         let (protocol, user, extra, cert) = match &gw.kind {
             GatewayKind::Openconnect {
                 protocol,
@@ -370,6 +380,7 @@ impl GatewayDialog {
             extra,
             protocol,
             cert,
+            saml,
             idle_minutes: gw.idle_minutes,
             ipsec_files: Default::default(),
             imported: None,
@@ -389,11 +400,12 @@ impl GatewayDialog {
 
     fn fingerprint(&self, cx: &App) -> String {
         format!(
-            "{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            "{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.kind,
             self.color,
             self.protocol,
             self.cert,
+            self.saml,
             self.idle_minutes,
             self.clear_password,
             self.imported.is_some(),
@@ -497,6 +509,7 @@ impl GatewayDialog {
             user: self.user.read(cx).text().trim().to_string(),
             extra: self.extra.read(cx).text().trim().to_string(),
             cert: self.cert,
+            saml: self.saml,
         };
         if let Some(e) = self.check_vpn(&value, &password, &fields) {
             self.error = Some(e);
@@ -652,6 +665,11 @@ impl GatewayDialog {
     fn check_vpn(&self, server: &str, password: &str, v: &VpnFields) -> Option<String> {
         let has_password = !password.is_empty() || self.effective_has_password();
         let r = match self.kind {
+            Kind::Openconnect if v.saml && v.protocol == "anyconnect" => {
+                rusty_vmm::vpn::openconnect_request(v.protocol, server, &v.user, "", &v.extra)
+                    .and_then(rusty_vmm::vpn::openconnect_saml)
+                    .map(drop)
+            }
             Kind::Openconnect => {
                 rusty_vmm::vpn::openconnect_request(v.protocol, server, &v.user, password, &v.extra).map(drop)
             }
@@ -812,14 +830,44 @@ impl GatewayDialog {
                 );
             col = col.child(field("Autenticación", auth));
         }
+        // FortiGate and Cisco AnyConnect: password, or SAML in the browser.
+        let saml_capable =
+            self.kind == Kind::Fortivpn || (self.kind == Kind::Openconnect && self.protocol == "anyconnect");
+        if saml_capable {
+            let auth = div()
+                .flex()
+                .gap(px(6.))
+                .child(
+                    crate::ui::chip("gw-auth-password", "Usuario y contraseña", !self.saml).on_click(cx.listener(
+                        |d, _, _, cx| {
+                            d.saml = false;
+                            cx.notify();
+                        },
+                    )),
+                )
+                .child(
+                    crate::ui::chip("gw-auth-saml", "SAML (navegador)", self.saml).on_click(cx.listener(
+                        |d, _, _, cx| {
+                            d.saml = true;
+                            cx.notify();
+                        },
+                    )),
+                );
+            col = col.child(field("Autenticación", auth));
+        }
+        let saml = saml_capable && self.saml;
         let (user_label, _) = self.kind.user_field(self.cert);
-        col = col.child(field(user_label, self.user.clone()));
+        if !(saml && self.kind == Kind::Fortivpn) {
+            col = col.child(field(user_label, self.user.clone()));
+        }
         let password_label = if self.kind == Kind::Ipsec && self.cert {
             "Contraseña del certificado (opcional)"
         } else {
             "Contraseña"
         };
-        col = col.child(self.password_field(password_label, cx));
+        if !saml {
+            col = col.child(self.password_field(password_label, cx));
+        }
         if self.kind == Kind::Ipsec {
             let files = &self.ipsec_files;
             let mut certs = div().flex().flex_col().gap(px(6.));
@@ -882,7 +930,17 @@ impl GatewayDialog {
         if let Some((label, _)) = self.kind.extra_field() {
             col = col.child(field(label, self.extra.clone()));
         }
-        if matches!(self.kind, Kind::Openconnect | Kind::Fortivpn) {
+        if saml {
+            col = col.child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(
+                if self.kind == Kind::Fortivpn {
+                    "Al conectar se abre el inicio de sesión en tu navegador (passkey, YubiKey…). \
+                     El FortiGate debe redirigir a 127.0.0.1:8020, como para FortiClient."
+                } else {
+                    "Al conectar se abre el inicio de sesión en tu navegador (passkey, YubiKey…). \
+                     El ASA debe tener activado el navegador externo para SAML (saml external-browser)."
+                },
+            ));
+        } else if matches!(self.kind, Kind::Openconnect | Kind::Fortivpn) {
             col = col.child(
                 div()
                     .text_size(px(11.5))
