@@ -915,10 +915,11 @@ impl Store {
         let exists = self.gateways.iter().any(|g| g.id == choice);
         if exists && placed.insert(choice.to_string()) {
             let at_root = self.gateways.iter().any(|g| g.id == choice && g.group.is_none());
-            if at_root && parent.as_deref().is_none_or(|p| !self.is_descendant(p, choice)) {
-                if let Some(g) = self.gateways.iter_mut().find(|g| g.id == choice) {
-                    g.group = parent;
-                }
+            if at_root
+                && parent.as_deref().is_none_or(|p| !self.is_descendant(p, choice))
+                && let Some(g) = self.gateways.iter_mut().find(|g| g.id == choice)
+            {
+                g.group = parent;
             }
         }
         apply(self, choice);
