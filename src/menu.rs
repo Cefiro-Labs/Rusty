@@ -371,7 +371,6 @@ pub fn prompt_text(
 
 impl Render for PromptDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = theme();
         crate::ui::sheet_frame(380.)
             .id("prompt-dialog")
             .child(

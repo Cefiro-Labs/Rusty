@@ -14,6 +14,9 @@ pub struct Theme {
     /// UI chrome (tab bar, sidebar).
     pub surface: Rgb,
     pub surface_hover: Rgb,
+    /// Part of each palette, though nothing draws it now: every border is a
+    /// [`hairline`] derived from the foreground.
+    #[allow(dead_code)]
     pub border: Rgb,
     pub muted: Rgb,
     pub accent: Rgb,
