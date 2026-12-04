@@ -12,6 +12,7 @@ mod gradients;
 mod icons;
 mod keychain;
 mod keys;
+mod logs_dialog;
 mod menu;
 mod profile_editor;
 mod profiles;
