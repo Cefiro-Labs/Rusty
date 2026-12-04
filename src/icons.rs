@@ -36,6 +36,7 @@ fn icon_bytes(path: &str) -> Option<&'static [u8]> {
         "icons/home.svg" => svg_icon!(r#"<path d="M2.5 7.5L8 2.8l5.5 4.7"/><path d="M4 6.5V13a.8.8 0 0 0 .8.8h6.4a.8.8 0 0 0 .8-.8V6.5"/>"#),
         "icons/target.svg" => svg_icon!(r#"<circle cx="8" cy="8" r="4.5"/><circle cx="8" cy="8" r="1.2"/><line x1="8" y1="2" x2="8" y2="3.5"/><line x1="8" y1="12.5" x2="8" y2="14"/><line x1="2" y1="8" x2="3.5" y2="8"/><line x1="12.5" y1="8" x2="14" y2="8"/>"#),
         "icons/more.svg" => svg_icon!(r#"<circle cx="3.5" cy="8" r="1" fill="black"/><circle cx="8" cy="8" r="1" fill="black"/><circle cx="12.5" cy="8" r="1" fill="black"/>"#),
+        "icons/key.svg" => svg_icon!(r#"<circle cx="5.5" cy="10.5" r="3"/><path d="M7.6 8.4L13.5 2.5M11.5 4.5l1.5 1.5M10 6l1.2 1.2"/>"#),
         "icons/check.svg" => svg_icon!(r#"<polyline points="3.5 8.5 6.5 11.5 12.5 4.8"/>"#),
         "icons/edit.svg" => svg_icon!(r#"<path d="M11.2 2.8a1.6 1.6 0 0 1 2.2 2.2L6.2 12.2l-3 .8.8-3 7.2-7.2z"/>"#),
         "icons/trash.svg" => svg_icon!(r#"<polyline points="2.5 4.5 13.5 4.5"/><path d="M5.5 4.5V3.3a.8.8 0 0 1 .8-.8h3.4a.8.8 0 0 1 .8.8v1.2"/><path d="M4 4.5l.7 8.4a1 1 0 0 0 1 .9h4.6a1 1 0 0 0 1-.9L12 4.5"/>"#),

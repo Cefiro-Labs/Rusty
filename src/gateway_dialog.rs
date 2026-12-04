@@ -16,6 +16,10 @@
 //! - IPsec: IKEv2 (EAP, certificate or pre-shared key) or IKEv1 with XAuth
 //!   (Cisco IPSec), proposals, DPD, MOBIKE and split routes.
 //!
+//! Wherever the client takes a client certificate (openconnect, FortiGate,
+//! IPsec, OpenVPN), it can be an electronic certificate chosen from the
+//! macOS Keychain (see `cert_store`) or a file.
+//!
 //! Configurations, passwords, keys and certificates go to the Keychain,
 //! never to `profiles.toml`.
 
@@ -418,6 +422,10 @@ pub struct GatewayDialog {
     wg_extra: Vec<String>,
     /// A short confirmation under the import buttons.
     notice: Option<String>,
+    /// The Keychain's certificates, while the picker is open (`None`: loading).
+    keychain: Option<Option<Result<Vec<crate::cert_store::IdentityInfo>, String>>>,
+    /// A Keychain certificate being exported (macOS may be asking).
+    exporting: bool,
     has_password: bool,
     clear_password: bool,
     loading_secrets: bool,
@@ -611,6 +619,7 @@ impl GatewayDialog {
                     d.secrets = VpnSecrets {
                         cert: secrets.cert,
                         key: secrets.key,
+                        cert_label: secrets.cert_label,
                         ..Default::default()
                     };
                     if has_pw && !d.clear_password {
@@ -656,6 +665,8 @@ impl GatewayDialog {
             peers: Vec::new(),
             wg_extra: Vec::new(),
             notice: None,
+            keychain: None,
+            exporting: false,
             has_password: false,
             clear_password: false,
             loading_secrets,
@@ -790,6 +801,8 @@ impl GatewayDialog {
         });
         self.secrets.cert.clear();
         self.secrets.key.clear();
+        self.secrets.cert_label.clear();
+        self.keychain = None;
         self.value.update(cx, |i, cx| {
             i.set_placeholder(next.placeholder());
             cx.notify();
@@ -828,6 +841,7 @@ impl GatewayDialog {
         let mut forti = self.forti.clone();
         forti.realm = self.text("realm", cx);
         let mut ipsec = self.ipsec.clone();
+        ipsec.cert_eap = ipsec.cert_eap && self.cert && !ipsec.psk && !ipsec.ikev1;
         ipsec.local_id = self.text("local_id", cx);
         ipsec.ike = self.text("ike", cx);
         ipsec.esp = self.text("esp", cx);
@@ -838,6 +852,16 @@ impl GatewayDialog {
         let secrets = match self.kind {
             Kind::Openvpn => VpnSecrets {
                 key_password: raw("key_password"),
+                cert: if ovpn.cert {
+                    self.secrets.cert.clone()
+                } else {
+                    String::new()
+                },
+                cert_label: if ovpn.cert {
+                    self.secrets.cert_label.clone()
+                } else {
+                    String::new()
+                },
                 ..Default::default()
             },
             Kind::Openconnect => VpnSecrets {
@@ -852,15 +876,26 @@ impl GatewayDialog {
                     String::new()
                 },
                 key_password: if oc.cert { raw("cert_password") } else { String::new() },
+                cert_label: if oc.cert {
+                    self.secrets.cert_label.clone()
+                } else {
+                    String::new()
+                },
                 ..Default::default()
             },
             Kind::Fortivpn if forti.cert => VpnSecrets {
                 cert: self.secrets.cert.clone(),
                 key: self.secrets.key.clone(),
+                cert_label: self.secrets.cert_label.clone(),
                 ..Default::default()
             },
             Kind::Ipsec if ipsec.ikev1 || ipsec.psk => VpnSecrets {
                 psk: raw("psk"),
+                ..Default::default()
+            },
+            Kind::Ipsec if self.cert => VpnSecrets {
+                key_password: raw("cert_password"),
+                cert_label: self.secrets.cert_label.clone(),
                 ..Default::default()
             },
             _ => VpnSecrets::default(),
@@ -1061,8 +1096,11 @@ impl GatewayDialog {
                         "remote vpn.example 1194\n",
                         "",
                         "",
-                        &OpenvpnOptions::default(),
-                        &v.secrets.key_password,
+                        &OpenvpnOptions {
+                            cert: v.ovpn.cert,
+                            ..Default::default()
+                        },
+                        &v.secrets,
                     )
                     .map(drop),
                 )
@@ -1132,10 +1170,26 @@ impl GatewayDialog {
                     }
                 } else if v.ipsec.psk {
                     vpn::IpsecAuth::Psk { secret: &v.secrets.psk }
-                } else if v.cert {
-                    if self.ipsec_files.p12.is_empty() {
-                        return Some((Page::Auth, "Importa el certificado (.p12).".into()));
+                } else if v.cert && self.ipsec_files.p12.is_empty() {
+                    return Some((Page::Auth, "Elige o importa el certificado.".into()));
+                } else if v.cert && v.ipsec.cert_eap {
+                    if v.user.is_empty() {
+                        return Some((Page::Auth, "Escribe el usuario.".into()));
                     }
+                    if !has_password {
+                        return Some((
+                            Page::Auth,
+                            "Escribe la contraseña (IPsec no la pregunta al conectar).".into(),
+                        ));
+                    }
+                    vpn::IpsecAuth::CertificateEap {
+                        id: &v.ipsec.local_id,
+                        p12: &p12,
+                        p12_password: &v.secrets.key_password,
+                        user: &v.user,
+                        password: pw_or_saved,
+                    }
+                } else if v.cert {
                     vpn::IpsecAuth::Certificate {
                         id: &v.user,
                         p12: &p12,
@@ -1186,12 +1240,19 @@ impl GatewayDialog {
             if let Ok(Ok(Some(paths))) = rx.await
                 && let Some(p) = paths.first().cloned()
             {
+                let file_name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 let read = cx
                     .background_executor()
                     .spawn(async move { std::fs::read(&p).map_err(|e| format!("{}: {e}", p.display())) })
                     .await;
                 let _ = this.update(cx, |d, cx| {
                     use base64::Engine;
+                    if read.is_ok() && matches!(target, FileTarget::IpsecP12 | FileTarget::ClientCert) {
+                        d.secrets.cert_label = format!("Archivo {file_name}");
+                    }
                     let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
                     let pem = |b: &[u8], marker: &str| std::str::from_utf8(b).is_ok_and(|s| s.contains(marker));
                     d.error = None;
@@ -1205,7 +1266,15 @@ impl GatewayDialog {
                         (FileTarget::ClientCert, Ok(bytes))
                             if d.kind == Kind::Fortivpn && !pem(&bytes, "BEGIN CERTIFICATE") =>
                         {
-                            d.error = Some("El certificado debe estar en PEM (.pem o .crt en texto).".into())
+                            d.secrets.cert_label.clear();
+                            d.error = Some(
+                                "El certificado debe estar en PEM (.pem o .crt en texto), o elígelo del Llavero."
+                                    .into(),
+                            )
+                        }
+                        (FileTarget::ClientCert, Ok(bytes)) if d.kind == Kind::Openvpn && pem(&bytes, "-----BEGIN") => {
+                            d.secrets.cert_label.clear();
+                            d.error = Some("Para OpenVPN el certificado debe ser .p12 o .pfx.".into())
                         }
                         (FileTarget::ClientCert, Ok(bytes)) => d.secrets.cert = b64(&bytes),
                         (FileTarget::ClientKey, Ok(bytes)) if !pem(&bytes, "PRIVATE KEY") => {
@@ -1216,6 +1285,90 @@ impl GatewayDialog {
                     cx.notify();
                 });
             }
+        })
+        .detach();
+    }
+
+    /// Opens (or closes) the list of the Keychain's certificates.
+    fn toggle_keychain(&mut self, cx: &mut Context<Self>) {
+        if self.keychain.is_some() {
+            self.keychain = None;
+            cx.notify();
+            return;
+        }
+        self.keychain = Some(None);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let list = cx
+                .background_executor()
+                .spawn(async { crate::cert_store::list() })
+                .await;
+            let _ = this.update(cx, |d, cx| {
+                if d.keychain.is_some() {
+                    d.keychain = Some(Some(list));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Exports a Keychain certificate and takes it as this gateway's.
+    fn use_keychain_cert(&mut self, der: Vec<u8>, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
+        self.exporting = true;
+        self.error = None;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::cert_store::export(&der) })
+                .await;
+            let _ = this.update(cx, |d, cx| {
+                use base64::Engine;
+                let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+                d.exporting = false;
+                match res {
+                    Err(e) => d.error = Some(format!("{}.", capitalize(e))),
+                    Ok(x) => match d.kind {
+                        Kind::Fortivpn => match &x.key_pem {
+                            Some(key) => {
+                                d.secrets.cert = b64(x.cert_pem.as_bytes());
+                                d.secrets.key = b64(key.as_bytes());
+                                d.secrets.cert_label = x.label;
+                                d.keychain = None;
+                            }
+                            None => {
+                                d.error = Some(
+                                    "macOS no deja sacar la clave de este certificado en el formato que necesita                                      openfortivpn (PEM). Expórtalo a .p12 desde Acceso a Llaveros y convierte                                      certificado y clave a PEM."
+                                        .into(),
+                                )
+                            }
+                        },
+                        Kind::Ipsec => {
+                            d.ipsec_files.p12 = b64(&x.p12);
+                            d.set_input("cert_password", &x.password, cx);
+                            d.secrets.cert_label = x.label;
+                            d.keychain = None;
+                        }
+                        Kind::Openvpn => {
+                            d.secrets.cert = b64(&x.p12);
+                            d.set_input("key_password", &x.password, cx);
+                            d.secrets.cert_label = x.label;
+                            d.keychain = None;
+                        }
+                        _ => {
+                            d.secrets.cert = b64(&x.p12);
+                            d.set_input("cert_password", &x.password, cx);
+                            d.secrets.cert_label = x.label;
+                            d.keychain = None;
+                        }
+                    },
+                }
+                cx.notify();
+            });
         })
         .detach();
     }
@@ -1504,6 +1657,109 @@ impl GatewayDialog {
             )
     }
 
+    /// The client certificate: where it comes from, and the buttons to choose
+    /// one from the Keychain or import a file. `has` says whether there is one.
+    fn client_cert(&self, has: bool, file_label: &'static str, file: FileTarget, cx: &mut Context<Self>) -> Div {
+        let t = theme();
+        let status = if self.exporting {
+            "Exportando del Llavero… (macOS puede pedir permiso)".to_string()
+        } else if !has {
+            "Sin certificado".to_string()
+        } else if self.secrets.cert_label.is_empty() {
+            "Certificado guardado".to_string()
+        } else {
+            self.secrets.cert_label.clone()
+        };
+        let mut col = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .child(crate::ui::icon(
+                        "key",
+                        13.,
+                        to_hsla(if has { t.accent } else { t.muted }),
+                    ))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .whitespace_nowrap()
+                            .text_size(px(12.5))
+                            .text_color(to_hsla(if has { t.foreground } else { t.muted }))
+                            .child(status),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .child(
+                        crate::ui::btn(
+                            "cert-keychain",
+                            if self.keychain.is_some() {
+                                "Cerrar lista"
+                            } else {
+                                "Elegir del Llavero…"
+                            },
+                            crate::ui::ButtonKind::Secondary,
+                        )
+                        .tooltip(crate::ui::tooltip(
+                            "Certificados electrónicos instalados en el Mac (FNMT, de la empresa…)",
+                        ))
+                        .on_click(cx.listener(|d, _, _, cx| d.toggle_keychain(cx))),
+                    )
+                    .child(
+                        crate::ui::btn("cert-file", file_label, crate::ui::ButtonKind::Ghost)
+                            .on_click(cx.listener(move |d, _, _, cx| d.import_file_into(file, cx))),
+                    ),
+            );
+        if let Some(list) = &self.keychain {
+            let body = match list {
+                None => note("Leyendo el Llavero…"),
+                Some(Err(e)) => note(e.clone()),
+                Some(Ok(ids)) if ids.is_empty() => note(
+                    "No hay certificados con clave privada en el Llavero. Instala el tuyo (doble clic en el .p12) \
+                     y vuelve a abrir la lista.",
+                ),
+                Some(Ok(ids)) => div().child(ids.iter().enumerate().fold(
+                    crate::ui::card().id("cert-list").max_h(px(220.)).overflow_y_scroll(),
+                    |d, (i, id)| {
+                        let der = id.der.clone();
+                        d.when(i > 0, |d| d.child(crate::ui::divider())).child(
+                            div()
+                                .id(("cert-id", i))
+                                .px(px(12.))
+                                .py(px(8.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(2.))
+                                .cursor_pointer()
+                                .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(to_hsla(t.foreground))
+                                        .child(id.label.clone()),
+                                )
+                                .when(!id.detail.is_empty(), |d| d.child(note(id.detail.clone())))
+                                .on_click(cx.listener(move |d, _, _, cx| d.use_keychain_cert(der.clone(), cx))),
+                        )
+                    },
+                )),
+            };
+            col = col.child(body);
+        }
+        col
+    }
+
     fn page_general(&mut self, cx: &mut Context<Self>) -> Div {
         let t = theme();
         let mut colors = div().flex().items_center().gap(px(8.)).child(
@@ -1782,8 +2038,31 @@ impl GatewayDialog {
                 div()
                     .child(field("Usuario", self.value.clone()))
                     .child(self.password_field("Contraseña", cx))
-                    .child(field("Contraseña de la clave privada", self.input("key_password"))),
+                    .child(field_hint(
+                        "Contraseña de la clave privada",
+                        self.input("key_password"),
+                        "Solo si la clave está cifrada. Se rellena sola al elegir un certificado del Llavero.",
+                    )),
             ))
+            .child(section("CERTIFICADO", {
+                let mut cert = div().child(self.toggle(
+                    "ovpn-cert",
+                    self.ovpn.cert,
+                    "Usar otro certificado de cliente",
+                    "Sustituye al certificado y la clave del .ovpn: tu certificado electrónico del Llavero o un .p12.",
+                    |d| d.ovpn.cert = !d.ovpn.cert,
+                    cx,
+                ));
+                if self.ovpn.cert {
+                    cert = cert.child(self.client_cert(
+                        !self.secrets.cert.is_empty(),
+                        "Importar archivo (.p12 o .pfx)…",
+                        FileTarget::ClientCert,
+                        cx,
+                    ));
+                }
+                cert
+            }))
     }
 
     fn page_ovpn_connection(&mut self, cx: &mut Context<Self>) -> Div {
@@ -1947,20 +2226,18 @@ impl GatewayDialog {
         );
         let mut cert = div().child(cert_switch);
         if self.oc.cert {
-            let status = if self.secrets.cert.is_empty() {
-                "Sin certificado".to_string()
-            } else {
-                "Certificado guardado".to_string()
-            };
             cert = cert
-                .child(self.file_row(
-                    "oc-cert-import",
-                    "Importar (.p12, .pfx o .pem)…",
+                .child(self.client_cert(
+                    !self.secrets.cert.is_empty(),
+                    "Importar archivo (.p12, .pfx o .pem)…",
                     FileTarget::ClientCert,
-                    status,
                     cx,
                 ))
-                .child(field("Contraseña del certificado", self.input("cert_password")));
+                .child(field_hint(
+                    "Contraseña del certificado",
+                    self.input("cert_password"),
+                    "Se rellena sola al elegirlo del Llavero. Con certificado, el usuario y la contraseña siguen pidiéndose si el servidor los usa.",
+                ));
         }
         div()
             .flex()
@@ -2102,22 +2379,16 @@ impl GatewayDialog {
         );
         let mut cert = div().child(cert_switch);
         if self.forti.cert {
-            let cert_status = if self.secrets.cert.is_empty() {
-                "Sin certificado"
-            } else {
-                "Certificado guardado"
-            };
             let key_status = if self.secrets.key.is_empty() {
                 "Sin clave"
             } else {
                 "Clave guardada"
             };
             cert = cert
-                .child(self.file_row(
-                    "forti-cert-import",
+                .child(self.client_cert(
+                    !self.secrets.cert.is_empty() && !self.secrets.key.is_empty(),
                     "Certificado (.pem o .crt)…",
                     FileTarget::ClientCert,
-                    cert_status.into(),
                     cx,
                 ))
                 .child(self.file_row(
@@ -2128,7 +2399,8 @@ impl GatewayDialog {
                     cx,
                 ))
                 .child(note(
-                    "En PEM. De un .p12: openssl pkcs12 -in cert.p12 -nokeys / -nocerts -nodes.",
+                    "Del Llavero se toman certificado y clave a la vez. Desde archivos, en PEM \
+                     (de un .p12: openssl pkcs12 -in cert.p12 -nokeys / -nocerts -nodes).",
                 ));
         }
         div()
@@ -2250,6 +2522,8 @@ impl GatewayDialog {
         }
         let mode = if self.ipsec.psk {
             "psk"
+        } else if self.cert && self.ipsec.cert_eap {
+            "certeap"
         } else if self.cert {
             "cert"
         } else {
@@ -2260,11 +2534,13 @@ impl GatewayDialog {
             &[
                 ("eap", "Usuario y contraseña (EAP)"),
                 ("cert", "Certificado"),
+                ("certeap", "Certificado + usuario"),
                 ("psk", "Clave compartida"),
             ],
             mode,
             |d, v| {
-                d.cert = v == "cert";
+                d.cert = v == "cert" || v == "certeap";
+                d.ipsec.cert_eap = v == "certeap";
                 d.ipsec.psk = v == "psk";
             },
             cx,
@@ -2280,26 +2556,34 @@ impl GatewayDialog {
                         "Local ID. Vacío: la dirección de la VM.",
                     ));
             }
-            "cert" => {
-                let p12_status = if files.p12.is_empty() {
-                    "Sin certificado"
-                } else {
-                    "Certificado guardado"
-                }
-                .to_string();
+            "cert" | "certeap" => {
                 creds = creds
                     .child(field(
                         "Certificado",
-                        self.file_row(
-                            "gw-p12",
-                            "Importar certificado (.p12)…",
+                        self.client_cert(
+                            !files.p12.is_empty(),
+                            "Importar archivo (.p12)…",
                             FileTarget::IpsecP12,
-                            p12_status,
                             cx,
                         ),
                     ))
-                    .child(field("Identidad del certificado", self.user.clone()))
-                    .child(self.password_field("Contraseña del certificado (opcional)", cx));
+                    .child(field_hint(
+                        "Contraseña del certificado",
+                        self.input("cert_password"),
+                        "Se rellena sola al elegirlo del Llavero. Vacío: la contraseña guardada antes, si la hay.",
+                    ));
+                if mode == "certeap" {
+                    creds = creds
+                        .child(field_hint(
+                            "Identidad del certificado (opcional)",
+                            self.input("local_id"),
+                            "Vacío: la del certificado.",
+                        ))
+                        .child(field("Usuario", self.user.clone()))
+                        .child(self.password_field("Contraseña", cx));
+                } else {
+                    creds = creds.child(field("Identidad del certificado", self.user.clone()));
+                }
             }
             _ => {
                 creds = creds

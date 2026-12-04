@@ -507,6 +507,15 @@ pub enum IpsecAuth<'a> {
     },
     /// IKEv2 with a pre-shared key on both sides (macOS "Shared secret").
     Psk { secret: &'a str },
+    /// IKEv2 with a client certificate and then EAP (two authentication
+    /// rounds), for servers that ask for both.
+    CertificateEap {
+        id: &'a str,
+        p12: &'a [u8],
+        p12_password: &'a str,
+        user: &'a str,
+        password: &'a str,
+    },
     /// IKEv1 with a group pre-shared key plus XAuth user and password: what
     /// macOS calls "Cisco IPSec" (ASA, Meraki, many firewalls). The group
     /// name is [`IpsecOptions::local_id`].
@@ -529,6 +538,9 @@ pub struct IpsecOptions {
     /// IKEv2 with a pre-shared key instead of EAP or a certificate.
     #[serde(skip_serializing_if = "is_false")]
     pub psk: bool,
+    /// IKEv2 with a certificate and then user and password (EAP).
+    #[serde(skip_serializing_if = "is_false")]
+    pub cert_eap: bool,
     /// Our identity (EAP, PSK) or the group name (IKEv1).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub local_id: String,
@@ -706,6 +718,37 @@ pub fn ipsec_request_with(
                 ),
             )
         }
+        IpsecAuth::CertificateEap {
+            id,
+            p12,
+            p12_password,
+            user,
+            password,
+        } => {
+            if p12.is_empty() {
+                return Err("falta el certificado (.p12)".into());
+            }
+            if user.trim().is_empty() {
+                return Err("falta el usuario".into());
+            }
+            files.insert("pkcs12/client.p12".into(), b64(p12).into());
+            let id_line = if id.trim().is_empty() {
+                String::new()
+            } else {
+                format!("      id = {}\n", swan_str("la identidad", id.trim())?)
+            };
+            let user = swan_str("el usuario", user.trim())?;
+            (
+                format!(
+                    "    local-1 {{\n      auth = pubkey\n{id_line}    }}\n    local-2 {{\n      auth = eap\n      eap_id = {user}\n    }}\n"
+                ),
+                format!(
+                    "  pkcs12-rusty {{\n    file = client.p12\n    secret = {}\n  }}\n  eap-rusty {{\n    id = {user}\n    secret = {}\n  }}\n",
+                    swan_str("la contraseña del certificado", p12_password)?,
+                    swan_secret("la contraseña", password)?
+                ),
+            )
+        }
         IpsecAuth::Psk { secret } => {
             if secret.is_empty() {
                 return Err("falta la clave compartida".into());
@@ -848,6 +891,10 @@ pub struct VpnSecrets {
     /// IPsec pre-shared key (IKEv2 PSK, or the IKEv1 group secret).
     #[serde(skip_serializing_if = "String::is_empty")]
     pub psk: String,
+    /// Who the client certificate belongs to, for the editor (the subject of
+    /// a certificate taken from the macOS Keychain, or the file's name).
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub cert_label: String,
 }
 
 impl VpnSecrets {
@@ -904,6 +951,10 @@ pub struct OpenvpnOptions {
     /// Ignore the IPv6 addresses and routes the server pushes.
     #[serde(skip_serializing_if = "is_false")]
     pub no_ipv6: bool,
+    /// Use the PKCS#12 in [`VpnSecrets::cert`] (an electronic certificate
+    /// from the Keychain or a file) instead of the profile's own.
+    #[serde(skip_serializing_if = "is_false")]
+    pub cert: bool,
 }
 
 impl OpenvpnOptions {
@@ -1030,18 +1081,79 @@ pub fn apply_openvpn_options(config: &str, opts: &OpenvpnOptions) -> Result<Stri
     Ok(out)
 }
 
-/// [`openvpn_request`] with the editor's options and, if the profile's
-/// private key is encrypted, its password (through a file only the gateway
-/// sees, like the user's).
+/// Replaces the client certificate and key of an OpenVPN configuration with
+/// an inline PKCS#12 (base64).
+pub fn replace_ovpn_client_cert(config: &str, p12_b64: &str) -> Result<String, String> {
+    use base64::Engine;
+    let p12 = base64::engine::general_purpose::STANDARD
+        .decode(p12_b64.trim())
+        .map_err(|_| "el certificado de cliente no es válido".to_string())?;
+    if p12.is_empty() {
+        return Err("falta el certificado de cliente".into());
+    }
+    let mut out = String::with_capacity(config.len() + p12_b64.len() + 32);
+    let mut in_tag: Option<(String, bool)> = None;
+    for line in config.lines() {
+        let trimmed = line.trim();
+        if let Some((tag, skip)) = &in_tag {
+            if !skip {
+                out.push_str(line);
+                out.push('\n');
+            }
+            if trimmed.eq_ignore_ascii_case(&format!("</{tag}>")) {
+                in_tag = None;
+            }
+            continue;
+        }
+        if let Some(inner) = trimmed.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+            let lower = inner.to_ascii_lowercase();
+            if OVPN_OPAQUE_TAGS.contains(&lower.as_str()) {
+                let skip = matches!(lower.as_str(), "cert" | "key" | "pkcs12");
+                in_tag = Some((lower, skip));
+                if !skip {
+                    out.push_str(line);
+                    out.push('\n');
+                }
+                continue;
+            }
+        }
+        let words = tokenize_ovpn_line(line);
+        let directive = words
+            .first()
+            .map(|w| w.trim_start_matches('-').to_ascii_lowercase())
+            .unwrap_or_default();
+        if matches!(directive.as_str(), "cert" | "key" | "pkcs12" | "askpass") {
+            continue;
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    out.push_str("<pkcs12>\n");
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&p12);
+    for chunk in b64.as_bytes().chunks(64) {
+        out.push_str(std::str::from_utf8(chunk).unwrap_or_default());
+        out.push('\n');
+    }
+    out.push_str("</pkcs12>\n");
+    Ok(out)
+}
+
+/// [`openvpn_request`] with the editor's options: the client certificate
+/// that replaces the profile's, and the password of the private key (through
+/// a file only the gateway sees, like the user's).
 pub fn openvpn_request_with(
     config: &str,
     user: &str,
     password: &str,
     opts: &OpenvpnOptions,
-    key_password: &str,
+    secrets: &VpnSecrets,
 ) -> Result<Value, String> {
     let mut req = openvpn_request(config, user, password)?;
     let mut cfg = apply_openvpn_options(req["config"].as_str().unwrap_or_default(), opts)?;
+    if opts.cert {
+        cfg = replace_ovpn_client_cert(&cfg, &secrets.cert)?;
+    }
+    let key_password = secrets.key_password.as_str();
     if !key_password.is_empty() {
         one_line("la contraseña de la clave", key_password)?;
         cfg.push_str("askpass key-pass.txt\n");
@@ -1778,8 +1890,12 @@ mod tests {
             )
             .is_err()
         );
+        let kp = |k: &str| VpnSecrets {
+            key_password: k.into(),
+            ..Default::default()
+        };
         // The key password goes in a file, never in the configuration.
-        let r = openvpn_request_with("remote a 1\n", "", "", &OpenvpnOptions::default(), "clave").unwrap();
+        let r = openvpn_request_with("remote a 1\n", "", "", &OpenvpnOptions::default(), &kp("clave")).unwrap();
         assert_eq!(r["config"], "remote a 1\naskpass key-pass.txt\n");
         assert_eq!(r["files"]["key-pass.txt"], "clave\n");
         let r = openvpn_request_with(
@@ -1787,12 +1903,29 @@ mod tests {
             "ana",
             "x",
             &OpenvpnOptions::default(),
-            "k",
+            &kp("k"),
         )
         .unwrap();
         assert_eq!(r["files"]["auth.txt"], "ana\nx\n");
         assert_eq!(r["files"]["key-pass.txt"], "k\n");
-        assert!(openvpn_request_with("remote a 1\n", "", "", &OpenvpnOptions::default(), "a\nb").is_err());
+        assert!(openvpn_request_with("remote a 1\n", "", "", &OpenvpnOptions::default(), &kp("a\nb")).is_err());
+        // A certificate from the Keychain replaces the profile's own.
+        let profile = "remote a 1\ncert client.crt\n<key>\nK\n</key>\n<ca>\nC\n</ca>\n<pkcs12>\nOLD\n</pkcs12>\n";
+        let opts = OpenvpnOptions {
+            cert: true,
+            ..Default::default()
+        };
+        let s = VpnSecrets {
+            cert: "UDEy".into(),
+            key_password: "p".into(),
+            ..Default::default()
+        };
+        let r = openvpn_request_with(profile, "", "", &opts, &s).unwrap();
+        assert_eq!(
+            r["config"],
+            "remote a 1\n<ca>\nC\n</ca>\n# Rusty: opciones del editor de gateways\n<pkcs12>\nUDEy\n</pkcs12>\naskpass key-pass.txt\n"
+        );
+        assert!(openvpn_request_with(profile, "", "", &opts, &VpnSecrets::default()).is_err());
     }
 
     #[test]

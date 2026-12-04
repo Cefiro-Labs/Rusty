@@ -87,6 +87,7 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
 | `state.rs` | Ventanas/pestañas abiertas en `~/.config/rusty/session.toml` |
 | `config.rs` | `config.toml` antiguo, importado una vez a `profiles.toml` |
 | `keychain.rs` | Contraseñas en el Llavero (servicio «Rusty», cuenta = id del perfil) |
+| `cert_store.rs` | Certificados de cliente del Llavero de macOS (FNMT…) exportados para las VPN de la VM |
 | `theme.rs` / `gradients.rs` | Temas de color y fondos de gradiente animados |
 | `ui.rs`, `menu.rs`, `text_input.rs`, `icons.rs` | Primitivas de UI, menús contextuales, campo de texto, iconos SVG |
 | `ssh_tests.rs` | Test e2e con un servidor SSH/SFTP russh en localhost (`#[cfg(test)]`) |

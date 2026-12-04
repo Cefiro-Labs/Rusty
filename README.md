@@ -164,6 +164,15 @@ desconexión por inactividad) y las de cada tipo, con lo que permite el cliente 
   del grupo, usuario y contraseña XAuth, para ASA, Meraki y muchos firewalls). Identidad
   del servidor y local, CA propia o las del sistema y, en **Avanzado**, propuestas IKE y
   ESP, intervalo DPD, MOBIKE y las redes que van por el túnel (vacío: todo).
+- **Certificado electrónico**: en *Cisco · GlobalProtect · Ivanti…* (todos sus
+  protocolos), *FortiGate*, *IPsec* y *OpenVPN*, **Elegir del Llavero…** lista los
+  certificados con clave privada instalados en el Mac (FNMT, el de la empresa…) y usa el
+  que elijas; también se puede importar un archivo (`.p12`, `.pfx` o `.pem`). macOS pide
+  permiso para exportarlo una vez: Rusty lo guarda en su entrada del Llavero, porque la
+  VPN corre en la VM y no ve el Llavero. Se combina con usuario y contraseña cuando el
+  servidor pide ambos (en IPsec, método *Certificado + usuario*). Al renovar el
+  certificado, vuelve a elegirlo. Los certificados en tarjeta (DNIe) o instalados como no
+  exportables no se pueden usar todavía: su clave no puede salir de la tarjeta.
 - **OTP y push**: si la VPN pide un código de un solo uso, un segundo factor o confirmar
   un *push*, la pregunta aparece en la pestaña que está conectando: escribe el código (o
   `push`, según lo que pida el servidor) e Intro. Ctrl-C cancela la conexión.
