@@ -1171,179 +1171,137 @@ impl Sidebar {
         }
     }
 
-    fn render_branch(
-        &self,
-        parent: Option<&str>,
-        depth: usize,
-        valid_ids: &HashSet<&str>,
-        visited: &mut HashSet<String>,
-        list: &mut Stateful<Div>,
-        cx: &mut Context<Self>,
-    ) {
+    /// The row of folder `g` at `depth` in the tree.
+    fn folder_row(&self, g: Group, depth: usize, cx: &mut Context<Self>) -> AnyElement {
         let t = theme();
-        let children: Vec<Group> = self
-            .groups
-            .iter()
-            .filter(|g| {
-                let eff_parent = g.parent.as_deref().filter(|p| valid_ids.contains(p));
-                eff_parent == parent
-            })
-            .cloned()
-            .collect();
-
-        for g in children {
-            if !visited.insert(g.id.clone()) {
-                continue;
-            }
-            let collapsed = self.collapsed.contains(&g.id);
-            let has_children = self.container_has_children(&g.id);
-            let is_selected = self.selected_node.as_ref() == Some(&SelectedNode::Folder(g.id.clone()));
-            let total = self.totals.get(&g.id).copied().unwrap_or(0);
-            let indent = (depth as f32) * 14.0;
-            let gid_toggle = g.id.clone();
-            let gid_drop = g.id.clone();
-            let g_ctx = g.clone();
-            let drag_folder = DraggedNode::Folder {
-                id: g.id.clone(),
-                label: g.name.clone(),
-            };
-
-            let folder_row = div()
-                .id(SharedString::from(format!("folder-{}", g.id)))
-                .relative()
-                .flex_none()
-                .mx(px(8.))
-                .pl(px(8. + indent))
-                .pr(px(9.))
-                .h(px(28.))
-                .rounded(px(6.))
-                .border_1()
-                .border_color(gpui::transparent_black())
-                .flex()
-                .items_center()
-                .gap(px(6.))
-                .cursor_pointer()
-                .when(is_selected, |d| {
-                    d.bg(to_hsla(t.surface_hover)).child(
-                        div()
-                            .absolute()
-                            .left_0()
-                            .top(px(5.))
-                            .bottom(px(5.))
-                            .w(px(2.))
-                            .rounded_full()
-                            .bg(to_hsla(t.accent)),
-                    )
-                })
-                .when(!is_selected, |d| {
-                    d.hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.75)))
-                })
-                .drag_over::<DraggedNode>(move |s, _, _, _| {
-                    s.bg(to_hsla(t.accent).opacity(0.14))
-                        .border_color(to_hsla(t.accent).opacity(0.55))
-                })
-                .on_drop(cx.listener(move |sb, d: &DraggedNode, _, cx| {
-                    sb.handle_drop(d, Some(gid_drop.clone()), cx);
-                }))
-                .on_drag(drag_folder, |d, _, _, cx| cx.new(|_| d.clone()))
-                .child(expander(collapsed, has_children))
-                .child(crate::ui::icon(
-                    "folder",
-                    13.5,
-                    if collapsed {
-                        to_hsla(t.muted)
-                    } else {
-                        to_hsla(t.accent)
-                    },
-                ))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(to_hsla(t.foreground))
-                        .child(g.name.clone()),
-                )
-                .child(
-                    div()
-                        .flex_none()
-                        .font_family(mono_font())
-                        .text_size(px(11.))
-                        .text_color(to_hsla(t.muted))
-                        .child(total.to_string()),
-                )
-                .on_click(cx.listener(move |sb, _, _, cx| {
-                    cx.stop_propagation();
-                    sb.selected_node = Some(SelectedNode::Folder(gid_toggle.clone()));
-                    sb.menu = None;
-                    sb.toggle_folder(&gid_toggle);
-                    cx.notify();
-                }))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |sb, ev: &MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        sb.selected_node = Some(SelectedNode::Folder(g_ctx.id.clone()));
-                        sb.menu = Some((ContextTarget::Folder(g_ctx.clone()), ev.position));
-                        cx.notify();
-                    }),
-                );
-
-            self.rows
-                .borrow_mut()
-                .push((SelectedNode::Folder(g.id.clone()), self.child_count.get()));
-            *list = self.counted(std::mem::replace(list, div().id("tmp"))).child(folder_row);
-
-            if collapsed {
-                continue;
-            }
-
-            if has_children {
-                self.render_branch(Some(g.id.as_str()), depth + 1, valid_ids, visited, list, cx);
-            }
-        }
-
-        // Gateways at this level: containers too, after the folders.
+        let collapsed = self.collapsed.contains(&g.id);
+        let has_children = self.container_has_children(&g.id);
+        let is_selected = self.selected_node.as_ref() == Some(&SelectedNode::Folder(g.id.clone()));
+        let total = self.totals.get(&g.id).copied().unwrap_or(0);
         let indent = (depth as f32) * 14.0;
-        let gateways: Vec<(usize, crate::gateway::Gateway)> = self
-            .gateways
-            .iter()
-            .enumerate()
-            .filter(|(_, gw)| gw.group.as_deref().filter(|p| valid_ids.contains(p)) == parent)
-            .map(|(i, gw)| (i, gw.clone()))
-            .collect();
-        for (i, gw) in gateways {
-            if !visited.insert(gw.id.clone()) {
-                continue;
-            }
-            let id = gw.id.clone();
-            let row = self.gateway_row(i, gw, indent, true, cx);
-            *list = self.counted(std::mem::replace(list, div().id("tmp"))).child(row);
-            if !self.collapsed.contains(&id) {
-                self.render_branch(Some(id.as_str()), depth + 1, valid_ids, visited, list, cx);
-            }
-        }
+        let gid_toggle = g.id.clone();
+        let gid_drop = g.id.clone();
+        let g_ctx = g.clone();
+        let drag_folder = DraggedNode::Folder {
+            id: g.id.clone(),
+            label: g.name.clone(),
+        };
 
-        // Connections at this level (local shells at the root have their own section).
-        let members: Vec<(usize, Item)> = self
+        let folder_row = div()
+            .id(SharedString::from(format!("folder-{}", g.id)))
+            .relative()
+            .flex_none()
+            .mx(px(8.))
+            .pl(px(8. + indent))
+            .pr(px(9.))
+            .h(px(28.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(gpui::transparent_black())
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .when(is_selected, |d| {
+                d.bg(to_hsla(t.surface_hover)).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(5.))
+                        .bottom(px(5.))
+                        .w(px(2.))
+                        .rounded_full()
+                        .bg(to_hsla(t.accent)),
+                )
+            })
+            .when(!is_selected, |d| {
+                d.hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.75)))
+            })
+            .drag_over::<DraggedNode>(move |s, _, _, _| {
+                s.bg(to_hsla(t.accent).opacity(0.14))
+                    .border_color(to_hsla(t.accent).opacity(0.55))
+            })
+            .on_drop(cx.listener(move |sb, d: &DraggedNode, _, cx| {
+                sb.handle_drop(d, Some(gid_drop.clone()), cx);
+            }))
+            .on_drag(drag_folder, |d, _, _, cx| cx.new(|_| d.clone()))
+            .child(expander(collapsed, has_children))
+            .child(crate::ui::icon(
+                "folder",
+                13.5,
+                if collapsed { to_hsla(t.muted) } else { to_hsla(t.accent) },
+            ))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(to_hsla(t.foreground))
+                    .child(g.name.clone()),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .font_family(mono_font())
+                    .text_size(px(11.))
+                    .text_color(to_hsla(t.muted))
+                    .child(total.to_string()),
+            )
+            .on_click(cx.listener(move |sb, _, _, cx| {
+                cx.stop_propagation();
+                sb.selected_node = Some(SelectedNode::Folder(gid_toggle.clone()));
+                sb.menu = None;
+                sb.toggle_folder(&gid_toggle);
+                cx.notify();
+            }))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |sb, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    sb.selected_node = Some(SelectedNode::Folder(g_ctx.id.clone()));
+                    sb.menu = Some((ContextTarget::Folder(g_ctx.clone()), ev.position));
+                    cx.notify();
+                }),
+            );
+        self.rows
+            .borrow_mut()
+            .push((SelectedNode::Folder(g.id.clone()), self.child_count.get()));
+        folder_row.into_any_element()
+    }
+
+    /// The connections tree (see [`tree_rows`]).
+    fn render_tree(&self, list: &mut Stateful<Div>, cx: &mut Context<Self>) {
+        let parents: Vec<&str> = self
             .items
             .iter()
-            .enumerate()
-            .filter(|(_, item)| match parent {
-                Some(p) => item.group == p,
-                None => item.group == UNGROUPED && item.kind != KindTag::Local,
+            .map(|i| {
+                // Local shells at the root have their own section.
+                if i.group == UNGROUPED && i.kind == KindTag::Local {
+                    ""
+                } else {
+                    i.group.as_str()
+                }
             })
-            .map(|(i, item)| (i, item.clone()))
             .collect();
-        // Inside a folder or gateway a connection's icon lines up with the
-        // icons of the folders and gateways beside it (past their chevron).
-        let item_indent = if depth > 0 { indent + 15.5 } else { indent };
-        for (i, item) in members {
-            let row = self.profile_row(i, &item, item_indent, cx);
+        let rows = tree_rows(&self.groups, &self.gateways, &parents, &self.collapsed);
+        // With folders or gateways about, a connection's icon lines up with
+        // theirs (past their chevron) at every level.
+        let shift = if self.groups.is_empty() && self.gateways.is_empty() {
+            0.
+        } else {
+            15.5
+        };
+        for (node, depth) in rows {
+            let indent = depth as f32 * 14.0;
+            let row = match node {
+                TreeNode::Folder(i) => self.folder_row(self.groups[i].clone(), depth, cx),
+                TreeNode::Gateway(i) => self.gateway_row(i, self.gateways[i].clone(), indent, true, cx),
+                TreeNode::Item(i) => self.profile_row(i, &self.items[i].clone(), indent + shift, cx),
+            };
             *list = self.counted(std::mem::replace(list, div().id("tmp"))).child(row);
         }
     }
@@ -1354,6 +1312,101 @@ impl Sidebar {
             || self.gateways.iter().any(|g| g.group.as_deref() == Some(id))
             || self.items.iter().any(|i| i.group == id)
     }
+}
+
+/// A row of the connections tree: an index into the folders, gateways or
+/// connections of the sidebar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeNode {
+    Folder(usize),
+    Gateway(usize),
+    Item(usize),
+}
+
+/// The rows of the connections tree, in order, with their depth. At each
+/// level come the folders, then the gateways, then the connections;
+/// `item_parents[i]` is the container of connection `i` ([`UNGROUPED`] at
+/// the root; anything else that is not a container leaves it out). What
+/// hangs from a collapsed container is not shown. A container whose parent
+/// does not exist, or whose parents loop, is shown at the root, so nothing
+/// is ever lost from the tree.
+fn tree_rows(
+    groups: &[Group],
+    gateways: &[crate::gateway::Gateway],
+    item_parents: &[&str],
+    collapsed: &HashSet<String>,
+) -> Vec<(TreeNode, usize)> {
+    struct Walk<'a> {
+        groups: &'a [Group],
+        gateways: &'a [crate::gateway::Gateway],
+        item_parents: &'a [&'a str],
+        collapsed: &'a HashSet<String>,
+        valid: HashSet<&'a str>,
+        reached: HashSet<&'a str>,
+        out: Vec<(TreeNode, usize)>,
+    }
+    impl<'a> Walk<'a> {
+        fn parent_of(&self, parent: Option<&'a str>, id: &str) -> Option<&'a str> {
+            parent.filter(|p| *p != id && self.valid.contains(p))
+        }
+        /// Container `id` (already shown as `node` unless `hidden`) and what hangs from it.
+        fn container(&mut self, node: TreeNode, id: &'a str, depth: usize, hidden: bool) {
+            if !self.reached.insert(id) {
+                return;
+            }
+            if !hidden {
+                self.out.push((node, depth));
+            }
+            let hidden = hidden || self.collapsed.contains(id);
+            self.level(Some(id), depth + 1, hidden);
+        }
+        fn level(&mut self, parent: Option<&'a str>, depth: usize, hidden: bool) {
+            for (i, g) in self.groups.iter().enumerate() {
+                if self.parent_of(g.parent.as_deref(), &g.id) == parent {
+                    self.container(TreeNode::Folder(i), &g.id, depth, hidden);
+                }
+            }
+            for (i, g) in self.gateways.iter().enumerate() {
+                if self.parent_of(g.group.as_deref(), &g.id) == parent {
+                    self.container(TreeNode::Gateway(i), &g.id, depth, hidden);
+                }
+            }
+            if hidden {
+                return;
+            }
+            for (i, p) in self.item_parents.iter().enumerate() {
+                let here = match parent {
+                    Some(c) => *p == c,
+                    None => *p == UNGROUPED,
+                };
+                if here {
+                    self.out.push((TreeNode::Item(i), depth));
+                }
+            }
+        }
+    }
+    let mut w = Walk {
+        groups,
+        gateways,
+        item_parents,
+        collapsed,
+        valid: groups
+            .iter()
+            .map(|g| g.id.as_str())
+            .chain(gateways.iter().map(|g| g.id.as_str()))
+            .collect(),
+        reached: HashSet::new(),
+        out: Vec::new(),
+    };
+    w.level(None, 0, false);
+    // Loops of parents never reach the root: show them there.
+    for (i, g) in groups.iter().enumerate() {
+        w.container(TreeNode::Folder(i), &g.id, 0, false);
+    }
+    for (i, g) in gateways.iter().enumerate() {
+        w.container(TreeNode::Gateway(i), &g.id, 0, false);
+    }
+    w.out
 }
 
 /// The chevron that opens or closes a folder or gateway; an empty one has
@@ -1626,14 +1679,7 @@ impl Render for Sidebar {
             }
 
             // The tree: folders and gateways (containers), then connections.
-            let valid_ids: HashSet<&str> = self
-                .groups
-                .iter()
-                .map(|g| g.id.as_str())
-                .chain(self.gateways.iter().map(|g| g.id.as_str()))
-                .collect();
-            let mut visited = HashSet::new();
-            self.render_branch(None, 0, &valid_ids, &mut visited, &mut list, cx);
+            self.render_tree(&mut list, cx);
 
             // ~/.ssh/config section
             let ssh_items: Vec<(usize, Item)> = self
@@ -1839,7 +1885,98 @@ impl Render for Sidebar {
 
 #[cfg(test)]
 mod tests {
-    use super::{fuzzy, watch_signature};
+    use super::{TreeNode, UNGROUPED, fuzzy, tree_rows, watch_signature};
+    use crate::gateway::Gateway;
+    use crate::profiles::Group;
+    use std::collections::HashSet;
+
+    fn folder(id: &str, parent: Option<&str>) -> Group {
+        Group {
+            id: id.into(),
+            name: id.into(),
+            parent: parent.map(Into::into),
+            gateway: None,
+        }
+    }
+
+    fn gateway(id: &str, group: Option<&str>) -> Gateway {
+        let mut g = Gateway::missing(id);
+        g.group = group.map(Into::into);
+        g
+    }
+
+    fn closed(ids: &[&str]) -> HashSet<String> {
+        ids.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn tree_orders_levels_and_depths() {
+        use TreeNode::*;
+        // f0 { f1 { item0 }, gw0 { item1 } }, gw1, item2
+        let groups = [folder("f0", None), folder("f1", Some("f0"))];
+        let gws = [gateway("gw0", Some("f0")), gateway("gw1", None)];
+        let items = ["f1", "gw0", UNGROUPED];
+        let rows = tree_rows(&groups, &gws, &items, &closed(&[]));
+        assert_eq!(
+            rows,
+            vec![
+                (Folder(0), 0),
+                (Folder(1), 1),
+                (Item(0), 2),
+                (Gateway(0), 1),
+                (Item(1), 2),
+                (Gateway(1), 0),
+                (Item(2), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn closing_a_folder_hides_only_what_hangs_from_it() {
+        use TreeNode::*;
+        let groups = [folder("f0", None), folder("f1", Some("f0"))];
+        let gws = [gateway("gw0", Some("f1")), gateway("gw1", None)];
+        let items = ["gw0", "f0", UNGROUPED];
+        let rows = tree_rows(&groups, &gws, &items, &closed(&["f0"]));
+        assert_eq!(rows, vec![(Folder(0), 0), (Gateway(1), 0), (Item(2), 0)]);
+        // A closed gateway hides its connections, not its siblings.
+        let rows = tree_rows(&groups, &gws, &items, &closed(&["gw0"]));
+        assert_eq!(
+            rows,
+            vec![
+                (Folder(0), 0),
+                (Folder(1), 1),
+                (Gateway(0), 2),
+                (Item(1), 1),
+                (Gateway(1), 0),
+                (Item(2), 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn broken_parents_end_up_at_the_root() {
+        use TreeNode::*;
+        // f0 and gw0 hang from each other; f1 from a folder that is gone.
+        let groups = [folder("f0", Some("gw0")), folder("f1", Some("gone"))];
+        let gws = [gateway("gw0", Some("f0"))];
+        let items = ["gw0", "", UNGROUPED];
+        let rows = tree_rows(&groups, &gws, &items, &closed(&[]));
+        // Every container shows exactly once; the local shell ("") is left out.
+        assert_eq!(
+            rows,
+            vec![
+                (Folder(1), 0),
+                (Item(2), 0),
+                (Folder(0), 0),
+                (Gateway(0), 1),
+                (Item(0), 2)
+            ]
+        );
+        // A folder that is its own parent is a root folder.
+        let rows = tree_rows(&[folder("f0", Some("f0"))], &[], &["f0"], &closed(&[]));
+        assert_eq!(rows, vec![(Folder(0), 0), (Item(0), 1)]);
+    }
 
     #[test]
     fn fuzzy_matching() {
