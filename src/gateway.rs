@@ -158,7 +158,7 @@ impl GatewayKind {
             GatewayKind::Proxy { proxy } => match proxy.kind {
                 ProxyKind::Socks5 => "SOCKS5",
                 ProxyKind::Http => "HTTP",
-                ProxyKind::Command => "Comando",
+                ProxyKind::Command => tr!("Command"),
                 ProxyKind::None => "Proxy",
             },
             GatewayKind::Ssh { .. } => "SSH",
@@ -171,7 +171,7 @@ impl GatewayKind {
             GatewayKind::Fortivpn { .. } => "FortiGate",
             GatewayKind::Ipsec { options, .. } if options.ikev1 => "IPsec IKEv1",
             GatewayKind::Ipsec { .. } => "IPsec",
-            GatewayKind::Missing => "No existe",
+            GatewayKind::Missing => tr!("Missing"),
         }
     }
 }
@@ -218,11 +218,11 @@ impl Gateway {
                 format!("{} {addr}", self.kind.label())
             }
             GatewayKind::Ssh { jump } => format!("SSH {jump}"),
-            GatewayKind::Wireguard {} | GatewayKind::Openvpn { .. } => format!("{} en la VM", self.kind.label()),
+            GatewayKind::Wireguard {} | GatewayKind::Openvpn { .. } => tr!("{} in the VM", self.kind.label()),
             GatewayKind::Openconnect { server, .. }
             | GatewayKind::Fortivpn { server, .. }
-            | GatewayKind::Ipsec { server, .. } => format!("{} {server} en la VM", self.kind.label()),
-            GatewayKind::Missing => "gateway eliminado".into(),
+            | GatewayKind::Ipsec { server, .. } => tr!("{} {server} in the VM", self.kind.label(), server = server),
+            GatewayKind::Missing => tr!("deleted gateway").into(),
         }
     }
 
@@ -230,23 +230,23 @@ impl Gateway {
     pub fn problem(&self) -> Option<String> {
         match &self.kind {
             GatewayKind::Proxy { proxy } if proxy.kind == ProxyKind::None => {
-                Some(format!("El gateway «{}» no tiene proxy configurado.", self.name))
+                Some(tr!("The gateway “{}” has no proxy set up.", self.name))
             }
             GatewayKind::Proxy { proxy } if proxy.value.trim().is_empty() => {
-                Some(format!("El gateway «{}» no tiene dirección.", self.name))
+                Some(tr!("The gateway “{}” has no address.", self.name))
             }
             GatewayKind::Ssh { jump } if jump.trim().is_empty() => {
-                Some(format!("El gateway «{}» no tiene servidor SSH.", self.name))
+                Some(tr!("The gateway “{}” has no SSH server.", self.name))
             }
             GatewayKind::Openconnect { server, .. }
             | GatewayKind::Fortivpn { server, .. }
             | GatewayKind::Ipsec { server, .. }
                 if server.trim().is_empty() =>
             {
-                Some(format!("El gateway «{}» no tiene servidor VPN.", self.name))
+                Some(tr!("The gateway “{}” has no VPN server.", self.name))
             }
-            GatewayKind::Missing => Some(format!(
-                "El gateway «{}» ya no existe: mueve la conexión a otro sitio de la barra lateral.",
+            GatewayKind::Missing => Some(tr!(
+                "The gateway “{}” no longer exists: move the connection elsewhere in the sidebar.",
                 self.id
             )),
             _ => None,
@@ -351,17 +351,18 @@ pub async fn connect_with_policy(
     match (&gw.kind, gw.via.as_deref()) {
         (GatewayKind::Proxy { proxy }, Some(outer)) => {
             if proxy.kind == ProxyKind::Command {
-                return Err(format!(
-                    "el gateway «{}» es un comando y no puede salir por el gateway «{}»",
-                    gw.name, outer.name
+                return Err(tr!(
+                    "the gateway “{}” is a command and can't go through the gateway “{}”",
+                    gw.name,
+                    outer.name
                 ));
             }
-            let (ph, pp) = crate::proxy::proxy_addr(proxy).map_err(|e| format!("gateway «{}»: {e}", gw.name))?;
+            let (ph, pp) = crate::proxy::proxy_addr(proxy).map_err(|e| tr!("gateway “{}”: {e}", gw.name, e = e))?;
             let s = Box::pin(connect_with_policy(outer, &ph, pp, user, host_key, tty)).await?;
             tokio::time::timeout(PROXY_TIMEOUT, crate::proxy::connect_over(proxy, s, host, port))
                 .await
-                .map_err(|_| format!("el gateway «{}» no respondió a tiempo", gw.name))?
-                .map_err(|e| format!("gateway «{}»: {e}", gw.name))
+                .map_err(|_| tr!("the gateway “{}” didn't answer in time", gw.name))?
+                .map_err(|e| tr!("gateway “{}”: {e}", gw.name, e = e))
         }
         (GatewayKind::Proxy { proxy }, None) => {
             let tty2 = tty.clone();
@@ -370,18 +371,19 @@ pub async fn connect_with_policy(
             });
             tokio::time::timeout(PROXY_TIMEOUT, open)
                 .await
-                .map_err(|_| format!("el gateway «{}» no respondió a tiempo", gw.name))?
-                .map_err(|e| format!("gateway «{}»: {e}", gw.name))
+                .map_err(|_| tr!("the gateway “{}” didn't answer in time", gw.name))?
+                .map_err(|e| tr!("gateway “{}”: {e}", gw.name, e = e))
         }
         (GatewayKind::Ssh { jump }, outer) => crate::ssh::open_tunnel(jump, host, port, host_key, outer, tty)
             .await
-            .map_err(|e| format!("gateway «{}»: {e:#}", gw.name)),
+            .map_err(|e| tr!("gateway “{}”: {e}", gw.name, e = format!("{:#}", e))),
         (GatewayKind::Missing, _) => Err(gw.problem().unwrap_or_default()),
         // The VPNs of the micro-VM
         (_, None) => crate::vmd::connect(gw, host, port, tty).await,
-        (_, Some(outer)) => Err(format!(
-            "la VPN «{}» está dentro del gateway «{}»: una VPN aún no puede salir por otro gateway",
-            gw.name, outer.name
+        (_, Some(outer)) => Err(tr!(
+            "the VPN “{}” is inside the gateway “{}”: a VPN can't go through another gateway yet",
+            gw.name,
+            outer.name
         )),
     }
 }

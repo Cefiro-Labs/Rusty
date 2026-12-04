@@ -65,21 +65,21 @@ impl EditorTab {
     fn label(self) -> &'static str {
         match self {
             EditorTab::General => "General",
-            EditorTab::Network => "Red",
-            EditorTab::Forwards => "Redirecciones",
-            EditorTab::Security => "Seguridad",
-            EditorTab::Session => "Sesión",
-            EditorTab::Files => "Archivos",
-            EditorTab::Login => "Inicio de sesión",
-            EditorTab::Startup => "Arranque",
+            EditorTab::Network => tr!("Network"),
+            EditorTab::Forwards => tr!("Forwarding"),
+            EditorTab::Security => tr!("Security"),
+            EditorTab::Session => tr!("Session"),
+            EditorTab::Files => tr!("Files"),
+            EditorTab::Login => tr!("Login"),
+            EditorTab::Startup => tr!("Startup"),
             EditorTab::Terminal => "Terminal",
-            EditorTab::Port => "Puerto",
-            EditorTab::Text => "Texto",
+            EditorTab::Port => tr!("Port"),
+            EditorTab::Text => tr!("Text"),
             EditorTab::Control => "Control",
-            EditorTab::Display => "Pantalla",
-            EditorTab::Devices => "Dispositivos",
-            EditorTab::Experience => "Experiencia",
-            EditorTab::Input => "Teclado y sesión",
+            EditorTab::Display => tr!("Display"),
+            EditorTab::Devices => tr!("Devices"),
+            EditorTab::Experience => tr!("Experience"),
+            EditorTab::Input => tr!("Keyboard and session"),
         }
     }
 
@@ -191,7 +191,7 @@ pub(crate) fn folder_selector_control<V: 'static>(
                 } else {
                     to_hsla(t.muted)
                 })
-                .child(path_label.unwrap_or_else(|| "Raíz (sin carpeta)".into())),
+                .child(path_label.unwrap_or_else(|| tr!("Root (no folder)").into())),
         )
         .when(has_folder, |d| {
             d.child(
@@ -222,7 +222,7 @@ pub(crate) fn folder_selector_control<V: 'static>(
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(to_hsla(t.foreground))
-                .child("Elegir…"),
+                .child(tr!("Choose…")),
         )
 }
 
@@ -387,7 +387,7 @@ pub(crate) fn render_folder_picker<V: 'static>(
         .as_deref()
         .filter(|id| allowed_ids.contains(id))
         .map(|id| full_store.folder_path(id))
-        .unwrap_or_else(|| "Raíz".into());
+        .unwrap_or_else(|| tr!("Root").into());
 
     let root_selected = picker.selected.is_none();
     let mut tree = div()
@@ -439,10 +439,15 @@ pub(crate) fn render_folder_picker<V: 'static>(
                             FontWeight::MEDIUM
                         })
                         .text_color(to_hsla(t.foreground))
-                        .child("Raíz"),
+                        .child(tr!("Root")),
                 )
                 .when(!root_selected, |d| {
-                    d.child(div().text_size(px(11.)).text_color(to_hsla(t.muted)).child("Sin carpeta"))
+                    d.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(to_hsla(t.muted))
+                            .child(tr!("No folder")),
+                    )
                 })
                 .when(root_selected, |d| {
                     d.child(crate::ui::icon("check", 13., to_hsla(t.accent)))
@@ -470,7 +475,9 @@ pub(crate) fn render_folder_picker<V: 'static>(
                 .py(px(14.))
                 .text_size(px(12.))
                 .text_color(to_hsla(t.muted))
-                .child("Aún no hay carpetas creadas. Si confirmas, se guardará en la raíz."),
+                .child(tr!(
+                    "There are no folders yet. If you confirm, it will be saved at the root."
+                )),
         );
     }
 
@@ -494,7 +501,7 @@ pub(crate) fn render_folder_picker<V: 'static>(
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .text_ellipsis()
-                        .child(format!("Destino: {dest_label}")),
+                        .child(tr!("Destination: {dest_label}", dest_label = dest_label)),
                 ),
         )
         .child(tree)
@@ -509,19 +516,23 @@ pub(crate) fn render_folder_picker<V: 'static>(
                 .border_color(crate::theme::hairline(t))
                 .child(div().flex_1())
                 .child(
-                    crate::ui::btn("fp-cancel", "Cancelar", crate::ui::ButtonKind::Ghost).on_click(cx.listener(
+                    crate::ui::btn("fp-cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost).on_click(cx.listener(
                         move |v, _, _, cx| {
                             *get_picker(v) = None;
                             cx.notify();
                         },
                     )),
                 )
-                .child(crate::ui::btn("fp-ok", "Seleccionar", crate::ui::ButtonKind::Primary).on_click(cx.listener(move |v, _, _, cx| {
-                    if let Some(p) = get_picker(v).take() {
-                        apply(v, p.selected);
-                    }
-                    cx.notify();
-                }))),
+                .child(
+                    crate::ui::btn("fp-ok", tr!("Select"), crate::ui::ButtonKind::Primary).on_click(cx.listener(
+                        move |v, _, _, cx| {
+                            if let Some(p) = get_picker(v).take() {
+                                apply(v, p.selected);
+                            }
+                            cx.notify();
+                        },
+                    )),
+                ),
         );
 
     div()
@@ -819,20 +830,20 @@ impl ProfileEditor {
             shells: available_shells(),
             error: None,
             focus: cx.focus_handle(),
-            name: mk("Mi servidor", profile.name.clone(), cx),
+            name: mk(tr!("My server"), profile.name.clone(), cx),
             shell: mk(&default_shell, shell, cx),
-            ssh_shell: mk("Por defecto del servidor (ej. zsh, bash, sh)", ssh_shell, cx),
-            args: mk("-l (automático en shells)", args, cx),
-            cwd: mk("~ (carpeta personal)", cwd, cx),
-            env: mk("CLAVE=valor OTRA=valor", env, cx),
-            host: mk("servidor.com, IP o alias de ~/.ssh/config", host, cx),
+            ssh_shell: mk(tr!("Server default (e.g. zsh, bash, sh)"), ssh_shell, cx),
+            args: mk(tr!("-l (automatic for shells)"), args, cx),
+            cwd: mk(tr!("~ (home folder)"), cwd, cx),
+            env: mk(tr!("KEY=value OTHER=value"), env, cx),
+            host: mk(tr!("server.com, IP or ~/.ssh/config alias"), host, cx),
             port: mk("22", port, cx),
             user: mk(&std::env::var("USER").unwrap_or_default(), user, cx),
             identity: mk("~/.ssh/id_ed25519", identity, cx),
-            jump: mk("bastion o user@bastion:22", jump, cx),
+            jump: mk(tr!("bastion or user@bastion:22"), jump, cx),
             device: mk("/dev/cu.usbserial-…", device, cx),
             baud: mk("115200", baud, cx),
-            domain: mk("(opcional) EMPRESA", domain, cx),
+            domain: mk(tr!("(optional) COMPANY"), domain, cx),
             forwards: fwds
                 .iter()
                 .map(|f| (f.kind, mk(fwd_placeholder(f.kind), f.spec.clone(), cx)))
@@ -846,29 +857,57 @@ impl ProfileEditor {
                 .iter()
                 .map(|st| {
                     (
-                        mk("login: o /regex/", st.expect.clone(), cx),
-                        mk("lo que se escribe", st.send.clone(), cx),
+                        mk(tr!("login: or /regex/"), st.expect.clone(), cx),
+                        mk(tr!("what to type"), st.send.clone(), cx),
                     )
                 })
                 .collect(),
             tab: EditorTab::General,
             rdp_custom: !rdp.fits_pane() && !crate::rdp_client::RESOLUTIONS.contains(&(rdp.width, rdp.height)),
-            rdp_w: mk("1920", if rdp.fits_pane() { String::new() } else { rdp.width.to_string() }, cx),
-            rdp_h: mk("1080", if rdp.fits_pane() { String::new() } else { rdp.height.to_string() }, cx),
-            rdp_folder: mk("Ninguna (ej. ~/Compartido)", rdp.shared_folder.clone(), cx),
+            rdp_w: mk(
+                "1920",
+                if rdp.fits_pane() {
+                    String::new()
+                } else {
+                    rdp.width.to_string()
+                },
+                cx,
+            ),
+            rdp_h: mk(
+                "1080",
+                if rdp.fits_pane() {
+                    String::new()
+                } else {
+                    rdp.height.to_string()
+                },
+                cx,
+            ),
+            rdp_folder: mk(tr!("None (e.g. ~/Shared)"), rdp.shared_folder.clone(), cx),
             rdp,
             serial,
             ssh,
             telnet,
             vnc,
             term: mk("xterm-256color", term, cx),
-            startup: mk("(opcional) ej. htop, tmux attach, cd ~/proyecto && git status", local.startup_command.clone(), cx),
+            startup: mk(
+                tr!("(optional) e.g. htop, tmux attach, cd ~/project && git status"),
+                local.startup_command.clone(),
+                cx,
+            ),
             local,
-            font: mk("La de Ajustes (ej. Menlo, JetBrains Mono)", profile.terminal.font_family.clone(), cx),
+            font: mk(
+                tr!("From Settings (e.g. Menlo, JetBrains Mono)"),
+                profile.terminal.font_family.clone(),
+                cx,
+            ),
             log_dir: mk("~/Documents/Rusty/Registros", profile.terminal.log_dir.clone(), cx),
-            words: mk("error, warning, fallo", profile.terminal.highlights.join(", "), cx),
+            words: mk(
+                tr!("error, warning, failed"),
+                profile.terminal.highlights.join(", "),
+                cx,
+            ),
             term_opts: profile.terminal.clone(),
-            sftp_remote: mk("La del terminal (ej. /var/www o ~/proyecto)", sftp_remote, cx),
+            sftp_remote: mk(tr!("The terminal's (e.g. /var/www or ~/project)"), sftp_remote, cx),
             sftp_local: mk("~/Downloads", sftp_local, cx),
             folder_picker: None,
             initial: String::new(),
@@ -921,8 +960,8 @@ impl ProfileEditor {
     }
 
     fn add_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let e = cx.new(|cx| TextInput::new("login: o /regex/", cx));
-        let s = cx.new(|cx| TextInput::new("lo que se escribe", cx));
+        let e = cx.new(|cx| TextInput::new(tr!("login: or /regex/"), cx));
+        let s = cx.new(|cx| TextInput::new(tr!("what to type"), cx));
         self.watch(&e, window, cx);
         self.watch(&s, window, cx);
         e.read(cx).focus(window);
@@ -1023,9 +1062,9 @@ impl ProfileEditor {
         }
         let answer = window.prompt(
             PromptLevel::Warning,
-            "¿Descartar los cambios?",
-            Some("Has modificado este perfil y no lo has guardado."),
-            &["Descartar", "Seguir editando"],
+            tr!("Discard changes?"),
+            Some(tr!("You changed this connection and haven't saved it.")),
+            &[tr!("Discard"), tr!("Keep editing")],
             cx,
         );
         cx.spawn_in(window, async move |ed, cx| {
@@ -1048,8 +1087,8 @@ impl ProfileEditor {
             cx.notify();
         });
         let name_ph = match self.kind {
-            KindTag::Local => "zsh, sh, Proyecto…",
-            _ => "Mi servidor",
+            KindTag::Local => tr!("zsh, sh, Project…"),
+            _ => tr!("My server"),
         };
         self.name.update(cx, |i, cx| {
             i.set_placeholder(name_ph);
@@ -1066,7 +1105,7 @@ impl ProfileEditor {
             if s.is_empty() {
                 Ok(default)
             } else {
-                s.parse().map_err(|_| format!("Puerto no válido: «{s}»"))
+                s.parse().map_err(|_| tr!("Invalid port: “{s}”", s = s))
             }
         };
         let kind = match self.kind {
@@ -1086,7 +1125,7 @@ impl ProfileEditor {
             KindTag::Ssh => {
                 let host = self.text(&self.host, cx);
                 if host.is_empty() {
-                    return Err("Falta el host.".into());
+                    return Err(tr!("The host is missing.").into());
                 }
                 let mut forwards = Vec::new();
                 for (kind, input) in &self.forwards {
@@ -1095,7 +1134,7 @@ impl ProfileEditor {
                         continue;
                     }
                     let f = Forward { kind: *kind, spec };
-                    f.parse().map_err(|e| format!("Redirección «{}»: {e}", f.spec))?;
+                    f.parse().map_err(|e| tr!("Forwarding “{}”: {e}", f.spec, e = e))?;
                     forwards.push(f);
                 }
                 let proxy = Proxy {
@@ -1103,7 +1142,7 @@ impl ProfileEditor {
                     value: self.text(&self.proxy, cx),
                 };
                 if proxy.kind != ProxyKind::None && proxy.value.is_empty() {
-                    return Err("Falta la dirección o el comando del proxy.".into());
+                    return Err(tr!("The proxy address or command is missing.").into());
                 }
                 ProfileKind::Ssh {
                     host,
@@ -1134,7 +1173,7 @@ impl ProfileEditor {
             KindTag::Telnet => {
                 let host = self.text(&self.host, cx);
                 if host.is_empty() {
-                    return Err("Falta el host.".into());
+                    return Err(tr!("The host is missing.").into());
                 }
                 ProfileKind::Telnet {
                     host,
@@ -1148,13 +1187,13 @@ impl ProfileEditor {
             KindTag::Serial => {
                 let device = self.text(&self.device, cx);
                 if device.is_empty() {
-                    return Err("Falta el dispositivo.".into());
+                    return Err(tr!("The device is missing.").into());
                 }
                 let b = self.text(&self.baud, cx);
                 let baud = if b.is_empty() {
                     115_200
                 } else {
-                    b.parse().map_err(|_| format!("Baudios no válidos: «{b}»"))?
+                    b.parse().map_err(|_| tr!("Invalid baud rate: “{b}”", b = b))?
                 };
                 ProfileKind::Serial {
                     device,
@@ -1165,7 +1204,7 @@ impl ProfileEditor {
             KindTag::Vnc => {
                 let host = self.text(&self.host, cx);
                 if host.is_empty() {
-                    return Err("Falta el host.".into());
+                    return Err(tr!("The host is missing.").into());
                 }
                 ProfileKind::Vnc {
                     host,
@@ -1178,7 +1217,7 @@ impl ProfileEditor {
             KindTag::Rdp => {
                 let host = self.text(&self.host, cx);
                 if host.is_empty() {
-                    return Err("Falta el host.".into());
+                    return Err(tr!("The host is missing.").into());
                 }
                 let mut options = self.rdp.clone();
                 options.shared_folder = self.text(&self.rdp_folder, cx);
@@ -1187,11 +1226,15 @@ impl ProfileEditor {
                         let t = self.text(e, cx);
                         match t.parse::<u16>() {
                             Ok(v) if (200..=8192).contains(&v) => Ok(v),
-                            _ => Err(format!("{what} no válido: «{t}» (entre 200 y 8192 píxeles)")),
+                            _ => Err(tr!(
+                                "Invalid {what}: “{t}” (between 200 and 8192 pixels)",
+                                what = what,
+                                t = t
+                            )),
                         }
                     };
-                    options.width = dim(&self.rdp_w, "Ancho")?;
-                    options.height = dim(&self.rdp_h, "Alto")?;
+                    options.width = dim(&self.rdp_w, tr!("width"))?;
+                    options.height = dim(&self.rdp_h, tr!("height"))?;
                 }
                 ProfileKind::Rdp {
                     host,
@@ -1204,8 +1247,8 @@ impl ProfileEditor {
             }
         };
         if !self.kind.uses_gateway() && self.through_gateway() {
-            return Err(format!(
-                "«{}» no puede salir por un gateway: elige una conexión remota o otra carpeta.",
+            return Err(tr!(
+                "“{}” can't go through a gateway: choose a remote connection or another folder.",
                 self.kind.label()
             ));
         }
@@ -1214,7 +1257,7 @@ impl ProfileEditor {
             name = match &kind {
                 ProfileKind::Local { shell, .. } => {
                     if shell.is_empty() {
-                        "Terminal local".into()
+                        tr!("Local terminal").into()
                     } else {
                         shell_short_name(shell)
                     }
@@ -1235,7 +1278,7 @@ impl ProfileEditor {
             })
             .filter(|st| !st.expect.is_empty() || !st.send.is_empty())
             .collect();
-        crate::script::Runner::new(&login_script).map_err(|e| format!("Script de inicio: {e}"))?;
+        crate::script::Runner::new(&login_script).map_err(|e| tr!("Login script: {e}", e = e))?;
         Ok(Profile {
             id: self.id.clone(),
             name,
@@ -1287,7 +1330,7 @@ impl ProfileEditor {
             s.save()
         });
         if let Err(e) = res {
-            self.error = Some(format!("No se pudo guardar: {e}"));
+            self.error = Some(tr!("Couldn't save: {e}", e = e));
             cx.notify();
             return;
         }
@@ -1330,7 +1373,7 @@ impl ProfileEditor {
             }
         };
         p.id = new_id("p");
-        p.name = format!("{} (copia)", p.name);
+        p.name = tr!("{} (copy)", p.name);
         let ws = self.workspace.clone();
         let res = Store::load().and_then(|mut s| {
             s.upsert(p.clone());
@@ -1353,9 +1396,9 @@ impl ProfileEditor {
         let name = self.text(&self.name, cx);
         let answer = window.prompt(
             PromptLevel::Warning,
-            &format!("¿Borrar el perfil «{name}»?"),
-            Some("Esta acción no se puede deshacer."),
-            &["Borrar perfil", "Cancelar"],
+            &tr!("Delete the connection “{name}”?", name = name),
+            Some(tr!("This can't be undone.")),
+            &[tr!("Delete connection"), tr!("Cancel")],
             cx,
         );
         let id = self.id.clone();
@@ -1382,7 +1425,7 @@ impl ProfileEditor {
 
     fn pick_cwd(&mut self, cx: &mut Context<Self>) {
         let input = self.cwd.clone();
-        self.pick_folder_into(input, "Elegir carpeta inicial", cx);
+        self.pick_folder_into(input, tr!("Choose starting folder"), cx);
     }
 
     /// Folder chooser that writes the path (with ~) into `input`.
@@ -1419,7 +1462,7 @@ impl ProfileEditor {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Elegir clave".into()),
+            prompt: Some(tr!("Choose key").into()),
         });
         let identity = self.identity.clone();
         cx.spawn(async move |_, cx| {
@@ -1484,12 +1527,15 @@ impl ProfileEditor {
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .child(crate::ui::btn("fwd-add", "+ Añadir", crate::ui::ButtonKind::Secondary).on_click(cx.listener(|ed, _, w, cx| ed.add_forward(w, cx))))
+                .child(
+                    crate::ui::btn("fwd-add", tr!("+ Add"), crate::ui::ButtonKind::Secondary)
+                        .on_click(cx.listener(|ed, _, w, cx| ed.add_forward(w, cx))),
+                )
                 .child(
                     div()
                         .text_size(px(11.))
                         .text_color(to_hsla(t.muted))
-                        .child("Local 8080:db:5432 · Remota 9000:localhost:3000 · SOCKS 1080"),
+                        .child(tr!("Local 8080:db:5432 · Remote 9000:localhost:3000 · SOCKS 1080")),
                 ),
         )
     }
@@ -1535,7 +1581,7 @@ impl ProfileEditor {
                             .w(px(46.))
                             .text_size(px(11.5))
                             .text_color(to_hsla(t.muted))
-                            .child("Espera"),
+                            .child(tr!("Wait for")),
                     )
                     .child(div().flex_1().min_w_0().child(e.clone()))
                     .child(
@@ -1559,14 +1605,19 @@ impl ProfileEditor {
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .child(crate::ui::btn("step-add", "+ Paso", crate::ui::ButtonKind::Secondary).on_click(cx.listener(|ed, _, w, cx| ed.add_step(w, cx))))
+                .child(
+                    crate::ui::btn("step-add", tr!("+ Step"), crate::ui::ButtonKind::Secondary)
+                        .on_click(cx.listener(|ed, _, w, cx| ed.add_step(w, cx))),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .text_size(px(11.))
                         .text_color(to_hsla(t.muted))
-                        .child("Pulsa Intro automáticamente tras cada paso (se guarda en texto plano)."),
+                        .child(tr!(
+                            "Presses Return automatically after each step (saved as plain text)."
+                        )),
                 ),
         )
     }
@@ -1607,7 +1658,7 @@ impl ProfileEditor {
 
         // ---- display
         let fit = o.fits_pane() && !self.rdp_custom;
-        let mut res = row().child(pick("rdp-res-fit", "Ajustar a la ventana", fit, cx, |ed| {
+        let mut res = row().child(pick("rdp-res-fit", tr!("Fit the window"), fit, cx, |ed| {
             ed.rdp_custom = false;
             ed.rdp.width = 0;
             ed.rdp.height = 0;
@@ -1620,7 +1671,7 @@ impl ProfileEditor {
                 ed.rdp.height = h;
             }));
         }
-        res = res.child(pick("rdp-res-custom", "Personalizada…", self.rdp_custom, cx, |ed| {
+        res = res.child(pick("rdp-res-custom", tr!("Custom…"), self.rdp_custom, cx, |ed| {
             ed.rdp_custom = true;
         }));
         let custom = self.rdp_custom.then(|| {
@@ -1631,18 +1682,28 @@ impl ProfileEditor {
                 .child(div().w(px(90.)).child(self.rdp_w.clone()))
                 .child("×")
                 .child(div().w(px(90.)).child(self.rdp_h.clone()))
-                .child(hint("píxeles"))
+                .child(hint(tr!("pixels")))
         });
         let mut scales = row();
         for (i, sc) in SCALES.iter().copied().enumerate() {
-            let label = if sc == 0 { "Automática".to_string() } else { format!("{sc} %") };
-            scales = scales.child(pick(("rdp-scale", i), label, o.scale == sc, cx, move |ed| ed.rdp.scale = sc));
+            let label = if sc == 0 {
+                tr!("Automatic").to_string()
+            } else {
+                format!("{sc} %")
+            };
+            scales = scales.child(pick(("rdp-scale", i), label, o.scale == sc, cx, move |ed| {
+                ed.rdp.scale = sc
+            }));
         }
         let mut colors = row();
         for (i, (bits, label)) in COLOR_DEPTHS.iter().copied().enumerate() {
-            colors = colors.child(pick(("rdp-color", i), label, o.color_depth == bits, cx, move |ed| {
-                ed.rdp.color_depth = bits
-            }));
+            colors = colors.child(pick(
+                ("rdp-color", i),
+                crate::i18n::tr(label),
+                o.color_depth == bits,
+                cx,
+                move |ed| ed.rdp.color_depth = bits,
+            ));
         }
 
         // ---- devices
@@ -1653,8 +1714,12 @@ impl ProfileEditor {
             }));
         }
         let sound = row()
-            .child(pick("rdp-audio-on", "En este Mac", o.audio, cx, |ed| ed.rdp.audio = true))
-            .child(pick("rdp-audio-off", "No reproducir", !o.audio, cx, |ed| ed.rdp.audio = false));
+            .child(pick("rdp-audio-on", tr!("On this Mac"), o.audio, cx, |ed| {
+                ed.rdp.audio = true
+            }))
+            .child(pick("rdp-audio-off", tr!("Don't play"), !o.audio, cx, |ed| {
+                ed.rdp.audio = false
+            }));
 
         // ---- experience
         let mut speeds = row();
@@ -1667,38 +1732,62 @@ impl ProfileEditor {
             .flex()
             .flex_col()
             .gap(px(8.))
-            .child(check("rdp-wall", o.wallpaper, "Fondo de escritorio", cx, |o| o.wallpaper = !o.wallpaper))
-            .child(check("rdp-font", o.font_smoothing, "Suavizado de fuentes", cx, |o| {
+            .child(check("rdp-wall", o.wallpaper, tr!("Desktop background"), cx, |o| {
+                o.wallpaper = !o.wallpaper
+            }))
+            .child(check("rdp-font", o.font_smoothing, tr!("Font smoothing"), cx, |o| {
                 o.font_smoothing = !o.font_smoothing
             }))
-            .child(check("rdp-comp", o.composition, "Composición de escritorio (transparencias)", cx, |o| {
-                o.composition = !o.composition
+            .child(check(
+                "rdp-comp",
+                o.composition,
+                tr!("Desktop composition (transparency)"),
+                cx,
+                |o| o.composition = !o.composition,
+            ))
+            .child(check(
+                "rdp-drag",
+                o.window_drag,
+                tr!("Show contents while dragging windows"),
+                cx,
+                |o| o.window_drag = !o.window_drag,
+            ))
+            .child(check(
+                "rdp-anim",
+                o.menu_animations,
+                tr!("Menu and window animations"),
+                cx,
+                |o| o.menu_animations = !o.menu_animations,
+            ))
+            .child(check("rdp-themes", o.themes, tr!("Visual styles"), cx, |o| {
+                o.themes = !o.themes
             }))
-            .child(check("rdp-drag", o.window_drag, "Mostrar el contenido al arrastrar ventanas", cx, |o| {
-                o.window_drag = !o.window_drag
-            }))
-            .child(check("rdp-anim", o.menu_animations, "Animaciones de menús y ventanas", cx, |o| {
-                o.menu_animations = !o.menu_animations
-            }))
-            .child(check("rdp-themes", o.themes, "Estilos visuales", cx, |o| o.themes = !o.themes))
-            .child(check("rdp-shadow", o.cursor_shadow, "Sombra del puntero", cx, |o| {
+            .child(check("rdp-shadow", o.cursor_shadow, tr!("Pointer shadow"), cx, |o| {
                 o.cursor_shadow = !o.cursor_shadow
             }))
-            .child(check("rdp-compress", o.compression, "Comprimir los datos de la sesión", cx, |o| {
-                o.compression = !o.compression
-            }));
+            .child(check(
+                "rdp-compress",
+                o.compression,
+                tr!("Compress session data"),
+                cx,
+                |o| o.compression = !o.compression,
+            ));
 
         // ---- keyboard
         let mut layouts = row();
         for (i, (id, label)) in KEYBOARD_LAYOUTS.iter().copied().enumerate() {
-            layouts = layouts.child(pick(("rdp-kbd", i), label, o.keyboard_layout == id, cx, move |ed| {
-                ed.rdp.keyboard_layout = id
-            }));
+            layouts = layouts.child(pick(
+                ("rdp-kbd", i),
+                crate::i18n::tr(label),
+                o.keyboard_layout == id,
+                cx,
+                move |ed| ed.rdp.keyboard_layout = id,
+            ));
         }
 
         let reset = crate::ui::btn(
             ("rdp-defaults", tab as usize),
-            "Restablecer esta pestaña",
+            tr!("Reset this tab"),
             crate::ui::ButtonKind::Ghost,
         )
         .on_click(cx.listener(move |ed, _, _, cx| {
@@ -1708,74 +1797,74 @@ impl ProfileEditor {
 
         let page = match tab {
             EditorTab::Display => col
-                .child(field("Resolución", div().flex().flex_col().gap(px(8.)).child(res).children(custom)))
+                .child(field(tr!("Resolution"), div().flex().flex_col().gap(px(8.)).child(res).children(custom)))
                 .when(fit, |d| {
                     d.child(check(
                         "rdp-follow",
                         o.follow_resize,
-                        "Ajustar la resolución al redimensionar la ventana",
+                        tr!("Update the resolution when the window is resized"),
                         cx,
                         |o| o.follow_resize = !o.follow_resize,
                     ))
                 })
-                .child(check("rdp-retina", o.retina, "Optimizar para pantallas Retina", cx, |o| {
+                .child(check("rdp-retina", o.retina, tr!("Optimize for Retina displays"), cx, |o| {
                     o.retina = !o.retina
                 }))
                 .child(hint(
-                    "Con Retina se piden píxeles reales (más nítido); sin ella, el escritorio es más pequeño y se amplía.",
+                    tr!("With Retina, real pixels are requested (sharper); without it, the desktop is smaller and scaled up."),
                 ))
-                .child(field("Escala de Windows", scales))
-                .child(field("Calidad del color", colors)),
+                .child(field(tr!("Windows scaling"), scales))
+                .child(field(tr!("Color quality"), colors)),
             EditorTab::Devices => col
-                .child(field("Portapapeles", clip))
-                .child(hint("Texto. Para pegar en el remoto, ⌘V o Ctrl+V dentro del escritorio."))
-                .child(field("Sonido", sound))
-                .child(check("rdp-mic", o.microphone, "Usar el micrófono de este Mac", cx, |o| {
+                .child(field(tr!("Clipboard"), clip))
+                .child(hint(tr!("Text. To paste on the remote, ⌘V or Ctrl+V inside the desktop.")))
+                .child(field(tr!("Sound"), sound))
+                .child(check("rdp-mic", o.microphone, tr!("Use this Mac's microphone"), cx, |o| {
                     o.microphone = !o.microphone
                 }))
                 .child(field(
-                    "Carpeta compartida",
+                    tr!("Shared folder"),
                     div()
                         .flex()
                         .gap(px(8.))
                         .child(div().flex_1().child(self.rdp_folder.clone()))
                         .child(
-                            crate::ui::btn("rdp-folder-pick", "Elegir…", crate::ui::ButtonKind::Secondary).on_click(
+                            crate::ui::btn("rdp-folder-pick", tr!("Choose…"), crate::ui::ButtonKind::Secondary).on_click(
                                 cx.listener(|ed, _, _, cx| {
                                     let input = ed.rdp_folder.clone();
-                                    ed.pick_folder_into(input, "Carpeta que verá el equipo remoto", cx);
+                                    ed.pick_folder_into(input, tr!("Folder the remote computer will see"), cx);
                                 }),
                             ),
                         ),
                 ))
-                .child(hint("Aparece en el Explorador de Windows como una unidad más."))
+                .child(hint(tr!("Shows up in Windows Explorer as another drive.")))
                 .child(check(
                     "rdp-printer",
                     o.printer,
-                    "Imprimir en la impresora predeterminada del Mac",
+                    tr!("Print to the Mac's default printer"),
                     cx,
                     |o| o.printer = !o.printer,
                 )),
             EditorTab::Experience => col
-                .child(field("Velocidad de la conexión", speeds))
-                .child(hint("Elegir una velocidad ajusta las casillas de abajo; luego puedes cambiarlas."))
+                .child(field(tr!("Connection speed"), speeds))
+                .child(hint(tr!("Choosing a speed sets the boxes below; you can change them afterwards.")))
                 .child(experience),
             EditorTab::Input => col
-                .child(crate::ui::section_heading("TECLADO Y RATÓN"))
-                .child(field("Distribución del teclado", layouts))
+                .child(crate::ui::section_heading(tr!("KEYBOARD AND MOUSE")))
+                .child(field(tr!("Keyboard layout"), layouts))
                 .child(check(
                     "rdp-swap",
                     o.swap_mouse_buttons,
-                    "Intercambiar los botones del ratón",
+                    tr!("Swap mouse buttons"),
                     cx,
                     |o| o.swap_mouse_buttons = !o.swap_mouse_buttons,
                 ))
                 .child(crate::ui::divider())
-                .child(crate::ui::section_heading("SESIÓN"))
+                .child(crate::ui::section_heading(tr!("SESSION")))
                 .child(check(
                     "rdp-reconnect",
                     o.auto_reconnect,
-                    "Reconectar solo si se corta la conexión",
+                    tr!("Reconnect only if the connection drops"),
                     cx,
                     |o| o.auto_reconnect = !o.auto_reconnect,
                 )),
@@ -1880,20 +1969,34 @@ impl ProfileEditor {
                     div()
                         .flex()
                         .gap(px(18.))
-                        .child(field("Bits de datos", bits))
-                        .child(field("Bits de parada", stop)),
+                        .child(field(tr!("Data bits"), bits))
+                        .child(field(tr!("Stop bits"), stop)),
                 )
-                .child(field("Paridad", parity))
-                .child(hint("Lo más común es 8 bits, sin paridad y 1 de parada (8N1)."))
-                .child(field("Control de flujo", flow))
+                .child(field(tr!("Parity"), parity))
+                .child(hint(tr!("The most common is 8 bits, no parity and 1 stop bit (8N1).")))
+                .child(field(tr!("Flow control"), flow))
                 .child(crate::ui::divider())
-                .child(check("ser-dtr", o.dtr, "Activar DTR al abrir el puerto", cx, |o| o.dtr = !o.dtr))
-                .child(check("ser-rts", o.rts, "Activar RTS al abrir el puerto", cx, |o| o.rts = !o.rts))
-                .child(hint("Desactívalos si la placa (Arduino, ESP32…) se reinicia al conectar."))
+                .child(check(
+                    "ser-dtr",
+                    o.dtr,
+                    tr!("Raise DTR when opening the port"),
+                    cx,
+                    |o| o.dtr = !o.dtr,
+                ))
+                .child(check(
+                    "ser-rts",
+                    o.rts,
+                    tr!("Raise RTS when opening the port"),
+                    cx,
+                    |o| o.rts = !o.rts,
+                ))
+                .child(hint(tr!(
+                    "Turn them off if the board (Arduino, ESP32…) resets on connect."
+                )))
                 .child(check(
                     "ser-reopen",
                     o.auto_reopen,
-                    "Volver a abrir el puerto cuando se reconecte el USB",
+                    tr!("Reopen the port when the USB is plugged back in"),
                     cx,
                     |o| o.auto_reopen = !o.auto_reopen,
                 ))
@@ -1906,40 +2009,66 @@ impl ProfileEditor {
                 });
                 let delays = |id: &'static str, current: u32, values: &[u32], set: fn(&mut SerialOptions, u32), cx: &mut Context<Self>| {
                     values.iter().copied().fold(row(), |d, ms| {
-                        let label = if ms == 0 { "Sin pausa".to_string() } else { format!("{ms} ms") };
+                        let label = if ms == 0 {
+                            tr!("No delay").to_string()
+                        } else {
+                            format!("{ms} ms")
+                        };
                         d.child(pick((id, ms as usize), label, current == ms, cx, move |o| set(o, ms)))
                     })
                 };
-                let char_delay = delays("ser-cdelay", o.char_delay_ms, &[0, 1, 2, 5, 10, 20], |o, v| o.char_delay_ms = v, cx);
-                let line_delay = delays("ser-ldelay", o.line_delay_ms, &[0, 10, 50, 100, 250, 500], |o, v| o.line_delay_ms = v, cx);
-                col.child(field("Intro envía", nl))
+                let char_delay = delays(
+                    "ser-cdelay",
+                    o.char_delay_ms,
+                    &[0, 1, 2, 5, 10, 20],
+                    |o, v| o.char_delay_ms = v,
+                    cx,
+                );
+                let line_delay = delays(
+                    "ser-ldelay",
+                    o.line_delay_ms,
+                    &[0, 10, 50, 100, 250, 500],
+                    |o, v| o.line_delay_ms = v,
+                    cx,
+                );
+                col.child(field(tr!("Return sends"), nl))
                     .child(check(
                         "ser-lf",
                         o.lf_is_newline,
-                        "Empezar una línea nueva al recibir LF",
+                        tr!("Start a new line on LF"),
                         cx,
                         |o| o.lf_is_newline = !o.lf_is_newline,
                     ))
-                    .child(hint("Actívalo si lo recibido sale en escalera (el equipo solo manda LF)."))
-                    .child(check("ser-echo", o.local_echo, "Eco local (mostrar lo que escribes)", cx, |o| {
-                        o.local_echo = !o.local_echo
-                    }))
+                    .child(hint(tr!(
+                        "Turn it on if the output staircases (the device only sends LF)."
+                    )))
+                    .child(check(
+                        "ser-echo",
+                        o.local_echo,
+                        tr!("Local echo (show what you type)"),
+                        cx,
+                        |o| o.local_echo = !o.local_echo,
+                    ))
                     .child(crate::ui::divider())
-                    .child(field("Pausa entre caracteres", char_delay))
-                    .child(field("Pausa entre líneas", line_delay))
-                    .child(hint("Para equipos lentos que pierden caracteres al pegar."))
+                    .child(field(tr!("Delay between characters"), char_delay))
+                    .child(field(tr!("Delay between lines"), line_delay))
+                    .child(hint(tr!("For slow devices that drop characters when pasting.")))
                     .child(crate::ui::divider())
-                    .child(check("ser-hex", o.hex_view, "Mostrar lo recibido en hexadecimal", cx, |o| {
-                        o.hex_view = !o.hex_view
-                    }))
+                    .child(check(
+                        "ser-hex",
+                        o.hex_view,
+                        tr!("Show received data in hex"),
+                        cx,
+                        |o| o.hex_view = !o.hex_view,
+                    ))
                     .child(check(
                         "ser-time",
                         o.timestamps,
-                        "Poner la hora al principio de cada línea recibida",
+                        tr!("Put the time at the start of each received line"),
                         cx,
                         |o| o.timestamps = !o.timestamps,
                     ))
-                    .child(hint("BREAK: menú Edición › Enviar BREAK (⇧⌘B) con la pestaña abierta."))
+                    .child(hint(tr!("BREAK: Edit menu › Send BREAK (⇧⌘B) with the tab open.")))
             }
             _ => return col,
         };
@@ -1995,60 +2124,85 @@ impl ProfileEditor {
         match tab {
             EditorTab::Network => {
                 let keep = KEEPALIVES.iter().copied().fold(row(), |d, s| {
-                    let label = if s == 0 { "No".to_string() } else { format!("{s} s") };
-                    d.child(pick(("ssh-keep", s as usize), label, o.keepalive_secs == s, cx, move |o| {
-                        o.keepalive_secs = s
-                    }))
+                    let label = if s == 0 {
+                        tr!("Off").to_string()
+                    } else {
+                        format!("{s} s")
+                    };
+                    d.child(pick(
+                        ("ssh-keep", s as usize),
+                        label,
+                        o.keepalive_secs == s,
+                        cx,
+                        move |o| o.keepalive_secs = s,
+                    ))
                 });
                 let timeout = CONNECT_TIMEOUTS.iter().copied().fold(row(), |d, s| {
                     d.child(pick(("ssh-timeout", s as usize), format!("{s} s"), o.connect_timeout_secs == s, cx, move |o| {
                         o.connect_timeout_secs = s
                     }))
                 });
-                col.child(field("Mantener viva la conexión cada", keep))
-                    .child(hint("Evita que un router o cortafuegos corte una sesión que lleva rato parada."))
-                    .child(field("Tiempo máximo para conectar", timeout))
-                    .child(check("ssh-compress", o.compression, "Comprimir (para conexiones lentas)", cx, |o| {
-                        o.compression = !o.compression
-                    }))
+                col.child(field(tr!("Keep the connection alive every"), keep))
+                    .child(hint(tr!(
+                        "Stops a router or firewall from dropping a session that has been idle."
+                    )))
+                    .child(field(tr!("Connection timeout"), timeout))
+                    .child(check(
+                        "ssh-compress",
+                        o.compression,
+                        tr!("Compress (for slow connections)"),
+                        cx,
+                        |o| o.compression = !o.compression,
+                    ))
             }
             EditorTab::Security => {
                 let policy = HostKeyPolicy::ALL.iter().copied().enumerate().fold(row(), |d, (i, p)| {
                     d.child(pick(("ssh-hostkey", i), p.label(), o.host_key == p, cx, move |o| o.host_key = p))
                 });
-                col.child(field("Claves de host nuevas", policy))
-                    .child(hint("Una clave que ha cambiado se rechaza siempre, como en OpenSSH."))
+                col.child(field(tr!("New host keys"), policy))
+                    .child(hint(tr!("A key that has changed is always rejected, as in OpenSSH.")))
                     .child(check(
                         "ssh-idonly",
                         o.identities_only,
-                        "Probar solo la clave privada elegida (no todas las del agente)",
+                        tr!("Only try the chosen private key (not every key in the agent)"),
                         cx,
                         |o| o.identities_only = !o.identities_only,
                     ))
                     .child(check(
                         "ssh-legacy",
                         o.legacy_algorithms,
-                        "Permitir algoritmos antiguos (SHA-1, CBC)",
+                        tr!("Allow legacy algorithms (SHA-1, CBC)"),
                         cx,
                         |o| o.legacy_algorithms = !o.legacy_algorithms,
                     ))
-                    .child(hint("Solo para equipos viejos que no conectan de otra forma: son menos seguros."))
+                    .child(hint(tr!(
+                        "Only for old servers that can't connect otherwise: they are less secure."
+                    )))
             }
             EditorTab::Session => col
                 .child(check(
                     "ssh-reconnect",
                     o.auto_reconnect,
-                    "Reconectar solo si se corta la conexión",
+                    tr!("Reconnect only if the connection drops"),
                     cx,
                     |o| o.auto_reconnect = !o.auto_reconnect,
                 ))
                 .child(field(
-                    "Tipo de terminal (TERM)",
-                    div().flex().flex_col().gap(px(6.)).child(self.term_chips(cx)).child(self.term.clone()),
+                    tr!("Terminal type (TERM)"),
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(self.term_chips(cx))
+                        .child(self.term.clone()),
                 ))
-                .child(field("Variables de entorno remotas", self.env.clone()))
-                .child(hint("El servidor solo las acepta si su AcceptEnv lo permite (LANG y LC_* casi siempre)."))
-                .child(hint("Para abrir un programa en vez de la shell (htop, tmux attach…), escríbelo en «Shell» en General.")),
+                .child(field(tr!("Remote environment variables"), self.env.clone()))
+                .child(hint(tr!(
+                    "The server only accepts them if its AcceptEnv allows it (LANG and LC_* almost always)."
+                )))
+                .child(hint(tr!(
+                    "To open a program instead of the shell (htop, tmux attach…), type it in “Shell” under General."
+                ))),
             EditorTab::Files => {
                 use crate::sftp_panel::{OnExists, PARALLEL};
                 let s = &o.sftp;
@@ -2060,36 +2214,37 @@ impl ProfileEditor {
                         o.sftp.parallel = p
                     }))
                 });
-                col.child(field("Carpeta remota al abrir", self.sftp_remote.clone()))
+                col.child(field(tr!("Remote folder on open"), self.sftp_remote.clone()))
                     .child(field(
-                        "Carpeta para las descargas",
+                        tr!("Downloads folder"),
                         div()
                             .flex()
                             .gap(px(8.))
                             .child(div().flex_1().child(self.sftp_local.clone()))
                             .child(
-                                crate::ui::btn("sftp-local-pick", "Elegir…", crate::ui::ButtonKind::Secondary).on_click(
-                                    cx.listener(|ed, _, _, cx| {
+                                crate::ui::btn("sftp-local-pick", tr!("Choose…"), crate::ui::ButtonKind::Secondary)
+                                    .on_click(cx.listener(|ed, _, _, cx| {
                                         let input = ed.sftp_local.clone();
-                                        ed.pick_folder_into(input, "Carpeta para las descargas", cx);
-                                    }),
-                                ),
+                                        ed.pick_folder_into(input, tr!("Downloads folder"), cx);
+                                    })),
                             ),
                     ))
-                    .child(check("sftp-hidden", s.show_hidden, "Mostrar los archivos ocultos", cx, |o| {
+                    .child(check("sftp-hidden", s.show_hidden, tr!("Show hidden files"), cx, |o| {
                         o.sftp.show_hidden = !o.sftp.show_hidden
                     }))
                     .child(crate::ui::divider())
-                    .child(field("Si el archivo ya existe", exists))
-                    .child(hint("«Preguntar» avisa al subir y, al descargar, guarda una copia con otro nombre."))
+                    .child(field(tr!("If the file already exists"), exists))
+                    .child(hint(tr!(
+                        "“Ask” warns on upload and, on download, saves a copy with another name."
+                    )))
                     .child(check(
                         "sftp-preserve",
                         s.preserve,
-                        "Conservar la fecha de modificación y los permisos",
+                        tr!("Keep the modification date and permissions"),
                         cx,
                         |o| o.sftp.preserve = !o.sftp.preserve,
                     ))
-                    .child(field("Archivos a la vez al copiar carpetas", parallel))
+                    .child(field(tr!("Files at once when copying folders"), parallel))
             }
             _ => col,
         }
@@ -2128,51 +2283,67 @@ impl ProfileEditor {
         }
         if tab == EditorTab::Display {
             let scale = row()
-                .child(pick("vnc-fit", "Ajustar a la ventana", !o.actual_size, cx, |o| o.actual_size = false))
-                .child(pick("vnc-real", "Tamaño real", o.actual_size, cx, |o| o.actual_size = true));
+                .child(pick("vnc-fit", tr!("Fit the window"), !o.actual_size, cx, |o| {
+                    o.actual_size = false
+                }))
+                .child(pick("vnc-real", tr!("Actual size"), o.actual_size, cx, |o| {
+                    o.actual_size = true
+                }));
             let quality = VncQuality::ALL.iter().copied().enumerate().fold(row(), |d, (i, q)| {
                 d.child(pick(("vnc-quality", i), q.label(), o.quality == q, cx, move |o| o.quality = q))
             });
             return col
-                .child(field("Escala", scale))
-                .child(hint("En tamaño real, la imagen se desplaza al acercar el puntero a un borde."))
-                .child(field("Calidad", quality))
+                .child(field(tr!("Scale"), scale))
+                .child(hint(tr!(
+                    "At actual size, the image scrolls when the pointer nears an edge."
+                )))
+                .child(field(tr!("Quality"), quality))
                 .child(check(
                     "vnc-cursor",
                     o.local_cursor,
-                    "Dibujar el puntero aquí (sin retraso)",
+                    tr!("Draw the pointer here (no lag)"),
                     cx,
                     |o| o.local_cursor = !o.local_cursor,
                 ))
-                .child(hint("Solo con millones de colores y si el servidor sabe enviar la forma del puntero."));
+                .child(hint(tr!(
+                    "Only with millions of colors and if the server can send the pointer shape."
+                )));
         }
         let clip = ClipboardMode::ALL.iter().copied().enumerate().fold(row(), |d, (i, m)| {
             d.child(pick(("vnc-clip", i), m.label(), o.clipboard == m, cx, move |o| o.clipboard = m))
         });
-        col.child(check("vnc-view", o.view_only, "Solo ver (no enviar teclado ni ratón)", cx, |o| {
-            o.view_only = !o.view_only
-        }))
-        .child(field("Portapapeles", clip))
-        .child(hint("Solo texto Latin-1, como permite VNC. Lo copiado en el Mac pasa al hacer clic en el escritorio."))
+        col.child(check(
+            "vnc-view",
+            o.view_only,
+            tr!("View only (don't send keyboard or mouse)"),
+            cx,
+            |o| o.view_only = !o.view_only,
+        ))
+        .child(field(tr!("Clipboard"), clip))
+        .child(hint(tr!(
+            "Latin-1 text only, as VNC allows. What you copy on the Mac is sent when you click the desktop."
+        )))
         .child(check(
             "vnc-cmd",
             o.cmd_as_ctrl,
-            "Enviar ⌘ como Ctrl (para un PC o Linux)",
+            tr!("Send ⌘ as Ctrl (for a PC or Linux)"),
             cx,
             |o| o.cmd_as_ctrl = !o.cmd_as_ctrl,
         ))
         .child(check(
             "vnc-shared",
             o.shared,
-            "Compartir la sesión con otros visores",
+            tr!("Share the session with other viewers"),
             cx,
             |o| o.shared = !o.shared,
         ))
-        .child(hint("Si lo desactivas, el servidor desconecta a los demás visores."))
+        .child(hint(tr!(
+            "If you turn it off, the server disconnects the other viewers."
+        )))
         .child(check(
             "vnc-reconnect",
             o.auto_reconnect,
-            "Reconectar solo si se corta la conexión",
+            tr!("Reconnect only if the connection drops"),
             cx,
             |o| o.auto_reconnect = !o.auto_reconnect,
         ))
@@ -2202,30 +2373,42 @@ impl ProfileEditor {
         let echo = LocalEcho::ALL.iter().copied().enumerate().fold(row(), |d, (i, e)| {
             d.child(pick(("tel-echo", i), e.label(), o.local_echo == e, cx, move |o| o.local_echo = e))
         });
-        col.child(field("Intro envía", enter))
-            .child(hint("Cambia a CR+LF o LF si el equipo no reacciona a Intro o duplica líneas."))
-            .child(field("Eco local", echo))
+        col.child(field(tr!("Return sends"), enter))
+            .child(hint(tr!(
+                "Switch to CR+LF or LF if the device ignores Return or doubles lines."
+            )))
+            .child(field(tr!("Local echo"), echo))
             .child(field(
-                "Tipo de terminal",
-                div().flex().flex_col().gap(px(6.)).child(self.term_chips(cx)).child(self.term.clone()),
+                tr!("Terminal type"),
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(self.term_chips(cx))
+                    .child(self.term.clone()),
             ))
             .child(crate::ui::divider())
             .child(
-                checkbox("tel-raw", o.raw, "Modo crudo (TCP sin negociar opciones Telnet)").on_click(cx.listener(
+                checkbox("tel-raw", o.raw, tr!("Raw mode (TCP without Telnet negotiation)")).on_click(cx.listener(
                     |ed, _, _, cx| {
                         ed.telnet.raw = !ed.telnet.raw;
                         cx.notify();
                     },
                 )),
             )
-            .child(hint("Para puertos que no son Telnet, como la consola de un servidor de terminales."))
+            .child(hint(tr!(
+                "For ports that aren't Telnet, like a terminal server's console."
+            )))
             .child(
-                checkbox("tel-reconnect", o.auto_reconnect, "Reconectar solo si se corta la conexión").on_click(
-                    cx.listener(|ed, _, _, cx| {
-                        ed.telnet.auto_reconnect = !ed.telnet.auto_reconnect;
-                        cx.notify();
-                    }),
-                ),
+                checkbox(
+                    "tel-reconnect",
+                    o.auto_reconnect,
+                    tr!("Reconnect only if the connection drops"),
+                )
+                .on_click(cx.listener(|ed, _, _, cx| {
+                    ed.telnet.auto_reconnect = !ed.telnet.auto_reconnect;
+                    cx.notify();
+                })),
             )
     }
 
@@ -2246,34 +2429,47 @@ impl ProfileEditor {
                 cx.notify();
             }))
         }
-        let on_exit = OnExit::ALL.iter().copied().enumerate().fold(div().flex().flex_wrap().gap(px(6.)), |d, (i, e)| {
-            d.child(crate::ui::chip(("local-exit", i), e.label(), o.on_exit == e).on_click(cx.listener(
-                move |ed, _, _, cx| {
-                    ed.local.on_exit = e;
-                    cx.notify();
-                },
+        let on_exit =
+            OnExit::ALL
+                .iter()
+                .copied()
+                .enumerate()
+                .fold(div().flex().flex_wrap().gap(px(6.)), |d, (i, e)| {
+                    d.child(
+                        crate::ui::chip(("local-exit", i), e.label(), o.on_exit == e).on_click(cx.listener(
+                            move |ed, _, _, cx| {
+                                ed.local.on_exit = e;
+                                cx.notify();
+                            },
+                        )),
+                    )
+                });
+        col.child(field(tr!("Command on open"), self.startup.clone()))
+            .child(hint(tr!(
+                "Typed into the shell as soon as it starts, as if you typed it."
             )))
-        });
-        col.child(field("Comando al abrir", self.startup.clone()))
-            .child(hint("Se escribe en la shell en cuanto arranca, como si lo teclearas."))
             .child(check(
                 "local-login",
                 !o.no_login,
-                "Shell de inicio de sesión (lee .zprofile, .bash_profile…)",
+                tr!("Login shell (reads .zprofile, .bash_profile…)"),
                 cx,
                 |o| o.no_login = !o.no_login,
             ))
-            .child(hint("Solo cuando no hay argumentos: con argumentos se usan tal cual."))
+            .child(hint(tr!(
+                "Only when there are no arguments: arguments are used as they are."
+            )))
             .child(check(
                 "local-inherit",
                 o.inherit_cwd,
-                "Abrir en la carpeta de la pestaña actual",
+                tr!("Open in the current tab's folder"),
                 cx,
                 |o| o.inherit_cwd = !o.inherit_cwd,
             ))
             .child(crate::ui::divider())
-            .child(field("Al terminar la shell", on_exit))
-            .child(hint("Dejarla abierta permite leer el último mensaje; Intro o Esc la cierra."))
+            .child(field(tr!("When the shell exits"), on_exit))
+            .child(hint(tr!(
+                "Keeping it open lets you read the last message; Return or Esc closes it."
+            )))
     }
 
     fn render_terminal_page(&self, col: Div, cx: &mut Context<Self>) -> Div {
@@ -2307,58 +2503,82 @@ impl ProfileEditor {
             }))
         }
         let themes = crate::theme::THEMES.iter().enumerate().fold(
-            row().child(pick("term-theme-app", "El de la app", o.theme.is_empty(), cx, |o| o.theme.clear())),
+            row().child(pick("term-theme-app", tr!("The app's"), o.theme.is_empty(), cx, |o| {
+                o.theme.clear()
+            })),
             |d, (i, th)| {
                 let name = th.name;
                 d.child(pick(("term-theme", i), name, o.theme == name, cx, move |o| o.theme = name.to_string()))
             },
         );
         let sizes = FONT_SIZES.iter().copied().enumerate().fold(row(), |d, (i, sz)| {
-            let label = if sz == 0.0 { "La de la app".to_string() } else { format!("{sz}") };
-            d.child(pick(("term-size", i), label, o.font_size == sz, cx, move |o| o.font_size = sz))
+            let label = if sz == 0.0 {
+                tr!("Default size").to_string()
+            } else {
+                format!("{sz}")
+            };
+            d.child(pick(("term-size", i), label, o.font_size == sz, cx, move |o| {
+                o.font_size = sz
+            }))
         });
         let scroll = SCROLLBACKS.iter().copied().enumerate().fold(row(), |d, (i, n)| {
-            let label = if n == 0 { "El de la app".to_string() } else { format!("{n} líneas") };
-            d.child(pick(("term-scroll", i), label, o.scrollback == n, cx, move |o| o.scrollback = n))
+            let label = if n == 0 {
+                tr!("The app's").to_string()
+            } else {
+                tr!("{n} lines", n = n)
+            };
+            d.child(pick(("term-scroll", i), label, o.scrollback == n, cx, move |o| {
+                o.scrollback = n
+            }))
         });
         let bell = Bell::ALL.iter().copied().enumerate().fold(row(), |d, (i, b)| {
             d.child(pick(("term-bell", i), b.label(), o.bell == b, cx, move |o| o.bell = b))
         });
-        col.child(field("Tema", themes))
-            .child(hint("Un tema distinto ayuda a distinguir producción de pruebas de un vistazo."))
-            .child(field("Fuente", self.font.clone()))
-            .child(field("Tamaño de letra", sizes))
+        col.child(field(tr!("Theme"), themes))
+            .child(hint(tr!(
+                "A different theme helps tell production from testing at a glance."
+            )))
+            .child(field(tr!("Font"), self.font.clone()))
+            .child(field(tr!("Font size"), sizes))
             .child(crate::ui::divider())
-            .child(field("Palabras resaltadas", self.words.clone()))
-            .child(hint("Separadas por comas; da igual mayúsculas o minúsculas."))
-            .child(field("Campana", bell))
-            .child(field("Historial", scroll))
+            .child(field(tr!("Highlighted words"), self.words.clone()))
+            .child(hint(tr!("Comma-separated; case doesn't matter.")))
+            .child(field(tr!("Bell"), bell))
+            .child(field(tr!("Scrollback"), scroll))
             .child(check(
                 "term-bs",
                 o.backspace_ctrl_h,
-                "La tecla de borrar envía ^H (para equipos antiguos)",
+                tr!("Backspace sends ^H (for old systems)"),
                 cx,
                 |o| o.backspace_ctrl_h = !o.backspace_ctrl_h,
             ))
             .child(crate::ui::divider())
-            .child(check("term-log", o.log, "Guardar la sesión en un archivo de texto", cx, |o| o.log = !o.log))
+            .child(check(
+                "term-log",
+                o.log,
+                tr!("Save the session to a text file"),
+                cx,
+                |o| o.log = !o.log,
+            ))
             .when(o.log, |d| {
                 d.child(field(
-                    "Carpeta de los registros",
+                    tr!("Log folder"),
                     div()
                         .flex()
                         .gap(px(8.))
                         .child(div().flex_1().child(self.log_dir.clone()))
                         .child(
-                            crate::ui::btn("term-log-pick", "Elegir…", crate::ui::ButtonKind::Secondary).on_click(
+                            crate::ui::btn("term-log-pick", tr!("Choose…"), crate::ui::ButtonKind::Secondary).on_click(
                                 cx.listener(|ed, _, _, cx| {
                                     let input = ed.log_dir.clone();
-                                    ed.pick_folder_into(input, "Carpeta de los registros", cx);
+                                    ed.pick_folder_into(input, tr!("Log folder"), cx);
                                 }),
                             ),
                         ),
                 ))
-                .child(hint("Un archivo por pestaña, con el nombre y la hora, sin colores ni códigos."))
+                .child(hint(tr!(
+                    "One file per tab, with the name and time, without colors or codes."
+                )))
             })
     }
 
@@ -2369,35 +2589,37 @@ impl ProfileEditor {
             EditorTab::General => self.render_kind_fields(cx),
             EditorTab::Network => self.render_ssh_page(
                 tab,
-                col.child(field("Saltar por (ProxyJump)", self.jump.clone()))
-                    .child(field("Conectar a través de", self.render_proxy(cx)))
+                col.child(field(tr!("Jump through (ProxyJump)"), self.jump.clone()))
+                    .child(field(tr!("Connect through"), self.render_proxy(cx)))
                     .child(crate::ui::divider()),
                 cx,
             ),
             EditorTab::Security | EditorTab::Session | EditorTab::Files => self.render_ssh_page(tab, col, cx),
             EditorTab::Text if self.kind == KindTag::Telnet => self.render_telnet_page(col, cx),
             EditorTab::Forwards => col
-                .child(field("Redirecciones de puertos", self.render_forwards(cx)))
+                .child(field(tr!("Port forwarding"), self.render_forwards(cx)))
                 .child(
                     div()
                         .flex()
                         .gap(px(18.))
                         .child(
-                            checkbox("agent", self.agent_forward, "Reenviar el agente SSH").on_click(cx.listener(
+                            checkbox("agent", self.agent_forward, tr!("Forward the SSH agent")).on_click(cx.listener(
                                 |ed, _, _, cx| {
                                     ed.agent_forward = !ed.agent_forward;
                                     cx.notify();
                                 },
                             )),
                         )
-                        .child(checkbox("x11", self.x11, "Reenviar X11 (XQuartz)").on_click(cx.listener(
-                            |ed, _, _, cx| {
-                                ed.x11 = !ed.x11;
-                                cx.notify();
-                            },
-                        ))),
+                        .child(
+                            checkbox("x11", self.x11, tr!("Forward X11 (XQuartz)")).on_click(cx.listener(
+                                |ed, _, _, cx| {
+                                    ed.x11 = !ed.x11;
+                                    cx.notify();
+                                },
+                            )),
+                        ),
                 ),
-            EditorTab::Login => col.child(field("Script de inicio de sesión", self.render_script(cx))),
+            EditorTab::Login => col.child(field(tr!("Login script"), self.render_script(cx))),
             EditorTab::Startup => self.render_startup_page(col, cx),
             EditorTab::Terminal => self.render_terminal_page(col, cx),
             EditorTab::Port | EditorTab::Text => self.render_serial_page(tab, col, cx),
@@ -2551,7 +2773,7 @@ impl ProfileEditor {
             KindTag::Local => {
                 let cur_shell = self.shell.read(cx).text().trim().to_string();
                 let mut shell_chips = div().flex().flex_wrap().gap(px(6.)).child(
-                    crate::ui::chip("shell-default", "Por defecto", cur_shell.is_empty()).on_click(cx.listener(
+                    crate::ui::chip("shell-default", tr!("Default"), cur_shell.is_empty()).on_click(cx.listener(
                         |ed, _, _, cx| {
                             ed.shell.update(cx, |i, cx| {
                                 i.set_text("");
@@ -2574,7 +2796,7 @@ impl ProfileEditor {
                                 });
                                 let cur_name = ed.name.read(cx).text().trim().to_string();
                                 let auto_name = cur_name.is_empty()
-                                    || cur_name == "Terminal local"
+                                    || cur_name == tr!("Local terminal")
                                     || ed.shells.iter().any(|s| shell_short_name(s) == cur_name);
                                 if auto_name {
                                     ed.name.update(cx, |inp, cx| {
@@ -2597,18 +2819,18 @@ impl ProfileEditor {
                         .child(shell_chips),
                 ))
                 .child(field(
-                    "Carpeta inicial",
+                    tr!("Starting folder"),
                     div()
                         .flex()
                         .gap(px(6.))
                         .child(div().flex_1().child(self.cwd.clone()))
                         .child(
-                            crate::ui::btn("pick-cwd", "Elegir…", crate::ui::ButtonKind::Secondary)
+                            crate::ui::btn("pick-cwd", tr!("Choose…"), crate::ui::ButtonKind::Secondary)
                                 .on_click(cx.listener(|ed, _, _, cx| ed.pick_cwd(cx))),
                         ),
                 ))
-                .child(field("Argumentos", self.args.clone()))
-                .child(field("Variables de entorno", self.env.clone()))
+                .child(field(tr!("Arguments"), self.args.clone()))
+                .child(field(tr!("Environment variables"), self.env.clone()))
             }
             KindTag::Ssh => {
                 let auth_row = AuthMethod::ALL
@@ -2630,7 +2852,7 @@ impl ProfileEditor {
                 let show_pw = matches!(self.auth, AuthMethod::Auto | AuthMethod::Password);
                 let cur_ssh_shell = self.ssh_shell.read(cx).text().trim().to_string();
                 let mut ssh_shell_chips = div().flex().flex_wrap().gap(px(6.)).child(
-                    crate::ui::chip("ssh-sh-default", "Por defecto", cur_ssh_shell.is_empty()).on_click(cx.listener(
+                    crate::ui::chip("ssh-sh-default", tr!("Default"), cur_ssh_shell.is_empty()).on_click(cx.listener(
                         |ed, _, _, cx| {
                             ed.ssh_shell.update(cx, |i, cx| {
                                 i.set_text("");
@@ -2661,8 +2883,8 @@ impl ProfileEditor {
                         div()
                             .flex()
                             .gap(px(10.))
-                            .child(div().w(px(96.)).child(field("Puerto", self.port.clone())))
-                            .child(div().flex_1().child(field("Usuario", self.user.clone()))),
+                            .child(div().w(px(96.)).child(field(tr!("Port"), self.port.clone())))
+                            .child(div().flex_1().child(field(tr!("User"), self.user.clone()))),
                     )
                     .child(field(
                         "Shell",
@@ -2673,16 +2895,16 @@ impl ProfileEditor {
                             .child(ssh_shell_chips)
                             .child(self.ssh_shell.clone()),
                     ))
-                    .child(field("Autenticación", auth_row))
+                    .child(field(tr!("Authentication"), auth_row))
                     .when(show_key, |d| {
                         d.child(field(
-                            "Clave privada",
+                            tr!("Private key"),
                             div()
                                 .flex()
                                 .gap(px(6.))
                                 .child(div().flex_1().child(self.identity.clone()))
                                 .child(
-                                    crate::ui::btn("pick-key", "Elegir…", crate::ui::ButtonKind::Secondary)
+                                    crate::ui::btn("pick-key", tr!("Choose…"), crate::ui::ButtonKind::Secondary)
                                         .on_click(cx.listener(|ed, _, _, cx| ed.pick_key(cx))),
                                 ),
                         ))
@@ -2692,7 +2914,7 @@ impl ProfileEditor {
                             checkbox(
                                 "save-pw",
                                 self.save_password,
-                                "Guardar la contraseña en el Llavero de macOS",
+                                tr!("Save the password in the macOS Keychain"),
                             )
                             .on_click(cx.listener(|ed, _, _, cx| {
                                 ed.save_password = !ed.save_password;
@@ -2704,24 +2926,24 @@ impl ProfileEditor {
             KindTag::Vnc | KindTag::Rdp => {
                 let rdp = self.kind == KindTag::Rdp;
                 let user_label = if rdp {
-                    "Usuario"
+                    tr!("User")
                 } else {
-                    "Usuario de macOS (vacío = contraseña VNC)"
+                    tr!("macOS user (empty = VNC password)")
                 };
                 col.child(field("Host", self.host.clone()))
                     .child(
                         div()
                             .flex()
                             .gap(px(10.))
-                            .child(div().w(px(90.)).child(field("Puerto", self.port.clone())))
+                            .child(div().w(px(90.)).child(field(tr!("Port"), self.port.clone())))
                             .child(div().flex_1().child(field(user_label, self.user.clone()))),
                     )
-                    .when(rdp, |d| d.child(field("Dominio", self.domain.clone())))
+                    .when(rdp, |d| d.child(field(tr!("Domain"), self.domain.clone())))
                     .child(
                         checkbox(
                             "save-pw-remote",
                             self.save_password,
-                            "Guardar la contraseña en el Llavero de macOS",
+                            tr!("Save the password in the macOS Keychain"),
                         )
                         .on_click(cx.listener(|ed, _, _, cx| {
                             ed.save_password = !ed.save_password;
@@ -2729,14 +2951,14 @@ impl ProfileEditor {
                         })),
                     )
                     .child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(if rdp {
-                        "Resolución, portapapeles, sonido y más en las pestañas de arriba."
+                        tr!("Resolution, clipboard, sound and more in the tabs above.")
                     } else {
-                        "Para otro Mac: activa «Compartir pantalla» y pon tu usuario de macOS."
+                        tr!("For another Mac: turn on “Screen Sharing” and enter your macOS user.")
                     }))
             }
             KindTag::Telnet => col
                 .child(field("Host", self.host.clone()))
-                .child(div().w(px(120.)).child(field("Puerto", self.port.clone()))),
+                .child(div().w(px(120.)).child(field(tr!("Port"), self.port.clone()))),
             KindTag::Serial => {
                 let devs = self
                     .devices
@@ -2769,17 +2991,17 @@ impl ProfileEditor {
                         },
                     )))
                 });
-                col.child(field("Dispositivo", self.device.clone()))
+                col.child(field(tr!("Device"), self.device.clone()))
                     .when(!self.devices.is_empty(), |d| d.child(devs))
                     .when(self.devices.is_empty(), |d| {
                         d.child(
                             div()
                                 .text_size(px(11.5))
                                 .text_color(to_hsla(t.muted))
-                                .child("No se ha detectado ningún puerto serie."),
+                                .child(tr!("No serial port found.")),
                         )
                     })
-                    .child(field("Baudios", self.baud.clone()))
+                    .child(field(tr!("Baud rate"), self.baud.clone()))
                     .child(bauds)
             }
         }
@@ -2922,26 +3144,31 @@ impl Render for ProfileEditor {
             .border_color(crate::theme::hairline(t))
             .when(self.existing, |d| {
                 d.child(
-                    crate::ui::btn("delete", "Borrar", crate::ui::ButtonKind::Danger)
+                    crate::ui::btn("delete", tr!("Delete"), crate::ui::ButtonKind::Danger)
                         .on_click(cx.listener(|ed, _, window, cx| ed.delete(window, cx))),
                 )
                 .child(
-                    crate::ui::btn("duplicate", "Duplicar", crate::ui::ButtonKind::Ghost)
+                    crate::ui::btn("duplicate", tr!("Duplicate"), crate::ui::ButtonKind::Ghost)
                         .on_click(cx.listener(|ed, _, window, cx| ed.duplicate(window, cx))),
                 )
             })
             .child(div().flex_1())
             .child(
-                crate::ui::btn("cancel", "Cancelar", crate::ui::ButtonKind::Ghost)
+                crate::ui::btn("cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost)
                     .on_click(cx.listener(|ed, _, window, cx| ed.request_close(window, cx))),
             )
             .child(
-                crate::ui::btn("save", "Guardar", crate::ui::ButtonKind::Secondary).on_click(cx.listener(|ed, _, window, cx| ed.save(false, window, cx))),
+                crate::ui::btn("save", tr!("Save"), crate::ui::ButtonKind::Secondary)
+                    .on_click(cx.listener(|ed, _, window, cx| ed.save(false, window, cx))),
             )
             .child(
                 crate::ui::btn(
                     "save-connect",
-                    if self.kind == KindTag::Local { "Abrir" } else { "Conectar" },
+                    if self.kind == KindTag::Local {
+                        tr!("Open")
+                    } else {
+                        tr!("Connect")
+                    },
                     crate::ui::ButtonKind::Primary,
                 )
                 .on_click(cx.listener(|ed, _, window, cx| ed.save(true, window, cx))),
@@ -2949,7 +3176,7 @@ impl Render for ProfileEditor {
 
         let picker_overlay = self.folder_picker.as_ref().map(|picker| {
             render_folder_picker(
-                "Elegir carpeta",
+                tr!("Choose folder"),
                 &containers,
                 None,
                 picker,
@@ -2997,10 +3224,14 @@ impl Render for ProfileEditor {
                         div()
                             .text_size(px(15.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child(if self.existing { "Editar perfil" } else { "Nuevo perfil" }),
+                            .child(if self.existing {
+                                tr!("Edit connection")
+                            } else {
+                                tr!("New connection")
+                            }),
                     )
                     // Protocol first; its pages go in their own band below.
-                    .child(div().w_full().child(field("Protocolo", kinds))),
+                    .child(div().w_full().child(field(tr!("Protocol"), kinds))),
             )
             .when_some(tab_bar, |d, bar| {
                 d.child(
@@ -3025,8 +3256,8 @@ impl Render for ProfileEditor {
                     .p(px(18.))
                     .overflow_y_scroll()
                     .when(tab == EditorTab::General, |d| {
-                        d.child(field("Nombre", self.name.clone()))
-                            .child(field("Ubicación", folder_field))
+                        d.child(field(tr!("Name"), self.name.clone()))
+                            .child(field(tr!("Location"), folder_field))
                             .child(field("Color", colors))
                             .child(crate::ui::divider())
                     })
@@ -3076,7 +3307,7 @@ impl GroupDialog {
         let text = existing.as_ref().map(|g| g.name.clone()).unwrap_or_default();
         let parent = existing.as_ref().map(|g| g.parent.clone()).unwrap_or(default_parent);
         let id = existing.map(|g| g.id);
-        let name = cx.new(|cx| TextInput::new("Producción, Europa, Clientes…", cx).with_text(text));
+        let name = cx.new(|cx| TextInput::new(tr!("Production, Europe, Customers…"), cx).with_text(text));
         let sub = cx.subscribe_in(&name, window, |d, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Submit => {
                 if let Some(p) = d.folder_picker.take() {
@@ -3113,7 +3344,7 @@ impl GroupDialog {
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.name.read(cx).text().trim().to_string();
         if name.is_empty() {
-            self.error = Some("Escribe un nombre para la carpeta.".into());
+            self.error = Some(tr!("Enter a name for the folder.").into());
             cx.notify();
             return;
         }
@@ -3125,7 +3356,7 @@ impl GroupDialog {
                 .iter()
                 .any(|g| g.name == name && g.parent == valid_parent && Some(&g.id) != id.as_ref())
             {
-                return Err(format!("Ya existe una carpeta «{name}» en esta ubicación."));
+                return Err(tr!("There is already a folder “{name}” here.", name = name));
             }
             match &id {
                 Some(id) => {
@@ -3162,11 +3393,11 @@ impl Render for GroupDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
         let title = if self.id.is_some() {
-            "Editar carpeta"
+            tr!("Edit folder")
         } else if self.parent.is_some() {
-            "Nueva subcarpeta"
+            tr!("New subfolder")
         } else {
-            "Nueva carpeta"
+            tr!("New folder")
         };
 
         let location_field = folder_selector_control(
@@ -3186,7 +3417,7 @@ impl Render for GroupDialog {
         );
         let picker_overlay = self.folder_picker.as_ref().map(|picker| {
             render_folder_picker(
-                "Elegir ubicación",
+                tr!("Choose location"),
                 &self.containers,
                 self.id.as_deref(),
                 picker,
@@ -3242,8 +3473,8 @@ impl Render for GroupDialog {
                     .flex()
                     .flex_col()
                     .gap(px(14.))
-                    .child(field("Nombre", self.name.clone()))
-                    .child(field("Ubicación", location_field))
+                    .child(field(tr!("Name"), self.name.clone()))
+                    .child(field(tr!("Location"), location_field))
                     .when_some(self.error.clone(), |d, e| {
                         d.child(div().text_size(px(12.)).text_color(to_hsla(t.ansi[1])).child(e))
                     }),
@@ -3259,11 +3490,12 @@ impl Render for GroupDialog {
                     .border_color(crate::theme::hairline(t))
                     .child(div().flex_1())
                     .child(
-                        crate::ui::btn("g-cancel", "Cancelar", crate::ui::ButtonKind::Ghost)
+                        crate::ui::btn("g-cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost)
                             .on_click(cx.listener(|d, _, window, cx| close_modal(&d.workspace, window, cx))),
                     )
                     .child(
-                        crate::ui::btn("g-save", "Guardar", crate::ui::ButtonKind::Primary).on_click(cx.listener(|d, _, window, cx| d.save(window, cx))),
+                        crate::ui::btn("g-save", tr!("Save"), crate::ui::ButtonKind::Primary)
+                            .on_click(cx.listener(|d, _, window, cx| d.save(window, cx))),
                     ),
             );
 
@@ -3286,7 +3518,7 @@ fn parse_env(line: &str) -> Result<BTreeMap<String, String>, String> {
     for pair in split_words(line)? {
         let (k, v) = pair
             .split_once('=')
-            .ok_or_else(|| format!("Variable sin «=»: «{pair}»"))?;
+            .ok_or_else(|| tr!("Variable without “=”: “{pair}”", pair = pair))?;
         env.insert(k.to_string(), v.to_string());
     }
     Ok(env)
@@ -3331,7 +3563,7 @@ fn split_words(line: &str) -> Result<Vec<String>, String> {
         }
     }
     if quote.is_some() {
-        return Err("Faltan comillas de cierre".into());
+        return Err(tr!("Missing closing quote").into());
     }
     if started {
         words.push(word);

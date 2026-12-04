@@ -112,7 +112,7 @@ const CMD_TIMEOUT: Duration = Duration::from_secs(30);
 /// One request on a fresh control connection with an explicit timeout;
 /// `{"ok":false}` is an error.
 pub fn request_timeout(req: &Value, timeout: Duration) -> Result<Value, String> {
-    let mut s = UnixStream::connect(control()).map_err(|e| format!("la VM de gateways no está en marcha ({e})"))?;
+    let mut s = UnixStream::connect(control()).map_err(|e| tr!("the gateway VM isn't running ({e})", e = e))?;
     s.set_read_timeout(Some(timeout)).ok();
     s.set_write_timeout(Some(timeout)).ok();
     writeln!(s, "{req}").map_err(|e| e.to_string())?;
@@ -121,11 +121,11 @@ pub fn request_timeout(req: &Value, timeout: Duration) -> Result<Value, String> 
         .take(1 << 20)
         .read_line(&mut line)
         .map_err(|e| e.to_string())?;
-    let v: Value = serde_json::from_str(&line).map_err(|_| "respuesta no válida de la VM".to_string())?;
+    let v: Value = serde_json::from_str(&line).map_err(|_| tr!("invalid answer from the VM").to_string())?;
     if v["ok"] == true {
         Ok(v)
     } else {
-        Err(v["error"].as_str().unwrap_or("error desconocido").to_string())
+        Err(v["error"].as_str().unwrap_or(tr!("unknown error")).to_string())
     }
 }
 
@@ -187,17 +187,17 @@ fn ensure_running_cancelable(progress: &dyn Fn(&str), cancelled: &dyn Fn() -> bo
     let _leader = {
         let mut starting = lock.lock().unwrap_or_else(|e| e.into_inner());
         if *starting {
-            progress("Esperando a que arranque la VM de gateways…");
+            progress(tr!("Waiting for the gateway VM to start…"));
             let wait_start = Instant::now();
             while *starting {
                 if cancelled() {
-                    return Err("arranque de la VM cancelado".into());
+                    return Err(tr!("VM start cancelled").into());
                 }
                 if running() {
                     return Ok(());
                 }
                 if wait_start.elapsed() > START_TIMEOUT {
-                    return Err(format!("la VM de gateways no arranca (mira {})", log_path().display()));
+                    return Err(tr!("the gateway VM doesn't start (see {})", log_path().display()));
                 }
                 let (guard, _) = cv
                     .wait_timeout(starting, Duration::from_millis(250))
@@ -211,7 +211,7 @@ fn ensure_running_cancelable(progress: &dyn Fn(&str), cancelled: &dyn Fn() -> bo
             // Previous leader failed: take over and retry cleanly.
             let mut starting = lock.lock().unwrap_or_else(|e| e.into_inner());
             if *starting {
-                return Err("la VM de gateways ya está arrancando".into());
+                return Err(tr!("the gateway VM is already starting").into());
             }
             *starting = true;
             StartLeader
@@ -223,7 +223,7 @@ fn ensure_running_cancelable(progress: &dyn Fn(&str), cancelled: &dyn Fn() -> bo
     if running() {
         return Ok(());
     }
-    progress("Arrancando la VM de gateways…");
+    progress(tr!("Starting the gateway VM…"));
     std::fs::create_dir_all(base()).map_err(|e| format!("{}: {e}", base().display()))?;
     let initial_log_offset = log_size();
     let log = std::fs::OpenOptions::new()
@@ -244,7 +244,7 @@ fn ensure_running_cancelable(progress: &dyn Fn(&str), cancelled: &dyn Fn() -> bo
             Ok(())
         });
     }
-    let mut child = Some(cmd.spawn().map_err(|e| format!("no se puede arrancar la VM: {e}"))?);
+    let mut child = Some(cmd.spawn().map_err(|e| tr!("can't start the VM: {e}", e = e))?);
     let start = Instant::now();
     let mut shown = String::new();
     loop {
@@ -263,7 +263,7 @@ fn ensure_running_cancelable(progress: &dyn Fn(&str), cancelled: &dyn Fn() -> bo
                     let _ = c.wait();
                 });
             }
-            return Err("arranque de la VM cancelado".into());
+            return Err(tr!("VM start cancelled").into());
         }
         if let Some(c) = child.as_mut()
             && let Ok(Some(status)) = c.try_wait()
@@ -277,11 +277,11 @@ fn ensure_running_cancelable(progress: &dyn Fn(&str), cancelled: &dyn Fn() -> bo
             // still starting up; keep waiting until START_TIMEOUT instead of failing.
             if !status.success() {
                 let why = last_log_line_since(initial_log_offset).unwrap_or_else(|| status.to_string());
-                return Err(format!("la VM de gateways no arranca: {why}"));
+                return Err(tr!("the gateway VM doesn't start: {why}", why = why));
             }
         }
         if start.elapsed() > START_TIMEOUT {
-            return Err(format!("la VM de gateways no arranca (mira {})", log_path().display()));
+            return Err(tr!("the gateway VM doesn't start (see {})", log_path().display()));
         }
         if let Some(line) = last_log_line_since(initial_log_offset)
             && line != shown
@@ -327,8 +327,8 @@ fn vpn_request(gw: &Gateway) -> Result<Value, String> {
     let password = || crate::keychain::get(&password_account(&gw.id)).unwrap_or_default();
     let config = || {
         crate::keychain::get(&config_account(&gw.id)).ok_or_else(|| {
-            format!(
-                "el gateway «{}» no tiene configuración: impórtala en el gateway",
+            tr!(
+                "the gateway “{}” has no configuration: import it in the gateway",
                 gw.name
             )
         })
@@ -416,7 +416,7 @@ fn vpn_request(gw: &Gateway) -> Result<Value, String> {
             };
             vpn::ipsec_request_with(server, remote_id, &auth, Some(&files.ca), options)
         }
-        _ => Err("no es un gateway de la VM".into()),
+        _ => Err(tr!("not a VM gateway").into()),
     }
 }
 
@@ -544,7 +544,7 @@ fn gateway_up_cancelable(
         };
 
         if !is_leader {
-            progress(&format!("Esperando a que conecte la VPN «{}»…", gw.name));
+            progress(&tr!("Waiting for the VPN “{}” to connect…", gw.name));
             let mut st = flight.state.lock().unwrap_or_else(|e| e.into_inner());
             loop {
                 match &*st {
@@ -558,7 +558,7 @@ fn gateway_up_cancelable(
                             if let FlightState::Running { waiters } = &mut *st {
                                 *waiters = waiters.saturating_sub(1);
                             }
-                            return Err(format!("conexión a la VPN «{}» cancelada", gw.name));
+                            return Err(tr!("connection to the VPN “{}” cancelled", gw.name));
                         }
                         let (guard, _) = flight
                             .cv
@@ -627,10 +627,10 @@ fn gateway_up_leader(
         {
             match crate::saml::fortinet_cookie(server, trusted_cert, progress, cancelled) {
                 Ok(cookie) => up_req["cookie"] = Value::String(cookie),
-                Err(e) => return (Err(format!("VPN «{}»: {e}", gw.name)), false),
+                Err(e) => return (Err(tr!("VPN “{}”: {e}", gw.name, e = e)), false),
             }
         }
-        progress(&format!("Conectando la VPN «{}»…", gw.name));
+        progress(&tr!("Connecting the VPN “{}”…", gw.name));
         if let Err(e) = request(&json!({ "op": "gw_up", "id": id, "vpn": up_req })) {
             return (Err(e), false);
         }
@@ -649,13 +649,13 @@ fn gateway_up_leader(
             if we_started && !other_waiters {
                 let _ = request(&json!({ "op": "gw_down", "id": id }));
             }
-            return (Err(format!("conexión a la VPN «{}» cancelada", gw.name)), other_waiters);
+            return (Err(tr!("connection to the VPN “{}” cancelled", gw.name)), other_waiters);
         }
         let g = vm_gateways().into_iter().find(|g| g["id"] == id.as_str());
         let state = g
             .as_ref()
             .and_then(|g| g["state"].as_str().map(str::to_string))
-            .unwrap_or_else(|| "down (no existe)".into());
+            .unwrap_or_else(|| "down (missing)".into());
         if state == "up" {
             // The daemon brings it down after this long without streams.
             let idle_s = u64::from(gw.idle_minutes) * 60;
@@ -675,7 +675,7 @@ fn gateway_up_leader(
                 if we_started && !other_waiters {
                     let _ = request(&json!({ "op": "gw_down", "id": id }));
                 }
-                return (Err(format!("VPN «{}»: {e}", gw.name)), other_waiters);
+                return (Err(tr!("VPN “{}”: {e}", gw.name, e = e)), other_waiters);
             }
             start = Instant::now(); // the user's time does not count
             continue;
@@ -713,7 +713,7 @@ fn gateway_up_leader(
                         // Other tabs still wait for this VPN: hand the question
                         // over to one of them instead of failing them all with
                         // the tunnel left waiting for an answer.
-                        return (Err(format!("conexión a la VPN «{}» cancelada", gw.name)), other_waiters);
+                        return (Err(tr!("connection to the VPN “{}” cancelled", gw.name)), other_waiters);
                     }
                 }
             }
@@ -726,12 +726,13 @@ fn gateway_up_leader(
             } else {
                 // Clean up a stuck tunnel so retries work and the VM can still idle-exit.
                 let _ = request(&json!({ "op": "gw_down", "id": id }));
-                "sin respuesta del servidor VPN".into()
+                tr!("no answer from the VPN server").into()
             };
             return (
-                Err(format!(
-                    "la VPN «{}» no conecta: {why}{}{}",
+                Err(tr!(
+                    "the VPN “{}” doesn't connect: {why}{}{}",
                     gw.name,
+                    why = why,
                     if tail.is_empty() { "" } else { "\r\n  " },
                     tail.into_iter().rev().collect::<Vec<_>>().join("\r\n  ")
                 )),
@@ -739,7 +740,7 @@ fn gateway_up_leader(
             );
         }
         if state != last {
-            progress(&format!("VPN «{}»: {}", gw.name, human_state(&state)));
+            progress(&tr!("VPN “{}”: {}", gw.name, crate::i18n::tr(human_state(&state))));
             last = state;
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -776,7 +777,7 @@ fn bring_up(gw: &Gateway, tty: &Tty) -> Result<String, String> {
     let cancelled = || tty.is_closed();
     let ask = |q: &Question| {
         for line in &q.context {
-            tty.info(&format!("VPN «{}»: {line}", gw.name));
+            tty.info(&tr!("VPN “{}”: {line}", gw.name, line = line));
         }
         let prompt = format!("{} ", q.prompt.trim_end());
         crate::ssh::runtime()
@@ -818,8 +819,9 @@ pub fn console_session(gw: Gateway) -> crate::session::Session {
                 Ok(_) => {
                     set_link(&link, LINK_UP);
                     tty.print(&format!(
-                        "\x1b[32mVPN «{}» conectada.\x1b[0m \x1b[2mEsta pestaña se cierra sola.\x1b[0m\n",
-                        gw.name
+                        "\x1b[32m{}\x1b[0m \x1b[2m{}\x1b[0m\n",
+                        tr!("VPN “{}” connected.", gw.name),
+                        tr!("This tab closes by itself."),
                     ));
                     std::thread::sleep(Duration::from_secs(2));
                     break;
@@ -830,7 +832,7 @@ pub fn console_session(gw: Gateway) -> crate::session::Session {
                     }
                     set_link(&link, LINK_DOWN);
                     tty.error(&e);
-                    tty.info(crate::session::RECONNECT_HINT);
+                    tty.info(crate::i18n::tr(crate::session::RECONNECT_HINT));
                     if !crate::session::wait_reconnect_choice(&keys_rx) {
                         break;
                     }
@@ -847,7 +849,7 @@ pub async fn connect(gw: &Gateway, host: &str, port: u16, tty: &Tty) -> Result<B
     let (gw, host, tty2) = (gw.clone(), host.to_string(), tty.clone());
     let std_stream = tokio::task::spawn_blocking(move || -> Result<UnixStream, String> {
         let id = bring_up(&gw, &tty2)?;
-        open_stream(&id, &host, port).map_err(|e| format!("gateway «{}»: {e}", gw.name))
+        open_stream(&id, &host, port).map_err(|e| tr!("gateway “{}”: {e}", gw.name, e = e))
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -869,23 +871,24 @@ pub fn open_stream(vm_id: &str, host: &str, port: u16) -> Result<UnixStream, Str
     )
     .map_err(|e| e.to_string())?;
     let line = rusty_vmm::bridge::read_line_unbuffered(&mut s).map_err(|e| e.to_string())?;
-    let v: Value = serde_json::from_str(&line).map_err(|_| "respuesta no válida de la VM".to_string())?;
+    let v: Value = serde_json::from_str(&line).map_err(|_| tr!("invalid answer from the VM").to_string())?;
     if v["ok"] != true {
-        return Err(v["error"].as_str().unwrap_or("error desconocido").to_string());
+        return Err(v["error"].as_str().unwrap_or(tr!("unknown error")).to_string());
     }
     s.set_read_timeout(None).ok();
     s.set_write_timeout(None).ok();
     Ok(s)
 }
 
-/// Short Spanish label of an agent state.
+/// Short label of an agent state, in English: `connected`, `connecting` or
+/// `down` (show it through `i18n::tr`).
 pub fn human_state(state: &str) -> &'static str {
     if state == "up" {
-        "conectada"
+        "connected"
     } else if state.starts_with("starting") || state.starts_with("connecting") {
-        "conectando"
+        "connecting"
     } else {
-        "caída"
+        "down"
     }
 }
 
@@ -926,8 +929,8 @@ fn poll_once() -> HashMap<String, TunnelState> {
             let id = g["id"].as_str()?.rsplit_once('.')?.0.to_string();
             let state = g["state"].as_str().unwrap_or_default();
             let st = match human_state(state) {
-                "conectada" => TunnelState::Up,
-                "conectando" => TunnelState::Connecting,
+                "connected" => TunnelState::Up,
+                "connecting" => TunnelState::Connecting,
                 _ => TunnelState::Down(sanitize_server_text(state)),
             };
             Some((id, st))

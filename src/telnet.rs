@@ -25,7 +25,7 @@ impl Enter {
     pub const ALL: [Enter; 4] = [Enter::CrNul, Enter::CrLf, Enter::Lf, Enter::Cr];
     pub fn label(self) -> &'static str {
         match self {
-            Enter::CrNul => "Estándar (CR NUL)",
+            Enter::CrNul => tr!("Standard (CR NUL)"),
             Enter::CrLf => "CR+LF",
             Enter::Lf => "LF",
             Enter::Cr => "CR",
@@ -48,9 +48,9 @@ impl LocalEcho {
     pub const ALL: [LocalEcho; 3] = [LocalEcho::Off, LocalEcho::Auto, LocalEcho::On];
     pub fn label(self) -> &'static str {
         match self {
-            LocalEcho::Off => "No",
-            LocalEcho::Auto => "Si el servidor no lo hace",
-            LocalEcho::On => "Siempre",
+            LocalEcho::Off => tr!("Off"),
+            LocalEcho::Auto => tr!("If the server doesn't"),
+            LocalEcho::On => tr!("Always"),
         }
     }
 }
@@ -369,13 +369,19 @@ pub fn connect_session(
             set_link(&link, LINK_DOWN);
             say(format!("\n\x1b[31m{e}\x1b[0m\n"));
             if was_up && opts.auto_reconnect {
-                say(format!("\x1b[2m{}\x1b[0m\n", crate::session::AUTO_RECONNECT_HINT));
+                say(format!(
+                    "\x1b[2m{}\x1b[0m\n",
+                    crate::i18n::tr(crate::session::AUTO_RECONNECT_HINT)
+                ));
                 if crate::session::auto_reconnect_countdown_blocking(&keys_rx) {
                     say("\n".into());
                     continue;
                 }
             }
-            say(format!("\x1b[2m{}\x1b[0m\n", crate::session::RECONNECT_HINT));
+            say(format!(
+                "\x1b[2m{}\x1b[0m\n",
+                crate::i18n::tr(crate::session::RECONNECT_HINT)
+            ));
             if !crate::session::wait_reconnect_choice(&keys_rx) {
                 break;
             }
@@ -400,13 +406,25 @@ fn run_once(
     link: &crate::session::Link,
     say: &dyn Fn(String),
 ) -> Option<String> {
-    say(format!("\x1b[2mConectando a {host}:{port} (telnet)…\x1b[0m\n"));
-    if !matches!(host.trim().to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1") {
-        say("\x1b[33mAviso: Telnet transmite todo el tráfico (incluidas contraseñas) sin cifrar.\x1b[0m\n".into());
+    say(format!(
+        "\x1b[2m{}\x1b[0m\n",
+        tr!("Connecting to {host}:{port} (telnet)…", host = host, port = port)
+    ));
+    if !matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    ) {
+        say(format!(
+            "\x1b[33m{}\x1b[0m\n",
+            tr!("Warning: Telnet sends all traffic (passwords included) unencrypted.")
+        ));
     }
     let stream = match gateway {
         Some(gw) => {
-            say(format!("\x1b[2mSaliendo por el gateway «{}»…\x1b[0m\n", gw.name));
+            say(format!(
+                "\x1b[2m{}\x1b[0m\n",
+                tr!("Going through the gateway “{}”…", gw.name)
+            ));
             // Prompts (an SSH gateway's password) use this tab's screen and keys.
             let tty = crate::ssh::Tty::new(screen_tx.clone(), keys_rx.clone());
             crate::ssh::runtime()
@@ -418,7 +436,7 @@ fn run_once(
             .to_socket_addrs()
             .map_err(|e| e.to_string())
             .and_then(|addrs| {
-                let mut last_err = "dirección no encontrada".to_string();
+                let mut last_err = tr!("address not found").to_string();
                 for addr in addrs {
                     match TcpStream::connect_timeout(&addr, Duration::from_secs(15)) {
                         Ok(s) => return Ok(s),
@@ -441,7 +459,7 @@ fn run_once(
     let naws_on = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let server_echo = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let (Ok(w_stream), Ok(s_stream)) = (stream.try_clone(), stream.try_clone()) else {
-        return Some("No se pudo duplicar el socket.".into());
+        return Some(tr!("Couldn't duplicate the socket.").into());
     };
     let writer = Arc::new(Mutex::new(w_stream));
     let (stop_tx, stop_rx) = flume::bounded::<()>(1);
@@ -507,13 +525,13 @@ fn run_once(
                 if let Sock::Gateway(gs) = &reader
                     && let Some(err) = gs.relay_error()
                 {
-                    failure = Some(format!("Conexión perdida (gateway): {err}"));
+                    failure = Some(tr!("Connection lost (gateway): {err}", err = err));
                 }
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
             Err(e) => {
-                failure = Some(format!("Conexión perdida: {e}"));
+                failure = Some(tr!("Connection lost: {e}", e = e));
                 break;
             }
             Ok(n) if opts.raw => {
@@ -680,7 +698,7 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(5), "{}", screen());
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(screen().contains("gateway «Prueba»"), "{}", screen());
+        assert!(screen().contains("gateway “Prueba”"), "{}", screen());
         s.write(b"ana\r".to_vec());
         let got = srv.join().unwrap();
         assert!(got.windows(5).any(|w| w == [b'a', b'n', b'a', b'\r', 0]));

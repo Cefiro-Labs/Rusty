@@ -19,16 +19,16 @@ use rusty_vmm::saml::{self, Waiter};
 /// Opens an `https://` URL in the user's default browser.
 fn open_browser(url: &str) -> Result<(), String> {
     if !url.starts_with("https://") || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-        return Err("el servidor VPN dio una dirección de inicio de sesión no válida".into());
+        return Err(tr!("the VPN server gave an invalid sign-in address").into());
     }
     let status = std::process::Command::new("/usr/bin/open")
         .arg(url)
         .status()
-        .map_err(|e| format!("no se puede abrir el navegador: {e}"))?;
+        .map_err(|e| tr!("can't open the browser: {e}", e = e))?;
     if status.success() {
         Ok(())
     } else {
-        Err(format!("no se puede abrir el navegador ({status})"))
+        Err(tr!("can't open the browser ({status})", status = status))
     }
 }
 
@@ -41,7 +41,7 @@ pub fn fortinet_cookie(
 ) -> Result<String, String> {
     let waiter = Waiter::bind(saml::FORTINET_PORT)?;
     let url = saml::fortinet_login_url(server);
-    progress(&format!("Inicia sesión en el navegador ({url})…"));
+    progress(&tr!("Sign in in the browser ({url})…", url = url));
     open_browser(&url)?;
     let mut redirect = waiter.wait(
         saml::LOGIN_TIMEOUT,
@@ -49,11 +49,11 @@ pub fn fortinet_cookie(
         cancelled,
     )?;
     let id = saml::fortinet_session_id(&redirect.request_line).unwrap_or_default();
-    progress("Sesión iniciada en el navegador; validándola con el FortiGate…");
+    progress(tr!("Signed in in the browser; validating it with the FortiGate…"));
     let result = fortinet_exchange(server, trusted_cert, &id);
     let page = match &result {
-        Ok(_) => "Sesión iniciada. Ya puedes volver a Rusty: la VPN se está conectando.".to_string(),
-        Err(e) => format!("No se pudo iniciar la sesión en la VPN: {e}"),
+        Ok(_) => tr!("Signed in. You can go back to Rusty: the VPN is connecting.").to_string(),
+        Err(e) => tr!("Couldn't sign in to the VPN: {e}", e = e),
     };
     let _ = saml::reply(&mut redirect.stream, "200 OK", &page);
     result
@@ -68,14 +68,14 @@ pub fn anyconnect_login(
     cancelled: &dyn Fn() -> bool,
 ) -> Result<(), String> {
     let waiter = Waiter::bind(saml::ANYCONNECT_PORT)?;
-    progress("Inicia sesión en el navegador…");
+    progress(tr!("Sign in in the browser…"));
     open_browser(url)?;
     let redirect = waiter.wait(saml::LOGIN_TIMEOUT, &saml::is_anyconnect_redirect, cancelled)?;
-    progress("Sesión iniciada en el navegador; entregándola a la VPN…");
+    progress(tr!("Signed in in the browser; handing it to the VPN…"));
     let upstream = crate::vmd::open_stream(vm_id, "127.0.0.1", saml::ANYCONNECT_PORT)?;
     upstream.set_read_timeout(Some(Duration::from_secs(30))).ok();
     upstream.set_write_timeout(Some(Duration::from_secs(10))).ok();
-    saml::relay(redirect, upstream).map_err(|e| format!("no se pudo entregar el inicio de sesión a la VPN: {e}"))
+    saml::relay(redirect, upstream).map_err(|e| tr!("couldn't hand the sign-in to the VPN: {e}", e = e))
 }
 
 /// `GET /remote/saml/auth_id?id=…` on the FortiGate, over TLS checked like
@@ -109,7 +109,7 @@ fn fortinet_exchange(server: &str, trusted_cert: &str, id: &str) -> Result<Strin
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
     let name = rustls::pki_types::ServerName::try_from(host.to_string())
-        .map_err(|_| format!("nombre de servidor no válido: {host}"))?;
+        .map_err(|_| tr!("invalid server name: {host}", host = host))?;
     let conn = rustls::ClientConnection::new(Arc::new(config), name).map_err(|e| e.to_string())?;
     let tcp = TcpStream::connect((host, port)).map_err(|e| format!("{server}: {e}"))?;
     tcp.set_read_timeout(Some(Duration::from_secs(20))).ok();
@@ -122,8 +122,7 @@ fn fortinet_exchange(server: &str, trusted_cert: &str, id: &str) -> Result<Strin
     };
     write!(
         tls,
-        "GET /remote/saml/auth_id?id={id} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: Mozilla/5.0 SV1\r\n\
-         Accept: */*\r\nConnection: close\r\n\r\n"
+        "GET /remote/saml/auth_id?id={id} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: Mozilla/5.0 SV1\r\nAccept: */*\r\nConnection: close\r\n\r\n"
     )
     .map_err(|e| format!("{server}: {e}"))?;
     let mut response = Vec::new();
@@ -146,8 +145,8 @@ fn fortinet_exchange(server: &str, trusted_cert: &str, id: &str) -> Result<Strin
     let text = String::from_utf8_lossy(&response);
     match saml::svpncookie(&text) {
         Some(cookie) => Ok(format!("SVPNCOOKIE={cookie}")),
-        None => Err(format!(
-            "el FortiGate no aceptó el inicio de sesión (HTTP {})",
+        None => Err(tr!(
+            "the FortiGate didn't accept the sign-in (HTTP {})",
             saml::status_code(&text).map_or("?".into(), |c| c.to_string())
         )),
     }
@@ -195,9 +194,10 @@ impl rustls::client::danger::ServerCertVerifier for Verifier {
         match &self.webpki {
             Some(v) => v
                 .verify_server_cert(end_entity, intermediates, server_name, ocsp, now)
-                .map_err(|e| rustls::Error::General(format!("{e} (huella SHA-256 {digest})"))),
-            None => Err(rustls::Error::General(format!(
-                "certificado no reconocido (SHA-256 {digest})"
+                .map_err(|e| rustls::Error::General(tr!("{e} (SHA-256 fingerprint {digest})", e = e, digest = digest))),
+            None => Err(rustls::Error::General(tr!(
+                "unrecognized certificate (SHA-256 {digest})",
+                digest = digest
             ))),
         }
     }

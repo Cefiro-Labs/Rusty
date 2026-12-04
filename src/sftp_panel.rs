@@ -44,10 +44,10 @@ impl OnExists {
     pub const ALL: [OnExists; 4] = [OnExists::Ask, OnExists::Overwrite, OnExists::Skip, OnExists::IfNewer];
     pub fn label(self) -> &'static str {
         match self {
-            OnExists::Ask => "Preguntar",
-            OnExists::Overwrite => "Sobrescribir",
-            OnExists::Skip => "Saltar",
-            OnExists::IfNewer => "Solo si es más nuevo",
+            OnExists::Ask => tr!("Ask"),
+            OnExists::Overwrite => tr!("Overwrite"),
+            OnExists::Skip => tr!("Skip"),
+            OnExists::IfNewer => tr!("Only if newer"),
         }
     }
 }
@@ -558,7 +558,7 @@ pub async fn upload_dir(
     let name = local
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
-        .ok_or("carpeta sin nombre")?;
+        .ok_or(tr!("folder without a name"))?;
     let (dirs, files) = walk_local(local);
     on_total(files.iter().map(|f| f.2).sum());
     let base = join_remote(remote_parent, &name);
@@ -571,7 +571,7 @@ pub async fn upload_dir(
         };
         // Already existing folders are fine.
         if sftp.create_dir(target.clone()).await.is_err() && !sftp.try_exists(target.clone()).await.unwrap_or(false) {
-            return Err(format!("no se pudo crear {target}"));
+            return Err(tr!("couldn't create {target}", target = target));
         }
     }
     let jobs: Vec<(PathBuf, String)> = files.into_iter().map(|(p, rel, _)| (p, join_remote(&base, &rel))).collect();
@@ -582,18 +582,13 @@ pub async fn upload_dir(
 /// Rejects path traversal (`..`, `.`), the separator `/`, NUL bytes, and absolute paths.
 /// A backslash is an ordinary character in a name, both on the server and on macOS.
 fn validate_remote_name(name: &str) -> Result<&str, String> {
-    if name.is_empty()
-        || name == "."
-        || name == ".."
-        || name.contains('/')
-        || name.contains('\0')
-    {
-        return Err(format!("nombre de archivo remoto no válido: «{name}»"));
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(tr!("invalid remote file name: “{name}”", name = name));
     }
     let mut comps = Path::new(name).components();
     match (comps.next(), comps.next()) {
         (Some(std::path::Component::Normal(_)), None) => Ok(name),
-        _ => Err(format!("nombre de archivo remoto inseguro: «{name}»")),
+        _ => Err(tr!("unsafe remote file name: “{name}”", name = name)),
     }
 }
 
@@ -609,7 +604,7 @@ async fn walk_remote(sftp: &SftpSession, root: &str) -> Result<RemoteTree, Strin
     let mut seen = 0usize;
     while let Some((dir, rel, depth)) = stack.pop() {
         if depth > MAX_DEPTH {
-            return Err("árbol de carpetas demasiado profundo (>64 niveles)".into());
+            return Err(tr!("folder tree too deep (>64 levels)").into());
         }
         dirs.push(rel.clone());
         for e in sftp.read_dir(dir.clone()).await.map_err(|e| e.to_string())? {
@@ -620,7 +615,7 @@ async fn walk_remote(sftp: &SftpSession, root: &str) -> Result<RemoteTree, Strin
             validate_remote_name(&name)?;
             seen += 1;
             if seen > MAX_ENTRIES {
-                return Err("demasiados elementos en la carpeta (>50.000)".into());
+                return Err(tr!("too many items in the folder (>50,000)").into());
             }
             let m = e.metadata();
             let r = if rel.is_empty() {
@@ -849,7 +844,7 @@ impl SftpPanel {
             _sub: sub,
         };
         match source {
-            None => panel.status = Some("Esta pestaña no es SSH. Enfoca una pestaña SSH para ver sus archivos.".into()),
+            None => panel.status = Some(tr!("This tab isn't SSH. Focus an SSH tab to see its files.").into()),
             Some(src) => {
                 panel.label = src.label.clone();
                 panel.show_hidden = src.options.show_hidden;
@@ -878,7 +873,7 @@ impl SftpPanel {
             self.open(handle, cx);
             return;
         }
-        self.status = Some("Esperando a que la pestaña SSH termine de conectar…".into());
+        self.status = Some(tr!("Waiting for the SSH tab to finish connecting…").into());
         self.failed = false;
         cx.notify();
         let task = cx.spawn(async move |this, cx| {
@@ -900,7 +895,7 @@ impl SftpPanel {
     fn open(&mut self, handle: SshHandle, cx: &mut Context<Self>) {
         self.failed = false;
         self.loading = true;
-        self.status = Some("Abriendo SFTP…".into());
+        self.status = Some(tr!("Opening SFTP…").into());
         self.handle = Some(handle.clone());
         let task = cx.spawn(async move |this, cx| {
             let res = on_tokio(async move {
@@ -933,7 +928,7 @@ impl SftpPanel {
                 }
                 Err(e) => {
                     p.loading = false;
-                    p.status = Some(format!("No se pudo abrir SFTP: {e}"));
+                    p.status = Some(tr!("Couldn't open SFTP: {e}", e = e));
                     p.failed = true;
                     cx.notify();
                 }
@@ -1069,7 +1064,7 @@ impl SftpPanel {
     fn download(&mut self, entry: &Entry, cx: &mut Context<Self>) {
         let Some(sftp) = self.sftp.clone() else { return };
         let Ok(safe_name) = validate_remote_name(&entry.name) else {
-            self.status = Some(format!("Nombre remoto no válido: {}", entry.name));
+            self.status = Some(tr!("Invalid remote name: {}", entry.name));
             cx.notify();
             return;
         };
@@ -1111,24 +1106,28 @@ impl SftpPanel {
                 let _ = t2.send(Progress::Bytes(idx, n));
             };
             let r = if is_dir {
-                download_dir(&sftp, &remote, &local, &cancel, &x, total, bytes).await.map(|d| {
-                    let mut notes = Vec::new();
-                    if d.symlinks > 0 {
-                        notes.push(format!("{} enlace(s) simbólico(s) sin descargar", d.symlinks));
-                    }
-                    if d.skipped > 0 {
-                        notes.push(format!("{} archivo(s) ya existían y se han saltado", d.skipped));
-                    }
-                    if !notes.is_empty() {
-                        let _ = tx.send(Progress::Note(idx, notes.join(" · ")));
-                    }
-                })
+                download_dir(&sftp, &remote, &local, &cancel, &x, total, bytes)
+                    .await
+                    .map(|d| {
+                        let mut notes = Vec::new();
+                        if d.symlinks > 0 {
+                            notes.push(tr!("{} symbolic link(s) not downloaded", d.symlinks));
+                        }
+                        if d.skipped > 0 {
+                            notes.push(tr!("{} file(s) already existed and were skipped", d.skipped));
+                        }
+                        if !notes.is_empty() {
+                            let _ = tx.send(Progress::Note(idx, notes.join(" · ")));
+                        }
+                    })
             } else {
-                download_file(&sftp, remote, &local, &cancel, &x, bytes).await.map(|copied| {
-                    if !copied {
-                        let _ = tx.send(Progress::Note(idx, "Ya existía; no se ha descargado".into()));
-                    }
-                })
+                download_file(&sftp, remote, &local, &cancel, &x, bytes)
+                    .await
+                    .map(|copied| {
+                        if !copied {
+                            let _ = tx.send(Progress::Note(idx, tr!("Already existed; not downloaded").into()));
+                        }
+                    })
             };
             let _ = tx.send(Progress::Finished(idx, r));
         });
@@ -1170,17 +1169,24 @@ impl SftpPanel {
                     let _ = t2.send(Progress::Bytes(idx, n));
                 };
                 let r = if is_dir {
-                    upload_dir(&sftp, &local, &cwd, &cancel, &x, total, bytes).await.map(|skipped| {
-                        if skipped > 0 {
-                            let _ = tx.send(Progress::Note(idx, format!("{skipped} archivo(s) ya existían y se han saltado")));
-                        }
-                    })
+                    upload_dir(&sftp, &local, &cwd, &cancel, &x, total, bytes)
+                        .await
+                        .map(|skipped| {
+                            if skipped > 0 {
+                                let _ = tx.send(Progress::Note(
+                                    idx,
+                                    tr!("{skipped} file(s) already existed and were skipped", skipped = skipped),
+                                ));
+                            }
+                        })
                 } else {
-                    upload_file(&sftp, &local, join_remote(&cwd, &name), &cancel, &x, bytes).await.map(|copied| {
-                        if !copied {
-                            let _ = tx.send(Progress::Note(idx, "Ya existía; no se ha subido".into()));
-                        }
-                    })
+                    upload_file(&sftp, &local, join_remote(&cwd, &name), &cancel, &x, bytes)
+                        .await
+                        .map(|copied| {
+                            if !copied {
+                                let _ = tx.send(Progress::Note(idx, tr!("Already existed; not uploaded").into()));
+                            }
+                        })
                 };
                 let _ = tx.send(Progress::Finished(idx, r));
             });
@@ -1204,15 +1210,15 @@ impl SftpPanel {
             return;
         }
         let title = if clashes.len() == 1 {
-            format!("«{}» ya existe en el servidor", clashes[0])
+            tr!("“{}” already exists on the server", clashes[0])
         } else {
-            format!("{} elementos ya existen en el servidor", clashes.len())
+            tr!("{} items already exist on the server", clashes.len())
         };
         let answer = window.prompt(
             PromptLevel::Warning,
             &title,
-            Some("Si continúas se sobrescribirán los archivos con el mismo nombre."),
-            &["Sobrescribir", "Cancelar"],
+            Some(tr!("If you continue, files with the same name will be overwritten.")),
+            &[tr!("Overwrite"), tr!("Cancel")],
             cx,
         );
         let task = cx.spawn(async move |this, cx| {
@@ -1229,7 +1235,7 @@ impl SftpPanel {
             files: !folders,
             directories: folders,
             multiple: true,
-            prompt: Some("Subir".into()),
+            prompt: Some(tr!("Upload").into()),
         });
         let task = cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
@@ -1265,15 +1271,15 @@ impl SftpPanel {
         let this = cx.entity().downgrade();
         let cwd = self.cwd.clone();
         window.defer(cx, move |window, cx| {
-            prompt_text(window, cx, "Nueva carpeta", "", "Crear", move |name, _, cx| {
+            prompt_text(window, cx, tr!("New folder"), "", tr!("Create"), move |name, _, cx| {
                 let name = name.trim().to_string();
                 if validate_remote_name(&name).is_err() {
-                    return Err("Nombre no válido.".into());
+                    return Err(tr!("Invalid name.").into());
                 }
                 let path = join_remote(&cwd, &name);
                 let _ = this.update(cx, |p, cx| {
                     p.remote_op(
-                        "No se pudo crear",
+                        tr!("Couldn't create"),
                         move |s| async move { s.create_dir(path).await.map_err(|e| e.to_string()) },
                         cx,
                     )
@@ -1288,11 +1294,11 @@ impl SftpPanel {
         let cwd = self.cwd.clone();
         window.defer(cx, move |window, cx| {
             let old = entry.name.clone();
-            let title = format!("Renombrar «{old}»");
-            prompt_text(window, cx, title, old.clone(), "Renombrar", move |name, _, cx| {
+            let title = tr!("Rename “{old}”", old = old);
+            prompt_text(window, cx, title, old.clone(), tr!("Rename"), move |name, _, cx| {
                 let name = name.trim().to_string();
                 if name.is_empty() {
-                    return Err("Nombre no válido.".into());
+                    return Err(tr!("Invalid name.").into());
                 }
                 // A path moves the file; a plain name renames it here.
                 let to = if name.starts_with('/') {
@@ -1303,7 +1309,7 @@ impl SftpPanel {
                 let from = join_remote(&cwd, &old);
                 let _ = this.update(cx, |p, cx| {
                     p.remote_op(
-                        "No se pudo renombrar",
+                        tr!("Couldn't rename"),
                         move |s| async move { s.rename(from, to).await.map_err(|e| e.to_string()) },
                         cx,
                     )
@@ -1320,16 +1326,16 @@ impl SftpPanel {
         let current = mode.map(|m| format!("{m:o}")).unwrap_or_else(|| "644".into());
         let shown = mode.map(|m| format!(" ({})", mode_string(m))).unwrap_or_default();
         window.defer(cx, move |window, cx| {
-            let title = format!("Permisos de «{}»{shown}", entry.name);
-            prompt_text(window, cx, title, current, "Aplicar", move |text, _, cx| {
+            let title = tr!("Permissions of “{}”{shown}", entry.name, shown = shown);
+            prompt_text(window, cx, title, current, tr!("Apply"), move |text, _, cx| {
                 let mode = u32::from_str_radix(text.trim(), 8)
                     .ok()
                     .filter(|m| *m <= 0o7777)
-                    .ok_or_else(|| "Escribe los permisos en octal, p. ej. 644 o 755.".to_string())?;
+                    .ok_or_else(|| tr!("Enter the permissions in octal, e.g. 644 or 755.").to_string())?;
                 let path = path.clone();
                 let _ = this.update(cx, |p, cx| {
                     p.remote_op(
-                        "No se pudieron cambiar los permisos",
+                        tr!("Couldn't change the permissions"),
                         move |s| async move {
                             let attrs = FileAttributes {
                                 permissions: Some(mode),
@@ -1348,15 +1354,15 @@ impl SftpPanel {
     fn delete(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
         let remote = join_remote(&self.cwd, &entry.name);
         let detail = if entry.is_dir {
-            "Se borrará la carpeta con todo su contenido en el servidor. No se puede deshacer."
+            tr!("The folder and everything in it will be deleted on the server. This can't be undone.")
         } else {
-            "Se borrará en el servidor y no se puede deshacer."
+            tr!("It will be deleted on the server and can't be undone.")
         };
         let answer = window.prompt(
             PromptLevel::Warning,
-            &format!("¿Borrar «{}»?", entry.name),
+            &tr!("Delete “{}”?", entry.name),
             Some(detail),
-            &["Borrar", "Cancelar"],
+            &[tr!("Delete"), tr!("Cancel")],
             cx,
         );
         let task = cx.spawn(async move |this, cx| {
@@ -1366,7 +1372,7 @@ impl SftpPanel {
             let is_dir = entry.is_dir;
             let _ = this.update(cx, |p, cx| {
                 p.remote_op(
-                    "No se pudo borrar",
+                    tr!("Couldn't delete"),
                     move |s| async move {
                         if is_dir {
                             remove_dir_all(&s, &remote).await
@@ -1387,7 +1393,7 @@ impl SftpPanel {
     fn edit(&mut self, entry: &Entry, cx: &mut Context<Self>) {
         let Some(sftp) = self.sftp.clone() else { return };
         let Ok(safe_name) = validate_remote_name(&entry.name) else {
-            self.status = Some(format!("Nombre remoto no válido: {}", entry.name));
+            self.status = Some(tr!("Invalid remote name: {}", entry.name));
             cx.notify();
             return;
         };
@@ -1407,7 +1413,12 @@ impl SftpPanel {
             let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
         }
         let local = dir.join(safe_name);
-        let (idx, cancel) = self.new_transfer(format!("{safe_name} (editar)"), Dir::Down, entry.size, None);
+        let (idx, cancel) = self.new_transfer(
+            tr!("{safe_name} (edit)", safe_name = safe_name),
+            Dir::Down,
+            entry.size,
+            None,
+        );
         let tx = self.progress_tx.clone();
         let (l, r) = (local.clone(), remote.clone());
         let task = cx.spawn(async move |this, cx| {
@@ -1466,7 +1477,7 @@ impl SftpPanel {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
             let total = std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
-            let (idx, cancel) = self.new_transfer(format!("{name} (guardado)"), Dir::Up, total, None);
+            let (idx, cancel) = self.new_transfer(tr!("{name} (saved)", name = name), Dir::Up, total, None);
             let tx = self.progress_tx.clone();
             let sftp = sftp.clone();
             runtime().spawn(async move {
@@ -1512,26 +1523,30 @@ impl SftpPanel {
         };
         let mut items = Vec::new();
         if entry.is_dir {
-            items.push(MenuEntry::item("Abrir", act(|p, e, _, cx| p.open_entry(&e, cx))));
+            items.push(MenuEntry::item(tr!("Open"), act(|p, e, _, cx| p.open_entry(&e, cx))));
             items.push(MenuEntry::item(
-                "Descargar carpeta",
+                tr!("Download folder"),
                 act(|p, e, _, cx| p.download(&e, cx)),
             ));
         } else {
-            items.push(MenuEntry::item("Editar en local", act(|p, e, _, cx| p.edit(&e, cx))));
-            items.push(MenuEntry::item("Descargar", act(|p, e, _, cx| p.download(&e, cx))));
+            items.push(MenuEntry::item(tr!("Edit locally"), act(|p, e, _, cx| p.edit(&e, cx))));
+            items.push(MenuEntry::item(tr!("Download"), act(|p, e, _, cx| p.download(&e, cx))));
         }
         let path = join_remote(&self.cwd, &entry.name);
         items.extend([
             MenuEntry::Separator,
-            MenuEntry::item("Renombrar…", act(|p, e, w, cx| p.rename(e, w, cx))),
-            MenuEntry::item("Permisos…", act(|p, e, w, cx| p.chmod(e, w, cx))),
-            MenuEntry::item("Copiar ruta", move |_, cx| {
+            MenuEntry::item(tr!("Rename…"), act(|p, e, w, cx| p.rename(e, w, cx))),
+            MenuEntry::item(tr!("Permissions…"), act(|p, e, w, cx| p.chmod(e, w, cx))),
+            MenuEntry::item(tr!("Copy path"), move |_, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
             }),
             MenuEntry::Separator,
             MenuEntry::item(
-                if entry.is_dir { "Borrar carpeta…" } else { "Borrar…" },
+                if entry.is_dir {
+                    tr!("Delete folder…")
+                } else {
+                    tr!("Delete…")
+                },
                 act(|p, e, w, cx| p.delete(e, w, cx)),
             )
             .danger(),
@@ -1574,7 +1589,7 @@ impl Render for SftpPanel {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(if self.label.is_empty() {
-                                        "Archivos SFTP".to_string()
+                                        tr!("SFTP files").to_string()
                                     } else {
                                         self.label.clone()
                                     }),
@@ -1589,22 +1604,22 @@ impl Render for SftpPanel {
                                 .gap(px(2.))
                                 .child(
                                     crate::ui::icon_btn("up", "upload", 26., false)
-                                        .tooltip(crate::ui::tooltip("Subir archivos…"))
+                                        .tooltip(crate::ui::tooltip(tr!("Upload files…")))
                                         .on_click(cx.listener(|p, _, window, cx| p.pick_upload(false, window, cx))),
                                 )
                                 .child(
                                     crate::ui::icon_btn("up-folder", "folder-up", 26., false)
-                                        .tooltip(crate::ui::tooltip("Subir carpeta…"))
+                                        .tooltip(crate::ui::tooltip(tr!("Upload folder…")))
                                         .on_click(cx.listener(|p, _, window, cx| p.pick_upload(true, window, cx))),
                                 )
                                 .child(
                                     crate::ui::icon_btn("up-dir", "folder-plus", 26., false)
-                                        .tooltip(crate::ui::tooltip("Nueva carpeta…"))
+                                        .tooltip(crate::ui::tooltip(tr!("New folder…")))
                                         .on_click(cx.listener(|p, _, w, cx| p.mkdir(w, cx))),
                                 )
                                 .child(
                                     crate::ui::icon_btn("refresh", "refresh", 26., false)
-                                        .tooltip(crate::ui::tooltip("Actualizar"))
+                                        .tooltip(crate::ui::tooltip(tr!("Refresh")))
                                         .on_click(cx.listener(|p, _, _, cx| p.refresh(cx))),
                                 ),
                         )
@@ -1617,29 +1632,37 @@ impl Render for SftpPanel {
                         .flex()
                         .items_center()
                         .gap(px(4.))
-                        .child(crate::ui::icon_btn("parent", "arrow-left", 26., false).tooltip(crate::ui::tooltip("Carpeta superior")).on_click(cx.listener(
-                            |p, _, _, cx| {
-                                let parent = parent_remote(&p.cwd);
-                                p.cd(parent, cx)
-                            },
-                        )))
+                        .child(
+                            crate::ui::icon_btn("parent", "arrow-left", 26., false)
+                                .tooltip(crate::ui::tooltip(tr!("Parent folder")))
+                                .on_click(cx.listener(|p, _, _, cx| {
+                                    let parent = parent_remote(&p.cwd);
+                                    p.cd(parent, cx)
+                                })),
+                        )
                         .child(div().flex_1().min_w_0().child(self.path_input.clone()))
-                        .child(crate::ui::icon_btn("home", "home", 26., false).tooltip(crate::ui::tooltip("Carpeta de inicio")).on_click(cx.listener(|p, _, _, cx| {
-                            let h = p.home.clone();
-                            p.cd(h, cx)
-                        })))
-                        .child(crate::ui::icon_btn("term-dir", "target", 26., false).tooltip(crate::ui::tooltip("Ir a la carpeta del terminal")).on_click(cx.listener(
-                            |p, _, _, cx| match p.terminal_dir(cx) {
-                                Some(d) => p.cd(d, cx),
-                                None => {
-                                    p.status = Some(
-                                        "No se conoce el directorio actual del terminal (requiere título o OSC 7)."
-                                            .into(),
-                                    );
-                                    cx.notify();
-                                }
-                            },
-                        )))
+                        .child(
+                            crate::ui::icon_btn("home", "home", 26., false)
+                                .tooltip(crate::ui::tooltip(tr!("Home folder")))
+                                .on_click(cx.listener(|p, _, _, cx| {
+                                    let h = p.home.clone();
+                                    p.cd(h, cx)
+                                })),
+                        )
+                        .child(
+                            crate::ui::icon_btn("term-dir", "target", 26., false)
+                                .tooltip(crate::ui::tooltip(tr!("Go to the terminal's folder")))
+                                .on_click(cx.listener(|p, _, _, cx| match p.terminal_dir(cx) {
+                                    Some(d) => p.cd(d, cx),
+                                    None => {
+                                        p.status = Some(
+                                            tr!("The terminal's current folder is unknown (needs the title or OSC 7).")
+                                                .into(),
+                                        );
+                                        cx.notify();
+                                    }
+                                })),
+                        )
                         .child(
                             crate::ui::icon_btn("hidden", if hidden { "eye" } else { "eye-off" }, 26., hidden)
                                 .on_click(cx.listener(|p, _, _, cx| {
@@ -1668,10 +1691,12 @@ impl Render for SftpPanel {
                     .child(s.clone()),
             );
             if self.failed {
-                list = list.child(div().px(px(16.)).child(
-                    crate::ui::btn("retry", "Reintentar", crate::ui::ButtonKind::Secondary)
-                        .on_click(cx.listener(|p, _, _, cx| p.connect(cx))),
-                ));
+                list = list.child(
+                    div().px(px(16.)).child(
+                        crate::ui::btn("retry", tr!("Retry"), crate::ui::ButtonKind::Secondary)
+                            .on_click(cx.listener(|p, _, _, cx| p.connect(cx))),
+                    ),
+                );
             }
         } else if self.loading && self.entries.is_empty() {
             list = list.child(
@@ -1679,7 +1704,7 @@ impl Render for SftpPanel {
                     .p(px(16.))
                     .text_size(px(12.5))
                     .text_color(to_hsla(t.muted))
-                    .child("Cargando…"),
+                    .child(tr!("Loading…")),
             );
         } else if connected && self.entries.is_empty() {
             list = list.child(
@@ -1699,13 +1724,13 @@ impl Render for SftpPanel {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(to_hsla(t.muted))
-                            .child("Carpeta vacía"),
+                            .child(tr!("Empty folder")),
                     )
                     .child(
                         div()
                             .text_size(px(11.5))
                             .text_color(to_hsla(t.muted))
-                            .child("Arrastra archivos o carpetas aquí para subirlos"),
+                            .child(tr!("Drag files or folders here to upload them")),
                     ),
             );
         }
@@ -1802,7 +1827,7 @@ impl Render for SftpPanel {
                         .text_size(px(11.))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(to_hsla(t.muted))
-                        .child("EDITANDO EN LOCAL"),
+                        .child(tr!("EDITING LOCALLY")),
                 );
             for (i, e) in self.editing.iter().enumerate() {
                 let name = e
@@ -1840,7 +1865,7 @@ impl Render for SftpPanel {
                                 .text_size(px(11.))
                                 .text_color(to_hsla(t.muted))
                                 .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
-                                .child("Dejar")
+                                .child(tr!("Stop"))
                                 .on_click(cx.listener(move |p, _, _, cx| {
                                     if i < p.editing.len() {
                                         let removed = p.editing.remove(i);
@@ -1878,7 +1903,7 @@ impl Render for SftpPanel {
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(to_hsla(t.muted))
-                            .child("TRANSFERENCIAS"),
+                            .child(tr!("TRANSFERS")),
                     )
                     .when(finished > 0, |d| {
                         d.child(
@@ -1891,7 +1916,7 @@ impl Render for SftpPanel {
                                 .text_size(px(11.))
                                 .text_color(to_hsla(t.accent))
                                 .hover(|d| d.bg(to_hsla(t.surface_hover)))
-                                .child("Limpiar")
+                                .child(tr!("Clear"))
                                 .on_click(cx.listener(|p, _, _, cx| {
                                     p.transfers.retain(|t| t.status.is_none());
                                     cx.notify();
@@ -1913,7 +1938,7 @@ impl Render for SftpPanel {
                     None => {
                         let rate = tr.done as f32 / secs;
                         let eta = if tr.total > tr.done && rate > 1.0 && secs > 1.0 {
-                            format!(" · quedan {}", human_duration((tr.total - tr.done) as f32 / rate))
+                            tr!(" · {} left", human_duration((tr.total - tr.done) as f32 / rate))
                         } else {
                             String::new()
                         };
@@ -1921,16 +1946,16 @@ impl Render for SftpPanel {
                     }
                     Some(Ok(())) => {
                         let done = if tr.dir == Dir::Down && tr.local.is_some() {
-                            "Mostrar"
+                            tr!("Show")
                         } else {
-                            "Hecho"
+                            tr!("Done")
                         };
                         match &tr.note {
                             Some(note) => (format!("{done} · {note}"), t.ansi[3]),
                             None => (done.to_string(), t.ansi[2]),
                         }
                     }
-                    Some(Err(e)) if e == CANCELLED => ("Cancelado".to_string(), t.muted),
+                    Some(Err(e)) if e == CANCELLED => (tr!("Cancelled").to_string(), t.muted),
                     Some(Err(e)) => (format!("Error: {e}"), t.ansi[1]),
                 };
                 let reveal = tr
@@ -1970,7 +1995,7 @@ impl Render for SftpPanel {
                                     d.child(
                                         crate::ui::icon_btn(("cancel-transfer", i), "close", 18., false)
                                             .flex_none()
-                                            .tooltip(crate::ui::tooltip("Cancelar"))
+                                            .tooltip(crate::ui::tooltip(tr!("Cancel")))
                                             .on_click(cx.listener(move |p, _, _, cx| p.cancel_transfer(i, cx))),
                                     )
                                 }),

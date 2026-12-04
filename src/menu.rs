@@ -401,7 +401,7 @@ impl Render for PromptDialog {
                     .border_color(to_hsla(t.border))
                     .child(div().flex_1())
                     .child(
-                        crate::ui::btn("p-cancel", "Cancelar", crate::ui::ButtonKind::Secondary)
+                        crate::ui::btn("p-cancel", tr!("Cancel"), crate::ui::ButtonKind::Secondary)
                             .on_click(|_, window, cx| close_modal(window, cx)),
                     )
                     .child(

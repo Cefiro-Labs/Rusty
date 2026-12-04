@@ -18,8 +18,7 @@ pub async fn get_async(id: Option<String>) -> Option<String> {
 }
 
 pub fn try_set(id: &str, password: &str) -> Result<(), String> {
-    set_generic_password(SERVICE, id, password.as_bytes())
-        .map_err(|e| format!("no se pudo guardar en el Llavero: {e}"))
+    set_generic_password(SERVICE, id, password.as_bytes()).map_err(|e| tr!("couldn't save to the Keychain: {e}", e = e))
 }
 
 pub fn set(id: &str, password: &str) {

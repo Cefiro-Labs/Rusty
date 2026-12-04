@@ -64,22 +64,22 @@ impl Display {
     /// Check that a forwarded client presented the fake cookie and return the
     /// setup request to pass to the local X server, carrying the real cookie.
     pub fn rewrite_setup(&self, header: &[u8; SETUP_HEADER], body: &[u8]) -> Result<Vec<u8>, String> {
-        let (name_len, data_len) = setup_lengths(header).ok_or("petición X11 mal formada")?;
+        let (name_len, data_len) = setup_lengths(header).ok_or(tr!("malformed X11 request"))?;
         if body.len() != pad4(name_len) + pad4(data_len) {
-            return Err("petición X11 mal formada".into());
+            return Err(tr!("malformed X11 request").into());
         }
         let name = &body[..name_len];
         let data = &body[pad4(name_len)..pad4(name_len) + data_len];
-        let fake = unhex(&self.fake_cookie).ok_or("cookie X11 no válida")?;
+        let fake = unhex(&self.fake_cookie).ok_or(tr!("invalid X11 cookie"))?;
         if name != AUTH_PROTOCOL.as_bytes() || data != fake.as_slice() {
-            return Err("el cliente X11 remoto no presentó la cookie esperada".into());
+            return Err(tr!("the remote X11 client didn't present the expected cookie").into());
         }
         // Without a real cookie the server either needs none or will refuse.
         let real = match self.cookie.as_deref().and_then(unhex) {
             Some(r) => r,
             None => fake,
         };
-        let len = u16::try_from(real.len()).map_err(|_| "cookie X11 demasiado larga")?;
+        let len = u16::try_from(real.len()).map_err(|_| tr!("X11 cookie too long"))?;
         let mut out = header.to_vec();
         let len_bytes = if header[0] == b'B' { len.to_be_bytes() } else { len.to_le_bytes() };
         out[8..10].copy_from_slice(&len_bytes);
@@ -110,7 +110,7 @@ pub fn parse_display(d: &str) -> Option<(Socket, u32)> {
 
 fn random_cookie() -> Result<String, String> {
     let mut b = [0u8; 16];
-    getrandom_fill(&mut b).map_err(|e| format!("no se pudo generar cookie X11: {e}"))?;
+    getrandom_fill(&mut b).map_err(|e| tr!("couldn't generate an X11 cookie: {e}", e = e))?;
     Ok(b.iter().map(|x| format!("{x:02x}")).collect())
 }
 
@@ -124,22 +124,20 @@ pub fn local_display() -> Result<Display, String> {
     let d = std::env::var("DISPLAY")
         .ok()
         .filter(|d| !d.is_empty())
-        .ok_or("no hay DISPLAY: instala XQuartz y ábrelo para usar X11")?;
+        .ok_or(tr!("no DISPLAY: install XQuartz and open it to use X11"))?;
     if d.starts_with('-') {
-        return Err(format!("DISPLAY no válido: {d}"));
+        return Err(tr!("invalid DISPLAY: {d}", d = d));
     }
-    let (socket, screen) = parse_display(&d).ok_or_else(|| format!("DISPLAY no válido: {d}"))?;
-    let cookie = ["/opt/X11/bin/xauth", "xauth"]
-        .iter()
-        .find_map(|bin| {
-            let out = std::process::Command::new(bin).args(["list", &d]).output().ok()?;
-            let text = String::from_utf8(out.stdout).ok()?;
-            text.lines().find_map(|l| {
-                let mut f = l.split_whitespace();
-                let (_, proto, hex) = (f.next()?, f.next()?, f.next()?);
-                (proto == AUTH_PROTOCOL).then(|| hex.to_string())
-            })
-        });
+    let (socket, screen) = parse_display(&d).ok_or_else(|| tr!("invalid DISPLAY: {d}", d = d))?;
+    let cookie = ["/opt/X11/bin/xauth", "xauth"].iter().find_map(|bin| {
+        let out = std::process::Command::new(bin).args(["list", &d]).output().ok()?;
+        let text = String::from_utf8(out.stdout).ok()?;
+        text.lines().find_map(|l| {
+            let mut f = l.split_whitespace();
+            let (_, proto, hex) = (f.next()?, f.next()?, f.next()?);
+            (proto == AUTH_PROTOCOL).then(|| hex.to_string())
+        })
+    });
     Ok(Display {
         socket,
         screen,

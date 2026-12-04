@@ -31,9 +31,9 @@ fn close(window: &mut Window, cx: &mut App) {
 
 fn placeholder(k: ForwardKind) -> &'static str {
     match k {
-        ForwardKind::Local => "puerto local:destino:puerto  (8080:localhost:80)",
-        ForwardKind::Remote => "puerto remoto:destino local:puerto  (9000:localhost:3000)",
-        ForwardKind::Dynamic => "puerto SOCKS local  (1080)",
+        ForwardKind::Local => tr!("local port:destination:port  (8080:localhost:80)"),
+        ForwardKind::Remote => tr!("remote port:local destination:port  (9000:localhost:3000)"),
+        ForwardKind::Dynamic => tr!("local SOCKS port  (1080)"),
     }
 }
 
@@ -109,14 +109,14 @@ impl Render for ForwardsDialog {
                 div()
                     .text_size(px(12.))
                     .text_color(to_hsla(t.muted))
-                    .child("No hay redirecciones."),
+                    .child(tr!("No forwarding.")),
             );
         }
         for e in entries {
             let (label, color) = match &e.status {
-                Status::Active => ("activa".to_string(), t.ansi[2]),
-                Status::Pending if connected => ("arrancando…".into(), t.muted),
-                Status::Pending => ("al conectar".into(), t.muted),
+                Status::Active => (tr!("active").to_string(), t.ansi[2]),
+                Status::Pending if connected => (tr!("starting…").into(), t.muted),
+                Status::Pending => (tr!("on connect").into(), t.muted),
                 Status::Failed(err) => (format!("error: {err}"), t.ansi[1]),
             };
             let id = e.id;
@@ -192,7 +192,7 @@ impl Render for ForwardsDialog {
                     .pb(px(4.))
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("Redirecciones · {}", self.title)),
+                    .child(tr!("Forwarding · {}", self.title)),
             )
             .child(
                 div()
@@ -200,7 +200,7 @@ impl Render for ForwardsDialog {
                     .pb(px(10.))
                     .text_size(px(11.5))
                     .text_color(to_hsla(t.muted))
-                    .child("Solo para esta pestaña; para que sean fijas, añádelas al perfil."),
+                    .child(tr!("Only for this tab; to keep them, add them to the connection.")),
             )
             .child(div().px(px(16.)).pb(px(12.)).child(list))
             .child(
@@ -212,7 +212,10 @@ impl Render for ForwardsDialog {
                     .gap(px(6.))
                     .child(kinds)
                     .child(div().flex_1().min_w_0().child(self.input.clone()))
-                    .child(crate::ui::btn("fw-add", "Añadir", crate::ui::ButtonKind::Primary).on_click(cx.listener(|d, _, _, cx| d.add(cx)))),
+                    .child(
+                        crate::ui::btn("fw-add", tr!("Add"), crate::ui::ButtonKind::Primary)
+                            .on_click(cx.listener(|d, _, _, cx| d.add(cx))),
+                    ),
             )
             .when_some(self.error.clone(), |d, e| {
                 d.child(
@@ -232,7 +235,10 @@ impl Render for ForwardsDialog {
                     .border_t_1()
                     .border_color(crate::theme::hairline(t))
                     .child(div().flex_1())
-                    .child(crate::ui::btn("fw-close", "Cerrar", crate::ui::ButtonKind::Secondary).on_click(|_, window, cx| close(window, cx))),
+                    .child(
+                        crate::ui::btn("fw-close", tr!("Close"), crate::ui::ButtonKind::Secondary)
+                            .on_click(|_, window, cx| close(window, cx)),
+                    ),
             )
     }
 }

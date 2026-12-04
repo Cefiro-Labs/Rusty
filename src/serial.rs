@@ -20,9 +20,9 @@ impl Parity {
     pub const ALL: [Parity; 3] = [Parity::None, Parity::Even, Parity::Odd];
     pub fn label(self) -> &'static str {
         match self {
-            Parity::None => "Ninguna",
-            Parity::Even => "Par",
-            Parity::Odd => "Impar",
+            Parity::None => tr!("None"),
+            Parity::Even => tr!("Even"),
+            Parity::Odd => tr!("Odd"),
         }
     }
     fn letter(self) -> char {
@@ -46,7 +46,7 @@ impl FlowControl {
     pub const ALL: [FlowControl; 3] = [FlowControl::None, FlowControl::RtsCts, FlowControl::XonXoff];
     pub fn label(self) -> &'static str {
         match self {
-            FlowControl::None => "Ninguno",
+            FlowControl::None => tr!("Disabled"),
             FlowControl::RtsCts => "Hardware (RTS/CTS)",
             FlowControl::XonXoff => "Software (XON/XOFF)",
         }
@@ -268,7 +268,7 @@ impl Resizer for NoResize {
 }
 
 fn open_port(device: &str, baud: u32, o: &SerialOptions) -> std::io::Result<File> {
-    let path = std::ffi::CString::new(device).map_err(|_| std::io::Error::other("ruta no válida"))?;
+    let path = std::ffi::CString::new(device).map_err(|_| std::io::Error::other(tr!("invalid path")))?;
     // SAFETY: plain libc calls on a file descriptor we own.
     unsafe {
         let fd = libc::open(path.as_ptr(), libc::O_RDWR | libc::O_NOCTTY | libc::O_NONBLOCK);
@@ -387,8 +387,12 @@ pub fn connect_session(device: String, baud: u32, opts: SerialOptions) -> Sessio
             set_link(&link, LINK_DOWN);
             if opts.auto_reopen && (was_up || !std::path::Path::new(&device).exists()) {
                 say(format!(
-                    "{}\x1b[31m{e}\x1b[0m\n\x1b[2mEsperando a que vuelva {device}… · Esc para dejar de esperar.\x1b[0m\n",
+                    "{}\x1b[31m{e}\x1b[0m\n\x1b[2m{}\x1b[0m\n",
                     if was_up { "\n" } else { "" },
+                    tr!(
+                        "Waiting for {device} to come back… · Esc to stop waiting.",
+                        device = device
+                    ),
                 ));
                 match wait_for_device(&device, &keys_rx) {
                     Some(true) => continue,
@@ -401,7 +405,10 @@ pub fn connect_session(device: String, baud: u32, opts: SerialOptions) -> Sessio
                     if was_up { "\n" } else { "" },
                 ));
             }
-            say(format!("\x1b[2m{}\x1b[0m\n", crate::session::RECONNECT_HINT));
+            say(format!(
+                "\x1b[2m{}\x1b[0m\n",
+                crate::i18n::tr(crate::session::RECONNECT_HINT)
+            ));
             if !crate::session::wait_reconnect_choice(&keys_rx) {
                 break;
             }
@@ -476,15 +483,20 @@ fn run_once(
     use std::sync::atomic::{AtomicBool, Ordering};
     let port = match open_port(device, baud, opts) {
         Ok(p) => p,
-        Err(e) => return Some(format!("No se pudo abrir {device}: {e}")),
+        Err(e) => return Some(tr!("Couldn't open {device}: {e}", device = device, e = e)),
     };
     crate::session::set_link(link, crate::session::LINK_UP);
     say(format!(
-        "\x1b[2mConectado a {device} a {baud} baudios, {}.\x1b[0m\n",
-        opts.frame()
+        "\x1b[2m{}\x1b[0m\n",
+        tr!(
+            "Connected to {device} at {baud} baud, {}.",
+            opts.frame(),
+            device = device,
+            baud = baud
+        )
     ));
     let Ok(mut writer) = port.try_clone() else {
-        return Some("No se pudo duplicar el descriptor serie.".into());
+        return Some(tr!("Couldn't duplicate the serial descriptor.").into());
     };
     while break_rx.try_recv().is_ok() {}
     // Set when the tab is closed (the key channel disconnects).
@@ -544,13 +556,13 @@ fn run_once(
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
-            failure = Some("Error leyendo el puerto serie.".to_string());
+            failure = Some(tr!("Error reading the serial port.").to_string());
             break;
         }
         if pfd.revents & libc::POLLIN != 0 {
             match reader.read(&mut buf) {
                 Ok(0) => {
-                    failure = Some("El dispositivo se ha desconectado.".to_string());
+                    failure = Some(tr!("The device was disconnected.").to_string());
                     break;
                 }
                 Ok(n) => {
@@ -564,13 +576,13 @@ fn run_once(
                         std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
                     ) => {}
                 Err(e) => {
-                    failure = Some(format!("El dispositivo se ha desconectado: {e}"));
+                    failure = Some(tr!("The device was disconnected: {e}", e = e));
                     break;
                 }
             }
         }
         if pfd.revents & (libc::POLLHUP | libc::POLLERR | libc::POLLNVAL) != 0 {
-            failure = Some("El dispositivo se ha desconectado.".to_string());
+            failure = Some(tr!("The device was disconnected.").to_string());
             break;
         }
     }
@@ -623,7 +635,7 @@ mod tests {
                 .join("\n")
         };
         let start = Instant::now();
-        while !screen().contains("Conectado") {
+        while !screen().contains("Connected") {
             assert!(start.elapsed() < Duration::from_secs(5), "{}", screen());
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -652,7 +664,7 @@ mod tests {
                 let g = t.grid();
                 (0..g.columns()).map(|c| g[Point::new(Line(0), Column(c))].c).collect()
             };
-            if text.contains("No se pudo abrir") {
+            if text.contains("Couldn't open") {
                 break;
             }
             assert!(start.elapsed() < Duration::from_secs(5), "{text}");

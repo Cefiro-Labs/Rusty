@@ -19,13 +19,13 @@ pub const CANCEL: [u8; 20] = [
     0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 0x18, 8, 8, 8, 8, 8, 8, 8, 8, 8, 8,
 ];
 
-const PEER_ABORTED: &str = "el otro lado canceló la transferencia";
+const PEER_ABORTED: &str = "the other side cancelled the transfer";
 
 /// A local failure (disk full, unreadable file…) must also stop the peer,
 /// or it keeps pushing protocol bytes into the terminal.
 fn cancel_peer_on_error<T>(res: Result<T, String>, io: &mut Io) -> Result<T, String> {
     if let Err(e) = &res
-        && e != PEER_ABORTED
+        && e != crate::i18n::tr(PEER_ABORTED)
     {
         (io.write)(&CANCEL);
     }
@@ -140,7 +140,7 @@ fn create_unique(dir: &Path, name: &str) -> Result<(File, PathBuf), String> {
             Err(e) => return Err(format!("{}: {e}", p.display())),
         }
     }
-    Err("demasiados archivos con el mismo nombre".into())
+    Err(tr!("too many files with the same name").into())
 }
 
 /// Feed `pending` and read more when the engine is idle. Returns false at EOF.
@@ -153,7 +153,7 @@ fn refill(
         let mut buf = [0u8; 16 * 1024];
         let n = (io.read)(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
-            return Err("la conexión se cerró durante la transferencia".into());
+            return Err(tr!("the connection closed during the transfer").into());
         }
         pending.extend_from_slice(&buf[..n]);
     }
@@ -189,7 +189,7 @@ fn receive_inner(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf
                 (io.write)(b);
             }
             cleanup(&mut file);
-            return Err("cancelado".into());
+            return Err(tr!("cancelled").into());
         }
         match rx.poll() {
             Action::WriteWire(b) => {
@@ -206,7 +206,7 @@ fn receive_inner(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf
                         (io.write)(w);
                     }
                     cleanup(&mut file);
-                    return Err("transferencia Zmodem excede el límite máximo (2 GB)".into());
+                    return Err(tr!("Zmodem transfer exceeds the maximum (2 GB)").into());
                 }
                 if let Some((f, _, name, total, done)) = file.as_mut() {
                     if let Err(e) = f.write_all(b) {
@@ -251,7 +251,7 @@ fn receive_inner(initial: &[u8], io: &mut Io, dir: &Path) -> Result<(Vec<PathBuf
             }
             Action::Event(Event::Aborted) => {
                 cleanup(&mut file);
-                return Err(PEER_ABORTED.into());
+                return Err(crate::i18n::tr(PEER_ABORTED).into());
             }
             Action::Idle => {
                 if let Err(e) = refill(&mut pending, &mut |b| rx.submit_wire(b), io) {
@@ -286,7 +286,7 @@ fn send_inner(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>,
             if let Action::WriteWire(b) = tx.poll() {
                 (io.write)(b);
             }
-            return Err("cancelado".into());
+            return Err(tr!("cancelled").into());
         }
         // Offer the next file (or finish) as soon as the engine accepts it.
         if want_next {
@@ -295,7 +295,7 @@ fn send_inner(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>,
                 Some(path) => {
                     let f = File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
                     let meta = f.metadata().map_err(|e| e.to_string())?;
-                    let size = u32::try_from(meta.len()).map_err(|_| "Zmodem no admite archivos de más de 4 GB")?;
+                    let size = u32::try_from(meta.len()).map_err(|_| tr!("Zmodem doesn't support files over 4 GB"))?;
                     let name = path
                         .file_name()
                         .map(|n| n.to_string_lossy().to_string())
@@ -337,7 +337,7 @@ fn send_inner(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>,
             }
             Action::ReadFile { offset, max_len } => {
                 let Some((f, name, total, done)) = current.as_mut() else {
-                    return Err("petición de datos sin archivo".into());
+                    return Err(tr!("data request without a file").into());
                 };
                 f.seek(SeekFrom::Start(offset.get() as u64))
                     .map_err(|e| e.to_string())?;
@@ -366,7 +366,7 @@ fn send_inner(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>,
                 }
                 return Ok(pending);
             }
-            Action::Event(Event::Aborted) => return Err(PEER_ABORTED.into()),
+            Action::Event(Event::Aborted) => return Err(crate::i18n::tr(PEER_ABORTED).into()),
             Action::Idle if !want_next || backpressured => {
                 refill(&mut pending, &mut |b| tx.submit_wire(b), io)?;
             }
@@ -468,7 +468,7 @@ mod real {
             "cd '{}' && '{bin}/rsz' 'datos ñ.bin'; echo FIN-SZ; sleep 5",
             remote.display()
         ));
-        wait(&s, "Intro para aceptar");
+        wait(&s, "Return to accept");
         s.write(vec![b'\r']);
         wait(&s, "FIN-SZ");
         assert!(screen(&s).contains("Zmodem: recibido"), "{}", screen(&s));
@@ -494,7 +494,7 @@ mod real {
         }
         s.zmodem_answer(Some(vec![up.clone()]));
         wait(&s, "FIN-RZ");
-        assert!(screen(&s).contains("enviados"), "{}", screen(&s));
+        assert!(screen(&s).contains("sent"), "{}", screen(&s));
         assert_eq!(
             std::fs::read(remote.join("subir.txt")).unwrap(),
             std::fs::read(&up).unwrap()
@@ -507,7 +507,7 @@ mod real {
             "cd '{}' && '{bin}/rsz' grande.bin; echo FIN-CANCEL; sleep 5",
             remote.display()
         ));
-        wait(&s, "Intro para aceptar");
+        wait(&s, "Return to accept");
         s.write(vec![b'\r']);
         wait(&s, "grande.bin");
         s.write(vec![0x03]);

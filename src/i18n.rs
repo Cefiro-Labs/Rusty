@@ -1,0 +1,284 @@
+//! Interface language. Every text the user sees is written in English in the
+//! code and wrapped in [`tr!`]; other languages translate each English text in
+//! `locales/<code>.toml` (`"English text" = "Translation"`). A text with no
+//! translation shows in English, so a missing line never breaks anything.
+//!
+//! To add a language: add a variant to [`Lang`], its file under `locales/`,
+//! and a line to [`Lang::table`]. The test `every_text_is_translated` lists
+//! the texts of `src/` that a language file is missing.
+//!
+//! Declared first in `main.rs` with `#[macro_use]`, so `tr!` works in every
+//! module.
+//!
+//! Format texts work like `format!`, with the arguments evaluated in the
+//! caller: `tr!("Delete “{}”?", name)` or `tr!("Port {port} is busy", port = p)`.
+//! Placeholders take no format spec (`{:?}`, `{e:#}`): format those values
+//! first, so a translation only has to keep the names and the order.
+
+use std::collections::HashMap;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lang {
+    English,
+    Spanish,
+}
+
+impl Lang {
+    pub const ALL: [Lang; 2] = [Lang::English, Lang::Spanish];
+
+    /// The code saved in `settings.toml`.
+    pub fn code(self) -> &'static str {
+        match self {
+            Lang::English => "en",
+            Lang::Spanish => "es",
+        }
+    }
+
+    /// The language's own name, the same in every language.
+    pub fn name(self) -> &'static str {
+        match self {
+            Lang::English => "English",
+            Lang::Spanish => "Español",
+        }
+    }
+
+    /// English for an unknown or empty code.
+    pub fn from_code(code: &str) -> Lang {
+        Lang::ALL
+            .into_iter()
+            .find(|l| l.code() == code)
+            .unwrap_or(Lang::English)
+    }
+
+    /// The translations, `None` for English.
+    fn table(self) -> Option<&'static HashMap<String, &'static str>> {
+        static ES: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
+        match self {
+            Lang::English => None,
+            Lang::Spanish => Some(ES.get_or_init(|| parse(include_str!("../locales/es.toml")))),
+        }
+    }
+}
+
+static CURRENT: AtomicU8 = AtomicU8::new(0);
+
+/// Switch the interface language (texts already on screen change when they
+/// are drawn again).
+pub fn set(lang: Lang) {
+    let i = Lang::ALL.iter().position(|l| *l == lang).unwrap_or(0);
+    CURRENT.store(i as u8, Ordering::Relaxed);
+}
+
+pub fn current() -> Lang {
+    Lang::ALL
+        .get(CURRENT.load(Ordering::Relaxed) as usize)
+        .copied()
+        .unwrap_or(Lang::English)
+}
+
+/// A language file: a TOML table of English text to translation. The values
+/// live for the whole run, so lookups hand out `&'static str`.
+fn parse(text: &str) -> HashMap<String, &'static str> {
+    let table: toml::Table = match toml::from_str(text) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("rusty: language file: {e}");
+            return HashMap::new();
+        }
+    };
+    table
+        .into_iter()
+        .filter_map(|(k, v)| match v {
+            toml::Value::String(s) => Some((k, &*Box::leak(s.into_boxed_str()))),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `english` in the current language.
+pub fn tr(english: &'static str) -> &'static str {
+    tr_in(current(), english)
+}
+
+pub fn tr_in(lang: Lang, english: &'static str) -> &'static str {
+    lang.table().and_then(|t| t.get(english).copied()).unwrap_or(english)
+}
+
+/// Fill a translated template: `{}` takes the next unnamed argument, `{name}`
+/// the argument called `name`; `{{` and `}}` are literal braces.
+pub fn fill(template: &str, args: &[(&str, String)]) -> String {
+    let mut out = String::with_capacity(template.len() + 16);
+    let mut next = args.iter().filter(|(n, _)| n.is_empty());
+    let mut chars = template.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '{' if chars.peek().map(|(_, c)| *c) == Some('{') => {
+                chars.next();
+                out.push('{');
+            }
+            '}' if chars.peek().map(|(_, c)| *c) == Some('}') => {
+                chars.next();
+                out.push('}');
+            }
+            '{' => {
+                let rest = &template[i + 1..];
+                let Some(end) = rest.find('}') else {
+                    out.push_str(&template[i..]);
+                    break;
+                };
+                let name = &rest[..end];
+                let value = if name.is_empty() {
+                    next.next().map(|(_, v)| v.as_str())
+                } else {
+                    args.iter().find(|(n, _)| *n == name).map(|(_, v)| v.as_str())
+                };
+                out.push_str(value.unwrap_or(""));
+                for _ in 0..name.chars().count() + 1 {
+                    chars.next();
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// A text in the current language. With arguments, a `String` filled like
+/// `format!` (see the module docs); without, a `&'static str`.
+macro_rules! tr {
+    ($text:literal $(,)?) => {
+        $crate::i18n::tr($text)
+    };
+    ($text:literal, $($args:tt)+) => {
+        $crate::i18n::fill($crate::i18n::tr($text), &tr_args!(@acc [] $($args)+))
+    };
+}
+
+/// The arguments of [`tr!`]: `expr` or `name = expr`, each shown with `Display`.
+macro_rules! tr_args {
+    (@acc [$($out:tt)*]) => { [$($out)*] };
+    (@acc [$($out:tt)*] $name:ident = $value:expr $(, $($rest:tt)*)?) => {
+        tr_args!(@acc [$($out)* (stringify!($name), ($value).to_string()),] $($($rest)*)?)
+    };
+    (@acc [$($out:tt)*] $value:expr $(, $($rest:tt)*)?) => {
+        tr_args!(@acc [$($out)* ("", ($value).to_string()),] $($($rest)*)?)
+    };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fills_templates() {
+        let args = [("", "a".to_string()), ("port", "22".to_string()), ("", "b".to_string())];
+        assert_eq!(fill("{} on {port}, then {} {{x}}", &args), "a on 22, then b {x}");
+        assert_eq!(fill("no args", &[]), "no args");
+        assert_eq!(fill("«{missing}»", &[]), "«»");
+        assert_eq!(fill("ñ {} é", &[("", "ü".into())]), "ñ ü é");
+        let name = "web";
+        assert_eq!(tr!("Gateway {} and {n}", name, n = 3), "Gateway web and 3");
+    }
+
+    #[test]
+    fn languages_round_trip() {
+        for l in Lang::ALL {
+            assert_eq!(Lang::from_code(l.code()), l);
+        }
+        assert_eq!(Lang::from_code("xx"), Lang::English);
+        assert_eq!(tr_in(Lang::English, "Cancel"), "Cancel");
+        assert_eq!(tr_in(Lang::Spanish, "Cancel"), "Cancelar");
+        assert_eq!(
+            tr_in(Lang::Spanish, "a text nobody translated"),
+            "a text nobody translated"
+        );
+    }
+
+    /// Every `tr!("…")` text in `src/` has its line in each language file,
+    /// and every placeholder of a text is in its translation.
+    #[test]
+    fn every_text_is_translated() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut texts = std::collections::BTreeSet::new();
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            // This file's examples are not texts of the interface.
+            if path.extension().is_some_and(|e| e == "rs") && !path.ends_with("i18n.rs") {
+                let src = std::fs::read_to_string(&path).unwrap();
+                texts.extend(tr_literals(&src));
+            }
+        }
+        assert!(texts.len() > 100, "found only {} texts", texts.len());
+        for lang in Lang::ALL {
+            let Some(table) = lang.table() else { continue };
+            let missing: Vec<&String> = texts.iter().filter(|t| !table.contains_key(*t)).collect();
+            assert!(
+                missing.is_empty(),
+                "{} lacks {} texts: {missing:#?}",
+                lang.name(),
+                missing.len()
+            );
+            for (en, tr) in table.iter() {
+                assert_eq!(
+                    placeholders(en),
+                    placeholders(tr),
+                    "{}: placeholders of «{en}»",
+                    lang.name()
+                );
+            }
+        }
+    }
+
+    /// The `{…}` of a template, sorted (named ones may move; unnamed keep
+    /// their order, which the test cannot check).
+    fn placeholders(t: &str) -> Vec<String> {
+        let t = t.replace("{{", "").replace("}}", "");
+        let mut v: Vec<String> = t
+            .split('{')
+            .skip(1)
+            .filter_map(|p| p.split_once('}').map(|(n, _)| n.to_string()))
+            .collect();
+        v.sort();
+        v
+    }
+
+    /// The texts of the `tr!("…")` calls in some source, unescaped.
+    fn tr_literals(src: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut rest = src;
+        while let Some(i) = rest.find("tr!(\"") {
+            rest = &rest[i + 5..];
+            let mut s = String::new();
+            let mut chars = rest.chars();
+            while let Some(c) = chars.next() {
+                match c {
+                    '"' => break,
+                    '\\' => match chars.next() {
+                        Some('n') => s.push('\n'),
+                        Some('t') => s.push('\t'),
+                        Some('"') => s.push('"'),
+                        Some('\\') => s.push('\\'),
+                        Some('\'') => s.push('\''),
+                        // A line continuation skips the newline and the indentation.
+                        Some('\n') => {
+                            let skipped: String = chars.clone().take_while(|c| c.is_whitespace()).collect();
+                            for _ in 0..skipped.chars().count() {
+                                chars.next();
+                            }
+                        }
+                        Some(o) => {
+                            s.push('\\');
+                            s.push(o);
+                        }
+                        None => {}
+                    },
+                    c => s.push(c),
+                }
+            }
+            out.push(s);
+        }
+        out
+    }
+}

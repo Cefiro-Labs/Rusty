@@ -1,3 +1,7 @@
+// First, so that `tr!` is defined for every module below.
+#[macro_use]
+mod i18n;
+
 mod cert_store;
 mod config;
 mod forward;
@@ -68,61 +72,61 @@ fn install_menus(gateways: &[gateway::Gateway], cx: &mut App) {
         Menu {
             name: "Rusty".into(),
             items: vec![
-                MenuItem::action("Acerca de Rusty", About),
+                MenuItem::action(tr!("About Rusty"), About),
                 MenuItem::separator(),
-                MenuItem::action("Ajustes…", OpenSettings),
+                MenuItem::action(tr!("Settings…"), OpenSettings),
                 MenuItem::separator(),
-                MenuItem::os_submenu("Servicios", SystemMenuType::Services),
+                MenuItem::os_submenu(tr!("Services"), SystemMenuType::Services),
                 MenuItem::separator(),
-                MenuItem::action("Ocultar Rusty", Hide),
-                MenuItem::action("Ocultar otros", HideOthers),
-                MenuItem::action("Mostrar todo", ShowAll),
+                MenuItem::action(tr!("Hide Rusty"), Hide),
+                MenuItem::action(tr!("Hide Others"), HideOthers),
+                MenuItem::action(tr!("Show All"), ShowAll),
                 MenuItem::separator(),
-                MenuItem::action("Salir de Rusty", Quit),
+                MenuItem::action(tr!("Quit Rusty"), Quit),
             ],
         },
         Menu {
-            name: "Archivo".into(),
+            name: tr!("File").into(),
             items: vec![
-                MenuItem::action("Nueva pestaña", NewTab),
-                MenuItem::action("Nueva ventana", NewWindow),
-                MenuItem::action("Conexión rápida", QuickConnect),
+                MenuItem::action(tr!("New Tab"), NewTab),
+                MenuItem::action(tr!("New Window"), NewWindow),
+                MenuItem::action(tr!("Quick Connect"), QuickConnect),
                 MenuItem::separator(),
-                MenuItem::action("Dividir a la derecha", SplitRight),
-                MenuItem::action("Dividir abajo", SplitDown),
+                MenuItem::action(tr!("Split Right"), SplitRight),
+                MenuItem::action(tr!("Split Down"), SplitDown),
                 MenuItem::separator(),
-                MenuItem::action("Cerrar", CloseActive),
+                MenuItem::action(tr!("Close"), CloseActive),
             ],
         },
         Menu {
-            name: "Edición".into(),
+            name: tr!("Edit").into(),
             items: vec![
-                MenuItem::os_action("Copiar", Copy, OsAction::Copy),
-                MenuItem::os_action("Pegar", Paste, OsAction::Paste),
-                MenuItem::os_action("Seleccionar todo", SelectAll, OsAction::SelectAll),
+                MenuItem::os_action(tr!("Copy"), Copy, OsAction::Copy),
+                MenuItem::os_action(tr!("Paste"), Paste, OsAction::Paste),
+                MenuItem::os_action(tr!("Select All"), SelectAll, OsAction::SelectAll),
                 MenuItem::separator(),
-                MenuItem::action("Buscar…", Find),
-                MenuItem::action("Limpiar", ClearBuffer),
+                MenuItem::action(tr!("Find…"), Find),
+                MenuItem::action(tr!("Clear Buffer"), ClearBuffer),
                 MenuItem::separator(),
-                MenuItem::action("Enviar BREAK (serie)", SendBreak),
+                MenuItem::action(tr!("Send BREAK (serial)"), SendBreak),
             ],
         },
         Menu {
-            name: "Ver".into(),
+            name: tr!("View").into(),
             items: vec![
-                MenuItem::action("Barra lateral", ToggleSidebar),
-                MenuItem::action("Archivos (SFTP)", ToggleSftp),
+                MenuItem::action(tr!("Sidebar"), ToggleSidebar),
+                MenuItem::action(tr!("Files (SFTP)"), ToggleSftp),
             ],
         },
         gateways_menu(gateways),
         Menu {
-            name: "Ventana".into(),
+            name: tr!("Window").into(),
             items: vec![
-                MenuItem::action("Minimizar", Minimize),
+                MenuItem::action(tr!("Minimize"), Minimize),
                 MenuItem::action("Zoom", Zoom),
                 MenuItem::separator(),
-                MenuItem::action("Pestaña siguiente", NextTab),
-                MenuItem::action("Pestaña anterior", PrevTab),
+                MenuItem::action(tr!("Next Tab"), NextTab),
+                MenuItem::action(tr!("Previous Tab"), PrevTab),
             ],
         },
     ]);
@@ -144,17 +148,20 @@ fn gateways_menu(gateways: &[gateway::Gateway]) -> Menu {
         .map(|g| {
             let state = vmd::state(&g.id);
             let (label, connected) = match &state {
-                vmd::TunnelState::Up => ("conectada", true),
-                vmd::TunnelState::Connecting => ("conectando", true),
-                vmd::TunnelState::Down(_) => ("caída", true),
-                vmd::TunnelState::Off => ("desconectada", false),
+                vmd::TunnelState::Up => (tr!("connected"), true),
+                vmd::TunnelState::Connecting => (tr!("connecting"), true),
+                vmd::TunnelState::Down(_) => (tr!("down"), true),
+                vmd::TunnelState::Off => (tr!("disconnected"), false),
             };
             let mut sub = Vec::new();
             if matches!(state, vmd::TunnelState::Off | vmd::TunnelState::Down(_)) {
-                sub.push(MenuItem::action("Conectar", ConnectGateway { id: g.id.clone() }));
+                sub.push(MenuItem::action(tr!("Connect"), ConnectGateway { id: g.id.clone() }));
             }
             if connected {
-                sub.push(MenuItem::action("Desconectar", DisconnectGateway { id: g.id.clone() }));
+                sub.push(MenuItem::action(
+                    tr!("Disconnect"),
+                    DisconnectGateway { id: g.id.clone() },
+                ));
             }
             MenuItem::submenu(Menu {
                 name: format!("{} · {label}", g.name).into(),
@@ -165,19 +172,19 @@ fn gateways_menu(gateways: &[gateway::Gateway]) -> Menu {
     if !items.is_empty() {
         items.push(MenuItem::separator());
     }
-    items.push(MenuItem::action("Ajustes de la VM…", OpenVmSettings));
+    items.push(MenuItem::action(tr!("VM Settings…"), OpenVmSettings));
     Menu {
         name: "Gateways".into(),
         items,
     }
 }
 
-/// Rebuilds the menus when `profiles.toml` or a tunnel's state changes,
+/// Rebuilds the menus when `profiles.toml`, a tunnel's state or the language changes,
 /// keeping filesystem and TOML parsing off the GPUI UI thread.
 fn watch_gateways_menu(cx: &mut App) {
     let stamp = || {
         let mtime = std::fs::metadata(profiles::path()).and_then(|m| m.modified()).ok();
-        (mtime, vmd::generation())
+        (mtime, vmd::generation(), i18n::current())
     };
     cx.spawn(async move |cx| {
         let mut seen = cx.background_executor().spawn(async move { stamp() }).await;

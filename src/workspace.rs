@@ -164,9 +164,9 @@ pub fn open_window(initial: Initial, cx: &mut App) {
             }
             let answer = window.prompt(
                 PromptLevel::Warning,
-                "¿Cerrar la ventana?",
+                tr!("Close the window?"),
                 Some(&close_detail(&reasons)),
-                &["Cerrar", "Cancelar"],
+                &[tr!("Close"), tr!("Cancel")],
                 cx,
             );
             let handle = window.window_handle();
@@ -274,9 +274,9 @@ fn forget_window(id: EntityId, cx: &mut App) {
 fn close_detail(reasons: &[String]) -> String {
     let mut lines: Vec<String> = reasons.iter().take(4).map(|r| format!("• {r}")).collect();
     if reasons.len() > 4 {
-        lines.push(format!("• y {} más", reasons.len() - 4));
+        lines.push(tr!("• and {} more", reasons.len() - 4));
     }
-    format!("Se interrumpirá:\n{}", lines.join("\n"))
+    tr!("This will interrupt:\n{}", lines.join("\n"))
 }
 
 /// Everything open in every window that quitting would interrupt.
@@ -294,9 +294,9 @@ pub fn quit_confirmed(window: &mut Window, cx: &mut App) {
     }
     let answer = window.prompt(
         PromptLevel::Warning,
-        "¿Salir de Rusty?",
+        tr!("Quit Rusty?"),
         Some(&close_detail(&reasons)),
-        &["Salir", "Cancelar"],
+        &[tr!("Quit"), tr!("Cancel")],
         cx,
     );
     cx.spawn(async move |cx| {
@@ -859,9 +859,8 @@ impl Workspace {
                 // Bad shell path etc.: fall back to the login shell, telling why.
                 match Session::local_shell(size, &Default::default()) {
                     Ok(s) => {
-                        s.write_to_screen(format!(
-                            "\x1b[31mNo se pudo iniciar el shell del perfil: {e}\x1b[0m\r\n"
-                        ));
+                        let msg = tr!("Couldn't start the connection's shell: {e}", e = e);
+                        s.write_to_screen(format!("\x1b[31m{msg}\x1b[0m\r\n"));
                         s
                     }
                     // Not even the default shell starts (no PTYs left, say):
@@ -869,7 +868,10 @@ impl Workspace {
                     Err(e2) => Session::failed(
                         size,
                         format!(
-                            "\x1b[31mNo se pudo iniciar el shell del perfil: {e}\r\nTampoco el shell por defecto: {e2}\x1b[0m\r\n\x1b[2mPulsa una tecla para cerrar.\x1b[0m\r\n"
+                            "\x1b[31m{}\r\n{}\x1b[0m\r\n\x1b[2m{}\x1b[0m\r\n",
+                            tr!("Couldn't start the connection's shell: {e}", e = e),
+                            tr!("Nor the default shell: {e2}", e2 = e2),
+                            tr!("Press a key to close."),
                         ),
                     ),
                 }
@@ -1153,23 +1155,30 @@ impl Workspace {
             })
             .unwrap_or(0);
         let usage = if inside > 0 {
-            format!(
-                "Lo que contiene ({inside} elemento{}) sube un nivel y deja de salir por él. ",
-                if inside == 1 { "" } else { "s" }
-            )
+            if inside == 1 {
+                tr!("What it holds (1 item) moves up a level and stops going through it. ").to_string()
+            } else {
+                tr!(
+                    "What it holds ({inside} items) moves up a level and stops going through it. ",
+                    inside = inside
+                )
+            }
         } else {
             String::new()
         };
         let detail = if g.kind.in_vm() {
-            format!("{usage}Su VPN se desconecta y su configuración se borra del Llavero.")
+            tr!(
+                "{usage}Its VPN disconnects and its configuration is removed from the Keychain.",
+                usage = usage
+            )
         } else {
-            format!("{usage}Las pestañas abiertas siguen conectadas.")
+            tr!("{usage}Open tabs stay connected.", usage = usage)
         };
         let answer = window.prompt(
             PromptLevel::Warning,
-            &format!("¿Borrar el gateway «{}»?", g.name),
+            &tr!("Delete the gateway “{}”?", g.name),
             Some(&detail),
-            &["Borrar gateway", "Cancelar"],
+            &[tr!("Delete gateway"), tr!("Cancel")],
             cx,
         );
         cx.spawn(async move |ws, cx| {
@@ -1227,7 +1236,7 @@ impl Workspace {
 
     pub fn duplicate_profile(&mut self, mut p: Profile, cx: &mut Context<Self>) {
         p.id = crate::profiles::new_id("p");
-        p.name = format!("{} (copia)", p.name);
+        p.name = tr!("{} (copy)", p.name);
         let res = Store::load().and_then(|mut s| {
             s.upsert(p);
             s.save()
@@ -1238,7 +1247,9 @@ impl Workspace {
                 // Deferred for the same reason as in `profiles_changed`.
                 if let Some(sb) = self.sidebar.clone() {
                     cx.defer(move |cx| {
-                        sb.update(cx, |sb, cx| sb.show_error(format!("No se pudo duplicar el perfil: {e}"), cx));
+                        sb.update(cx, |sb, cx| {
+                            sb.show_error(tr!("Couldn't duplicate the connection: {e}", e = e), cx)
+                        });
                     });
                 }
             }
@@ -1248,9 +1259,9 @@ impl Workspace {
     pub fn delete_profile(&mut self, p: Profile, window: &mut Window, cx: &mut Context<Self>) {
         let answer = window.prompt(
             PromptLevel::Warning,
-            &format!("¿Borrar el perfil «{}»?", p.name),
-            Some("Esta acción no se puede deshacer."),
-            &["Borrar perfil", "Cancelar"],
+            &tr!("Delete the connection “{}”?", p.name),
+            Some(tr!("This can't be undone.")),
+            &[tr!("Delete connection"), tr!("Cancel")],
             cx,
         );
         cx.spawn(async move |ws, cx| {
@@ -1272,9 +1283,11 @@ impl Workspace {
     pub fn delete_group(&mut self, g: Group, window: &mut Window, cx: &mut Context<Self>) {
         let answer = window.prompt(
             PromptLevel::Warning,
-            &format!("¿Borrar la carpeta «{}»?", g.name),
-            Some("Sus perfiles y subcarpetas no se borran: pasan a la carpeta superior."),
-            &["Borrar carpeta", "Cancelar"],
+            &tr!("Delete the folder “{}”?", g.name),
+            Some(tr!(
+                "Its connections and subfolders aren't deleted: they move to the parent folder."
+            )),
+            &[tr!("Delete folder"), tr!("Cancel")],
             cx,
         );
         cx.spawn(async move |ws, cx| {
@@ -1342,17 +1355,19 @@ impl Workspace {
         let s = v.session();
         let name = v.title.to_string();
         match &s.launch {
-            Some(Launch::Local(_)) | None => s.busy_program().map(|p| format!("«{p}» sigue en marcha en «{name}»")),
+            Some(Launch::Local(_)) | None => s
+                .busy_program()
+                .map(|p| tr!("“{p}” is still running in “{name}”", p = p, name = name)),
             Some(Launch::Vnc(_) | Launch::Rdp(_)) => matches!(
                 s.link.load(std::sync::atomic::Ordering::Relaxed),
                 LINK_UP | LINK_CONNECTING
             )
-            .then(|| format!("escritorio remoto «{name}»")),
+            .then(|| tr!("remote desktop “{name}”", name = name)),
             Some(_) => matches!(
                 s.link.load(std::sync::atomic::Ordering::Relaxed),
                 LINK_UP | LINK_CONNECTING
             )
-            .then(|| format!("conexión «{name}»")),
+            .then(|| tr!("connection “{name}”", name = name)),
         }
     }
 
@@ -1382,9 +1397,9 @@ impl Workspace {
         }
         let answer = window.prompt(
             PromptLevel::Warning,
-            &format!("¿{what}?"),
+            &tr!("{what}?", what = what),
             Some(&close_detail(&reasons)),
-            &["Cerrar", "Cancelar"],
+            &[tr!("Close"), tr!("Cancel")],
             cx,
         );
         cx.spawn_in(window, async move |ws, cx| {
@@ -1399,7 +1414,7 @@ impl Workspace {
     pub fn request_close_pane(&mut self, id: EntityId, window: &mut Window, cx: &mut Context<Self>) {
         let term = self.tabs.iter().flat_map(|t| t.leaves()).find(|l| l.entity_id() == id);
         let reasons = term.map(|t| Self::busy_reasons([&t], cx)).unwrap_or_default();
-        self.confirm_then("Cerrar el panel", reasons, window, cx, move |ws, window, cx| {
+        self.confirm_then(tr!("Close the pane"), reasons, window, cx, move |ws, window, cx| {
             ws.close_pane(id, window, cx)
         });
     }
@@ -1409,7 +1424,7 @@ impl Workspace {
         let reasons = Self::busy_reasons(&tab.leaves(), cx);
         // By identity: the index can change while the prompt is open.
         let key = tab.leaves().first().map(|l| l.entity_id());
-        self.confirm_then("Cerrar la pestaña", reasons, window, cx, move |ws, window, cx| {
+        self.confirm_then(tr!("Close the tab"), reasons, window, cx, move |ws, window, cx| {
             if let Some(i) = ws.tab_index_of(key) {
                 ws.close_tab(i, window, cx);
             }
@@ -1425,8 +1440,15 @@ impl Workspace {
             .flat_map(|(_, t)| t.leaves())
             .collect();
         let reasons = Self::busy_reasons(&leaves, cx);
-        let key = self.tabs.get(keep).and_then(|t| t.leaves().first().map(|l| l.entity_id()));
-        let what = if right_only { "Cerrar las pestañas de la derecha" } else { "Cerrar las demás pestañas" };
+        let key = self
+            .tabs
+            .get(keep)
+            .and_then(|t| t.leaves().first().map(|l| l.entity_id()));
+        let what = if right_only {
+            tr!("Close the tabs to the right")
+        } else {
+            tr!("Close the other tabs")
+        };
         self.confirm_then(what, reasons, window, cx, move |ws, window, cx| {
             if let Some(keep) = ws.tab_index_of(key) {
                 ws.close_other_tabs(keep, right_only, window, cx);
@@ -1601,9 +1623,9 @@ impl Workspace {
             prompt_text(
                 window,
                 cx,
-                "Renombrar pestaña",
+                tr!("Rename tab"),
                 current,
-                "Renombrar",
+                tr!("Rename"),
                 move |name, _, cx| {
                     let name = name.trim().to_string();
                     let _ = ws.update(cx, |ws, cx| {
@@ -1760,7 +1782,7 @@ impl Workspace {
         };
         let w2 = weak.clone();
         let mut entries = vec![
-            Entry::item("Renombrar…", act(Rc::new(move |ws, w, cx| ws.rename_tab(i, w, cx)))),
+            Entry::item(tr!("Rename…"), act(Rc::new(move |ws, w, cx| ws.rename_tab(i, w, cx)))),
             Entry::Colors(Rc::new(move |c, _, cx| {
                 let _ = w2.update(cx, |ws, cx| {
                     if let Some(t) = ws.tabs.get_mut(i) {
@@ -1770,9 +1792,12 @@ impl Workspace {
                 });
             })),
             Entry::Separator,
-            Entry::item("Duplicar", act(Rc::new(move |ws, w, cx| ws.duplicate_tab(i, w, cx)))),
             Entry::item(
-                "Mover a una ventana nueva",
+                tr!("Duplicate"),
+                act(Rc::new(move |ws, w, cx| ws.duplicate_tab(i, w, cx))),
+            ),
+            Entry::item(
+                tr!("Move to a new window"),
                 act(Rc::new(move |ws, w, cx| ws.move_tab_to_new_window(i, w, cx))),
             )
             .enabled(self.tabs.len() > 1),
@@ -1782,7 +1807,7 @@ impl Workspace {
             if other.entity_id() == me {
                 continue;
             }
-            let label = format!("Mover a la ventana {}", n + 1);
+            let label = tr!("Move to window {}", n + 1);
             entries.push(Entry::item(
                 label,
                 act(Rc::new(move |ws, w, cx| ws.move_tab_to(i, other.clone(), w, cx))),
@@ -1790,14 +1815,18 @@ impl Workspace {
         }
         entries.extend([
             Entry::Separator,
-            Entry::item("Cerrar pestaña", act(Rc::new(move |ws, w, cx| ws.request_close_tab(i, w, cx)))).danger(),
             Entry::item(
-                "Cerrar las demás",
+                tr!("Close tab"),
+                act(Rc::new(move |ws, w, cx| ws.request_close_tab(i, w, cx))),
+            )
+            .danger(),
+            Entry::item(
+                tr!("Close others"),
                 act(Rc::new(move |ws, w, cx| ws.request_close_other_tabs(i, false, w, cx))),
             )
             .enabled(self.tabs.len() > 1),
             Entry::item(
-                "Cerrar las de la derecha",
+                tr!("Close tabs to the right"),
                 act(Rc::new(move |ws, w, cx| ws.request_close_other_tabs(i, true, w, cx))),
             )
             .enabled(i + 1 < self.tabs.len()),
@@ -1828,7 +1857,7 @@ impl Workspace {
             let covers_default = locals.iter().any(|p| p.is_plain_default_shell(&def_shell));
             if !covers_default {
                 let w = weak.clone();
-                let label = format!("Terminal local ({})", crate::profiles::shell_short_name(&def_shell));
+                let label = tr!("Local terminal ({})", crate::profiles::shell_short_name(&def_shell));
                 entries.push(Entry::item(label, move |window, cx| {
                     let _ = w.update(cx, |ws, cx| {
                         let cwd = ws.focused_terminal(window, cx).and_then(|t| t.read(cx).local_cwd());
@@ -1878,10 +1907,10 @@ impl Workspace {
         let (w_new, w_def) = (weak.clone(), weak);
         entries.extend([
             Entry::Separator,
-            Entry::item("Nueva terminal local…", move |window, cx| {
+            Entry::item(tr!("New local terminal…"), move |window, cx| {
                 let _ = w_new.update(cx, |ws, cx| ws.new_local_profile(window, cx));
             }),
-            Entry::item("Cambiar shell por defecto…", move |window, cx| {
+            Entry::item(tr!("Change default shell…"), move |window, cx| {
                 let _ = w_def.update(cx, |ws, cx| {
                     ws.open_settings_tab(crate::settings_dialog::Tab::Behavior, window, cx)
                 });
@@ -1943,8 +1972,8 @@ impl Workspace {
                     .map(|g| {
                         if matches!(g.kind, crate::gateway::GatewayKind::Missing) {
                             return (
-                                "sin gateway".to_string(),
-                                format!("El gateway «{}» ya no existe", g.id),
+                                tr!("no gateway").to_string(),
+                                tr!("The gateway “{}” no longer exists", g.id),
                                 t.ansi[1],
                                 true,
                             );
@@ -1954,19 +1983,19 @@ impl Workspace {
                         match g.kind.in_vm().then(|| crate::vmd::state(&g.id)) {
                             Some(crate::vmd::TunnelState::Down(reason)) => (
                                 g.name.clone(),
-                                format!("Gateway «{}» — VPN caída ({reason})", g.name),
+                                tr!("Gateway “{}” — VPN down ({reason})", g.name, reason = reason),
                                 t.ansi[1],
                                 true,
                             ),
                             Some(crate::vmd::TunnelState::Connecting) => (
                                 g.name.clone(),
-                                format!("Gateway «{}» — conectando VPN…", g.name),
+                                tr!("Gateway “{}” — connecting VPN…", g.name),
                                 t.ansi[3],
                                 false,
                             ),
                             _ => (
                                 g.name.clone(),
-                                format!("Sale por el gateway «{}»", g.name),
+                                tr!("Goes through the gateway “{}”", g.name),
                                 color,
                                 false,
                             ),
@@ -2450,8 +2479,8 @@ impl Workspace {
 
         let active_grad = crate::theme::active_gradient();
         let theme_meta = match active_grad {
-            Some(g) => format!("{} · {}", t.name, g.effect_label),
-            None => format!("{} · color fijo", t.name),
+            Some(g) => format!("{} · {}", t.name, crate::i18n::tr(g.effect_label)),
+            None => tr!("{} · solid color", t.name),
         };
 
         div()
@@ -2519,7 +2548,7 @@ impl Workspace {
                                 cmd_row(
                                     "welcome-local",
                                     "terminal",
-                                    "Nueva terminal local",
+                                    tr!("New local terminal"),
                                     default_shell,
                                     Some("⌘T"),
                                 )
@@ -2531,8 +2560,8 @@ impl Workspace {
                                 cmd_row(
                                     "welcome-new-conn",
                                     "plus",
-                                    "Nueva conexión…",
-                                    "SSH · Local · VNC · RDP · Telnet · Serie".into(),
+                                    tr!("New connection…"),
+                                    tr!("SSH · Local · VNC · RDP · Telnet · Serial").into(),
                                     None,
                                 )
                                 .on_click(cx.listener(|ws, _, window, cx| {
@@ -2543,8 +2572,8 @@ impl Workspace {
                                 cmd_row(
                                     "welcome-new-folder",
                                     "folder-plus",
-                                    "Nueva carpeta…",
-                                    "Organizar en árbol".into(),
+                                    tr!("New folder…"),
+                                    tr!("Organize in a tree").into(),
                                     None,
                                 )
                                 .on_click(cx.listener(|ws, _, window, cx| {
@@ -2555,8 +2584,8 @@ impl Workspace {
                                 cmd_row(
                                     "welcome-search",
                                     "search",
-                                    "Buscar o conectar…",
-                                    "Perfiles y ~/.ssh/config".into(),
+                                    tr!("Search or connect…"),
+                                    tr!("Connections and ~/.ssh/config").into(),
                                     Some("⌘P"),
                                 )
                                 .on_click(cx.listener(|ws, _, window, cx| {
@@ -2571,7 +2600,7 @@ impl Workspace {
                                 cmd_row(
                                     "welcome-settings",
                                     "settings",
-                                    "Ajustes y temas…",
+                                    tr!("Settings and themes…"),
                                     theme_meta,
                                     Some("⌘,"),
                                 )
@@ -2595,7 +2624,7 @@ impl Workspace {
                                         .text_size(px(11.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(to_hsla(t.muted))
-                                        .child("CONEXIONES"),
+                                        .child(tr!("CONNECTIONS")),
                                 )
                                 .child(div().mx(px(-10.)).child(remote_list)),
                         )
@@ -2614,7 +2643,11 @@ impl Workspace {
                                     .text_size(px(11.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(to_hsla(t.muted))
-                                    .child(if locals.is_empty() { "SHELLS" } else { "TERMINALES LOCALES" }),
+                                    .child(if locals.is_empty() {
+                                        "SHELLS"
+                                    } else {
+                                        tr!("LOCAL TERMINALS")
+                                    }),
                             )
                             .child(shell_strip),
                     ),
@@ -2641,7 +2674,13 @@ impl Workspace {
                         .text_size(px(11.))
                         .text_color(to_hsla(t.muted))
                         .child(crate::ui::icon("layers", 11.5, to_hsla(t.accent)))
-                        .child(format!("{:02}/{} · {} · {}", g.index, crate::gradients::GRADIENTS.len(), g.name, g.effect_label))
+                        .child(format!(
+                            "{:02}/{} · {} · {}",
+                            g.index,
+                            crate::gradients::GRADIENTS.len(),
+                            g.name,
+                            crate::i18n::tr(g.effect_label)
+                        ))
                         .on_click(cx.listener(|ws, _, window, cx| {
                             ws.open_settings(window, cx);
                         })),
@@ -2749,8 +2788,8 @@ impl Render for Workspace {
                 drop(window.prompt(
                     PromptLevel::Info,
                     &format!("Rusty {}", env!("CARGO_PKG_VERSION")),
-                    Some("Terminal y cliente SSH, Telnet, serie, VNC y RDP para macOS."),
-                    &["Aceptar"],
+                    Some(tr!("Terminal and SSH, Telnet, serial, VNC and RDP client for macOS.")),
+                    &[tr!("OK")],
                     cx,
                 ));
             })

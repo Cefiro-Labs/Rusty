@@ -199,7 +199,7 @@ impl KindTag {
             KindTag::Local => "Local",
             KindTag::Ssh => "SSH",
             KindTag::Telnet => "Telnet",
-            KindTag::Serial => "Serie",
+            KindTag::Serial => tr!("Serial"),
             KindTag::Vnc => "VNC",
             KindTag::Rdp => "RDP",
         }
@@ -256,9 +256,9 @@ impl OnExit {
     pub const ALL: [OnExit; 3] = [OnExit::Close, OnExit::CloseIfClean, OnExit::Keep];
     pub fn label(self) -> &'static str {
         match self {
-            OnExit::Close => "Cerrar",
-            OnExit::CloseIfClean => "Cerrar si no hubo error",
-            OnExit::Keep => "Dejar abierta",
+            OnExit::Close => tr!("Close"),
+            OnExit::CloseIfClean => tr!("Close if there was no error"),
+            OnExit::Keep => tr!("Keep open"),
         }
     }
     /// Whether a shell that ended with `code` (None = unknown) closes its tab.
@@ -469,7 +469,7 @@ impl Profile {
         match &self.kind {
             ProfileKind::Local { shell, cwd, .. } => {
                 let sh = if shell.is_empty() {
-                    "shell por defecto".to_string()
+                    tr!("default shell").to_string()
                 } else {
                     shell.clone()
                 };
@@ -650,15 +650,9 @@ pub fn nesting_problem(kind: &crate::gateway::GatewayKind, outer: Option<&Gatewa
     let outer = outer?;
     match kind {
         crate::gateway::GatewayKind::Proxy { proxy } if proxy.kind == crate::proxy::ProxyKind::Command => {
-            Some(format!(
-                "Un gateway de tipo comando no puede ir dentro del gateway «{}».",
-                outer.name
-            ))
+            Some(tr!("A command gateway can't go inside the gateway “{}”.", outer.name))
         }
-        k if k.in_vm() => Some(format!(
-            "Una VPN aún no puede ir dentro de otro gateway («{}»).",
-            outer.name
-        )),
+        k if k.in_vm() => Some(tr!("A VPN can't go inside another gateway (“{}”) yet.", outer.name)),
         _ => None,
     }
 }
@@ -1068,8 +1062,8 @@ impl Store {
             return Ok(false);
         }
         if through_gateway && !p.kind.tag().uses_gateway() {
-            return Err(format!(
-                "«{}» no puede ir dentro de un gateway: no es una conexión remota.",
+            return Err(tr!(
+                "“{}” can't go inside a gateway: it isn't a remote connection.",
                 p.name
             ));
         }
@@ -1083,7 +1077,7 @@ impl Store {
         if let Some(t) = &valid_target
             && self.is_descendant(t, gateway_id)
         {
-            return Err("No puedes mover un gateway dentro de sí mismo.".into());
+            return Err(tr!("You can't move a gateway into itself.").into());
         }
         let outer = self.gateway_chain(valid_target.as_deref());
         let Some(g) = self.gateways.iter_mut().find(|g| g.id == gateway_id) else {
@@ -1106,7 +1100,7 @@ impl Store {
         if let Some(ref pid) = valid_parent
             && self.is_descendant(pid, folder_id)
         {
-            return Err("No puedes mover una carpeta dentro de sí misma.".into());
+            return Err(tr!("You can't move a folder into itself.").into());
         }
         let Some(name) = self.groups.iter().find(|g| g.id == folder_id).map(|g| g.name.clone()) else {
             return Ok(false);
@@ -1116,7 +1110,7 @@ impl Store {
             .iter()
             .any(|g| g.id != folder_id && g.parent == valid_parent && g.name == name)
         {
-            return Err(format!("Ya existe una carpeta «{name}» en ese destino."));
+            return Err(tr!("There is already a folder “{name}” there.", name = name));
         }
         if valid_parent.is_some()
             && self.gateway_chain(valid_parent.as_deref()).is_some()
@@ -1124,8 +1118,8 @@ impl Store {
                 !p.kind.tag().uses_gateway() && p.group.as_deref().is_some_and(|g| self.is_descendant(g, folder_id))
             })
         {
-            return Err(format!(
-                "«{}» no puede ir dentro de un gateway: no es una conexión remota.",
+            return Err(tr!(
+                "“{}” can't go inside a gateway: it isn't a remote connection.",
                 p.name
             ));
         }
