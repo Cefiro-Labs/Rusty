@@ -47,3 +47,9 @@ zmodem2 = "0.7"
 
 [dev-dependencies]
 rustvncserver = "2"
+
+# Local copies of two unmaintained crates pulled in by gpui 0.2.2, each with a one-line fix
+# for the "will be rejected by a future version of Rust" warning. See patches/README.md.
+[patch.crates-io]
+block = { path = "patches/block" }
+proc-macro-error2 = { path = "patches/proc-macro-error2" }
