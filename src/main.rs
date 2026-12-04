@@ -1,3 +1,4 @@
+mod cert_store;
 mod config;
 mod forward;
 mod forwards_dialog;

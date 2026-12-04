@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 alacritty_terminal = "0.26"
 anyhow = "1.0.105"
+core-foundation = "0.10"
 dirs = "7.0.0"
 flume = "0.12.0"
 gpui = { version = "0.2.2", default-features = false, features = ["font-kit", "runtime_shaders"] }
@@ -38,6 +39,7 @@ russh-sftp = "4.0.0"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 rustls-native-certs = "0.8"
 security-framework = "3"
+security-framework-sys = "2.17"
 serde = { version = "1.0.229", features = ["derive"] }
 sha2 = "0.10"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "sync", "macros", "io-util", "fs", "process", "net", "time"] }

@@ -337,7 +337,7 @@ fn vpn_request(gw: &Gateway) -> Result<Value, String> {
     match &gw.kind {
         GatewayKind::Wireguard {} => Ok(vpn::wireguard_request(&config()?)),
         GatewayKind::Openvpn { user, options } => {
-            vpn::openvpn_request_with(&config()?, user, &password(), options, &secrets().key_password)
+            vpn::openvpn_request_with(&config()?, user, &password(), options, &secrets())
         }
         GatewayKind::Openconnect {
             protocol,
@@ -388,11 +388,25 @@ fn vpn_request(gw: &Gateway) -> Result<Value, String> {
                 }
             } else if options.psk {
                 vpn::IpsecAuth::Psk { secret: &secrets.psk }
+            } else if *cert && options.cert_eap {
+                vpn::IpsecAuth::CertificateEap {
+                    id: &options.local_id,
+                    p12: &p12,
+                    p12_password: &secrets.key_password,
+                    user,
+                    password: &password,
+                }
             } else if *cert {
+                // Earlier versions kept the certificate's password as the gateway's.
+                let p12_password = if secrets.key_password.is_empty() {
+                    &password
+                } else {
+                    &secrets.key_password
+                };
                 vpn::IpsecAuth::Certificate {
                     id: user,
                     p12: &p12,
-                    password: &password,
+                    password: p12_password,
                 }
             } else {
                 vpn::IpsecAuth::Eap {
