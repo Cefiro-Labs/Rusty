@@ -118,6 +118,28 @@ sockets y registros en `~/Library/Application Support/Rusty/vm/`.
   reales en localhost en vez de usar mocks.
 - Formato con `cargo fmt` antes de hacer commit.
 
+## Interfaz (diálogos y editores)
+
+Antes de entregar un cambio de UI, ábrelo en la app (`cargo run --release`) y recorre cada
+pestaña y cada modo; que compile y pasen los tests no basta. Comprueba:
+
+- **Errores visibles**: el mensaje de error va en una barra fija sobre el pie del diálogo,
+  fuera del cuerpo con scroll, y al validar se salta a la pestaña del campo que falla.
+- **Estados coherentes en cualquier orden**: importar archivos en otro orden, cambiar de
+  modo o reabrir un elemento guardado debe dejar etiquetas, placeholders y avisos correctos.
+  Lo que se rellena solo (p. ej. la contraseña de un `.p12` exportado) no debe poder romperse
+  editándolo a mano.
+- **Teclado y foco**: todo campo nuevo se suscribe a `InputEvent` (Intro guarda, Escape
+  cierra, escribir limpia el error), y al añadir una fila se enfoca su primer campo.
+- **Listas y selectores**: en una superposición modal, sin scroll dentro de otro scroll; filtro
+  si hay muchos elementos; Escape/clic fuera para cerrar; datos útiles (p. ej. caducidad).
+  Toda acción tiene su contraria (Usar → Quitar), y los controles se desactivan mientras
+  hay una tarea en curso (exportar, cargar, guardar).
+- **Coherencia con `ProfileEditor`**: cada pestaña dentro de `section(...)`, mismos estilos
+  de botón para la misma jerarquía, contadores en las pestañas, el scroll vuelve arriba al
+  cambiar de pestaña (clave del cuerpo por pestaña) y la cabecera cabe en una fila.
+- **Confirmación**: las acciones sin efecto visible (copiar…) muestran un aviso breve.
+
 ## VM de gateways (`vm/`)
 
 Micro-VM Linux que aísla las VPN de los gateways. `vm/` es un workspace de Cargo aparte;
@@ -133,7 +155,8 @@ vm/image/test-e2e.py                   # e2e en QEMU
 - `vm/agent` solo compila para Linux (corre dentro de la VM); `vm/vmm` ejecuta la VM solo en
   macOS, pero su puente, el daemon, la descarga de la imagen y la importación de `.conf`/`.ovpn`
   se prueban también en Linux.
-- Cambiar el agente o la imagen: sube la versión de `vm/Cargo.toml` → el primer CI de esa
-  versión publica la release `vm-vX.Y.Z` → fija la etiqueta y los SHA-256 en `IMAGE` de
-  `src/vmd.rs`.
+- Cambiar el agente o la imagen (incluido el protocolo que entiende el agente): sube la
+  versión de `vm/Cargo.toml` en el mismo PR → al fusionarlo, el primer CI de esa versión en
+  `main` publica la release `vm-vX.Y.Z` → abre un PR que fije la etiqueta y los SHA-256 en
+  `IMAGE` de `src/vmd.rs`. Hasta que se fusione, la app usa la imagen anterior.
 - Los mensajes al usuario van en español, igual que en la app.
