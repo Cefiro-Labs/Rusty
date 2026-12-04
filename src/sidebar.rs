@@ -1026,7 +1026,8 @@ impl Sidebar {
             .relative()
             .flex_none()
             .mx(px(8.))
-            .pl(px(10. + indent_px))
+            // In the tree the chevron starts where a folder's does.
+            .pl(px(if tree { 8. } else { 10. } + indent_px))
             .pr(px(8.))
             .py(px(5.))
             .rounded(px(6.))
@@ -1059,7 +1060,9 @@ impl Sidebar {
                 .on_drop(cx.listener(move |sb, d: &DraggedNode, _, cx| {
                     sb.handle_drop(d, Some(gid_drop.clone()), cx);
                 }))
-                .child(expander(collapsed, has_children))
+                // Pulled in so the icon lines up with a folder's (rows of
+                // folders have a narrower gap).
+                .child(div().flex_none().mr(px(-3.)).child(expander(collapsed, has_children)))
             })
             .child(crate::ui::icon("gateway", 14.5, to_hsla(color)))
             .child(
@@ -1336,8 +1339,11 @@ impl Sidebar {
             })
             .map(|(i, item)| (i, item.clone()))
             .collect();
+        // Inside a folder or gateway a connection's icon lines up with the
+        // icons of the folders and gateways beside it (past their chevron).
+        let item_indent = if depth > 0 { indent + 15.5 } else { indent };
         for (i, item) in members {
-            let row = self.profile_row(i, &item, indent, cx);
+            let row = self.profile_row(i, &item, item_indent, cx);
             *list = self.counted(std::mem::replace(list, div().id("tmp"))).child(row);
         }
     }
