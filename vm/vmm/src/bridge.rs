@@ -13,8 +13,63 @@ use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
 
 pub type Dial = Arc<dyn Fn() -> io::Result<UnixStream> + Send + Sync>;
+
+const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_LINE_BYTES: usize = 1 << 20;
+const MAX_BRIDGE_CONNS: usize = 256;
+
+static ACTIVE_BRIDGE_CONNS: AtomicUsize = AtomicUsize::new(0);
+
+struct BridgeGuard;
+impl BridgeGuard {
+    fn acquire() -> Option<Self> {
+        let prev = ACTIVE_BRIDGE_CONNS.fetch_add(1, Ordering::Relaxed);
+        if prev >= MAX_BRIDGE_CONNS {
+            ACTIVE_BRIDGE_CONNS.fetch_sub(1, Ordering::Relaxed);
+            None
+        } else {
+            Some(Self)
+        }
+    }
+}
+impl Drop for BridgeGuard {
+    fn drop(&mut self) {
+        ACTIVE_BRIDGE_CONNS.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+/// Whether the peer of a Unix socket runs as this user.
+#[cfg(target_os = "macos")]
+pub fn same_user(s: &UnixStream) -> bool {
+    let (mut uid, mut gid) = (0, 0);
+    let fd = std::os::fd::AsRawFd::as_raw_fd(s);
+    unsafe { libc::getpeereid(fd, &mut uid, &mut gid) == 0 && uid == libc::getuid() }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn same_user(s: &UnixStream) -> bool {
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let fd = std::os::fd::AsRawFd::as_raw_fd(s);
+    let r = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    r == 0 && cred.uid == unsafe { libc::getuid() }
+}
 
 /// Reads one line without buffering past it (the rest of the stream may be
 /// a raw pipe).
@@ -22,26 +77,33 @@ pub fn read_line_unbuffered(s: &mut impl Read) -> io::Result<String> {
     let mut line = Vec::new();
     let mut b = [0u8; 1];
     loop {
-        if s.read(&mut b)? == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::UnexpectedEof,
-                "el agente cerró la conexión",
-            ));
+        match s.read(&mut b) {
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "el agente cerró la conexión",
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
         }
         if b[0] == b'\n' {
             return String::from_utf8(line).map_err(|_| io::Error::other("respuesta no UTF-8"));
         }
         line.push(b[0]);
-        if line.len() > 1 << 20 {
+        if line.len() > MAX_LINE_BYTES {
             return Err(io::Error::other("respuesta demasiado larga"));
         }
     }
 }
 
-/// Sends `req` on a new connection and returns the agent's reply; an
-/// `{"ok":false}` reply becomes an error.
-pub fn request(dial: &Dial, req: &Value) -> io::Result<Value> {
+/// Sends `req` on a new connection with an explicit timeout and returns the
+/// agent's reply; an `{"ok":false}` reply becomes an error.
+pub fn request_timeout(dial: &Dial, req: &Value, timeout: Duration) -> io::Result<Value> {
     let mut s = dial()?;
+    let _ = s.set_read_timeout(Some(timeout));
+    let _ = s.set_write_timeout(Some(timeout));
     writeln!(s, "{req}")?;
     let reply: Value = serde_json::from_str(&read_line_unbuffered(&mut s)?).map_err(io::Error::other)?;
     if reply["ok"] == true {
@@ -53,6 +115,12 @@ pub fn request(dial: &Dial, req: &Value) -> io::Result<Value> {
     }
 }
 
+/// Sends `req` on a new connection and returns the agent's reply; an
+/// `{"ok":false}` reply becomes an error.
+pub fn request(dial: &Dial, req: &Value) -> io::Result<Value> {
+    request_timeout(dial, req, DEFAULT_REQUEST_TIMEOUT)
+}
+
 /// Copies both directions until both sides finish.
 pub fn pipe(a: UnixStream, b: impl Into<Duplex>) {
     let b = b.into();
@@ -61,11 +129,17 @@ pub fn pipe(a: UnixStream, b: impl Into<Duplex>) {
     };
     let (mut a, mut b) = (a, b);
     let t = std::thread::spawn(move || {
-        let _ = io::copy(&mut a2, &mut b2);
-        b2.shutdown_write();
+        if io::copy(&mut a2, &mut b2).is_err() {
+            b2.shutdown_both();
+        } else {
+            b2.shutdown_write();
+        }
     });
-    let _ = io::copy(&mut b, &mut a);
-    let _ = a.shutdown(Shutdown::Write);
+    if io::copy(&mut b, &mut a).is_err() {
+        let _ = a.shutdown(Shutdown::Both);
+    } else {
+        let _ = a.shutdown(Shutdown::Write);
+    }
     let _ = t.join();
 }
 
@@ -100,6 +174,12 @@ impl Duplex {
             Duplex::Tcp(s) => s.shutdown(Shutdown::Write),
         };
     }
+    fn shutdown_both(&self) {
+        let _ = match self {
+            Duplex::Unix(s) => s.shutdown(Shutdown::Both),
+            Duplex::Tcp(s) => s.shutdown(Shutdown::Both),
+        };
+    }
 }
 
 impl Read for Duplex {
@@ -123,22 +203,54 @@ impl Write for Duplex {
     }
 }
 
-/// Pipes every connection of `listener` to a new agent connection.
+/// Pipes every connection of `listener` (from the same user) to a new agent connection.
 pub fn serve_control(listener: UnixListener, dial: Dial) {
-    for client in listener.incoming().flatten() {
+    for conn in listener.incoming() {
+        let client = match conn {
+            Ok(c) => c,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
+        if !same_user(&client) {
+            continue;
+        }
+        let Some(guard) = BridgeGuard::acquire() else {
+            continue;
+        };
         let dial = dial.clone();
-        std::thread::spawn(move || match dial() {
-            Ok(agent) => pipe(agent, client),
-            Err(e) => eprintln!("rusty-vmm: no se puede conectar con el agente: {e}"),
-        });
+        if std::thread::Builder::new()
+            .spawn(move || {
+                let _guard = guard;
+                match dial() {
+                    Ok(agent) => pipe(agent, client),
+                    Err(e) => eprintln!("rusty-vmm: no se puede conectar con el agente: {e}"),
+                }
+            })
+            .is_err()
+        {
+            eprintln!("rusty-vmm: no se pudo crear hilo de control");
+        }
     }
 }
 
 /// SOCKS5 (no authentication, CONNECT only) through gateway `gw`.
 pub fn serve_socks(listener: TcpListener, gw: String, dial: Dial) {
-    for client in listener.incoming().flatten() {
+    for conn in listener.incoming() {
+        let client = match conn {
+            Ok(c) => c,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
+        let Some(guard) = BridgeGuard::acquire() else {
+            continue;
+        };
         let (dial, gw) = (dial.clone(), gw.clone());
-        std::thread::spawn(move || {
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _guard = guard;
             if let Err(e) = socks_client(client, &gw, &dial) {
                 eprintln!("rusty-vmm: SOCKS [{gw}]: {e}");
             }
@@ -162,6 +274,9 @@ pub fn socks_handshake(s: &mut (impl Read + Write)) -> io::Result<(String, u16)>
     s.write_all(&[5, 0])?;
     let mut req = [0u8; 4];
     s.read_exact(&mut req)?;
+    if req[0] != 5 {
+        return Err(io::Error::other("versión SOCKS5 no válida"));
+    }
     if req[1] != 1 {
         s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0])?;
         return Err(io::Error::other("solo se admite CONNECT"));
@@ -175,6 +290,9 @@ pub fn socks_handshake(s: &mut (impl Read + Write)) -> io::Result<(String, u16)>
         3 => {
             let mut len = [0u8; 1];
             s.read_exact(&mut len)?;
+            if len[0] == 0 {
+                return Err(io::Error::other("nombre de destino vacío"));
+            }
             let mut name = vec![0u8; len[0] as usize];
             s.read_exact(&mut name)?;
             String::from_utf8(name).map_err(|_| io::Error::other("nombre no válido"))?
@@ -184,16 +302,27 @@ pub fn socks_handshake(s: &mut (impl Read + Write)) -> io::Result<(String, u16)>
             s.read_exact(&mut a)?;
             std::net::Ipv6Addr::from(a).to_string()
         }
-        _ => return Err(io::Error::other("tipo de dirección desconocido")),
+        _ => {
+            let _ = s.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]);
+            return Err(io::Error::other("tipo de dirección desconocido"));
+        }
     };
     let mut port = [0u8; 2];
     s.read_exact(&mut port)?;
-    Ok((host, u16::from_be_bytes(port)))
+    let port = u16::from_be_bytes(port);
+    if port == 0 {
+        return Err(io::Error::other("puerto 0 no válido"));
+    }
+    Ok((host, port))
 }
 
 fn socks_client(mut client: TcpStream, gw: &str, dial: &Dial) -> io::Result<()> {
+    let _ = client.set_read_timeout(Some(DEFAULT_REQUEST_TIMEOUT));
+    let _ = client.set_write_timeout(Some(DEFAULT_REQUEST_TIMEOUT));
     let (host, port) = socks_handshake(&mut client)?;
     let mut agent = dial()?;
+    let _ = agent.set_read_timeout(Some(DEFAULT_REQUEST_TIMEOUT));
+    let _ = agent.set_write_timeout(Some(DEFAULT_REQUEST_TIMEOUT));
     let req = serde_json::json!({ "op": "connect", "gw": gw, "host": host, "port": port });
     writeln!(agent, "{req}")?;
     let reply: Value = serde_json::from_str(&read_line_unbuffered(&mut agent)?).map_err(io::Error::other)?;
@@ -203,6 +332,10 @@ fn socks_client(mut client: TcpStream, gw: &str, dial: &Dial) -> io::Result<()> 
         return Err(io::Error::other(format!("{host}:{port}: {err}")));
     }
     client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
+    let _ = client.set_read_timeout(None);
+    let _ = client.set_write_timeout(None);
+    let _ = agent.set_read_timeout(None);
+    let _ = agent.set_write_timeout(None);
     let _ = client.set_nodelay(true);
     pipe(agent, client);
     Ok(())
@@ -211,9 +344,14 @@ fn socks_client(mut client: TcpStream, gw: &str, dial: &Dial) -> io::Result<()> 
 /// Sends one request line to a control socket and prints the reply.
 pub fn ctl(path: &str, line: &str) -> io::Result<String> {
     let mut s = UnixStream::connect(path).map_err(|e| io::Error::new(e.kind(), format!("{path}: {e}")))?;
+    let _ = s.set_read_timeout(Some(DEFAULT_REQUEST_TIMEOUT));
+    let _ = s.set_write_timeout(Some(DEFAULT_REQUEST_TIMEOUT));
     writeln!(s, "{}", line.trim())?;
     let mut reply = String::new();
-    BufReader::new(s).read_line(&mut reply)?;
+    let n = BufReader::new(s).take((MAX_LINE_BYTES + 1) as u64).read_line(&mut reply)?;
+    if n > MAX_LINE_BYTES {
+        return Err(io::Error::other("respuesta demasiado larga"));
+    }
     Ok(reply)
 }
 

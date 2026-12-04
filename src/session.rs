@@ -221,6 +221,8 @@ pub struct Session {
     to_backend: flume::Sender<BackendMsg>,
     /// How this session was started (used to clone it on split).
     pub launch: Option<crate::profiles::Launch>,
+    /// Transient tabs (e.g. a VPN connect console) are not persisted to session.toml.
+    pub transient: bool,
     /// The live SSH connection, once authenticated (shared with SFTP).
     /// Replaced on reconnect.
     pub ssh_handle: crate::ssh::HandleSlot,
@@ -409,6 +411,7 @@ impl Session {
             size,
             events: ui_rx,
             launch: None,
+            transient: false,
             ssh_handle: Arc::default(),
             pid: None,
             forwards: None,

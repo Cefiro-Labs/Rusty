@@ -220,20 +220,26 @@ impl Gateway {
         }
     }
 
-    /// The id as a file name: only letters, digits, `-` and `_`.
+    /// The id as a collision-free file name: sanitized lowercase ASCII prefix
+    /// plus an 8-hex-digit SHA-256 suffix so distinct ids (`corp.a` vs `corp_a`,
+    /// or `gwA` vs `gwa` on case-insensitive APFS) never share `known_hosts`.
     fn file_id(&self) -> String {
-        let id: String = self
+        use sha2::{Digest, Sha256};
+        let safe: String = self
             .id
             .chars()
             .map(|c| {
                 if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
-                    c
+                    c.to_ascii_lowercase()
                 } else {
                     '_'
                 }
             })
             .collect();
-        if id.is_empty() { "_".into() } else { id }
+        let prefix = if safe.is_empty() { "_" } else { safe.as_str() };
+        let digest = Sha256::digest(self.id.as_bytes());
+        let suffix: String = digest.iter().take(4).map(|b| format!("{b:02x}")).collect();
+        format!("{prefix}-{suffix}")
     }
 
     /// SSH `known_hosts` for the hosts reached through this gateway.
@@ -255,6 +261,18 @@ impl Gateway {
 /// `user` fills `%r` in a proxy command; `tty` shows progress and asks for
 /// SSH passwords or host keys.
 pub async fn connect(gw: &Gateway, host: &str, port: u16, user: &str, tty: &Tty) -> Result<Box<dyn Stream>, String> {
+    connect_with_policy(gw, host, port, user, crate::ssh::HostKeyPolicy::Ask, tty).await
+}
+
+/// Like [`connect`], propagating `host_key` to SSH jump gateways.
+pub async fn connect_with_policy(
+    gw: &Gateway,
+    host: &str,
+    port: u16,
+    user: &str,
+    host_key: crate::ssh::HostKeyPolicy,
+    tty: &Tty,
+) -> Result<Box<dyn Stream>, String> {
     if let Some(why) = gw.problem() {
         return Err(why);
     }
@@ -262,14 +280,14 @@ pub async fn connect(gw: &Gateway, host: &str, port: u16, user: &str, tty: &Tty)
         GatewayKind::Proxy { proxy } => {
             let tty2 = tty.clone();
             let open = crate::proxy::connect_logged(proxy, host, port, user, move |line| {
-                tty2.error(&format!("Gateway: {line}"))
+                tty2.error(&format!("Gateway: {}", crate::ssh::sanitize_server_text(&line)))
             });
             tokio::time::timeout(PROXY_TIMEOUT, open)
                 .await
                 .map_err(|_| format!("el gateway «{}» no respondió a tiempo", gw.name))?
                 .map_err(|e| format!("gateway «{}»: {e}", gw.name))
         }
-        GatewayKind::Ssh { jump } => crate::ssh::open_tunnel(jump, host, port, tty)
+        GatewayKind::Ssh { jump } => crate::ssh::open_tunnel(jump, host, port, host_key, tty)
             .await
             .map_err(|e| format!("gateway «{}»: {e:#}", gw.name)),
         GatewayKind::Missing => Err(gw.problem().unwrap_or_default()),
@@ -326,19 +344,63 @@ impl tokio::io::AsyncWrite for SyncStream {
 }
 
 /// A blocking socket joined to a gateway stream, for backends that run on
+/// plain threads (Telnet), paired with any relay error so drops are never
+/// mistaken for a clean EOF.
+pub struct BlockingSocket {
+    pub stream: std::os::unix::net::UnixStream,
+    err: std::sync::Arc<std::sync::Mutex<Option<String>>>,
+}
+
+impl BlockingSocket {
+    pub fn try_clone(&self) -> std::io::Result<Self> {
+        Ok(Self {
+            stream: self.stream.try_clone()?,
+            err: self.err.clone(),
+        })
+    }
+
+    pub fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
+        self.stream.shutdown(how)
+    }
+
+    pub fn relay_error(&self) -> Option<String> {
+        self.err.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl std::io::Read for BlockingSocket {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.stream.read(buf)
+    }
+}
+
+impl std::io::Write for BlockingSocket {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.stream.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.stream.flush()
+    }
+}
+
+/// A blocking socket joined to a gateway stream, for backends that run on
 /// plain threads (Telnet). Bytes are relayed on the async runtime until either
 /// side closes.
-pub fn blocking_socket(stream: Box<dyn Stream>) -> std::io::Result<std::os::unix::net::UnixStream> {
+pub fn blocking_socket(stream: Box<dyn Stream>) -> std::io::Result<BlockingSocket> {
     let (ours, theirs) = std::os::unix::net::UnixStream::pair()?;
     ours.set_nonblocking(true)?;
+    let err = std::sync::Arc::new(std::sync::Mutex::new(None));
+    let err2 = err.clone();
     crate::ssh::runtime().spawn(async move {
         let Ok(mut ours) = tokio::net::UnixStream::from_std(ours) else {
             return;
         };
         let mut stream = stream;
-        let _ = tokio::io::copy_bidirectional(&mut ours, &mut stream).await;
+        if let Err(e) = tokio::io::copy_bidirectional(&mut ours, &mut stream).await {
+            *err2.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string());
+        }
     });
-    Ok(theirs)
+    Ok(BlockingSocket { stream: theirs, err })
 }
 
 /// Test helpers: a SOCKS5 server on localhost that remembers what it was asked for.
@@ -492,8 +554,15 @@ mod tests {
             id: "../a b".into(),
             ..gws[1].clone()
         };
-        assert!(odd.known_hosts_path().ends_with("known_hosts.d/___a_b"));
-        assert_eq!(odd.rdp_key_prefix(), "gw/___a_b/");
+        let kh_name = odd.known_hosts_path().file_name().unwrap().to_string_lossy().to_string();
+        assert!(kh_name.starts_with("___a_b-"), "{kh_name}");
+        assert_eq!(odd.rdp_key_prefix(), format!("gw/{kh_name}/"));
+        // Distinct ids that normalize similarly or differ only in case must not collide.
+        let a = Gateway { id: "corp.a".into(), ..gws[1].clone() };
+        let b = Gateway { id: "corp_a".into(), ..gws[1].clone() };
+        let c = Gateway { id: "Corp_A".into(), ..gws[1].clone() };
+        assert_ne!(a.known_hosts_path(), b.known_hosts_path());
+        assert_ne!(b.known_hosts_path(), c.known_hosts_path());
     }
 
     #[test]

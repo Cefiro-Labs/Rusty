@@ -132,8 +132,7 @@ fn run(args: &[String]) -> Result<(), String> {
         .or_else(|| find_gvproxy(&image_dir))
         .ok_or("no encuentro gvproxy: ejecuta vm/image/fetch-gvproxy.sh, instala podman o usa --gvproxy RUTA")?;
     let dir = default_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    std::fs::set_permissions(&dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).ok();
+    rusty_vmm::daemon::ensure_private_dir(&dir)?;
     let opts = vm::Options {
         kernel: image_dir.join("Image"),
         rootfs: image_dir.join("rootfs.erofs"),
@@ -182,6 +181,8 @@ fn run(args: &[String]) -> Result<(), String> {
     let _ = std::fs::remove_file(&control);
     let listener =
         std::os::unix::net::UnixListener::bind(&control).map_err(|e| format!("{}: {e}", control.display()))?;
+    std::fs::set_permissions(&control, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+        .map_err(|e| format!("{}: {e}", control.display()))?;
     let d = dial.clone();
     std::thread::spawn(move || bridge::serve_control(listener, d));
     eprintln!("rusty-vmm: control en {}", control.display());
@@ -204,9 +205,14 @@ fn run(args: &[String]) -> Result<(), String> {
     while !STOP.load(Ordering::Relaxed) && machine.is_running() {
         std::thread::sleep(Duration::from_millis(300));
     }
+    let _ = std::fs::remove_file(dir.join("control.sock"));
     if machine.is_running() {
         eprintln!("rusty-vmm: apagando la VM");
-        let _ = bridge::request(&dial, &serde_json::json!({ "op": "poweroff" }));
+        let _ = bridge::request_timeout(
+            &dial,
+            &serde_json::json!({ "op": "poweroff" }),
+            Duration::from_secs(2),
+        );
         for _ in 0..30 {
             if !machine.is_running() {
                 break;
@@ -228,19 +234,13 @@ fn find_gvproxy(image_dir: &std::path::Path) -> Option<PathBuf> {
     if let Some(p) = std::env::var_os("RUSTY_GVPROXY") {
         return Some(PathBuf::from(p));
     }
-    let mut candidates = vec![image_dir.join("gvproxy")];
-    if let Some(path) = std::env::var_os("PATH") {
-        candidates.extend(std::env::split_paths(&path).map(|d| d.join("gvproxy")));
-    }
-    candidates.extend(
-        [
-            "/opt/homebrew/opt/podman/libexec/podman/gvproxy",
-            "/usr/local/opt/podman/libexec/podman/gvproxy",
-            "/opt/podman/bin/gvproxy",
-            "/Applications/Podman Desktop.app/Contents/Resources/gvproxy",
-        ]
-        .map(PathBuf::from),
-    );
+    let candidates = [
+        image_dir.join("gvproxy"),
+        PathBuf::from("/opt/homebrew/opt/podman/libexec/podman/gvproxy"),
+        PathBuf::from("/usr/local/opt/podman/libexec/podman/gvproxy"),
+        PathBuf::from("/opt/podman/bin/gvproxy"),
+        PathBuf::from("/Applications/Podman Desktop.app/Contents/Resources/gvproxy"),
+    ];
     candidates.into_iter().find(|p| p.is_file())
 }
 

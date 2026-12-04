@@ -52,8 +52,9 @@ fn github_token() -> Option<String> {
     if let Some(t) = std::env::var("GITHUB_TOKEN").ok().filter(|t| !t.is_empty()) {
         return Some(t);
     }
-    for gh in ["gh", "/opt/homebrew/bin/gh", "/usr/local/bin/gh"] {
-        if let Ok(out) = Command::new(gh).args(["auth", "token"]).output()
+    for gh in ["/opt/homebrew/bin/gh", "/usr/local/bin/gh", "/usr/bin/gh"] {
+        if Path::new(gh).is_file()
+            && let Ok(out) = Command::new(gh).args(["auth", "token"]).output()
             && out.status.success()
         {
             let t = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -67,13 +68,31 @@ fn github_token() -> Option<String> {
 
 /// `curl` with the token in a header read from stdin, so it never shows up
 /// in the process list.
-fn curl(args: &[&str], token: Option<&str>) -> Result<Vec<u8>, String> {
-    let mut cmd = Command::new("curl");
-    cmd.args(["-fsSL", "--proto", "=https", "--retry", "2", "--connect-timeout", "15"]);
+fn curl(args: &[&str], url: &str, token: Option<&str>) -> Result<Vec<u8>, String> {
+    let curl_bin = if Path::new("/usr/bin/curl").is_file() {
+        "/usr/bin/curl"
+    } else {
+        "curl"
+    };
+    let mut cmd = Command::new(curl_bin);
+    cmd.args([
+        "-fsSL",
+        "--proto",
+        "=https",
+        "--proto-redir",
+        "=https",
+        "--retry",
+        "2",
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "300",
+    ]);
     if token.is_some() {
         cmd.args(["-H", "@-"]);
     }
     cmd.args(args);
+    cmd.arg("--").arg(url);
     cmd.stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
@@ -93,10 +112,17 @@ fn curl(args: &[&str], token: Option<&str>) -> Result<Vec<u8>, String> {
     }
 }
 
-/// Downloads `name` from the release into `dest`.
-fn download_asset(spec: &ImageSpec, name: &str, dest: &Path, token: Option<&str>) -> Result<(), String> {
+/// Downloads `name` from the release into `dest`, checking `expected_sha` on
+/// the temporary file BEFORE renaming into place.
+fn download_asset(
+    spec: &ImageSpec,
+    name: &str,
+    dest: &Path,
+    expected_sha: &str,
+    token: Option<&str>,
+) -> Result<(), String> {
     let api = format!("https://api.github.com/repos/{}/releases/tags/{}", spec.repo, spec.tag);
-    let release = curl(&["-H", "Accept: application/vnd.github+json", &api], token).map_err(|e| {
+    let release = curl(&["-H", "Accept: application/vnd.github+json"], &api, token).map_err(|e| {
         if token.is_none() {
             format!("no se puede leer la versión {} de la imagen ({e}); si el repositorio es privado, inicia sesión con `gh auth login` o define GITHUB_TOKEN", spec.tag)
         } else {
@@ -112,11 +138,31 @@ fn download_asset(spec: &ImageSpec, name: &str, dest: &Path, token: Option<&str>
         .and_then(|a| a["url"].as_str())
         .ok_or_else(|| format!("la versión {} no tiene {name}", spec.tag))?
         .to_string();
-    let part = dest.with_extension("part");
+    if !url.starts_with("https://api.github.com/") && !url.starts_with("https://github.com/") {
+        return Err(format!("URL inesperada para {name}: {url}"));
+    }
+    let part = dest.with_extension(format!("part.{}", std::process::id()));
     let part_s = part.to_string_lossy().to_string();
-    curl(&["-H", "Accept: application/octet-stream", "-o", &part_s, &url], token)
-        .map_err(|e| format!("descargando {name}: {e}"))?;
-    std::fs::rename(&part, dest).map_err(|e| e.to_string())
+    let dl = curl(&["-H", "Accept: application/octet-stream", "-o", &part_s], &url, token)
+        .map_err(|e| format!("descargando {name}: {e}"));
+    if let Err(e) = dl {
+        let _ = std::fs::remove_file(&part);
+        return Err(e);
+    }
+    let got = sha256_file(&part).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        e.to_string()
+    })?;
+    if !got.eq_ignore_ascii_case(expected_sha) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!(
+            "{name} descargado no coincide con el esperado (sha256 {got}); no se usará"
+        ));
+    }
+    std::fs::rename(&part, dest).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        e.to_string()
+    })
 }
 
 /// Kernel and root filesystem for `spec`, downloading them into `base` if
@@ -125,7 +171,7 @@ fn download_asset(spec: &ImageSpec, name: &str, dest: &Path, token: Option<&str>
 pub fn ensure_image(base: &Path, spec: &ImageSpec, log: &dyn Fn(&str)) -> Result<(PathBuf, PathBuf), String> {
     if let Some(dir) = std::env::var_os("RUSTY_VM_IMAGE_DIR") {
         let dir = PathBuf::from(dir);
-        log(&format!("usando la imagen local de {}", dir.display()));
+        log(&format!("usando la imagen local de {} (sin verificar SHA-256)", dir.display()));
         return Ok((dir.join("Image"), dir.join("rootfs.erofs")));
     }
     let dir = base.join("images").join(spec.tag);
@@ -145,14 +191,7 @@ pub fn ensure_image(base: &Path, spec: &ImageSpec, log: &dyn Fn(&str)) -> Result
             continue;
         }
         log(&format!("descargando {name} ({})…", spec.tag));
-        download_asset(spec, name, path, token.as_deref())?;
-        let got = sha256_file(path).map_err(|e| e.to_string())?;
-        if !got.eq_ignore_ascii_case(sha) {
-            let _ = std::fs::remove_file(path);
-            return Err(format!(
-                "{name} descargado no coincide con el esperado (sha256 {got}); no se usará"
-            ));
-        }
+        download_asset(spec, name, path, sha, token.as_deref())?;
     }
     // Older images are no longer needed.
     if let Ok(entries) = std::fs::read_dir(base.join("images")) {
@@ -165,8 +204,8 @@ pub fn ensure_image(base: &Path, spec: &ImageSpec, log: &dyn Fn(&str)) -> Result
     Ok((kernel, rootfs))
 }
 
-/// gvproxy: `RUSTY_GVPROXY`, one installed (podman, Homebrew), or the pinned
-/// release downloaded into `base`.
+/// gvproxy: `RUSTY_GVPROXY`, our SHA-256-verified copy in `base`, a known
+/// system installation (podman), or the pinned release downloaded into `base`.
 pub fn ensure_gvproxy(base: &Path, log: &dyn Fn(&str)) -> Result<PathBuf, String> {
     if let Some(p) = std::env::var_os("RUSTY_GVPROXY") {
         return Ok(PathBuf::from(p));
@@ -175,20 +214,15 @@ pub fn ensure_gvproxy(base: &Path, log: &dyn Fn(&str)) -> Result<PathBuf, String
     if !GVPROXY_SHA256.is_empty() && matches(&ours, GVPROXY_SHA256) {
         return Ok(ours);
     }
-    let mut candidates = Vec::new();
-    if let Some(path) = std::env::var_os("PATH") {
-        candidates.extend(std::env::split_paths(&path).map(|d| d.join("gvproxy")));
-    }
-    candidates.extend(
-        [
-            "/opt/podman/bin/gvproxy",
-            "/opt/homebrew/opt/podman/libexec/podman/gvproxy",
-            "/usr/local/opt/podman/libexec/podman/gvproxy",
-            "/opt/homebrew/bin/gvproxy",
-            "/Applications/Podman Desktop.app/Contents/Resources/gvproxy",
-        ]
-        .map(PathBuf::from),
-    );
+    // Check known fixed system installation paths (never arbitrary writable $PATH entries).
+    let candidates = [
+        "/opt/podman/bin/gvproxy",
+        "/opt/homebrew/opt/podman/libexec/podman/gvproxy",
+        "/usr/local/opt/podman/libexec/podman/gvproxy",
+        "/opt/homebrew/bin/gvproxy",
+        "/Applications/Podman Desktop.app/Contents/Resources/gvproxy",
+    ]
+    .map(PathBuf::from);
     if let Some(found) = candidates.into_iter().find(|p| p.is_file()) {
         return Ok(found);
     }
@@ -198,14 +232,21 @@ pub fn ensure_gvproxy(base: &Path, log: &dyn Fn(&str)) -> Result<PathBuf, String
     log(&format!("descargando gvproxy {GVPROXY_VERSION}…"));
     let url =
         format!("https://github.com/containers/gvisor-tap-vsock/releases/download/{GVPROXY_VERSION}/gvproxy-darwin");
-    let part = base.join("gvproxy.part");
-    curl(&["-o", &part.to_string_lossy(), &url], None).map_err(|e| format!("descargando gvproxy: {e}"))?;
+    let part = base.join(format!("gvproxy.part.{}", std::process::id()));
+    let part_s = part.to_string_lossy().to_string();
+    if let Err(e) = curl(&["-o", &part_s], &url, None) {
+        let _ = std::fs::remove_file(&part);
+        return Err(format!("descargando gvproxy: {e}"));
+    }
     if !matches(&part, GVPROXY_SHA256) {
         let _ = std::fs::remove_file(&part);
         return Err("el gvproxy descargado no coincide con el esperado; no se usará".into());
     }
     std::fs::set_permissions(&part, std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(|e| e.to_string())?;
-    std::fs::rename(&part, &ours).map_err(|e| e.to_string())?;
+    std::fs::rename(&part, &ours).map_err(|e| {
+        let _ = std::fs::remove_file(&part);
+        e.to_string()
+    })?;
     Ok(ours)
 }
 

@@ -17,7 +17,9 @@
 //! clock and asks the agent to renew every tunnel (`gw_kick`).
 
 use crate::bridge::{self, Dial};
+pub use crate::bridge::same_user;
 use std::collections::BTreeMap;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -31,6 +33,23 @@ pub struct DaemonConfig {
     pub cpus: usize,
     pub memory_mib: u64,
     pub idle_exit: Duration,
+}
+
+/// Creates `dir` (if missing) and ensures it is a real directory owned by the
+/// current user with mode `0700`.
+pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    if !meta.file_type().is_dir() {
+        return Err(format!("{}: no es un directorio seguro", dir.display()));
+    }
+    let me = unsafe { libc::geteuid() };
+    if meta.uid() != me {
+        return Err(format!("{}: el directorio pertenece a otro usuario", dir.display()));
+    }
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    Ok(())
 }
 
 /// `~/Library/Application Support/Rusty/vm`.
@@ -83,19 +102,23 @@ struct Stream(String);
 
 impl Stream {
     fn open(gw: &str) -> Stream {
+        let now = now_secs();
+        LAST_USE.store(now, Ordering::Relaxed);
         let mut u = uses();
         let e = u.entry(gw.to_string()).or_default();
         e.active += 1;
-        e.last = now_secs();
+        e.last = now;
         Stream(gw.to_string())
     }
 }
 
 impl Drop for Stream {
     fn drop(&mut self) {
+        let now = now_secs();
+        LAST_USE.store(now, Ordering::Relaxed);
         if let Some(e) = uses().get_mut(&self.0) {
             e.active = e.active.saturating_sub(1);
-            e.last = now_secs();
+            e.last = now;
         }
     }
 }
@@ -108,12 +131,19 @@ pub fn serve(
     status: Arc<dyn Fn() -> serde_json::Value + Send + Sync>,
 ) {
     use std::io::Write;
-    for client in listener.incoming().flatten() {
+    for conn in listener.incoming() {
+        let client = match conn {
+            Ok(c) => c,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(50));
+                continue;
+            }
+        };
         if !same_user(&client) {
             continue;
         }
         let (dial, status) = (dial.clone(), status.clone());
-        std::thread::spawn(move || {
+        let _ = std::thread::Builder::new().spawn(move || {
             let mut client = client;
             let Ok(line) = bridge::read_line_unbuffered(&mut client) else {
                 return;
@@ -123,6 +153,12 @@ pub fn serve(
             // Status polling must not keep an idle VM alive.
             if !matches!(op.as_deref(), Some("vmd_status" | "gw_list" | "gw_log" | "ping")) {
                 LAST_USE.store(now_secs(), Ordering::Relaxed);
+            }
+            // Clear stale idle bookkeeping whenever a gateway is created or torn down.
+            if matches!(op.as_deref(), Some("gw_up" | "gw_down"))
+                && let Some(id) = req["id"].as_str()
+            {
+                uses().remove(id);
             }
             match op.as_deref() {
                 Some("vmd_status") => {
@@ -162,35 +198,6 @@ pub fn serve(
             }
         });
     }
-}
-
-/// Whether the peer of a Unix socket runs as this user.
-#[cfg(target_os = "macos")]
-pub fn same_user(s: &std::os::unix::net::UnixStream) -> bool {
-    let (mut uid, mut gid) = (0, 0);
-    let fd = std::os::fd::AsRawFd::as_raw_fd(s);
-    unsafe { libc::getpeereid(fd, &mut uid, &mut gid) == 0 && uid == libc::getuid() }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn same_user(s: &std::os::unix::net::UnixStream) -> bool {
-    let mut cred = libc::ucred {
-        pid: 0,
-        uid: u32::MAX,
-        gid: 0,
-    };
-    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-    let fd = std::os::fd::AsRawFd::as_raw_fd(s);
-    let r = unsafe {
-        libc::getsockopt(
-            fd,
-            libc::SOL_SOCKET,
-            libc::SO_PEERCRED,
-            (&mut cred as *mut libc::ucred).cast(),
-            &mut len,
-        )
-    };
-    r == 0 && cred.uid == unsafe { libc::getuid() }
 }
 
 /// Takes the per-user daemon lock; `None` if another daemon holds it.
@@ -236,10 +243,18 @@ pub fn network_signature() -> String {
         if skip.iter().any(|p| name.starts_with(p)) {
             continue;
         }
-        if unsafe { (*ifa.ifa_addr).sa_family } as i32 == libc::AF_INET {
+        let family = unsafe { (*ifa.ifa_addr).sa_family } as i32;
+        if family == libc::AF_INET {
             let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
             let ip = std::net::Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
             addrs.push(format!("{name}={ip}"));
+        } else if family == libc::AF_INET6 {
+            let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+            let ip = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+            // Ignore link-local fe80:: and loopback ::1; global/ULA prefixes change across Wi-Fi networks.
+            if !ip.is_loopback() && (ip.segments()[0] & 0xffc0) != 0xfe80 {
+                addrs.push(format!("{name}={ip}"));
+            }
         }
     }
     unsafe { libc::freeifaddrs(ifap) };
@@ -287,13 +302,41 @@ impl Watch {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn expire_idle_gateways(dial: &Dial) {
+    let now = now_secs();
+    let expired = idle_expired(&uses(), now);
+    for id in expired {
+        // Re-check under the lock right before calling `gw_down` so a stream
+        // that just opened is never torn down.
+        let still_idle = uses()
+            .get(&id)
+            .is_some_and(|u| u.idle_s > 0 && u.active == 0 && now_secs().saturating_sub(u.last) >= u.idle_s);
+        if !still_idle {
+            continue;
+        }
+        if bridge::request_timeout(
+            dial,
+            &serde_json::json!({ "op": "gw_down", "id": id }),
+            Duration::from_secs(10),
+        )
+        .is_ok()
+        {
+            let mut u = uses();
+            if u.get(&id).is_some_and(|e| e.active == 0) {
+                let mins = u.remove(&id).map_or(0, |e| e.idle_s / 60);
+                log(&format!("{id}: {mins} min sin conexiones, desconectado"));
+            }
+        }
+    }
+}
+
 /// Runs the daemon until it is stopped or idle. Never call it from the app's
 /// own process: it blocks and owns the VM.
 #[cfg(target_os = "macos")]
 pub fn run(cfg: DaemonConfig) -> Result<(), String> {
     crate::sign::ensure_entitled("rusty-vmd")?;
-    std::fs::create_dir_all(&cfg.base).map_err(|e| format!("{}: {e}", cfg.base.display()))?;
-    std::fs::set_permissions(&cfg.base, std::os::unix::fs::PermissionsExt::from_mode(0o700)).ok();
+    ensure_private_dir(&cfg.base)?;
     let Some(_lock) = lock(&cfg.base)? else {
         log("ya hay otra VM de gateways en marcha");
         return Ok(());
@@ -319,10 +362,12 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
     let ping = serde_json::json!({ "op": "ping" });
     let agent_version = (0..300)
         .find_map(|_| {
-            bridge::request(&dial, &ping).ok().or_else(|| {
-                std::thread::sleep(Duration::from_millis(100));
-                None
-            })
+            bridge::request_timeout(&dial, &ping, Duration::from_secs(2))
+                .ok()
+                .or_else(|| {
+                    std::thread::sleep(Duration::from_millis(100));
+                    None
+                })
         })
         .map(|r| r["version"].as_str().unwrap_or("?").to_string());
     let Some(agent_version) = agent_version else {
@@ -335,7 +380,11 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
     ));
     let set_time = |dial: &Dial| {
         let ms = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_millis() as u64);
-        let _ = bridge::request(dial, &serde_json::json!({ "op": "set_time", "unix_ms": ms }));
+        let _ = bridge::request_timeout(
+            dial,
+            &serde_json::json!({ "op": "set_time", "unix_ms": ms }),
+            Duration::from_secs(5),
+        );
     };
     set_time(&dial);
 
@@ -343,6 +392,8 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
     let _ = std::fs::remove_file(&control);
     let listener =
         std::os::unix::net::UnixListener::bind(&control).map_err(|e| format!("{}: {e}", control.display()))?;
+    std::fs::set_permissions(&control, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("{}: {e}", control.display()))?;
     let boot = now_secs();
     let info = {
         let cfg = cfg.clone();
@@ -378,37 +429,58 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
     let mut watch = Watch::new();
     while !STOP.load(Ordering::Relaxed) && machine.is_running() {
         std::thread::sleep(Duration::from_secs(2));
+        if !machine.gvproxy_alive() {
+            log("gvproxy ha terminado inesperadamente; deteniendo la VM");
+            break;
+        }
         if let Some(why) = watch.check() {
-            // Right time first (TLS, TOTP), then let every tunnel renew itself.
+            // Right time first (TLS, TOTP), disconnect gateways that expired during
+            // sleep before kicking the remaining live ones.
             set_time(&dial);
-            let kicked = bridge::request(&dial, &serde_json::json!({ "op": "gw_kick" }))
-                .map(|r| r["kicked"].as_array().map_or(0, Vec::len))
-                .unwrap_or(0);
+            expire_idle_gateways(&dial);
+            let kicked = bridge::request_timeout(
+                &dial,
+                &serde_json::json!({ "op": "gw_kick" }),
+                Duration::from_secs(10),
+            )
+            .map(|r| r["kicked"].as_array().map_or(0, Vec::len))
+            .unwrap_or(0);
             log(&format!("{why}: hora puesta y {kicked} túneles renovados"));
         }
         // After the Mac sleeps the guest clock is behind: TLS and TOTP need it right.
         if last_tick.elapsed() > Duration::from_secs(60) {
             set_time(&dial);
             last_tick = Instant::now();
-            let gateways = bridge::request(&dial, &serde_json::json!({ "op": "gw_list" }))
-                .map(|r| r["gateways"].as_array().map_or(0, Vec::len))
-                .unwrap_or(0);
-            let expired = idle_expired(&uses(), now_secs());
-            for id in expired {
-                let _ = bridge::request(&dial, &serde_json::json!({ "op": "gw_down", "id": id }));
-                let mins = uses().remove(&id).map_or(0, |u| u.idle_s / 60);
-                log(&format!("{id}: {mins} min sin conexiones, desconectado"));
+            expire_idle_gateways(&dial);
+            let any_active = uses().values().any(|u| u.active > 0);
+            if any_active {
+                LAST_USE.store(now_secs(), Ordering::Relaxed);
             }
+            // Only treat the VM as empty when `gw_list` genuinely succeeded with 0 gateways.
+            let gateways = bridge::request_timeout(
+                &dial,
+                &serde_json::json!({ "op": "gw_list" }),
+                Duration::from_secs(5),
+            )
+            .ok()
+            .and_then(|r| r["gateways"].as_array().map(Vec::len));
             let idle = now_secs().saturating_sub(LAST_USE.load(Ordering::Relaxed));
-            if gateways == 0 && idle > cfg.idle_exit.as_secs() {
+            if gateways == Some(0) && !any_active && idle > cfg.idle_exit.as_secs() {
                 log(&format!("sin gateways ni conexiones durante {idle} s: apagando"));
                 break;
             }
         }
     }
+    // Remove the control socket first so new clients see the daemon is stopping
+    // rather than connecting to a shutting-down VM.
+    let _ = std::fs::remove_file(&control);
     if machine.is_running() {
         log("apagando la VM");
-        let _ = bridge::request(&dial, &serde_json::json!({ "op": "poweroff" }));
+        let _ = bridge::request_timeout(
+            &dial,
+            &serde_json::json!({ "op": "poweroff" }),
+            Duration::from_secs(2),
+        );
         for _ in 0..30 {
             if !machine.is_running() {
                 break;

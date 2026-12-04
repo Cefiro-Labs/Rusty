@@ -223,6 +223,8 @@ fn sanitize(mut s: Settings) -> Settings {
     } else {
         def.sftp_width
     };
+    s.vm_cpus = s.vm_cpus.clamp(1, 8);
+    s.vm_memory_mib = s.vm_memory_mib.clamp(256, 4096);
     s
 }
 

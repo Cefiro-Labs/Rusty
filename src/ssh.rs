@@ -305,6 +305,11 @@ impl Tty {
         self.print(&format!("\x1b[31m{s}\x1b[0m\n"));
     }
 
+    /// True once the owning tab has been closed.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.keys.is_disconnected()
+    }
+
     /// Read a line typed by the user. Ctrl-C / Ctrl-D cancel.
     pub(crate) async fn read_line(&self, prompt: &str, echo: bool) -> Result<String> {
         self.print(prompt);
@@ -414,15 +419,14 @@ pub struct Extras {
 }
 
 /// Strip control/escape characters from untrusted server banners and prompts.
-fn sanitize_server_text(s: &str) -> String {
+pub(crate) fn sanitize_server_text(s: &str) -> String {
     s.chars()
         .filter(|&c| !c.is_control() || matches!(c, '\n' | '\r' | '\t'))
         .collect()
 }
 
-/// Check if a public key is explicitly listed as `@revoked` in known_hosts.
-fn is_revoked_key(key: &russh::keys::PublicKey) -> bool {
-    let path = expand_tilde("~/.ssh/known_hosts");
+/// Check if a public key is explicitly listed as `@revoked` in `path`.
+fn is_revoked_key(path: &std::path::Path, key: &russh::keys::PublicKey) -> bool {
     let Ok(text) = std::fs::read_to_string(path) else {
         return false;
     };
@@ -440,9 +444,8 @@ fn is_revoked_key(key: &russh::keys::PublicKey) -> bool {
     })
 }
 
-/// CA keys from `@cert-authority` lines in known_hosts that apply to this host.
-fn cert_authorities(host: &str, port: u16) -> Vec<russh::keys::PublicKey> {
-    let path = expand_tilde("~/.ssh/known_hosts");
+/// CA keys from `@cert-authority` lines in `path` that apply to this host.
+fn cert_authorities(path: &std::path::Path, host: &str, port: u16) -> Vec<russh::keys::PublicKey> {
     let Ok(text) = std::fs::read_to_string(path) else {
         return Vec::new();
     };
@@ -490,15 +493,16 @@ impl Client {
 
     /// A certificate signed by a trusted CA, valid now, for this host.
     fn check_certificate(&self, cert: &russh::keys::Certificate) -> Result<(), String> {
+        let kh_file = self.known_hosts_file()?;
         let host_key = russh::keys::PublicKey::from(cert.public_key().clone());
         let ca_key = russh::keys::PublicKey::from(cert.signature_key().clone());
-        if is_revoked_key(&host_key) || is_revoked_key(&ca_key) {
+        if is_revoked_key(&kh_file, &host_key) || is_revoked_key(&kh_file, &ca_key) {
             return Err("clave o CA revocada en known_hosts".into());
         }
         if !cert.critical_options().is_empty() {
             return Err("el certificado contiene opciones críticas no admitidas".into());
         }
-        let cas = cert_authorities(&self.host, self.port);
+        let cas = cert_authorities(&kh_file, &self.host, self.port);
         if cas.is_empty() {
             return Err("ninguna @cert-authority de known_hosts cubre este host".into());
         }
@@ -731,7 +735,15 @@ pub type HandleSlot = Arc<std::sync::Mutex<Option<SshHandle>>>;
 /// trusts a CA for this host.
 fn client_config(target: &SshTarget) -> Arc<client::Config> {
     let mut preferred = russh::Preferred::default();
-    if !cert_authorities(&target.host, target.port).is_empty() {
+    let kh_path = target
+        .gateway
+        .as_ref()
+        .map(|g| g.known_hosts_path())
+        .or_else(|| dirs::home_dir().map(|h| h.join(".ssh/known_hosts")));
+    if kh_path
+        .as_deref()
+        .is_some_and(|p| !cert_authorities(p, &target.host, target.port).is_empty())
+    {
         preferred.host_key_certificates = std::borrow::Cow::Owned(vec![
             russh::keys::Algorithm::Ed25519,
             russh::keys::Algorithm::Ecdsa {
@@ -820,7 +832,10 @@ fn connect_and_auth<'a>(
             let Some((last, earlier)) = hops.split_last() else {
                 bail!("ProxyJump vacío");
             };
-            let mut jt = SshTarget::resolve(last, &SshConfig::load_default());
+            let cfg = tokio::task::spawn_blocking(SshConfig::load_default)
+                .await
+                .unwrap_or_default();
+            let mut jt = SshTarget::resolve(last, &cfg);
             if !earlier.is_empty() {
                 jt.proxy_jump = Some(earlier.join(","));
             }
@@ -852,9 +867,16 @@ fn connect_and_auth<'a>(
                 tty.info("El gateway sustituye al proxy del perfil.");
             }
             tty.info(&format!("Saliendo por el gateway «{}»…", gw.name));
-            let stream = crate::gateway::connect(gw, &target.host, target.port, &target.user, tty)
-                .await
-                .map_err(|e| anyhow!("{e}"))?;
+            let stream = crate::gateway::connect_with_policy(
+                gw,
+                &target.host,
+                target.port,
+                &target.user,
+                target.options.host_key,
+                tty,
+            )
+            .await
+            .map_err(|e| anyhow!("{e}"))?;
             timeout_excluding_prompts(
                 timeout,
                 &user_wait,
@@ -899,15 +921,25 @@ fn connect_and_auth<'a>(
 /// way SSH gateways reach hosts for every protocol. `jump` is an alias,
 /// `user@host[:port]` or a chain `a,b`; the jump connections stay open as
 /// long as the stream.
-pub(crate) async fn open_tunnel(jump: &str, host: &str, port: u16, tty: &Tty) -> Result<Box<dyn crate::proxy::Stream>> {
+pub(crate) async fn open_tunnel(
+    jump: &str,
+    host: &str,
+    port: u16,
+    host_key: HostKeyPolicy,
+    tty: &Tty,
+) -> Result<Box<dyn crate::proxy::Stream>> {
     let hops: Vec<&str> = jump.split(',').map(str::trim).filter(|h| !h.is_empty()).collect();
     let Some((last, earlier)) = hops.split_last() else {
         bail!("falta el servidor SSH del gateway");
     };
-    let mut jt = SshTarget::resolve(last, &SshConfig::load_default());
+    let cfg = tokio::task::spawn_blocking(SshConfig::load_default)
+        .await
+        .unwrap_or_default();
+    let mut jt = SshTarget::resolve(last, &cfg);
     if !earlier.is_empty() {
         jt.proxy_jump = Some(earlier.join(","));
     }
+    jt.options.host_key = host_key;
     tty.info(&format!("Saltando a través de {}…", jt.label()));
     let (jh, hops) = connect_and_auth(&jt, tty, 1, None).await?;
     let ch = tokio::time::timeout(

@@ -448,6 +448,8 @@ fn fingerprint(key: &[u8]) -> String {
 /// Trust on first use, like SSH: remember the server key's fingerprint.
 /// Servers behind a gateway are kept apart (`gw/<id>/host:port`), since the
 /// same address can be a different machine on each gateway's network.
+static RDP_KH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 async fn check_server_key(
     tty: &Tty,
     gateway: Option<&crate::gateway::Gateway>,
@@ -462,11 +464,13 @@ async fn check_server_key(
     let id = known_hosts_key(gateway, &clean_host, port);
     let fp = fingerprint(key);
     let path = known_hosts_path().ok_or_else(|| anyhow!("no se pudo localizar el directorio HOME"))?;
-    let text = std::fs::read_to_string(&path).unwrap_or_default();
-    match text
-        .lines()
-        .find_map(|l| l.split_once(' ').filter(|(h, _)| *h == id).map(|(_, f)| f.to_string()))
-    {
+    let existing = {
+        let _guard = RDP_KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let text = std::fs::read_to_string(&path).unwrap_or_default();
+        text.lines()
+            .find_map(|l| l.split_once(' ').filter(|(h, _)| *h == id).map(|(_, f)| f.to_string()))
+    };
+    match existing {
         Some(known) if known == fp => Ok(()),
         Some(_) => bail!(
             "¡ATENCIÓN! LA CLAVE DEL SERVIDOR RDP HA CAMBIADO.\n\
@@ -486,10 +490,18 @@ async fn check_server_key(
                     _ => {}
                 }
             }
+            let _guard = RDP_KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(dir) = path.parent() {
                 let _ = std::fs::create_dir_all(dir);
             }
-            let mut next = text;
+            // Re-read under lock so concurrent RDP connections never clobber each other.
+            let mut next = std::fs::read_to_string(&path).unwrap_or_default();
+            if next
+                .lines()
+                .any(|l| l.split_once(' ').is_some_and(|(h, _)| h == id))
+            {
+                return Ok(());
+            }
             if !next.is_empty() && !next.ends_with('\n') {
                 next.push('\n');
             }
@@ -587,6 +599,12 @@ fn init_tls() {
 
 async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume::Receiver<Input>) -> Result<()> {
     init_tls();
+    // Validate the gateway up front before asking the user for RDP credentials.
+    if let Some(gw) = &target.gateway
+        && let Some(why) = gw.problem()
+    {
+        bail!("{why}");
+    }
     let user = if target.user.is_empty() {
         tty.read_line("Usuario: ", true).await?
     } else {
@@ -625,7 +643,7 @@ async fn run(target: &RdpTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     let (stream, client_addr) = match &target.gateway {
         Some(gw) => {
             tty.info(&format!("Saliendo por el gateway «{}»…", gw.name));
-            let s = crate::gateway::connect(gw, &target.host, target.port, &target.user, tty)
+            let s = crate::gateway::connect(gw, &target.host, target.port, &user, tty)
                 .await
                 .map_err(|e| anyhow!("{e}"))?;
             // Our address on the gateway's network is unknown here; the
@@ -1296,10 +1314,23 @@ mod real {
     fn known_hosts_key_per_gateway() {
         let gw = crate::gateway::testing::socks5_gateway(1080);
         assert_eq!(super::known_hosts_key(None, "10.0.0.5", 3389), "10.0.0.5:3389");
+        assert!(gw.rdp_key_prefix().starts_with("gw/gwtest-"));
         assert_eq!(
             super::known_hosts_key(Some(&gw), "10.0.0.5", 3389),
-            "gw/gwtest/10.0.0.5:3389"
+            format!("{}10.0.0.5:3389", gw.rdp_key_prefix())
         );
+        // Gateways whose sanitized prefixes match must still stay distinct.
+        let mut a = gw.clone();
+        a.id = "corp.a".into();
+        let mut b = gw.clone();
+        b.id = "corp_a".into();
+        let mut c = gw;
+        c.id = "Corp_a".into();
+        let ka = super::known_hosts_key(Some(&a), "10.0.0.5", 3389);
+        let kb = super::known_hosts_key(Some(&b), "10.0.0.5", 3389);
+        let kc = super::known_hosts_key(Some(&c), "10.0.0.5", 3389);
+        assert_ne!(ka, kb);
+        assert_ne!(kb.to_lowercase(), kc.to_lowercase());
     }
 
     #[test]
