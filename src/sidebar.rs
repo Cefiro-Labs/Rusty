@@ -1756,7 +1756,7 @@ impl Render for Sidebar {
             )
             .child(sep())
             .child(
-                footer_btn("new-profile", "plus", tr!("Connection"))
+                footer_btn("new-profile", "server", tr!("Connection"))
                     .tooltip(crate::ui::tooltip(tr!("New connection")))
                     .on_click(cx.listener(move |sb, _, window, cx| sb.new_profile(sel_f1.clone(), window, cx))),
             );
