@@ -170,7 +170,11 @@ pub(crate) fn folder_selector_control<V: 'static>(
         .cursor_pointer()
         .on_click(cx.listener(move |v, _, window, cx| on_open(v, window, cx)))
         .child(crate::ui::icon(
-            "folder",
+            if selected.is_some_and(crate::profiles::is_gateway_id) && has_folder {
+                "gateway"
+            } else {
+                "folder"
+            },
             14.,
             if has_folder { to_hsla(t.accent) } else { to_hsla(t.muted) },
         ))
@@ -311,7 +315,11 @@ fn render_picker_branch<V: 'static>(
             }))
             .child(chevron)
             .child(crate::ui::icon(
-                "folder",
+                if crate::profiles::is_gateway_id(&g.id) {
+                    "gateway"
+                } else {
+                    "folder"
+                },
                 14.,
                 if selected || !collapsed {
                     to_hsla(t.accent)
@@ -545,8 +553,7 @@ pub struct ProfileEditor {
     kind: KindTag,
     group: Option<String>,
     color: Option<String>,
-    /// Gateway id, `gateway::DIRECT`, or `None` to use the folder's.
-    gateway: Option<String>,
+    /// The gateways, to know whether `group` is behind one.
     gateways: Vec<crate::gateway::Gateway>,
     auth: AuthMethod,
     save_password: bool,
@@ -804,7 +811,6 @@ impl ProfileEditor {
             kind: profile.kind.tag(),
             group: profile.group.clone(),
             color: profile.color.clone(),
-            gateway: profile.gateway.clone(),
             gateways,
             auth,
             save_password,
@@ -960,14 +966,34 @@ impl ProfileEditor {
         v
     }
 
+    /// The folders and gateways it can hang from.
+    fn containers(&self) -> Vec<Group> {
+        Store {
+            groups: self.groups.clone(),
+            gateways: self.gateways.clone(),
+            ..Default::default()
+        }
+        .containers()
+    }
+
+    /// Whether where it hangs goes out through a gateway.
+    fn through_gateway(&self) -> bool {
+        Store {
+            groups: self.groups.clone(),
+            gateways: self.gateways.clone(),
+            ..Default::default()
+        }
+        .gateway_chain(self.group.as_deref())
+        .is_some()
+    }
+
     /// Everything the form holds, as text, to tell whether it was edited.
     fn fingerprint(&self, cx: &App) -> String {
         let mut out = format!(
-            "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}|",
+            "{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{:?}|",
             self.kind,
             self.group,
             self.color,
-            self.gateway,
             self.auth,
             self.save_password,
             self.agent_forward,
@@ -1177,6 +1203,12 @@ impl ProfileEditor {
                 }
             }
         };
+        if !self.kind.uses_gateway() && self.through_gateway() {
+            return Err(format!(
+                "«{}» no puede salir por un gateway: elige una conexión remota o otra carpeta.",
+                self.kind.label()
+            ));
+        }
         let mut name = self.text(&self.name, cx);
         if name.is_empty() {
             name = match &kind {
@@ -1209,7 +1241,7 @@ impl ProfileEditor {
             name,
             group: self.group.clone(),
             color: self.color.clone(),
-            gateway: self.gateway.clone().filter(|_| self.kind.uses_gateway()),
+            gateway: None,
             login_script,
             terminal: if matches!(self.kind, KindTag::Vnc | KindTag::Rdp) {
                 Default::default()
@@ -1247,8 +1279,9 @@ impl ProfileEditor {
         let mut target_changed = false;
         let res = Store::load().and_then(|mut s| {
             if let Some(prev) = s.profiles.iter().find(|p| p.id == profile.id) {
+                let exit = |group: &Option<String>| s.gateway_chain(group.as_deref()).map(|g| g.id);
                 target_changed =
-                    auth_target(&prev.kind) != auth_target(&profile.kind) || prev.gateway != profile.gateway;
+                    auth_target(&prev.kind) != auth_target(&profile.kind) || exit(&prev.group) != exit(&profile.group);
             }
             s.upsert(profile.clone());
             s.save()
@@ -2762,8 +2795,11 @@ impl Focusable for ProfileEditor {
 impl Render for ProfileEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
+        // Behind a gateway only remote connections make sense.
+        let through_gateway = self.through_gateway();
         let kinds = KindTag::ALL
             .iter()
+            .filter(|k| k.uses_gateway() || !through_gateway || self.kind == **k)
             .fold(div().flex().flex_wrap().gap(px(6.)), |d, &k| {
                 d.child(
                     crate::ui::chip(
@@ -2781,10 +2817,11 @@ impl Render for ProfileEditor {
                 )
             });
 
+        let containers = self.containers();
         let folder_field = folder_selector_control(
             "prof-folder-picker",
             self.group.as_deref(),
-            &self.groups,
+            &containers,
             |ed, window, cx| {
                 ed.folder_picker = Some(FolderPicker::new(ed.group.clone()));
                 window.focus(&ed.focus);
@@ -2796,23 +2833,6 @@ impl Render for ProfileEditor {
             },
             cx,
         );
-
-        let gateway_field = self.kind.uses_gateway().then(|| {
-            let lookup = Store {
-                groups: self.groups.clone(),
-                gateways: self.gateways.clone(),
-                ..Default::default()
-            };
-            let inherited = lookup.gateway_for(None, self.group.as_deref());
-            crate::gateway_dialog::gateway_chips(
-                "prof-gw",
-                self.gateway.as_deref(),
-                inherited.as_ref(),
-                &self.gateways,
-                |ed: &mut ProfileEditor, g| ed.gateway = g,
-                cx,
-            )
-        });
 
         let mut colors = div().flex().items_center().gap(px(8.)).child(
             div()
@@ -2930,7 +2950,7 @@ impl Render for ProfileEditor {
         let picker_overlay = self.folder_picker.as_ref().map(|picker| {
             render_folder_picker(
                 "Elegir carpeta",
-                &self.groups,
+                &containers,
                 None,
                 picker,
                 |ed: &mut ProfileEditor| &mut ed.folder_picker,
@@ -2979,10 +2999,21 @@ impl Render for ProfileEditor {
                             .font_weight(FontWeight::SEMIBOLD)
                             .child(if self.existing { "Editar perfil" } else { "Nuevo perfil" }),
                     )
-                    // Protocol first, then the pages for that protocol.
-                    .child(div().w_full().child(field("Protocolo", kinds)))
-                    .when_some(tab_bar, |d, bar| d.child(bar)),
+                    // Protocol first; its pages go in their own band below.
+                    .child(div().w_full().child(field("Protocolo", kinds))),
             )
+            .when_some(tab_bar, |d, bar| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px(px(18.))
+                        .py(px(8.))
+                        .border_b_1()
+                        .border_color(crate::theme::hairline(t))
+                        .bg(to_hsla(t.background).opacity(0.35))
+                        .child(bar),
+                )
+            })
             .child(
                 div()
                     .id("editor-body")
@@ -2995,8 +3026,7 @@ impl Render for ProfileEditor {
                     .overflow_y_scroll()
                     .when(tab == EditorTab::General, |d| {
                         d.child(field("Nombre", self.name.clone()))
-                            .child(field("Carpeta", folder_field))
-                            .when_some(gateway_field, |d, f| d.child(field("Salir por gateway", f)))
+                            .child(field("Ubicación", folder_field))
                             .child(field("Color", colors))
                             .child(crate::ui::divider())
                     })
@@ -3025,10 +3055,8 @@ pub struct GroupDialog {
     /// Some(id) when editing an existing folder.
     id: Option<String>,
     parent: Option<String>,
-    groups: Vec<Group>,
-    /// Gateway for what the folder holds: id, `gateway::DIRECT`, or `None` = the parent's.
-    gateway: Option<String>,
-    gateways: Vec<crate::gateway::Gateway>,
+    /// Folders and gateways it can hang from.
+    containers: Vec<Group>,
     folder_picker: Option<FolderPicker>,
     name: Entity<TextInput>,
     error: Option<String>,
@@ -3046,11 +3074,7 @@ impl GroupDialog {
     ) -> Self {
         let store = Store::load().unwrap_or_default();
         let text = existing.as_ref().map(|g| g.name.clone()).unwrap_or_default();
-        let parent = existing
-            .as_ref()
-            .map(|g| g.parent.clone())
-            .unwrap_or(default_parent);
-        let gateway = existing.as_ref().and_then(|g| g.gateway.clone());
+        let parent = existing.as_ref().map(|g| g.parent.clone()).unwrap_or(default_parent);
         let id = existing.map(|g| g.id);
         let name = cx.new(|cx| TextInput::new("Producción, Europa, Clientes…", cx).with_text(text));
         let sub = cx.subscribe_in(&name, window, |d, _, ev: &InputEvent, window, cx| match ev {
@@ -3077,9 +3101,7 @@ impl GroupDialog {
             workspace,
             id,
             parent,
-            groups: store.groups,
-            gateway,
-            gateways: store.gateways,
+            containers: store.containers(),
             folder_picker: None,
             name,
             error: None,
@@ -3097,14 +3119,8 @@ impl GroupDialog {
         }
         let id = self.id.clone();
         let parent = self.parent.clone();
-        let gateway = self.gateway.clone();
         let res = Store::load().and_then(|mut s| {
-            let valid_parent = parent.filter(|pid| s.groups.iter().any(|g| &g.id == pid));
-            if let (Some(self_id), Some(pid)) = (&id, &valid_parent)
-                && s.is_descendant(pid, self_id)
-            {
-                return Err("No puedes mover una carpeta dentro de sí misma.".into());
-            }
+            let valid_parent = parent.filter(|pid| s.container_exists(pid));
             if s.groups
                 .iter()
                 .any(|g| g.name == name && g.parent == valid_parent && Some(&g.id) != id.as_ref())
@@ -3115,15 +3131,12 @@ impl GroupDialog {
                 Some(id) => {
                     if let Some(g) = s.groups.iter_mut().find(|g| &g.id == id) {
                         g.name = name.clone();
-                        g.parent = valid_parent;
-                        g.gateway = gateway;
                     }
+                    // Guards against cycles and local shells behind a gateway.
+                    s.move_folder(id, valid_parent)?;
                 }
                 None => {
-                    let new = s.create_folder(&name, valid_parent);
-                    if let Some(g) = s.groups.iter_mut().find(|g| g.id == new) {
-                        g.gateway = gateway;
-                    }
+                    s.create_folder(&name, valid_parent);
                 }
             }
             s.save()
@@ -3159,7 +3172,7 @@ impl Render for GroupDialog {
         let location_field = folder_selector_control(
             "grp-parent-picker",
             self.parent.as_deref(),
-            &self.groups,
+            &self.containers,
             |d, window, cx| {
                 d.folder_picker = Some(FolderPicker::new(d.parent.clone()));
                 window.focus(&d.focus);
@@ -3171,26 +3184,10 @@ impl Render for GroupDialog {
             },
             cx,
         );
-        let gateway_field = {
-            let lookup = Store {
-                groups: self.groups.clone(),
-                gateways: self.gateways.clone(),
-                ..Default::default()
-            };
-            let inherited = lookup.gateway_for(None, self.parent.as_deref());
-            crate::gateway_dialog::gateway_chips(
-                "grp-gw",
-                self.gateway.as_deref(),
-                inherited.as_ref(),
-                &self.gateways,
-                |d: &mut GroupDialog, g| d.gateway = g,
-                cx,
-            )
-        };
         let picker_overlay = self.folder_picker.as_ref().map(|picker| {
             render_folder_picker(
                 "Elegir ubicación",
-                &self.groups,
+                &self.containers,
                 self.id.as_deref(),
                 picker,
                 |d: &mut GroupDialog| &mut d.folder_picker,
@@ -3247,7 +3244,6 @@ impl Render for GroupDialog {
                     .gap(px(14.))
                     .child(field("Nombre", self.name.clone()))
                     .child(field("Ubicación", location_field))
-                    .child(field("Salir por gateway", gateway_field))
                     .when_some(self.error.clone(), |d, e| {
                         d.child(div().text_size(px(12.)).text_color(to_hsla(t.ansi[1])).child(e))
                     }),

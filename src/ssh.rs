@@ -926,6 +926,7 @@ pub(crate) async fn open_tunnel(
     host: &str,
     port: u16,
     host_key: HostKeyPolicy,
+    via: Option<&crate::gateway::Gateway>,
     tty: &Tty,
 ) -> Result<Box<dyn crate::proxy::Stream>> {
     let hops: Vec<&str> = jump.split(',').map(str::trim).filter(|h| !h.is_empty()).collect();
@@ -940,6 +941,8 @@ pub(crate) async fn open_tunnel(
         jt.proxy_jump = Some(earlier.join(","));
     }
     jt.options.host_key = host_key;
+    // A jump gateway that hangs from another gateway is reached through it.
+    jt.gateway = via.cloned();
     tty.info(&format!("Saltando a través de {}…", jt.label()));
     let (jh, hops) = connect_and_auth(&jt, tty, 1, None).await?;
     let ch = tokio::time::timeout(

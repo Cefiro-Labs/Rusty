@@ -187,21 +187,39 @@ pub async fn connect_logged(
                 _child: child,
             }))
         }
-        ProxyKind::Socks5 => {
+        ProxyKind::Socks5 | ProxyKind::Http => {
             validate_host(host)?;
-            let (ph, pp, cred) = split_addr(&proxy.value)?;
-            let mut s = TcpStream::connect((ph.as_str(), pp))
+            let (ph, pp, _) = split_addr(&proxy.value)?;
+            let s = TcpStream::connect((ph.as_str(), pp))
                 .await
                 .map_err(|e| format!("proxy: {e}"))?;
+            connect_over(proxy, Box::new(s), host, port).await
+        }
+    }
+}
+
+/// Where a SOCKS5 or HTTP proxy listens, to reach it through another gateway.
+pub fn proxy_addr(proxy: &Proxy) -> Result<(String, u16), String> {
+    split_addr(&proxy.value).map(|(h, p, _)| (h, p))
+}
+
+/// Ask a SOCKS5 or HTTP CONNECT proxy, already reached over `s`, for a
+/// stream to `host:port`.
+pub async fn connect_over(
+    proxy: &Proxy,
+    mut s: Box<dyn Stream>,
+    host: &str,
+    port: u16,
+) -> Result<Box<dyn Stream>, String> {
+    let io = |e: std::io::Error| e.to_string();
+    validate_host(host)?;
+    let (_, _, cred) = split_addr(&proxy.value)?;
+    match proxy.kind {
+        ProxyKind::Socks5 => {
             socks5_connect(&mut s, host, port, cred).await?;
-            Ok(Box::new(s))
+            Ok(s)
         }
         ProxyKind::Http => {
-            validate_host(host)?;
-            let (ph, pp, cred) = split_addr(&proxy.value)?;
-            let mut s = TcpStream::connect((ph.as_str(), pp))
-                .await
-                .map_err(|e| format!("proxy: {e}"))?;
             let target = if host.contains(':') {
                 format!("[{host}]:{port}")
             } else {
@@ -229,13 +247,16 @@ pub async fn connect_logged(
             if line.split_whitespace().nth(1) != Some("200") {
                 return Err(format!("el proxy HTTP respondió: {line}"));
             }
-            Ok(Box::new(s))
+            Ok(s)
+        }
+        ProxyKind::None | ProxyKind::Command => {
+            Err("solo un proxy SOCKS5 o HTTP puede ir dentro de otro gateway".into())
         }
     }
 }
 
 async fn socks5_connect(
-    s: &mut TcpStream,
+    s: &mut Box<dyn Stream>,
     host: &str,
     port: u16,
     cred: Option<(String, String)>,

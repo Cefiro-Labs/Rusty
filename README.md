@@ -70,10 +70,12 @@ guardan en `~/.config/rusty/settings.toml`.
 La barra lateral muestra tus perfiles en carpetas (que pueden anidarse) y, aparte, los
 `Host` de `~/.ssh/config`.
 
-- **+ Perfil** / **+ Carpeta** abajo (en la carpeta seleccionada). Arrastra perfiles y
-  carpetas para moverlos. Las carpetas plegadas se recuerdan.
+- **+ Carpeta**, **+ Gateway** y **+ Conexión** abajo (en la carpeta o el gateway
+  seleccionado). Arrastra conexiones, carpetas y gateways para moverlos. Lo plegado se
+  recuerda.
 - Clic derecho en un perfil: conectar, editar, duplicar, color, borrar. En una carpeta:
-  nuevo perfil o subcarpeta, renombrar, borrar (su contenido pasa a la carpeta superior).
+  nueva conexión, gateway o subcarpeta, renombrar, borrar (su contenido pasa a la carpeta
+  superior).
   En un host de `~/.ssh/config`: **Guardar como perfil…**.
 - El editor avisa si cierras con cambios sin guardar.
 - Clic selecciona, doble clic (o Intro) abre una pestaña. ⌘P busca entre todos.
@@ -97,22 +99,26 @@ Mac: un proxy **SOCKS5** o **HTTP CONNECT** (`[usuario:clave@]host:puerto`), un
 cadena `a,b`, como `ssh -J`). Sirve para SSH (también para el primer salto de ProxyJump y
 para SFTP), Telnet, VNC y RDP.
 
-- **+ Gateway** abajo en la barra lateral (en la carpeta seleccionada), o clic derecho ›
-  **Nuevo gateway…** (o **Nuevo gateway aquí…** en una carpeta). El editor empieza por el
-  tipo: **VPN** o **Salto** (proxy, comando o salto SSH), y debajo los clientes de ese tipo.
-- Los gateways están en el mismo árbol que las conexiones: dentro de carpetas o en la raíz.
-  Se mueven arrastrándolos o con **Carpeta** en su pestaña *General*; doble clic para
-  editar, clic derecho para conectar, borrar… Al borrar una carpeta, sus gateways pasan a
-  la carpeta superior, como los perfiles.
-- **Salir por gateway** en el editor de perfiles y en el de carpetas: *Heredar* (el de la
-  carpeta más cercana que tenga uno; muestra cuál), *Directo* o un gateway concreto. Una
-  carpeta se lo pasa a todo lo que contiene, subcarpetas incluidas.
-- La barra lateral muestra «vía *gateway*» en cada perfil que sale por uno, y la pestaña
-  lleva una etiqueta con su nombre.
+- Un gateway es una carpeta más del árbol: **todo lo que cuelga de él sale por él**, sin
+  elegir nada en el editor de la conexión. Clic derecho en un gateway › **Nueva conexión
+  aquí…**, **Nuevo gateway aquí…** o **Nueva carpeta aquí…**, o arrastra cosas encima.
+  Las carpetas que hay dentro de un gateway también salen por él.
+- **+ Gateway** abajo, o clic derecho › **Nuevo gateway…**. El editor empieza por el tipo:
+  **VPN** o **Salto** (proxy, comando o salto SSH), y debajo los clientes de ese tipo.
+- **Gateways anidados**: un gateway dentro de otro sale por él. Por ejemplo, un salto SSH
+  dentro de una VPN, o un proxy al que solo se llega desde una máquina de salto. Un gateway
+  de tipo comando no puede ir dentro de otro (corre en el Mac), y una VPN tampoco, de
+  momento: la VPN arranca en la micro-VM y aún no sabe salir por otro gateway.
+- Dentro de un gateway solo hay conexiones remotas: la terminal local y el puerto serie no
+  aparecen al crear una conexión ahí, ni se pueden arrastrar dentro.
+- La pestaña lleva una etiqueta con el nombre del gateway.
 - El nombre del servidor se resuelve en el gateway, nunca con el DNS del Mac.
-- Un perfil cuyo gateway se ha borrado a mano en `profiles.toml` no conecta en directo:
-  da error hasta que eliges otro. Borrar un gateway desde la barra lateral devuelve a sus
-  perfiles a heredar.
+- Una conexión cuyo gateway se ha borrado a mano en `profiles.toml` no conecta en directo:
+  da error hasta que la mueves. Borrar un gateway desde la barra lateral sube un nivel lo
+  que contenía, que deja de salir por él.
+- Las versiones anteriores elegían el gateway en el perfil o en la carpeta. Al abrir
+  `profiles.toml`, cada elección se convierte en su sitio en el árbol: la carpeta o el
+  perfil pasa a colgar de ese gateway, y el gateway ocupa el lugar del primero que se mueve.
 - Las claves de los servidores alcanzados por un gateway se guardan aparte, porque la misma
   dirección puede ser otra máquina en la red de cada gateway: SSH en
   `~/.config/rusty/known_hosts.d/<id>` y RDP en `rdp_known_hosts` con el prefijo
@@ -130,7 +136,7 @@ de una pequeña máquina virtual Linux propia (Virtualization.framework, solo Ma
 silicon). Así puedes tener a la vez las VPN de varios clientes, aunque usen las mismas
 subredes, y ninguna toca la red del Mac: ni rutas, ni DNS, ni interfaces nuevas.
 
-El editor de cada VPN tiene pestañas, como el de perfiles: **General** (nombre, carpeta,
+El editor de cada VPN tiene pestañas, como el de perfiles: **General** (nombre, ubicación,
 color y desconexión por inactividad) y las de cada tipo, con lo que permite el cliente oficial:
 
 - *WireGuard* (como la app oficial): **Interfaz** con clave privada (**Generar** crea un
