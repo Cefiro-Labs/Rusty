@@ -97,8 +97,13 @@ Mac: un proxy **SOCKS5** o **HTTP CONNECT** (`[usuario:clave@]host:puerto`), un
 cadena `a,b`, como `ssh -J`). Sirve para SSH (también para el primer salto de ProxyJump y
 para SFTP), Telnet, VNC y RDP.
 
-- **+ Gateway** abajo en la barra lateral, o clic derecho › **Nuevo gateway…**. Aparecen
-  en la sección **Gateways**; doble clic para editar, clic derecho para borrar.
+- **+ Gateway** abajo en la barra lateral (en la carpeta seleccionada), o clic derecho ›
+  **Nuevo gateway…** (o **Nuevo gateway aquí…** en una carpeta). El editor empieza por el
+  tipo: **VPN** o **Salto** (proxy, comando o salto SSH), y debajo los clientes de ese tipo.
+- Los gateways están en el mismo árbol que las conexiones: dentro de carpetas o en la raíz.
+  Se mueven arrastrándolos o con **Carpeta** en su pestaña *General*; doble clic para
+  editar, clic derecho para conectar, borrar… Al borrar una carpeta, sus gateways pasan a
+  la carpeta superior, como los perfiles.
 - **Salir por gateway** en el editor de perfiles y en el de carpetas: *Heredar* (el de la
   carpeta más cercana que tenga uno; muestra cuál), *Directo* o un gateway concreto. Una
   carpeta se lo pasa a todo lo que contiene, subcarpetas incluidas.
@@ -125,8 +130,8 @@ de una pequeña máquina virtual Linux propia (Virtualization.framework, solo Ma
 silicon). Así puedes tener a la vez las VPN de varios clientes, aunque usen las mismas
 subredes, y ninguna toca la red del Mac: ni rutas, ni DNS, ni interfaces nuevas.
 
-El editor de cada VPN tiene pestañas, como el de perfiles: **General** (nombre, color y
-desconexión por inactividad) y las de cada tipo, con lo que permite el cliente oficial:
+El editor de cada VPN tiene pestañas, como el de perfiles: **General** (nombre, carpeta,
+color y desconexión por inactividad) y las de cada tipo, con lo que permite el cliente oficial:
 
 - *WireGuard* (como la app oficial): **Interfaz** con clave privada (**Generar** crea un
   par nuevo y se muestra la clave pública para copiarla), direcciones, DNS, MTU y puerto;

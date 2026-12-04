@@ -1,7 +1,7 @@
 //! Connection sidebar behaving like a native macOS file explorer:
 //! nested folders, left-click to select/expand, double-click to connect,
 //! right-click context menus, drag-and-drop organization, and fuzzy search.
-//! A Gateways section lists where connections can leave from.
+//! Gateways sit in the same tree as profiles (in folders or at the root).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -24,8 +24,6 @@ use crate::workspace::Workspace;
 
 const UNGROUPED: &str = "_none";
 const SSH_CONFIG: &str = "_ssh_config";
-/// Collapse key of the Gateways section.
-const GATEWAYS: &str = "_gateways";
 /// Interval between background checks for changes to profiles.toml and ~/.ssh/config.
 const AUTO_RELOAD_INTERVAL: Duration = Duration::from_secs(5);
 
@@ -65,6 +63,7 @@ enum SelectedNode {
     Folder(String),
     Profile(String),
     SshHost(String),
+    Gateway(String),
 }
 
 #[derive(Clone)]
@@ -83,6 +82,7 @@ enum ContextTarget {
 enum DraggedNode {
     Profile { id: String, label: String },
     Folder { id: String, label: String },
+    Gateway { id: String, label: String },
 }
 
 impl Render for DraggedNode {
@@ -91,6 +91,7 @@ impl Render for DraggedNode {
         let (icon_name, label) = match self {
             DraggedNode::Profile { label, .. } => ("server", label.clone()),
             DraggedNode::Folder { label, .. } => ("folder", label.clone()),
+            DraggedNode::Gateway { label, .. } => ("gateway", label.clone()),
         };
         div()
             .px(px(10.))
@@ -314,6 +315,7 @@ impl Sidebar {
                     .item_for(n)
                     .map(|i| i.group)
                     .filter(|g| sb.groups.iter().any(|x| &x.id == g)),
+                SelectedNode::Gateway(id) => sb.gateway_folder(sb.gateways.iter().find(|g| &g.id == id)?),
                 SelectedNode::SshHost(_) => None,
             }
         };
@@ -346,6 +348,11 @@ impl Sidebar {
             },
             "enter" => match self.selected_node.clone() {
                 Some(SelectedNode::Folder(id)) => self.toggle_folder(&id),
+                Some(SelectedNode::Gateway(id)) => {
+                    if let Some(g) = self.gateways.iter().find(|g| g.id == id).cloned() {
+                        self.with_ws(cx, |ws, cx| ws.gateway_dialog(Some(g), None, window, cx));
+                    }
+                }
                 Some(n) => {
                     if let Some(item) = self.item_for(&n) {
                         self.open(&item, window, cx);
@@ -526,6 +533,7 @@ impl Sidebar {
             let changed = match dragged {
                 DraggedNode::Profile { id, .. } => s.move_profile(id, target_folder.clone()),
                 DraggedNode::Folder { id, .. } => s.move_folder(id, target_folder.clone())?,
+                DraggedNode::Gateway { id, .. } => s.move_gateway(id, target_folder.clone()),
             };
             if changed {
                 s.save()?;
@@ -567,11 +575,21 @@ impl Sidebar {
     }
 
     /// Total profiles inside `folder_id` including all nested subfolders.
+    /// The folder a gateway sits in, if it still exists (else the root).
+    fn gateway_folder(&self, g: &crate::gateway::Gateway) -> Option<String> {
+        g.group.clone().filter(|id| self.groups.iter().any(|x| &x.id == id))
+    }
+
     fn folder_total(&self, folder_id: &str, visited: &mut HashSet<String>) -> usize {
         if !visited.insert(folder_id.to_string()) {
             return 0;
         }
-        let direct = self.items.iter().filter(|i| i.group == folder_id).count();
+        let direct = self.items.iter().filter(|i| i.group == folder_id).count()
+            + self
+                .gateways
+                .iter()
+                .filter(|g| g.group.as_deref() == Some(folder_id))
+                .count();
         let nested: usize = self
             .groups
             .iter()
@@ -593,12 +611,18 @@ impl Sidebar {
 
         let entries: Vec<MenuEntry> = match target {
             ContextTarget::Folder(g) => {
-                let (w1, w2, w3, w4) = (weak.clone(), weak.clone(), weak.clone(), weak.clone());
-                let (id_prof, id_sub) = (g.id.clone(), g.id.clone());
+                let (w1, w2, w3, w4, w5) = (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak.clone());
+                let (id_prof, id_sub, id_gw) = (g.id.clone(), g.id.clone(), g.id.clone());
                 let (g_edit, g_del) = (g.clone(), g);
                 vec![
                     MenuEntry::item("Nueva conexión aquí…", move |window, cx| {
                         let _ = w1.update(cx, |sb, cx| sb.new_profile(Some(id_prof.clone()), window, cx));
+                    }),
+                    MenuEntry::item("Nuevo gateway aquí…", move |window, cx| {
+                        let f = id_gw.clone();
+                        let _ = w5.update(cx, |sb, cx| {
+                            sb.with_ws(cx, |ws, cx| ws.gateway_dialog(None, Some(f), window, cx))
+                        });
                     }),
                     MenuEntry::item("Nueva subcarpeta…", move |window, cx| {
                         let p = id_sub.clone();
@@ -805,7 +829,7 @@ impl Sidebar {
                 entries.push(MenuEntry::item("Editar gateway…", move |window, cx| {
                     let g = g1.clone();
                     let _ = w1.update(cx, |sb, cx| {
-                        sb.with_ws(cx, |ws, cx| ws.gateway_dialog(Some(g), window, cx))
+                        sb.with_ws(cx, |ws, cx| ws.gateway_dialog(Some(g), None, window, cx))
                     });
                 }));
                 if in_vm {
@@ -843,7 +867,7 @@ impl Sidebar {
                     }),
                     MenuEntry::item("Nuevo gateway…", move |window, cx| {
                         let _ = w4.update(cx, |sb, cx| {
-                            sb.with_ws(cx, |ws, cx| ws.gateway_dialog(None, window, cx))
+                            sb.with_ws(cx, |ws, cx| ws.gateway_dialog(None, None, window, cx))
                         });
                     }),
                 ]
@@ -930,9 +954,18 @@ impl Sidebar {
             )
     }
 
-    /// A gateway in the Gateways section: double-click edits it.
-    fn gateway_row(&self, i: usize, g: crate::gateway::Gateway, cx: &mut Context<Self>) -> AnyElement {
+    /// A gateway in the tree (or in the search results): double-click edits
+    /// it, and it can be dragged into a folder like a profile.
+    fn gateway_row(&self, i: usize, g: crate::gateway::Gateway, indent_px: f32, cx: &mut Context<Self>) -> AnyElement {
         let t = theme();
+        let node_id = SelectedNode::Gateway(g.id.clone());
+        let is_selected = self.selected_node.as_ref() == Some(&node_id);
+        self.rows.borrow_mut().push((node_id.clone(), self.child_count.get()));
+        let (sel_click, sel_right) = (node_id.clone(), node_id);
+        let drag = DraggedNode::Gateway {
+            id: g.id.clone(),
+            label: g.name.clone(),
+        };
         let color = g.color.as_deref().map(color_by_name).unwrap_or(t.accent);
         let (edit, menu) = (g.clone(), g.clone());
         let raw_subtitle = g.subtitle();
@@ -976,9 +1009,10 @@ impl Sidebar {
         div()
             .id(("gateway", i))
             .tooltip(crate::ui::tooltip(tip))
+            .relative()
             .flex_none()
             .mx(px(8.))
-            .pl(px(10.))
+            .pl(px(10. + indent_px))
             .pr(px(8.))
             .py(px(5.))
             .rounded(px(6.))
@@ -986,7 +1020,21 @@ impl Sidebar {
             .items_center()
             .gap(px(9.))
             .cursor_pointer()
-            .hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.75)))
+            .when(is_selected, |d| {
+                d.bg(to_hsla(t.surface_hover)).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(6.))
+                        .bottom(px(6.))
+                        .w(px(2.))
+                        .rounded_full()
+                        .bg(to_hsla(t.accent)),
+                )
+            })
+            .when(!is_selected, |d| {
+                d.hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.75)))
+            })
             .child(crate::ui::icon("gateway", 14.5, to_hsla(color)))
             .child(
                 div()
@@ -1019,10 +1067,11 @@ impl Sidebar {
             .when_some(dot, |d, dot| d.child(dot))
             .on_click(cx.listener(move |sb, ev: &ClickEvent, window, cx| {
                 cx.stop_propagation();
+                sb.selected_node = Some(sel_click.clone());
                 sb.menu = None;
                 if ev.click_count() >= 2 {
                     let g = edit.clone();
-                    sb.with_ws(cx, |ws, cx| ws.gateway_dialog(Some(g), window, cx));
+                    sb.with_ws(cx, |ws, cx| ws.gateway_dialog(Some(g), None, window, cx));
                 } else {
                     cx.notify();
                 }
@@ -1031,10 +1080,12 @@ impl Sidebar {
                 MouseButton::Right,
                 cx.listener(move |sb, ev: &MouseDownEvent, _, cx| {
                     cx.stop_propagation();
+                    sb.selected_node = Some(sel_right.clone());
                     sb.menu = Some((ContextTarget::Gateway(Box::new(menu.clone())), ev.position));
                     cx.notify();
                 }),
             )
+            .on_drag(drag, |d, _, _, cx| cx.new(|_| d.clone()))
             .into_any_element()
     }
 
@@ -1231,8 +1282,15 @@ impl Sidebar {
                 .map(|(i, item)| (i, item.clone()))
                 .collect();
 
+            let gateways: Vec<crate::gateway::Gateway> = self
+                .gateways
+                .iter()
+                .filter(|gw| gw.group.as_deref() == Some(g.id.as_str()))
+                .cloned()
+                .collect();
+
             let child_indent = ((depth + 1) as f32) * 14.0;
-            if members.is_empty() && !has_subfolders {
+            if members.is_empty() && gateways.is_empty() && !has_subfolders {
                 *list = self.counted(std::mem::replace(list, div().id("tmp"))).child(
                     div()
                         .pl(px(22. + child_indent))
@@ -1244,6 +1302,11 @@ impl Sidebar {
             } else {
                 for (i, item) in members {
                     let row = self.profile_row(i, &item, child_indent, cx);
+                    *list = self.counted(std::mem::replace(list, div().id("tmp"))).child(row);
+                }
+                for gw in gateways {
+                    let i = self.gateways.iter().position(|x| x.id == gw.id).unwrap_or(0);
+                    let row = self.gateway_row(i, gw, child_indent, cx);
                     *list = self.counted(std::mem::replace(list, div().id("tmp"))).child(row);
                 }
             }
@@ -1324,7 +1387,7 @@ impl Render for Sidebar {
                         .child("GATEWAYS"),
                 );
                 for (i, g) in matching_gws.into_iter().enumerate() {
-                    let row = self.gateway_row(10_000 + i, g, cx);
+                    let row = self.gateway_row(10_000 + i, g, 0.0, cx);
                     list = self.counted(list).child(row);
                 }
             }
@@ -1465,7 +1528,15 @@ impl Render for Sidebar {
                 .map(|(i, x)| (i, x.clone()))
                 .collect();
 
-            if !self.groups.is_empty() || !root_profiles.is_empty() {
+            let root_gateways: Vec<(usize, crate::gateway::Gateway)> = self
+                .gateways
+                .iter()
+                .enumerate()
+                .filter(|(_, g)| self.gateway_folder(g).is_none())
+                .map(|(i, g)| (i, g.clone()))
+                .collect();
+
+            if !self.groups.is_empty() || !root_profiles.is_empty() || !root_gateways.is_empty() {
                 list = self.counted(list).child(
                     div()
                         .id("connections-root-header")
@@ -1513,6 +1584,12 @@ impl Render for Sidebar {
             // Root (unfiled) profiles
             for (i, item) in root_profiles {
                 let row = self.profile_row(i, &item, 0.0, cx);
+                list = self.counted(list).child(row);
+            }
+
+            // Root (unfiled) gateways
+            for (i, g) in root_gateways {
+                let row = self.gateway_row(i, g, 0.0, cx);
                 list = self.counted(list).child(row);
             }
 
@@ -1575,59 +1652,6 @@ impl Render for Sidebar {
                     }
                 }
             }
-
-            // Gateways section
-            if !self.gateways.is_empty() {
-                let collapsed = self.collapsed.contains(GATEWAYS);
-                list = self.counted(list).child(
-                    div()
-                        .id("gateways-header")
-                        .flex_none()
-                        .mx(px(8.))
-                        .mt(px(12.))
-                        .px(px(8.))
-                        .h(px(26.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .cursor_pointer()
-                        .hover(|d| d.bg(to_hsla(t.surface_hover)))
-                        .child(crate::ui::icon(
-                            if collapsed { "chevron-right" } else { "chevron-down" },
-                            12.,
-                            to_hsla(t.muted),
-                        ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .font_family(mono_font())
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(to_hsla(t.muted))
-                                .child("GATEWAYS"),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .font_family(mono_font())
-                                .text_size(px(11.))
-                                .text_color(to_hsla(t.muted))
-                                .child(self.gateways.len().to_string()),
-                        )
-                        .on_click(cx.listener(|sb, _, _, cx| {
-                            cx.stop_propagation();
-                            sb.toggle_folder(GATEWAYS);
-                            cx.notify();
-                        })),
-                );
-                if !collapsed {
-                    for (i, g) in self.gateways.clone().into_iter().enumerate() {
-                        let row = self.gateway_row(i, g, cx);
-                        list = self.counted(list).child(row);
-                    }
-                }
-            }
         }
 
         let footer_btn = |id: &'static str, icon_name: &'static str, label: &'static str| {
@@ -1664,6 +1688,7 @@ impl Render for Sidebar {
         };
         let sel_f1 = selected_folder();
         let sel_f2 = selected_folder();
+        let sel_f3 = selected_folder();
         let footer = div()
             .flex_none()
             .w_full()
@@ -1692,10 +1717,11 @@ impl Render for Sidebar {
             .child(
                 footer_btn("new-gateway", "gateway", "Gateway")
                     .tooltip(crate::ui::tooltip(
-                        "Nuevo gateway: VPN aislada, proxy o salto SSH por el que salen las conexiones",
+                        "Nuevo gateway en la carpeta seleccionada: VPN aislada, proxy o salto SSH",
                     ))
                     .on_click(cx.listener(move |sb, _, window, cx| {
-                        sb.with_ws(cx, |ws, cx| ws.gateway_dialog(None, window, cx));
+                        let folder = sel_f3.clone();
+                        sb.with_ws(cx, |ws, cx| ws.gateway_dialog(None, folder, window, cx));
                     })),
             );
 

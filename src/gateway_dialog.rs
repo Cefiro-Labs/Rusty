@@ -30,7 +30,8 @@ use gpui::*;
 use rusty_vmm::vpn::{FortivpnOptions, IpsecOptions, OpenconnectOptions, OpenvpnOptions, VpnSecrets, WgDoc, WgPeer};
 
 use crate::gateway::{DIRECT, Gateway, GatewayKind};
-use crate::profiles::{COLORS, Store};
+use crate::profile_editor::{FolderPicker, folder_selector_control, render_folder_picker};
+use crate::profiles::{COLORS, Group, Store};
 use crate::proxy::{Proxy, ProxyKind};
 use crate::text_input::{InputEvent, TextInput};
 use crate::theme::{color_by_name, theme, to_hsla};
@@ -135,9 +136,16 @@ impl Kind {
             Kind::Ssh => "Salto SSH",
             Kind::Wireguard => "WireGuard",
             Kind::Openvpn => "OpenVPN",
-            Kind::Openconnect => "Cisco · GlobalProtect · Ivanti…",
+            Kind::Openconnect => "OpenConnect",
             Kind::Fortivpn => "FortiGate",
             Kind::Ipsec => "IPsec",
+        }
+    }
+
+    fn tooltip(self) -> Option<&'static str> {
+        match self {
+            Kind::Openconnect => Some("Cisco AnyConnect, GlobalProtect, Ivanti / Pulse, Juniper, F5, Array"),
+            _ => None,
         }
     }
 
@@ -383,8 +391,15 @@ pub struct GatewayDialog {
     original_gateway: Option<Gateway>,
     initial_was_vpn: bool,
     kind: Kind,
+    /// The last type chosen in each family, so VPN ⇄ Salto comes back to it.
+    last_vpn: Kind,
+    last_jump: Kind,
     page: Page,
     color: Option<String>,
+    /// Sidebar folder (`None`: the root) and the folders to choose from.
+    group: Option<String>,
+    groups: Vec<Group>,
+    folder_picker: Option<FolderPicker>,
     name: Entity<TextInput>,
     value: Entity<TextInput>,
     /// VPN password (the certificate's for IPsec with a certificate); empty
@@ -424,8 +439,15 @@ pub struct GatewayDialog {
     notice: Option<String>,
     /// The Keychain's certificates, while the picker is open (`None`: loading).
     keychain: Option<Option<Result<Vec<crate::cert_store::IdentityInfo>, String>>>,
+    /// Filter input inside the Keychain certificate picker.
+    keychain_filter: Entity<TextInput>,
+    /// Whether the current client certificate was exported from the macOS Keychain
+    /// (so its PKCS#12 password was generated automatically).
+    cert_from_keychain: bool,
     /// A Keychain certificate being exported (macOS may be asking).
     exporting: bool,
+    /// Brief visual confirmation after copying the WireGuard public key.
+    copied_pub: bool,
     has_password: bool,
     clear_password: bool,
     loading_secrets: bool,
@@ -434,6 +456,7 @@ pub struct GatewayDialog {
     error: Option<String>,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
+    _peer_subs: Vec<Subscription>,
 }
 
 /// The initial text of an `INPUTS` field for gateway `gw`.
@@ -473,6 +496,7 @@ impl GatewayDialog {
     pub fn new(
         workspace: WeakEntity<Workspace>,
         existing: Option<Gateway>,
+        folder: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -480,8 +504,10 @@ impl GatewayDialog {
         let original_gateway = existing.clone();
         let gw = existing.unwrap_or_else(|| Gateway {
             kind: GatewayKind::Wireguard {},
+            group: folder,
             ..Gateway::new_socks5()
         });
+        let groups = Store::load().map(|s| s.groups).unwrap_or_default();
         let initial_was_vpn = is_existing && gw.kind.in_vm();
         let (kind, value) = Kind::of(&gw.kind);
         let name = cx.new(|cx| TextInput::new("Cliente A, Oficina, Laboratorio…", cx).with_text(gw.name.clone()));
@@ -553,15 +579,26 @@ impl GatewayDialog {
             ),
             _ => Default::default(),
         };
-        let user_hint = kind.user_field(cert).1;
+        let cert_id_mode = kind == Kind::Ipsec && cert && !ipsec.cert_eap && !ipsec.psk && !ipsec.ikev1;
+        let user_hint = kind.user_field(cert_id_mode).1;
         let user = cx.new(|cx| TextInput::new(user_hint, cx).with_text(user));
         let extra = cx.new(|cx| TextInput::new(kind.extra_field().map_or("", |(_, p)| p), cx).with_text(extra));
+        let keychain_filter = cx.new(|cx| TextInput::new("Filtrar certificados…", cx));
         let mut subs = vec![
             cx.subscribe_in(&name, window, on_event),
             cx.subscribe_in(&value, window, on_event),
             cx.subscribe_in(&password, window, on_event),
             cx.subscribe_in(&user, window, on_event),
             cx.subscribe_in(&extra, window, on_event),
+            cx.subscribe_in(&keychain_filter, window, |d, _, ev: &InputEvent, window, cx| match ev {
+                InputEvent::Cancel if !d.exporting => {
+                    d.keychain = None;
+                    window.focus(&d.focus);
+                    cx.notify();
+                }
+                InputEvent::Changed => cx.notify(),
+                _ => {}
+            }),
         ];
         let mut inputs = BTreeMap::new();
         for &(key, placeholder, masked) in INPUTS {
@@ -579,7 +616,7 @@ impl GatewayDialog {
         if loading_secrets {
             let gid = gw.id.clone();
             let orig_kind = kind;
-            cx.spawn(async move |this, cx| {
+            cx.spawn_in(window, async move |this, cx| {
                 let (config, has_pw, ipsec_files, secrets) = cx
                     .background_executor()
                     .spawn(async move {
@@ -596,11 +633,11 @@ impl GatewayDialog {
                         (cfg, has_pw, ipsec, crate::vmd::load_secrets(&gid))
                     })
                     .await;
-                let _ = this.update(cx, |d, cx| {
+                let _ = this.update_in(cx, |d, window, cx| {
                     d.loading_secrets = false;
                     if let Some(c) = config {
                         if orig_kind == Kind::Wireguard {
-                            d.set_wireguard(WgDoc::parse(&c), cx);
+                            d.set_wireguard(WgDoc::parse(&c), window, cx);
                         }
                         d.saved_config = Some((orig_kind, rusty_vmm::vpn::summary(&c)));
                     }
@@ -616,6 +653,8 @@ impl GatewayDialog {
                     ] {
                         d.set_input(key, text, cx);
                     }
+                    d.cert_from_keychain =
+                        !secrets.cert_label.is_empty() && !secrets.cert_label.starts_with("Archivo ");
                     d.secrets = VpnSecrets {
                         cert: secrets.cert,
                         key: secrets.key,
@@ -642,8 +681,13 @@ impl GatewayDialog {
             original_gateway,
             initial_was_vpn,
             kind,
+            last_vpn: if kind.is_vpn() { kind } else { Kind::Wireguard },
+            last_jump: if kind.is_vpn() { Kind::Ssh } else { kind },
             page: Page::General,
             color: gw.color,
+            group: gw.group.filter(|id| groups.iter().any(|g| &g.id == id)),
+            groups,
+            folder_picker: None,
             name,
             value,
             password,
@@ -666,7 +710,10 @@ impl GatewayDialog {
             wg_extra: Vec::new(),
             notice: None,
             keychain: None,
+            keychain_filter,
+            cert_from_keychain: false,
             exporting: false,
+            copied_pub: false,
             has_password: false,
             clear_password: false,
             loading_secrets,
@@ -675,9 +722,64 @@ impl GatewayDialog {
             error: None,
             focus: cx.focus_handle(),
             _subs: subs,
+            _peer_subs: Vec::new(),
         };
         this.initial_fp = this.fingerprint(cx);
         this
+    }
+
+    fn on_input_event(&mut self, _: &Entity<TextInput>, ev: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match ev {
+            InputEvent::Submit => self.save(window, cx),
+            InputEvent::Cancel => self.request_close(window, cx),
+            InputEvent::Changed if self.error.take().is_some() => cx.notify(),
+            _ => {}
+        }
+    }
+
+    fn subscribe_peer(&mut self, p: &PeerInputs, window: &mut Window, cx: &mut Context<Self>) {
+        for input in [
+            &p.public_key,
+            &p.preshared_key,
+            &p.endpoint,
+            &p.allowed_ips,
+            &p.keepalive,
+        ] {
+            self._peer_subs
+                .push(cx.subscribe_in(input, window, Self::on_input_event));
+        }
+    }
+
+    fn sync_user_placeholder(&self, cx: &mut App) {
+        let cert_id_mode =
+            self.kind == Kind::Ipsec && self.cert && !self.ipsec.cert_eap && !self.ipsec.psk && !self.ipsec.ikev1;
+        let hint = self.kind.user_field(cert_id_mode).1;
+        self.user.update(cx, |i, cx| {
+            i.set_placeholder(hint);
+            cx.notify();
+        });
+    }
+
+    fn clear_client_cert(&mut self, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
+        self.secrets.cert.clear();
+        self.secrets.key.clear();
+        self.secrets.cert_label.clear();
+        self.cert_from_keychain = false;
+        self.keychain = None;
+        match self.kind {
+            Kind::Ipsec => {
+                self.ipsec_files.p12.clear();
+                self.set_input("cert_password", "", cx);
+            }
+            Kind::Openconnect => self.set_input("cert_password", "", cx),
+            Kind::Openvpn => self.set_input("key_password", "", cx),
+            _ => {}
+        }
+        self.error = None;
+        cx.notify();
     }
 
     fn input(&self, key: &str) -> Entity<TextInput> {
@@ -697,14 +799,19 @@ impl GatewayDialog {
     }
 
     /// Fills the WireGuard pages with `doc`.
-    fn set_wireguard(&mut self, doc: WgDoc, cx: &mut Context<Self>) {
+    fn set_wireguard(&mut self, doc: WgDoc, window: &mut Window, cx: &mut Context<Self>) {
         self.set_input("wg_private", &doc.private_key, cx);
         self.set_input("wg_address", &doc.address, cx);
         self.set_input("wg_dns", &doc.dns, cx);
         self.set_input("wg_mtu", &doc.mtu, cx);
         self.set_input("wg_port", &doc.listen_port, cx);
         self.wg_extra = doc.extra;
-        self.peers = doc.peers.iter().map(|p| PeerInputs::new(p, cx)).collect();
+        self._peer_subs.clear();
+        let peers: Vec<PeerInputs> = doc.peers.iter().map(|p| PeerInputs::new(p, cx)).collect();
+        for p in &peers {
+            self.subscribe_peer(p, window, cx);
+        }
+        self.peers = peers;
         cx.notify();
     }
 
@@ -725,9 +832,10 @@ impl GatewayDialog {
         let inputs: Vec<&str> = self.inputs.values().map(|i| i.read(cx).text()).collect();
         let peers: Vec<WgPeer> = self.peers.iter().map(|p| p.peer(cx)).collect();
         format!(
-            "{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}",
+            "{:?}|{:?}|{:?}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{:?}|{:?}|{:?}|{:?}|{}|{}|{:?}|{:?}",
             self.kind,
             self.color,
+            self.group,
             self.protocol,
             self.cert,
             self.saml,
@@ -782,6 +890,11 @@ impl GatewayDialog {
         }
         let prev = self.kind;
         self.kind = next;
+        if next.is_vpn() {
+            self.last_vpn = next;
+        } else {
+            self.last_jump = next;
+        }
         self.error = None;
         self.notice = None;
         if !next.pages().contains(&self.page) {
@@ -802,16 +915,13 @@ impl GatewayDialog {
         self.secrets.cert.clear();
         self.secrets.key.clear();
         self.secrets.cert_label.clear();
+        self.cert_from_keychain = false;
         self.keychain = None;
         self.value.update(cx, |i, cx| {
             i.set_placeholder(next.placeholder());
             cx.notify();
         });
-        let user_hint = next.user_field(self.cert).1;
-        self.user.update(cx, |i, cx| {
-            i.set_placeholder(user_hint);
-            cx.notify();
-        });
+        self.sync_user_placeholder(cx);
         self.extra.update(cx, |i, cx| {
             i.set_placeholder(next.extra_field().map_or("", |(_, p)| p));
             cx.notify();
@@ -826,18 +936,19 @@ impl GatewayDialog {
     }
 
     /// The VPN pages' fields, with their text fields read and checked.
-    fn vpn_fields(&self, cx: &App) -> Result<VpnFields, String> {
+    fn vpn_fields(&self, cx: &App) -> Result<VpnFields, (Page, String)> {
         let mut ovpn = self.ovpn.clone();
         ovpn.server = self.text("ovpn_server", cx);
-        ovpn.timeout = number("El tiempo de espera", &self.text("ovpn_timeout", cx))?;
-        ovpn.mtu = number("El MTU", &self.text("ovpn_mtu", cx))?;
+        ovpn.timeout =
+            number("El tiempo de espera", &self.text("ovpn_timeout", cx)).map_err(|e| (Page::Advanced, e))?;
+        ovpn.mtu = number("El MTU", &self.text("ovpn_mtu", cx)).map_err(|e| (Page::Advanced, e))?;
         let mut oc = self.oc.clone();
         oc.usergroup = self.text("usergroup", cx);
         oc.servercert = self.text("servercert", cx);
         oc.useragent = self.text("useragent", cx);
         oc.version_string = self.text("version_string", cx);
         oc.local_hostname = self.text("local_hostname", cx);
-        oc.mtu = number("El MTU", &self.text("oc_mtu", cx))?;
+        oc.mtu = number("El MTU", &self.text("oc_mtu", cx)).map_err(|e| (Page::Advanced, e))?;
         let mut forti = self.forti.clone();
         forti.realm = self.text("realm", cx);
         let mut ipsec = self.ipsec.clone();
@@ -845,7 +956,7 @@ impl GatewayDialog {
         ipsec.local_id = self.text("local_id", cx);
         ipsec.ike = self.text("ike", cx);
         ipsec.esp = self.text("esp", cx);
-        ipsec.dpd = number("El intervalo DPD", &self.text("dpd", cx))?;
+        ipsec.dpd = number("El intervalo DPD", &self.text("dpd", cx)).map_err(|e| (Page::Advanced, e))?;
         ipsec.routes = self.text("routes", cx);
         // Only the secrets this kind uses, so switching types leaves nothing behind.
         let raw = |k: &str| self.inputs[k].read(cx).text().to_string();
@@ -924,7 +1035,7 @@ impl GatewayDialog {
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.saving || self.loading_secrets {
+        if self.saving || self.loading_secrets || self.exporting {
             return;
         }
         let name = self.name.read(cx).text().trim().to_string();
@@ -945,7 +1056,7 @@ impl GatewayDialog {
         }
         let fields = match self.vpn_fields(cx) {
             Ok(f) => f,
-            Err(e) => return self.fail(self.page, e, cx),
+            Err((page, e)) => return self.fail(page, e, cx),
         };
         let password = self.password.read(cx).text().to_string();
         if let Some((page, e)) = self.check_vpn(&value, &password, &fields) {
@@ -985,6 +1096,7 @@ impl GatewayDialog {
             id: self.id.clone(),
             name: name.clone(),
             color: self.color.clone(),
+            group: self.group.clone(),
             idle_minutes: if kind.is_vpn() { self.idle_minutes } else { 0 },
             kind: kind.build(value.clone(), &fields),
         };
@@ -1230,6 +1342,9 @@ impl GatewayDialog {
 
     /// Reads a certificate or key file off the UI thread.
     fn import_file_into(&mut self, target: FileTarget, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1250,15 +1365,19 @@ impl GatewayDialog {
                     .await;
                 let _ = this.update(cx, |d, cx| {
                     use base64::Engine;
-                    if read.is_ok() && matches!(target, FileTarget::IpsecP12 | FileTarget::ClientCert) {
-                        d.secrets.cert_label = format!("Archivo {file_name}");
-                    }
                     let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
                     let pem = |b: &[u8], marker: &str| std::str::from_utf8(b).is_ok_and(|s| s.contains(marker));
                     d.error = None;
                     match (target, read) {
                         (_, Err(e)) => d.error = Some(e),
-                        (FileTarget::IpsecP12, Ok(bytes)) => d.ipsec_files.p12 = b64(&bytes),
+                        (FileTarget::IpsecP12, Ok(bytes)) => {
+                            if d.cert_from_keychain {
+                                d.set_input("cert_password", "", cx);
+                            }
+                            d.cert_from_keychain = false;
+                            d.secrets.cert_label = format!("Archivo {file_name}");
+                            d.ipsec_files.p12 = b64(&bytes);
+                        }
                         (FileTarget::IpsecCa, Ok(bytes)) => match String::from_utf8(bytes) {
                             Ok(pem) if pem.contains("BEGIN CERTIFICATE") => d.ipsec_files.ca = pem,
                             _ => d.error = Some("La CA debe ser un certificado PEM (.pem o .crt en texto).".into()),
@@ -1266,17 +1385,26 @@ impl GatewayDialog {
                         (FileTarget::ClientCert, Ok(bytes))
                             if d.kind == Kind::Fortivpn && !pem(&bytes, "BEGIN CERTIFICATE") =>
                         {
-                            d.secrets.cert_label.clear();
                             d.error = Some(
                                 "El certificado debe estar en PEM (.pem o .crt en texto), o elígelo del Llavero."
                                     .into(),
                             )
                         }
                         (FileTarget::ClientCert, Ok(bytes)) if d.kind == Kind::Openvpn && pem(&bytes, "-----BEGIN") => {
-                            d.secrets.cert_label.clear();
                             d.error = Some("Para OpenVPN el certificado debe ser .p12 o .pfx.".into())
                         }
-                        (FileTarget::ClientCert, Ok(bytes)) => d.secrets.cert = b64(&bytes),
+                        (FileTarget::ClientCert, Ok(bytes)) => {
+                            if d.cert_from_keychain {
+                                match d.kind {
+                                    Kind::Openvpn => d.set_input("key_password", "", cx),
+                                    Kind::Openconnect => d.set_input("cert_password", "", cx),
+                                    _ => {}
+                                }
+                            }
+                            d.cert_from_keychain = false;
+                            d.secrets.cert_label = format!("Archivo {file_name}");
+                            d.secrets.cert = b64(&bytes);
+                        }
                         (FileTarget::ClientKey, Ok(bytes)) if !pem(&bytes, "PRIVATE KEY") => {
                             d.error = Some("La clave privada debe estar en PEM (BEGIN … PRIVATE KEY).".into())
                         }
@@ -1289,23 +1417,36 @@ impl GatewayDialog {
         .detach();
     }
 
-    /// Opens (or closes) the list of the Keychain's certificates.
-    fn toggle_keychain(&mut self, cx: &mut Context<Self>) {
+    /// Opens (or closes) the Keychain certificate picker.
+    fn toggle_keychain(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.exporting {
+            return;
+        }
         if self.keychain.is_some() {
             self.keychain = None;
+            window.focus(&self.focus);
             cx.notify();
             return;
         }
+        self.keychain_filter.update(cx, |i, cx| {
+            i.set_text("");
+            cx.notify();
+        });
         self.keychain = Some(None);
+        self.error = None;
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let list = cx
                 .background_executor()
                 .spawn(async { crate::cert_store::list() })
                 .await;
-            let _ = this.update(cx, |d, cx| {
+            let _ = this.update_in(cx, |d, window, cx| {
                 if d.keychain.is_some() {
+                    let focus_filter = list.as_ref().is_ok_and(|ids| ids.len() > 5);
                     d.keychain = Some(Some(list));
+                    if focus_filter {
+                        d.keychain_filter.read(cx).focus(window);
+                    }
                     cx.notify();
                 }
             });
@@ -1314,19 +1455,19 @@ impl GatewayDialog {
     }
 
     /// Exports a Keychain certificate and takes it as this gateway's.
-    fn use_keychain_cert(&mut self, der: Vec<u8>, cx: &mut Context<Self>) {
+    fn use_keychain_cert(&mut self, der: Vec<u8>, window: &mut Window, cx: &mut Context<Self>) {
         if self.exporting {
             return;
         }
         self.exporting = true;
         self.error = None;
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let res = cx
                 .background_executor()
                 .spawn(async move { crate::cert_store::export(&der) })
                 .await;
-            let _ = this.update(cx, |d, cx| {
+            let _ = this.update_in(cx, |d, window, cx| {
                 use base64::Engine;
                 let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
                 d.exporting = false;
@@ -1338,11 +1479,15 @@ impl GatewayDialog {
                                 d.secrets.cert = b64(x.cert_pem.as_bytes());
                                 d.secrets.key = b64(key.as_bytes());
                                 d.secrets.cert_label = x.label;
+                                d.cert_from_keychain = true;
                                 d.keychain = None;
+                                window.focus(&d.focus);
                             }
                             None => {
                                 d.error = Some(
-                                    "macOS no deja sacar la clave de este certificado en el formato que necesita                                      openfortivpn (PEM). Expórtalo a .p12 desde Acceso a Llaveros y convierte                                      certificado y clave a PEM."
+                                    "macOS no deja sacar la clave de este certificado en el formato que necesita \
+                                     openfortivpn (PEM). Expórtalo a .p12 desde Acceso a Llaveros y convierte \
+                                     certificado y clave a PEM."
                                         .into(),
                                 )
                             }
@@ -1351,19 +1496,25 @@ impl GatewayDialog {
                             d.ipsec_files.p12 = b64(&x.p12);
                             d.set_input("cert_password", &x.password, cx);
                             d.secrets.cert_label = x.label;
+                            d.cert_from_keychain = true;
                             d.keychain = None;
+                            window.focus(&d.focus);
                         }
                         Kind::Openvpn => {
                             d.secrets.cert = b64(&x.p12);
                             d.set_input("key_password", &x.password, cx);
                             d.secrets.cert_label = x.label;
+                            d.cert_from_keychain = true;
                             d.keychain = None;
+                            window.focus(&d.focus);
                         }
                         _ => {
                             d.secrets.cert = b64(&x.p12);
                             d.set_input("cert_password", &x.password, cx);
                             d.secrets.cert_label = x.label;
+                            d.cert_from_keychain = true;
                             d.keychain = None;
+                            window.focus(&d.focus);
                         }
                     },
                 }
@@ -1374,12 +1525,18 @@ impl GatewayDialog {
     }
 
     /// Takes a VPN configuration (from a file in `dir`, or pasted when `dir` is `None`).
-    fn take_config(&mut self, text: String, dir: Option<&std::path::Path>, cx: &mut Context<Self>) {
+    fn take_config(
+        &mut self,
+        text: String,
+        dir: Option<&std::path::Path>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let wg = self.kind == Kind::Wireguard;
         if wg {
             match rusty_vmm::vpn::validate(&text, true) {
                 Ok(()) => {
-                    self.set_wireguard(WgDoc::parse(&text), cx);
+                    self.set_wireguard(WgDoc::parse(&text), window, cx);
                     self.notice = Some(format!(
                         "Importada: {}. Revisa la interfaz y los pares, y guarda.",
                         rusty_vmm::vpn::summary(&text)
@@ -1418,7 +1575,7 @@ impl GatewayDialog {
         cx.notify();
     }
 
-    fn import_config_file(&mut self, cx: &mut Context<Self>) {
+    fn import_config_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -1432,7 +1589,7 @@ impl GatewayDialog {
                 .into(),
             ),
         });
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
                 && let Some(p) = paths.first().cloned()
             {
@@ -1441,8 +1598,8 @@ impl GatewayDialog {
                     .background_executor()
                     .spawn(async move { std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display())) })
                     .await;
-                let _ = this.update(cx, |d, cx| match read {
-                    Ok(text) => d.take_config(text, parent.as_deref(), cx),
+                let _ = this.update_in(cx, |d, window, cx| match read {
+                    Ok(text) => d.take_config(text, parent.as_deref(), window, cx),
                     Err(e) => {
                         d.error = Some(e);
                         cx.notify();
@@ -1453,9 +1610,9 @@ impl GatewayDialog {
         .detach();
     }
 
-    fn paste_config(&mut self, cx: &mut Context<Self>) {
+    fn paste_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         match cx.read_from_clipboard().and_then(|c| c.text()) {
-            Some(text) => self.take_config(text, None, cx),
+            Some(text) => self.take_config(text, None, window, cx),
             None => {
                 self.error = Some("El portapapeles no tiene texto.".into());
                 cx.notify();
@@ -1670,7 +1827,32 @@ impl GatewayDialog {
         } else {
             self.secrets.cert_label.clone()
         };
-        let mut col = div()
+        let busy = self.exporting;
+        let status_label = div()
+            .id("cert-status-label")
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .text_ellipsis()
+            .whitespace_nowrap()
+            .text_size(px(12.5))
+            .text_color(to_hsla(if has { t.foreground } else { t.muted }))
+            .child(status.clone())
+            .when(has, |d| d.tooltip(crate::ui::tooltip(status)));
+        let keychain_btn = crate::ui::btn(
+            "cert-keychain",
+            if busy { "Exportando…" } else { "Elegir del Llavero…" },
+            crate::ui::ButtonKind::Secondary,
+        )
+        .tooltip(crate::ui::tooltip(
+            "Certificados electrónicos instalados en el Mac (FNMT, de la empresa…)",
+        ))
+        .when(busy, |d| d.opacity(0.55).cursor_default())
+        .on_click(cx.listener(|d, _, window, cx| d.toggle_keychain(window, cx)));
+        let file_btn = crate::ui::btn("cert-file", file_label, crate::ui::ButtonKind::Ghost)
+            .when(busy, |d| d.opacity(0.55).cursor_default())
+            .on_click(cx.listener(move |d, _, _, cx| d.import_file_into(file, cx)));
+        div()
             .flex()
             .flex_col()
             .gap(px(8.))
@@ -1684,80 +1866,242 @@ impl GatewayDialog {
                         13.,
                         to_hsla(if has { t.accent } else { t.muted }),
                     ))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .text_ellipsis()
-                            .whitespace_nowrap()
-                            .text_size(px(12.5))
-                            .text_color(to_hsla(if has { t.foreground } else { t.muted }))
-                            .child(status),
-                    ),
+                    .child(status_label),
             )
             .child(
                 div()
                     .flex()
                     .flex_wrap()
                     .gap(px(8.))
-                    .child(
-                        crate::ui::btn(
-                            "cert-keychain",
-                            if self.keychain.is_some() {
-                                "Cerrar lista"
-                            } else {
-                                "Elegir del Llavero…"
-                            },
-                            crate::ui::ButtonKind::Secondary,
+                    .child(keychain_btn)
+                    .child(file_btn)
+                    .when(has, |d| {
+                        d.child(
+                            crate::ui::btn("cert-clear", "Quitar", crate::ui::ButtonKind::Ghost)
+                                .when(busy, |d| d.opacity(0.55).cursor_default())
+                                .on_click(cx.listener(|d, _, _, cx| d.clear_client_cert(cx))),
                         )
-                        .tooltip(crate::ui::tooltip(
-                            "Certificados electrónicos instalados en el Mac (FNMT, de la empresa…)",
-                        ))
-                        .on_click(cx.listener(|d, _, _, cx| d.toggle_keychain(cx))),
-                    )
-                    .child(
-                        crate::ui::btn("cert-file", file_label, crate::ui::ButtonKind::Ghost)
-                            .on_click(cx.listener(move |d, _, _, cx| d.import_file_into(file, cx))),
-                    ),
-            );
-        if let Some(list) = &self.keychain {
-            let body = match list {
-                None => note("Leyendo el Llavero…"),
-                Some(Err(e)) => note(e.clone()),
-                Some(Ok(ids)) if ids.is_empty() => note(
+                    }),
+            )
+    }
+
+    /// Modal overlay listing the macOS Keychain's client certificates.
+    fn render_keychain_picker(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        let list = self.keychain.as_ref()?;
+        let t = theme();
+        let busy = self.exporting;
+        let query = self.keychain_filter.read(cx).text().trim().to_lowercase();
+        let show_filter = matches!(list, Some(Ok(ids)) if ids.len() > 5);
+
+        let body: AnyElement = match list {
+            None => div()
+                .px(px(18.))
+                .py(px(16.))
+                .child(note("Leyendo el Llavero…"))
+                .into_any_element(),
+            Some(Err(e)) => div()
+                .px(px(18.))
+                .py(px(16.))
+                .text_size(px(12.))
+                .text_color(to_hsla(t.ansi[1]))
+                .child(e.clone())
+                .into_any_element(),
+            Some(Ok(ids)) if ids.is_empty() => div()
+                .px(px(18.))
+                .py(px(16.))
+                .child(note(
                     "No hay certificados con clave privada en el Llavero. Instala el tuyo (doble clic en el .p12) \
                      y vuelve a abrir la lista.",
-                ),
-                Some(Ok(ids)) => div().child(ids.iter().enumerate().fold(
-                    crate::ui::card().id("cert-list").max_h(px(220.)).overflow_y_scroll(),
-                    |d, (i, id)| {
-                        let der = id.der.clone();
-                        d.when(i > 0, |d| d.child(crate::ui::divider())).child(
+                ))
+                .into_any_element(),
+            Some(Ok(ids)) => {
+                let filtered: Vec<_> = ids
+                    .iter()
+                    .filter(|id| {
+                        query.is_empty()
+                            || id.label.to_lowercase().contains(&query)
+                            || id.detail.to_lowercase().contains(&query)
+                            || id.expires.contains(&query)
+                    })
+                    .collect();
+                if filtered.is_empty() {
+                    div()
+                        .px(px(18.))
+                        .py(px(16.))
+                        .child(note("Ningún certificado coincide con el filtro."))
+                        .into_any_element()
+                } else {
+                    filtered
+                        .into_iter()
+                        .enumerate()
+                        .fold(
                             div()
-                                .id(("cert-id", i))
-                                .px(px(12.))
-                                .py(px(8.))
+                                .id("cert-picker-list")
+                                .flex_1()
+                                .min_h(px(120.))
+                                .max_h(px(320.))
+                                .overflow_y_scroll()
+                                .py(px(6.))
                                 .flex()
-                                .flex_col()
-                                .gap(px(2.))
-                                .cursor_pointer()
-                                .hover(|d| d.bg(to_hsla(t.surface_hover)))
-                                .child(
+                                .flex_col(),
+                            |d, (i, id)| {
+                                let der = id.der.clone();
+                                let expiry = if id.expires.is_empty() {
+                                    None
+                                } else if id.expired {
+                                    Some((format!("Caducado · {}", id.expires), to_hsla(t.ansi[1])))
+                                } else {
+                                    Some((format!("Válido hasta {}", id.expires), to_hsla(t.muted)))
+                                };
+                                let subtitle = match (id.detail.is_empty(), expiry) {
+                                    (false, Some((exp, color))) => Some(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(8.))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .overflow_hidden()
+                                                    .whitespace_nowrap()
+                                                    .text_ellipsis()
+                                                    .text_size(px(11.5))
+                                                    .text_color(to_hsla(t.muted))
+                                                    .child(id.detail.clone()),
+                                            )
+                                            .child(div().flex_none().text_size(px(11.)).text_color(color).child(exp)),
+                                    ),
+                                    (false, None) => Some(note(id.detail.clone())),
+                                    (true, Some((exp, color))) => {
+                                        Some(div().text_size(px(11.)).text_color(color).child(exp))
+                                    }
+                                    (true, None) => None,
+                                };
+                                d.when(i > 0, |d| d.child(crate::ui::divider())).child(
                                     div()
-                                        .text_size(px(12.5))
-                                        .text_color(to_hsla(t.foreground))
-                                        .child(id.label.clone()),
+                                        .id(("cert-id", i))
+                                        .px(px(18.))
+                                        .py(px(9.))
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .when(!busy, |d| d.cursor_pointer().hover(|d| d.bg(to_hsla(t.surface_hover))))
+                                        .when(busy, |d| d.opacity(0.55).cursor_default())
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .text_size(px(12.5))
+                                                .text_color(to_hsla(if id.expired { t.muted } else { t.foreground }))
+                                                .child(id.label.clone()),
+                                        )
+                                        .when_some(subtitle, |d, sub| d.child(sub))
+                                        .on_click(cx.listener(move |d, _, window, cx| {
+                                            d.use_keychain_cert(der.clone(), window, cx);
+                                        })),
                                 )
-                                .when(!id.detail.is_empty(), |d| d.child(note(id.detail.clone())))
-                                .on_click(cx.listener(move |d, _, _, cx| d.use_keychain_cert(der.clone(), cx))),
+                            },
                         )
-                    },
-                )),
-            };
-            col = col.child(body);
-        }
-        col
+                        .into_any_element()
+                }
+            }
+        };
+
+        let sheet = crate::ui::sheet_frame(460.)
+            .id("cert-picker-dialog")
+            .child(
+                div()
+                    .px(px(18.))
+                    .pt(px(15.))
+                    .pb(px(11.))
+                    .border_b_1()
+                    .border_color(crate::theme::hairline(t))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(14.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Certificados del Llavero"),
+                            )
+                            .child(note(if busy {
+                                "Exportando del Llavero… (macOS puede pedir permiso)"
+                            } else {
+                                "Elige el certificado electrónico para esta VPN."
+                            })),
+                    )
+                    .when(show_filter, |d| d.child(self.keychain_filter.clone())),
+            )
+            .child(body)
+            .when_some(self.error.clone(), |d, e| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px(px(18.))
+                        .py(px(8.))
+                        .border_t_1()
+                        .border_color(to_hsla(t.ansi[1]).opacity(0.3))
+                        .bg(to_hsla(t.ansi[1]).opacity(0.08))
+                        .text_size(px(12.))
+                        .text_color(to_hsla(t.ansi[1]))
+                        .child(e),
+                )
+            })
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(18.))
+                    .py(px(12.))
+                    .border_t_1()
+                    .border_color(crate::theme::hairline(t))
+                    .child(div().flex_1())
+                    .child(
+                        crate::ui::btn("cert-picker-cancel", "Cancelar", crate::ui::ButtonKind::Ghost)
+                            .when(busy, |d| d.opacity(0.55).cursor_default())
+                            .on_click(cx.listener(|d, _, window, cx| {
+                                if !d.exporting {
+                                    d.keychain = None;
+                                    window.focus(&d.focus);
+                                    cx.notify();
+                                }
+                            })),
+                    ),
+            );
+
+        Some(
+            div()
+                .id("cert-picker-backdrop")
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(black().opacity(0.45))
+                .occlude()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|d, _, window, cx| {
+                        if !d.exporting {
+                            d.keychain = None;
+                            window.focus(&d.focus);
+                            cx.notify();
+                        }
+                    }),
+                )
+                .child(sheet),
+        )
     }
 
     fn page_general(&mut self, cx: &mut Context<Self>) -> Div {
@@ -1808,16 +2152,35 @@ impl GatewayDialog {
                     })),
             );
         }
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
+        let folder = folder_selector_control(
+            "gw-folder-picker",
+            self.group.as_deref(),
+            &self.groups,
+            |d: &mut Self, window, cx| {
+                d.folder_picker = Some(FolderPicker::new(d.group.clone()));
+                d.keychain = None;
+                window.focus(&d.focus);
+                cx.notify();
+            },
+            |d: &mut Self, cx| {
+                d.group = None;
+                cx.notify();
+            },
+            cx,
+        );
+        let body = div()
             .child(field("Nombre", self.name.clone()))
+            .child(field("Carpeta", folder))
             .when(!self.kind.is_vpn(), |d| {
                 d.child(field_hint(self.kind.field(), self.value.clone(), self.kind.hint()))
             })
             .when(self.kind.is_vpn(), |d| d.child(self.idle_field(cx)))
-            .child(field("Color", colors))
+            .child(field("Color", colors));
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(12.))
+            .child(section("GENERAL", body))
             .when(self.kind.is_vpn(), |d| d.child(note(self.kind.hint())))
             .child(note(
                 "Las claves de los servidores alcanzados por este gateway se guardan aparte, porque la misma dirección puede ser otra máquina en cada red.",
@@ -1851,11 +2214,11 @@ impl GatewayDialog {
                     .gap(px(8.))
                     .child(
                         crate::ui::btn("gw-import", "Importar archivo…", crate::ui::ButtonKind::Secondary)
-                            .on_click(cx.listener(|d, _, _, cx| d.import_config_file(cx))),
+                            .on_click(cx.listener(|d, _, window, cx| d.import_config_file(window, cx))),
                     )
                     .child(
                         crate::ui::btn("gw-paste", "Pegar", crate::ui::ButtonKind::Secondary)
-                            .on_click(cx.listener(|d, _, _, cx| d.paste_config(cx))),
+                            .on_click(cx.listener(|d, _, window, cx| d.paste_config(window, cx))),
                     ),
             )
             .when_some(status, |d, s| {
@@ -1878,6 +2241,7 @@ impl GatewayDialog {
                     .tooltip(crate::ui::tooltip("Crea un par de claves nuevo, como wg genkey"))
                     .on_click(cx.listener(|d, _, _, cx| match rusty_vmm::vpn::wg_generate_key() {
                         Ok(k) => {
+                            d.copied_pub = false;
                             d.set_input("wg_private", &k, cx);
                             cx.notify();
                         }
@@ -1887,6 +2251,7 @@ impl GatewayDialog {
                         }
                     })),
             );
+        let copied = self.copied_pub;
         let public_row = div()
             .flex()
             .items_center()
@@ -1905,11 +2270,30 @@ impl GatewayDialog {
             )
             .when_some(public, |d, k| {
                 d.child(
-                    crate::ui::btn("wg-copy-pub", "Copiar", crate::ui::ButtonKind::Ghost)
-                        .tooltip(crate::ui::tooltip(
-                            "Copia la clave pública para darla de alta en el servidor",
-                        ))
-                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(k.clone()))),
+                    crate::ui::btn(
+                        "wg-copy-pub",
+                        if copied { "Copiada" } else { "Copiar" },
+                        crate::ui::ButtonKind::Ghost,
+                    )
+                    .when(copied, |d| d.text_color(to_hsla(t.accent)))
+                    .tooltip(crate::ui::tooltip(
+                        "Copia la clave pública para darla de alta en el servidor",
+                    ))
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(k.clone()));
+                        d.copied_pub = true;
+                        cx.notify();
+                        cx.spawn(async move |this, cx| {
+                            cx.background_executor()
+                                .timer(std::time::Duration::from_millis(1500))
+                                .await;
+                            let _ = this.update(cx, |d, cx| {
+                                d.copied_pub = false;
+                                cx.notify();
+                            });
+                        })
+                        .detach();
+                    })),
                 )
             });
         div()
@@ -2009,8 +2393,10 @@ impl GatewayDialog {
         }
         col.child(div().child(
             crate::ui::btn("wg-peer-add", "Añadir par", crate::ui::ButtonKind::Secondary).on_click(cx.listener(
-                |d, _, _, cx| {
+                |d, _, window, cx| {
                     let peer = PeerInputs::new(&WgPeer::default(), cx);
+                    d.subscribe_peer(&peer, window, cx);
+                    peer.public_key.read(cx).focus(window);
                     d.peers.push(peer);
                     cx.notify();
                 },
@@ -2038,11 +2424,13 @@ impl GatewayDialog {
                 div()
                     .child(field("Usuario", self.value.clone()))
                     .child(self.password_field("Contraseña", cx))
-                    .child(field_hint(
-                        "Contraseña de la clave privada",
-                        self.input("key_password"),
-                        "Solo si la clave está cifrada. Se rellena sola al elegir un certificado del Llavero.",
-                    )),
+                    .when(!(self.ovpn.cert && self.cert_from_keychain), |d| {
+                        d.child(field_hint(
+                            "Contraseña de la clave privada",
+                            self.input("key_password"),
+                            "Solo si la clave privada del perfil o del .p12 está cifrada.",
+                        ))
+                    }),
             ))
             .child(section("CERTIFICADO", {
                 let mut cert = div().child(self.toggle(
@@ -2050,7 +2438,12 @@ impl GatewayDialog {
                     self.ovpn.cert,
                     "Usar otro certificado de cliente",
                     "Sustituye al certificado y la clave del .ovpn: tu certificado electrónico del Llavero o un .p12.",
-                    |d| d.ovpn.cert = !d.ovpn.cert,
+                    |d| {
+                        d.ovpn.cert = !d.ovpn.cert;
+                        if !d.ovpn.cert {
+                            d.keychain = None;
+                        }
+                    },
                     cx,
                 ));
                 if self.ovpn.cert {
@@ -2060,6 +2453,11 @@ impl GatewayDialog {
                         FileTarget::ClientCert,
                         cx,
                     ));
+                    if self.cert_from_keychain && !self.secrets.cert.is_empty() {
+                        cert = cert.child(note(
+                            "La contraseña del certificado del Llavero se gestiona automáticamente.",
+                        ));
+                    }
                 }
                 cert
             }))
@@ -2221,23 +2619,35 @@ impl GatewayDialog {
             self.oc.cert,
             "Usar certificado de cliente",
             "Para servidores que autentican el equipo o el usuario con certificado.",
-            |d| d.oc.cert = !d.oc.cert,
+            |d| {
+                d.oc.cert = !d.oc.cert;
+                if !d.oc.cert {
+                    d.keychain = None;
+                }
+            },
             cx,
         );
         let mut cert = div().child(cert_switch);
         if self.oc.cert {
-            cert = cert
-                .child(self.client_cert(
-                    !self.secrets.cert.is_empty(),
-                    "Importar archivo (.p12, .pfx o .pem)…",
-                    FileTarget::ClientCert,
-                    cx,
-                ))
-                .child(field_hint(
+            let has_cert = !self.secrets.cert.is_empty();
+            cert = cert.child(self.client_cert(
+                has_cert,
+                "Importar archivo (.p12, .pfx o .pem)…",
+                FileTarget::ClientCert,
+                cx,
+            ));
+            if self.cert_from_keychain && has_cert {
+                cert = cert.child(note(
+                    "La contraseña del certificado del Llavero se gestiona automáticamente. \
+                     El usuario y la contraseña siguen pidiéndose si el servidor los usa.",
+                ));
+            } else {
+                cert = cert.child(field_hint(
                     "Contraseña del certificado",
                     self.input("cert_password"),
-                    "Se rellena sola al elegirlo del Llavero. Con certificado, el usuario y la contraseña siguen pidiéndose si el servidor los usa.",
+                    "Solo si el archivo está cifrado. El usuario y la contraseña siguen pidiéndose si el servidor los usa.",
                 ));
+            }
         }
         div()
             .flex()
@@ -2374,30 +2784,54 @@ impl GatewayDialog {
             self.forti.cert,
             "Usar certificado de cliente",
             "Si el FortiGate pide certificado además de (o en vez de) la contraseña.",
-            |d| d.forti.cert = !d.forti.cert,
+            |d| {
+                d.forti.cert = !d.forti.cert;
+                if !d.forti.cert {
+                    d.keychain = None;
+                }
+            },
             cx,
         );
         let mut cert = div().child(cert_switch);
         if self.forti.cert {
-            let key_status = if self.secrets.key.is_empty() {
-                "Sin clave"
+            let has_cert = !self.secrets.cert.is_empty();
+            let has_key = !self.secrets.key.is_empty();
+            let key_status = if has_key {
+                "Clave privada guardada"
+            } else if has_cert {
+                "Falta importar la clave privada"
             } else {
-                "Clave guardada"
+                "Sin clave privada"
             };
+            let busy = self.exporting;
             cert = cert
-                .child(self.client_cert(
-                    !self.secrets.cert.is_empty() && !self.secrets.key.is_empty(),
-                    "Certificado (.pem o .crt)…",
-                    FileTarget::ClientCert,
-                    cx,
-                ))
-                .child(self.file_row(
-                    "forti-key-import",
-                    "Clave privada (.key o .pem)…",
-                    FileTarget::ClientKey,
-                    key_status.into(),
-                    cx,
-                ))
+                .child(self.client_cert(has_cert, "Certificado (.pem o .crt)…", FileTarget::ClientCert, cx))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            crate::ui::btn(
+                                "forti-key-import",
+                                "Clave privada (.key o .pem)…",
+                                crate::ui::ButtonKind::Ghost,
+                            )
+                            .when(busy, |d| d.opacity(0.55).cursor_default())
+                            .on_click(cx.listener(|d, _, _, cx| d.import_file_into(FileTarget::ClientKey, cx))),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(to_hsla(if has_cert && !has_key {
+                                    theme().ansi[1]
+                                } else {
+                                    theme().muted
+                                }))
+                                .child(key_status),
+                        ),
+                )
                 .child(note(
                     "Del Llavero se toman certificado y clave a la vez. Desde archivos, en PEM \
                      (de un .p12: openssl pkcs12 -in cert.p12 -nokeys / -nocerts -nodes).",
@@ -2458,12 +2892,25 @@ impl GatewayDialog {
     // -- IPsec
 
     fn page_ipsec_server(&mut self, cx: &mut Context<Self>) -> Div {
-        let version = self.choices(
-            "ipsec-ver",
-            &[("2", "IKEv2"), ("1", "IKEv1 · Cisco IPSec (XAuth)")],
-            if self.ipsec.ikev1 { "1" } else { "2" },
-            |d, v| d.ipsec.ikev1 = v == "1",
-            cx,
+        let version = [("2", "IKEv2"), ("1", "IKEv1 · Cisco IPSec (XAuth)")].iter().fold(
+            div().flex().flex_wrap().gap(px(6.)),
+            |d, &(value, label)| {
+                let current = if self.ipsec.ikev1 { "1" } else { "2" };
+                d.child(
+                    crate::ui::chip(
+                        SharedString::from(format!("ipsec-ver-{value}")),
+                        label,
+                        current == value,
+                    )
+                    .on_click(cx.listener(move |d, _, _, cx| {
+                        d.ipsec.ikev1 = value == "1";
+                        d.keychain = None;
+                        d.error = None;
+                        d.sync_user_placeholder(cx);
+                        cx.notify();
+                    })),
+                )
+            },
         );
         section(
             "SERVIDOR",
@@ -2529,22 +2976,28 @@ impl GatewayDialog {
         } else {
             "eap"
         };
-        let method = self.choices(
-            "ipsec-auth",
-            &[
-                ("eap", "Usuario y contraseña (EAP)"),
-                ("cert", "Certificado"),
-                ("certeap", "Certificado + usuario"),
-                ("psk", "Clave compartida"),
-            ],
-            mode,
-            |d, v| {
-                d.cert = v == "cert" || v == "certeap";
-                d.ipsec.cert_eap = v == "certeap";
-                d.ipsec.psk = v == "psk";
-            },
-            cx,
-        );
+        let method = [
+            ("eap", "Usuario y contraseña (EAP)"),
+            ("cert", "Certificado"),
+            ("certeap", "Certificado + usuario"),
+            ("psk", "Clave compartida"),
+        ]
+        .iter()
+        .fold(div().flex().flex_wrap().gap(px(6.)), |d, &(value, label)| {
+            d.child(
+                crate::ui::chip(SharedString::from(format!("ipsec-auth-{value}")), label, mode == value).on_click(
+                    cx.listener(move |d, _, _, cx| {
+                        d.cert = value == "cert" || value == "certeap";
+                        d.ipsec.cert_eap = value == "certeap";
+                        d.ipsec.psk = value == "psk";
+                        d.keychain = None;
+                        d.error = None;
+                        d.sync_user_placeholder(cx);
+                        cx.notify();
+                    }),
+                ),
+            )
+        });
         let mut creds = div().child(field("Método", method));
         match mode {
             "psk" => {
@@ -2557,21 +3010,22 @@ impl GatewayDialog {
                     ));
             }
             "cert" | "certeap" => {
-                creds = creds
-                    .child(field(
-                        "Certificado",
-                        self.client_cert(
-                            !files.p12.is_empty(),
-                            "Importar archivo (.p12)…",
-                            FileTarget::IpsecP12,
-                            cx,
-                        ),
-                    ))
-                    .child(field_hint(
-                        "Contraseña del certificado",
-                        self.input("cert_password"),
-                        "Se rellena sola al elegirlo del Llavero. Vacío: la contraseña guardada antes, si la hay.",
+                let has_p12 = !files.p12.is_empty();
+                creds = creds.child(field(
+                    "Certificado",
+                    self.client_cert(has_p12, "Importar archivo (.p12)…", FileTarget::IpsecP12, cx),
+                ));
+                if self.cert_from_keychain && has_p12 {
+                    creds = creds.child(note(
+                        "La contraseña del certificado del Llavero se gestiona automáticamente.",
                     ));
+                } else {
+                    creds = creds.child(field_hint(
+                        "Contraseña del certificado (opcional)",
+                        self.input("cert_password"),
+                        "Solo si el archivo .p12 está cifrado.",
+                    ));
+                }
                 if mode == "certeap" {
                     creds = creds
                         .child(field_hint(
@@ -2653,6 +3107,50 @@ impl GatewayDialog {
             .child(section("TÚNEL", tunnel))
     }
 
+    /// How many non-default options (or peers) are configured on `page`, for its tab label.
+    fn page_count(&self, page: Page, cx: &App) -> usize {
+        let non_empty = |k: &str| usize::from(!self.text(k, cx).is_empty());
+        match (self.kind, page) {
+            (Kind::Wireguard, Page::Peers) => self.peers.len(),
+            (Kind::Openvpn, Page::Advanced) => {
+                non_empty("ovpn_server")
+                    + usize::from(!self.ovpn.proto.is_empty())
+                    + non_empty("ovpn_timeout")
+                    + non_empty("ovpn_mtu")
+                    + usize::from(self.ovpn.no_ipv6)
+            }
+            (Kind::Openvpn, Page::Security) => {
+                usize::from(!self.ovpn.tls_min.is_empty())
+                    + usize::from(self.ovpn.legacy)
+                    + usize::from(self.ovpn.compression)
+            }
+            (Kind::Openconnect, Page::Security) => non_empty("servercert") + usize::from(self.oc.insecure_crypto),
+            (Kind::Openconnect, Page::Advanced) => {
+                usize::from(!self.oc.os.is_empty())
+                    + non_empty("version_string")
+                    + non_empty("useragent")
+                    + non_empty("local_hostname")
+                    + non_empty("oc_mtu")
+                    + usize::from(self.oc.no_dtls)
+                    + usize::from(self.oc.no_ipv6)
+            }
+            (Kind::Fortivpn, Page::Security) => {
+                usize::from(!self.extra.read(cx).text().trim().is_empty())
+                    + usize::from(!self.forti.min_tls.is_empty())
+                    + usize::from(self.forti.seclevel1)
+                    + usize::from(self.forti.insecure_ssl)
+            }
+            (Kind::Ipsec, Page::Advanced) => {
+                non_empty("ike")
+                    + non_empty("esp")
+                    + non_empty("routes")
+                    + non_empty("dpd")
+                    + usize::from(!self.ipsec.ikev1 && self.ipsec.no_mobike)
+            }
+            _ => 0,
+        }
+    }
+
     fn render_page(&mut self, page: Page, cx: &mut Context<Self>) -> Div {
         match (self.kind, page) {
             (_, Page::General) => self.page_general(cx),
@@ -2679,35 +3177,92 @@ impl GatewayDialog {
 impl Render for GatewayDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
-        let make_chips = |items: &[Kind], cx: &mut Context<Self>| {
-            items
-                .iter()
-                .copied()
-                .fold(div().flex().flex_wrap().gap(px(6.)), |d, k| {
-                    d.child(
-                        crate::ui::chip(
-                            SharedString::from(format!("gwk-{}", k.label())),
-                            k.label(),
-                            self.kind == k,
-                        )
-                        .on_click(cx.listener(move |d, _, window, cx| d.switch_kind(k, window, cx))),
-                    )
-                })
-        };
-        let group = |title: &'static str, chips: Div| {
+        let is_vpn = self.kind.is_vpn();
+        // First the family (VPN or jump), then the types of that family.
+        let family = |id: &'static str, icon: &'static str, title: &'static str, sub: &'static str, on: bool| {
             div()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .px(px(12.))
+                .py(px(9.))
                 .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(div().text_size(px(11.)).text_color(to_hsla(t.muted)).child(title))
-                .child(chips)
+                .items_center()
+                .gap(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .cursor_pointer()
+                .when(on, |d| {
+                    d.border_color(to_hsla(t.accent).opacity(0.75))
+                        .bg(to_hsla(t.accent).opacity(0.12))
+                })
+                .when(!on, |d| {
+                    d.border_color(crate::theme::hairline(t))
+                        .bg(crate::theme::surface_elevated(t))
+                        .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                })
+                .child(crate::ui::icon(
+                    icon,
+                    16.,
+                    if on { to_hsla(t.accent) } else { to_hsla(t.muted) },
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if on { to_hsla(t.foreground) } else { to_hsla(t.muted) })
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(to_hsla(t.muted))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(sub),
+                        ),
+                )
         };
-        let kinds = div()
+        let families = div()
             .flex()
-            .flex_col()
             .gap(px(8.))
-            .child(group("VPN aislada (micro-VM)", make_chips(&Kind::VPN_KINDS, cx)))
-            .child(group("Proxy y salto", make_chips(&Kind::PROXY_KINDS, cx)));
+            .child(
+                family("gw-family-vpn", "key", "VPN", "Aislada en la micro-VM", is_vpn).on_click(cx.listener(
+                    |d, _, window, cx| {
+                        let k = d.last_vpn;
+                        d.switch_kind(k, window, cx)
+                    },
+                )),
+            )
+            .child(
+                family("gw-family-jump", "link", "Salto", "Proxy o servidor SSH", !is_vpn).on_click(cx.listener(
+                    |d, _, window, cx| {
+                        let k = d.last_jump;
+                        d.switch_kind(k, window, cx)
+                    },
+                )),
+            );
+        let items: &[Kind] = if is_vpn { &Kind::VPN_KINDS } else { &Kind::PROXY_KINDS };
+        let kinds = items
+            .iter()
+            .copied()
+            .fold(div().flex().flex_wrap().gap(px(6.)), |d, k| {
+                d.child(
+                    crate::ui::chip(
+                        SharedString::from(format!("gwk-{}", k.label())),
+                        k.label(),
+                        self.kind == k,
+                    )
+                    .when_some(k.tooltip(), |c, tip| c.tooltip(crate::ui::tooltip(tip)))
+                    .on_click(cx.listener(move |d, _, window, cx| d.switch_kind(k, window, cx))),
+                )
+            });
 
         let pages = self.kind.pages();
         let page = if pages.contains(&self.page) {
@@ -2728,11 +3283,18 @@ impl Render for GatewayDialog {
                     .border_1()
                     .border_color(crate::theme::hairline(t)),
                 |d, p| {
+                    let count = self.page_count(p, cx);
+                    let label = if count > 0 {
+                        format!("{} ({count})", kind.page_label(p))
+                    } else {
+                        kind.page_label(p).to_string()
+                    };
                     d.child(
-                        crate::ui::chip(("gw-page", p as usize), kind.page_label(p), p == page)
+                        crate::ui::chip(("gw-page", p as usize), label, p == page)
                             .h(px(24.))
                             .on_click(cx.listener(move |d, _, window, cx| {
                                 d.page = p;
+                                d.keychain = None;
                                 window.focus(&d.focus);
                                 cx.notify();
                             })),
@@ -2743,13 +3305,58 @@ impl Render for GatewayDialog {
 
         let delete_gw = self.original_gateway.clone();
         let body = self.render_page(page, cx);
+        let save_busy = self.saving || self.loading_secrets || self.exporting;
+        let save_label = if self.saving {
+            "Guardando…"
+        } else if self.loading_secrets {
+            "Cargando…"
+        } else if self.exporting {
+            "Exportando…"
+        } else {
+            "Guardar"
+        };
+        let picker_overlay = self.render_keychain_picker(cx);
+        let show_main_error = picker_overlay.is_none();
+        let folder_overlay = self.folder_picker.as_ref().map(|picker| {
+            render_folder_picker(
+                "Elegir carpeta",
+                &self.groups,
+                None,
+                picker,
+                |d: &mut GatewayDialog| &mut d.folder_picker,
+                |d: &mut GatewayDialog, chosen| d.group = chosen,
+                cx,
+            )
+        });
 
-        crate::ui::sheet_frame(560.)
+        let main_dialog = crate::ui::sheet_frame(560.)
             .id("gateway-dialog")
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|d, ev: &KeyDownEvent, window, cx| {
+                if d.folder_picker.is_some() {
+                    match ev.keystroke.key.as_str() {
+                        "escape" => d.folder_picker = None,
+                        "enter" => {
+                            if let Some(p) = d.folder_picker.take() {
+                                d.group = p.selected;
+                            }
+                        }
+                        _ => return,
+                    }
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 if ev.keystroke.key == "escape" {
-                    d.request_close(window, cx);
+                    if d.keychain.is_some() {
+                        if !d.exporting {
+                            d.keychain = None;
+                            window.focus(&d.focus);
+                            cx.notify();
+                        }
+                    } else {
+                        d.request_close(window, cx);
+                    }
                     cx.stop_propagation();
                 }
             }))
@@ -2774,12 +3381,26 @@ impl Render for GatewayDialog {
                                 "Nuevo gateway"
                             }),
                     )
-                    .child(field("Tipo", kinds))
-                    .when_some(tab_bar, |d, bar| d.child(bar)),
+                    .child(field("Tipo", families))
+                    .child(crate::ui::divider())
+                    .child(field(if is_vpn { "Cliente VPN" } else { "Tipo de salto" }, kinds)),
             )
+            // The pages of the chosen type, under the header's separator.
+            .when_some(tab_bar, |d, bar| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .px(px(18.))
+                        .py(px(8.))
+                        .border_b_1()
+                        .border_color(crate::theme::hairline(t))
+                        .bg(to_hsla(t.background).opacity(0.35))
+                        .child(bar),
+                )
+            })
             .child(
                 div()
-                    .id("gw-dialog-body")
+                    .id(("gw-dialog-body", (self.kind as usize) * 16 + page as usize))
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
@@ -2788,11 +3409,24 @@ impl Render for GatewayDialog {
                     .flex()
                     .flex_col()
                     .gap(px(14.))
-                    .child(body)
-                    .when_some(self.error.clone(), |d, e| {
-                        d.child(div().text_size(px(12.)).text_color(to_hsla(t.ansi[1])).child(e))
-                    }),
+                    .child(body),
             )
+            .when(show_main_error, |d| {
+                d.when_some(self.error.clone(), |d, e| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .px(px(18.))
+                            .py(px(8.))
+                            .border_t_1()
+                            .border_color(to_hsla(t.ansi[1]).opacity(0.3))
+                            .bg(to_hsla(t.ansi[1]).opacity(0.08))
+                            .text_size(px(12.))
+                            .text_color(to_hsla(t.ansi[1]))
+                            .child(e),
+                    )
+                })
+            })
             .child(
                 div()
                     .flex_none()
@@ -2821,17 +3455,25 @@ impl Render for GatewayDialog {
                     .child(div().flex_1())
                     .child(
                         crate::ui::btn("gw-cancel", "Cancelar", crate::ui::ButtonKind::Ghost)
+                            .when(self.saving, |d| d.opacity(0.55).cursor_default())
                             .on_click(cx.listener(|d, _, window, cx| d.request_close(window, cx))),
                     )
                     .child(
-                        crate::ui::btn(
-                            "gw-save",
-                            if self.saving { "Guardando…" } else { "Guardar" },
-                            crate::ui::ButtonKind::Primary,
-                        )
-                        .on_click(cx.listener(|d, _, window, cx| d.save(window, cx))),
+                        crate::ui::btn("gw-save", save_label, crate::ui::ButtonKind::Primary)
+                            .when(save_busy, |d| d.opacity(0.55).cursor_default())
+                            .on_click(cx.listener(|d, _, window, cx| d.save(window, cx))),
                     ),
-            )
+            );
+
+        div()
+            .size_full()
+            .relative()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(main_dialog)
+            .children(picker_overlay)
+            .children(folder_overlay)
     }
 }
 

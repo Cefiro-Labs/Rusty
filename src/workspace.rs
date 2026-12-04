@@ -1109,11 +1109,12 @@ impl Workspace {
     pub fn gateway_dialog(
         &mut self,
         gateway: Option<crate::gateway::Gateway>,
+        folder: Option<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let this = cx.entity().downgrade();
-        let d = cx.new(|cx| crate::gateway_dialog::GatewayDialog::new(this, gateway, window, cx));
+        let d = cx.new(|cx| crate::gateway_dialog::GatewayDialog::new(this, gateway, folder, window, cx));
         self.open_modal(d.into(), cx);
     }
 

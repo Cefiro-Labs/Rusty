@@ -121,13 +121,13 @@ fn close_modal(ws: &WeakEntity<Workspace>, window: &mut Window, cx: &mut App) {
 
 // ---- interactive folder tree picker --------------------------------------------
 
-struct FolderPicker {
-    selected: Option<String>,
+pub(crate) struct FolderPicker {
+    pub(crate) selected: Option<String>,
     collapsed: HashSet<String>,
 }
 
 impl FolderPicker {
-    fn new(selected: Option<String>) -> Self {
+    pub(crate) fn new(selected: Option<String>) -> Self {
         Self {
             selected,
             collapsed: HashSet::new(),
@@ -136,7 +136,7 @@ impl FolderPicker {
 }
 
 /// Compact selector field showing the chosen folder path (or Root) and opening the tree picker.
-fn folder_selector_control<V: 'static>(
+pub(crate) fn folder_selector_control<V: 'static>(
     id: &'static str,
     selected: Option<&str>,
     groups: &[Group],
@@ -354,7 +354,7 @@ fn render_picker_branch<V: 'static>(
     }
 }
 
-fn render_folder_picker<V: 'static>(
+pub(crate) fn render_folder_picker<V: 'static>(
     title: &'static str,
     groups: &[Group],
     excluded_root: Option<&str>,
