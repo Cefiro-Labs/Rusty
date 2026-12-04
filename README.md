@@ -135,6 +135,13 @@ subredes, y ninguna toca la red del Mac: ni rutas, ni DNS, ni interfaces nuevas.
 - *FortiGate* (openfortivpn): servidor (`vpn.empresa.com:10443`), usuario y contraseña. Si
   el certificado del FortiGate no es de una CA reconocida, pega su huella SHA-256 en
   *Certificado de confianza* (openfortivpn la muestra en el registro al rechazarlo).
+- **SAML (navegador)**: en *FortiGate* y en *Cisco AnyConnect*, elige *SAML (navegador)*
+  si la VPN inicia sesión con el proveedor de identidad de la empresa (Entra ID, Okta…).
+  Al conectar, Rusty abre la página de inicio de sesión en tu navegador y, al terminar,
+  recoge la sesión y conecta la VPN dentro de la VM; tienes 3 minutos. El FortiGate debe
+  redirigir a `127.0.0.1:8020` (su `saml-redirect-port` por defecto) y el Cisco ASA o FTD
+  debe tener `saml external-browser` en el grupo. Los puertos 8020 y
+  29786 del Mac deben estar libres mientras inicias sesión.
 - *IPsec IKEv2* (strongSwan): servidor, identidad del servidor (si no es su nombre) y
   usuario y contraseña EAP, o un certificado de cliente `.p12` con su contraseña. El
   certificado del servidor se comprueba con las CA del sistema o con una CA que importes.

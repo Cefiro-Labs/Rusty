@@ -440,6 +440,19 @@ pub fn openconnect_request(
     }))
 }
 
+/// Turns an openconnect request into a single sign-on one (Cisco SAML in
+/// the Mac's browser, see [`crate::saml`]): no password goes to the VM.
+pub fn openconnect_saml(mut req: Value) -> Result<Value, String> {
+    if req["protocol"] != "anyconnect" {
+        return Err("el inicio de sesión SAML en el navegador solo está disponible para Cisco AnyConnect".into());
+    }
+    if let Some(o) = req.as_object_mut() {
+        o.remove("password");
+        o.insert("saml".into(), Value::Bool(true));
+    }
+    Ok(req)
+}
+
 /// The `vpn` object of a `gw_up` request for openfortivpn. `trusted_cert`
 /// holds SHA-256 digests of server certificates, separated by commas or spaces.
 pub fn openfortivpn_request(server: &str, user: &str, password: &str, trusted_cert: &str) -> Result<Value, String> {
@@ -787,6 +800,10 @@ mod tests {
         let r = openconnect_request("gp", " vpn.example ", "ana", "pw", "").unwrap();
         assert_eq!(r["server"], "vpn.example");
         assert_eq!(r["protocol"], "gp");
+        let sso = openconnect_saml(openconnect_request("anyconnect", "vpn", "ana", "pw", "").unwrap()).unwrap();
+        assert_eq!(sso["saml"], true);
+        assert!(sso.get("password").is_none());
+        assert!(openconnect_saml(openconnect_request("gp", "vpn", "", "", "").unwrap()).is_err());
         assert!(openconnect_request("ssh", "vpn", "", "", "").is_err());
         assert!(openconnect_request("gp", "", "", "", "").is_err());
         assert!(openconnect_request("gp", "vpn", "ana\n--script=x", "", "").is_err());

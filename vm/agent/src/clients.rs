@@ -86,6 +86,23 @@ pub struct Openconnect<'a> {
     pub usergroup: &'a str,
     pub servercert: &'a str,
     pub cookie: &'a str,
+    pub saml: bool,
+}
+
+/// Where `rusty-agent https://…` (openconnect's `--external-browser`) leaves
+/// the single sign-on URL, in the gateway's private `/run`.
+pub const SAML_URL_FILE: &str = "/run/rusty-saml-url";
+
+/// `rusty-agent URL`, run by openconnect as its external browser: there is no
+/// browser in the VM, so the URL is left for the host, which opens it on the
+/// Mac (see `gateway::list`).
+pub fn saml_browser(url: &str) -> Result<(), String> {
+    if !url.starts_with("https://") || url.contains(['\n', '\r', '\0']) || url.len() > 8192 {
+        return Err("URL de inicio de sesión no válida".into());
+    }
+    write_private("/run", "rusty-saml-url", url.as_bytes())?;
+    println!("rusty-agent: inicio de sesión SAML en el navegador del Mac");
+    Ok(())
 }
 
 /// The openconnect command line and what to write first on its stdin.
@@ -121,6 +138,16 @@ pub fn openconnect_argv(o: &Openconnect) -> Result<(Vec<String>, Option<String>)
     if !o.cookie.is_empty() {
         argv.push("--cookie-on-stdin".into());
         stdin = Some(o.cookie.to_string());
+    } else if o.saml {
+        // openconnect listens on 127.0.0.1:29786 and runs this "browser"
+        // with the login URL; the user's password goes to the IdP, not here.
+        argv.push(format!("--external-browser={agent}"));
+        if !o.user.is_empty() {
+            argv.push(format!("--user={}", o.user));
+        }
+        if !o.authgroup.is_empty() {
+            argv.push(format!("--authgroup={}", o.authgroup));
+        }
     } else {
         if !o.user.is_empty() {
             argv.push(format!("--user={}", o.user));
@@ -167,14 +194,16 @@ fn split_host_port<'a>(server: &'a str, default_port: &'a str) -> (&'a str, &'a 
     }
 }
 
-/// Writes openfortivpn's configuration in `dir` and returns its command line.
+/// Writes openfortivpn's configuration in `dir` and returns its command line
+/// and what to write first on its stdin (the SAML session cookie).
 pub fn openfortivpn_argv(
     dir: &str,
     server: &str,
     user: &str,
     password: &str,
     trusted_cert: &[String],
-) -> Result<Vec<String>, String> {
+    cookie: &str,
+) -> Result<(Vec<String>, Option<String>), String> {
     let server = server.trim();
     let (host, port) = split_host_port(server, "443");
     if host.is_empty() || host.starts_with('-') {
@@ -190,11 +219,13 @@ pub fn openfortivpn_argv(
     for c in trusted_cert {
         no_ctrl("trusted_cert", c)?;
     }
+    no_ctrl("la cookie", cookie)?;
     let mut conf = format!("host = {host}\nport = {port}\nset-dns = 1\nset-routes = 1\npppd-use-peerdns = 0\n");
-    if !user.is_empty() {
+    // With a session cookie (SAML) there is no user nor password to send.
+    if cookie.is_empty() && !user.is_empty() {
         conf += &format!("username = {user}\n");
     }
-    if !password.is_empty() {
+    if cookie.is_empty() && !password.is_empty() {
         conf += &format!("password = {password}\n");
     }
     for c in trusted_cert {
@@ -204,11 +235,12 @@ pub fn openfortivpn_argv(
         }
     }
     write_private(dir, "openfortivpn.conf", conf.as_bytes())?;
-    Ok(vec![
-        "openfortivpn".into(),
-        "-c".into(),
-        format!("{dir}/openfortivpn.conf"),
-    ])
+    let mut argv = vec!["openfortivpn".to_string(), "-c".into(), format!("{dir}/openfortivpn.conf")];
+    if cookie.is_empty() {
+        return Ok((argv, None));
+    }
+    argv.push("--cookie-on-stdin".into());
+    Ok((argv, Some(format!("{cookie}\n"))))
 }
 
 /// `rusty-agent ppp-up`: `/etc/ppp/ip-up` hook for openfortivpn's pppd.
@@ -729,6 +761,7 @@ mod tests {
             usergroup: "",
             servercert,
             cookie,
+            saml: false,
         };
         let (argv, stdin) = openconnect_argv(&oc("gp", "vpn.example", "ana", "s3cr", "", "")).unwrap();
         assert!(argv.contains(&"--protocol=gp".to_string()));
@@ -745,6 +778,15 @@ mod tests {
         assert!(!argv.iter().any(|a| a.starts_with("--user")));
         assert!(argv.contains(&"--servercert=pin-sha256:x".to_string()));
         assert_eq!(stdin.as_deref(), Some("COOKIE"));
+        // SAML in the Mac's browser: openconnect runs the agent as its browser
+        // and gets no password.
+        let saml = Openconnect {
+            saml: true,
+            ..oc("anyconnect", "vpn", "ana", "pw", "", "")
+        };
+        let (argv, stdin) = openconnect_argv(&saml).unwrap();
+        assert!(argv.iter().any(|a| a.starts_with("--external-browser=")));
+        assert!(!argv.contains(&"--passwd-on-stdin".to_string()) && stdin.is_none());
         assert!(openconnect_argv(&oc("ssh", "vpn", "", "", "", "")).is_err());
         assert!(openconnect_argv(&oc("gp", "--script=x", "", "", "", "")).is_err());
         assert!(openconnect_argv(&oc("gp", "vpn", "ana", "pw\nnext", "", "")).is_err());
@@ -800,14 +842,22 @@ mod tests {
         assert!(write_private(dir, "../etc/passwd", b"x").is_err());
         assert!(write_private(dir, "/etc/passwd", b"x").is_err());
         assert!(write_private(dir, "a//b", b"x").is_err());
-        let argv = openfortivpn_argv(dir, "fw.example:10443", "ana", "pw", &["ab:12".into()]).unwrap();
+        let (argv, stdin) = openfortivpn_argv(dir, "fw.example:10443", "ana", "pw", &["ab:12".into()], "").unwrap();
+        assert!(stdin.is_none());
         assert_eq!(argv[0], "openfortivpn");
         let conf = std::fs::read_to_string(format!("{dir}/openfortivpn.conf")).unwrap();
         assert!(conf.contains("host = fw.example\nport = 10443\n"));
         assert!(conf.contains("trusted-cert = ab12\n"));
         assert_eq!(split_host_port("[2001:db8::1]:8443", "443"), ("2001:db8::1", "8443"));
         assert_eq!(split_host_port("2001:db8::1", "443"), ("2001:db8::1", "443"));
-        assert!(openfortivpn_argv(dir, "fw", "ana\nhost = evil", "", &[]).is_err());
+        assert!(openfortivpn_argv(dir, "fw", "ana\nhost = evil", "", &[], "").is_err());
+        // SAML: the session cookie on stdin, and no user nor password in the file.
+        let (argv, stdin) = openfortivpn_argv(dir, "fw", "ana", "pw", &[], "SVPNCOOKIE=abc").unwrap();
+        assert!(argv.contains(&"--cookie-on-stdin".to_string()));
+        assert_eq!(stdin.as_deref(), Some("SVPNCOOKIE=abc\n"));
+        let conf = std::fs::read_to_string(format!("{dir}/openfortivpn.conf")).unwrap();
+        assert!(!conf.contains("username") && !conf.contains("password"));
+        assert!(openfortivpn_argv(dir, "fw", "", "", &[], "a\nb").is_err());
         assert!(validate_swanctl_conf("include /etc/shadow", "/usr/sbin/rusty-agent ipsec-updown").is_err());
         assert!(validate_swanctl_conf("updown = /bin/sh", "/usr/sbin/rusty-agent ipsec-updown").is_err());
         let _ = std::fs::remove_dir_all(dir);
