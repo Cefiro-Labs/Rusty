@@ -1336,14 +1336,6 @@ impl SettingsDialog {
                         }),
                 ),
             )
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .text_size(px(11.5))
-                    .text_color(to_hsla(t.muted))
-                    .child("Cada VPN corre aislada dentro de la VM: no cambia las rutas ni el DNS del Mac, y si un túnel cae, sus conexiones fallan en vez de salir por tu red. La VM sigue en marcha al cerrar Rusty mientras haya VPN conectadas y se apaga sola diez minutos después de quedarse sin ellas."),
-            )
     }
 }
 

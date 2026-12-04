@@ -76,7 +76,7 @@ La barra lateral muestra tus perfiles en carpetas (que pueden anidarse) y, apart
 - Clic derecho en un perfil: conectar, editar, duplicar, color, borrar. En una carpeta:
   nueva conexión, gateway o subcarpeta, renombrar, borrar (su contenido pasa a la carpeta
   superior).
-  En un host de `~/.ssh/config`: **Guardar como perfil…**.
+  En un host de `~/.ssh/config`: **Guardar como conexión…**.
 - El editor avisa si cierras con cambios sin guardar.
 - Clic selecciona, doble clic (o Intro) abre una pestaña. ⌘P busca entre todos.
 

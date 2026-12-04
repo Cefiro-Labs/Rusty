@@ -664,7 +664,7 @@ impl Sidebar {
                         });
                     }),
                     MenuEntry::Separator,
-                    MenuEntry::item("Editar perfil…", move |window, cx| {
+                    MenuEntry::item("Editar conexión…", move |window, cx| {
                         let p = p3.clone();
                         let _ = w3.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.edit_profile(p, true, window, cx))
@@ -675,7 +675,7 @@ impl Sidebar {
                         let _ = w4.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.duplicate_profile(p, cx)));
                     }),
                     MenuEntry::Separator,
-                    MenuEntry::item("Borrar perfil…", move |window, cx| {
+                    MenuEntry::item("Borrar conexión…", move |window, cx| {
                         let p = p5.clone();
                         let _ = w5.update(cx, |sb, cx| {
                             sb.with_ws(cx, |ws, cx| ws.delete_profile(p, window, cx))
@@ -702,7 +702,7 @@ impl Sidebar {
                         });
                     }),
                     MenuEntry::Separator,
-                    MenuEntry::item("Guardar como perfil…", move |window, cx| {
+                    MenuEntry::item("Guardar como conexión…", move |window, cx| {
                         let _ = w3.update(cx, |sb, cx| sb.save_as_profile(&i3, window, cx));
                     }),
                 ]
