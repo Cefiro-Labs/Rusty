@@ -26,6 +26,10 @@ pub struct IdentityInfo {
     pub label: String,
     /// E-mail addresses in the certificate, if any.
     pub detail: String,
+    /// Expiration date (`YYYY-MM-DD`), if parsed from the certificate.
+    pub expires: String,
+    /// Whether the certificate's `notAfter` date is in the past.
+    pub expired: bool,
     /// The certificate, DER: how the identity is found again to export it.
     pub der: Vec<u8>,
 }
@@ -63,9 +67,105 @@ fn identities() -> Result<Vec<SecIdentity>, String> {
         .collect())
 }
 
-/// The identities of the Keychain (login, System and smart cards), sorted by
-/// name, without repeats.
+/// Reads one ASN.1 DER TLV `(tag, body, rest)`.
+fn der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first_len, mut rest) = rest.split_first()?;
+    let len = if first_len < 0x80 {
+        first_len as usize
+    } else {
+        let count = (first_len & 0x7f) as usize;
+        if count == 0 || count > 4 || rest.len() < count {
+            return None;
+        }
+        let mut n = 0usize;
+        for &b in &rest[..count] {
+            n = (n << 8) | b as usize;
+        }
+        rest = &rest[count..];
+        n
+    };
+    if rest.len() < len {
+        return None;
+    }
+    let (body, tail) = rest.split_at(len);
+    Some((tag, body, tail))
+}
+
+/// Parses an ASN.1 `UTCTime` (`0x17`) or `GeneralizedTime` (`0x18`) into `(year, month, day)`.
+fn parse_x509_date(tag: u8, body: &[u8]) -> Option<(i32, u8, u8)> {
+    let s = std::str::from_utf8(body).ok()?;
+    let (year, rest) = match tag {
+        0x17 if s.len() >= 6 => {
+            let yy: i32 = s[..2].parse().ok()?;
+            // RFC 5280 §4.1.2.5.1: 50..=99 -> 1950..=1999, 00..=49 -> 2000..=2049.
+            let y = if yy >= 50 { 1900 + yy } else { 2000 + yy };
+            (y, &s[2..])
+        }
+        0x18 if s.len() >= 8 => (s[..4].parse().ok()?, &s[4..]),
+        _ => return None,
+    };
+    let month: u8 = rest.get(0..2)?.parse().ok()?;
+    let day: u8 = rest.get(2..4)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    Some((year, month, day))
+}
+
+/// Extracts `notAfter` `(year, month, day)` from a DER-encoded X.509 certificate.
+fn cert_not_after(der: &[u8]) -> Option<(i32, u8, u8)> {
+    let (tag, cert_body, _) = der_tlv(der)?;
+    if tag != 0x30 {
+        return None;
+    }
+    let (tbs_tag, mut tbs, _) = der_tlv(cert_body)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+    // Optional [0] EXPLICIT version.
+    if tbs.first() == Some(&0xa0) {
+        let (_, _, rest) = der_tlv(tbs)?;
+        tbs = rest;
+    }
+    // Skip serialNumber, signature, issuer.
+    for _ in 0..3 {
+        let (_, _, rest) = der_tlv(tbs)?;
+        tbs = rest;
+    }
+    // Validity SEQUENCE { notBefore, notAfter }.
+    let (val_tag, val_body, _) = der_tlv(tbs)?;
+    if val_tag != 0x30 {
+        return None;
+    }
+    let (_, _, after_not_before) = der_tlv(val_body)?;
+    let (na_tag, na_body, _) = der_tlv(after_not_before)?;
+    parse_x509_date(na_tag, na_body)
+}
+
+/// Today's UTC date `(year, month, day)`.
+fn today_utc() -> (i32, u8, u8) {
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs()) as i64;
+    // Civil date from Unix days (Howard Hinnant's algorithm).
+    let z = secs.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year as i32, m as u8, d as u8)
+}
+
+/// The identities of the Keychain (login, System and smart cards), sorted with
+/// valid certificates first and then by name, without repeats.
 pub fn list() -> Result<Vec<IdentityInfo>, String> {
+    let today = today_utc();
     let mut out: Vec<IdentityInfo> = Vec::new();
     for id in identities()? {
         let Ok(cert) = id.certificate() else { continue };
@@ -73,13 +173,25 @@ pub fn list() -> Result<Vec<IdentityInfo>, String> {
         if out.iter().any(|i| i.der == der) {
             continue;
         }
+        let not_after = cert_not_after(&der);
+        let (expires, expired) = match not_after {
+            Some((y, m, d)) => (format!("{y:04}-{m:02}-{d:02}"), (y, m, d) < today),
+            None => (String::new(), false),
+        };
         out.push(IdentityInfo {
             label: cert.subject_summary(),
             detail: cert.email_addresses().unwrap_or_default().join(", "),
+            expires,
+            expired,
             der,
         });
     }
-    out.sort_by_key(|a| a.label.to_lowercase());
+    out.sort_by(|a, b| {
+        a.expired
+            .cmp(&b.expired)
+            .then_with(|| a.label.to_lowercase().cmp(&b.label.to_lowercase()))
+            .then_with(|| b.expires.cmp(&a.expires))
+    });
     Ok(out)
 }
 
@@ -218,5 +330,35 @@ mod tests {
     fn lists_identities() {
         let ids = list().unwrap();
         assert!(ids.windows(2).all(|w| w[0].der != w[1].der));
+    }
+
+    #[test]
+    fn parses_x509_not_after() {
+        assert_eq!(parse_x509_date(0x17, b"291231235959Z"), Some((2029, 12, 31)));
+        assert_eq!(parse_x509_date(0x17, b"990105000000Z"), Some((1999, 1, 5)));
+        assert_eq!(parse_x509_date(0x18, b"20520315120000Z"), Some((2052, 3, 15)));
+        assert_eq!(parse_x509_date(0x17, b"bad"), None);
+
+        // Minimal synthetic X.509 DER containing a Validity SEQUENCE.
+        let mut tbs = Vec::new();
+        tbs.extend_from_slice(&[0xa0, 0x03, 0x02, 0x01, 0x02]); // v3
+        tbs.extend_from_slice(&[0x02, 0x01, 0x01]); // serial
+        tbs.extend_from_slice(&[0x30, 0x00]); // signature alg
+        tbs.extend_from_slice(&[0x30, 0x00]); // issuer
+        let nb = b"240101000000Z";
+        let na = b"280615235959Z";
+        let mut val = vec![0x17, nb.len() as u8];
+        val.extend_from_slice(nb);
+        val.push(0x17);
+        val.push(na.len() as u8);
+        val.extend_from_slice(na);
+        tbs.push(0x30);
+        tbs.push(val.len() as u8);
+        tbs.extend_from_slice(&val);
+        let mut cert_body = vec![0x30, tbs.len() as u8];
+        cert_body.extend_from_slice(&tbs);
+        let mut cert = vec![0x30, cert_body.len() as u8];
+        cert.extend_from_slice(&cert_body);
+        assert_eq!(cert_not_after(&cert), Some((2028, 6, 15)));
     }
 }
