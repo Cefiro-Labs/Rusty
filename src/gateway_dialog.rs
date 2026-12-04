@@ -163,13 +163,13 @@ impl Kind {
     fn placeholder(self) -> &'static str {
         match self {
             Kind::Socks5 => tr!("127.0.0.1:1080 or user:password@proxy:1080"),
-            Kind::Http => "proxy.empresa.lan:3128",
+            Kind::Http => "proxy.example.lan:3128",
             Kind::Command => "nc -X 5 -x 127.0.0.1:1080 %h %p",
             Kind::Ssh => tr!("bastion, user@jump.example.com:22 or a,b"),
             Kind::Wireguard => "",
             Kind::Openvpn => tr!("Only if the server asks for a user and password"),
             Kind::Openconnect => tr!("vpn.example.com or vpn.example.com/group"),
-            Kind::Fortivpn => "vpn.empresa.com:10443",
+            Kind::Fortivpn => "vpn.example.com:10443",
             Kind::Ipsec => tr!("vpn.example.com or 203.0.113.5"),
         }
     }
@@ -346,8 +346,8 @@ impl PeerInputs {
         PeerInputs {
             public_key: input(tr!("Server public key"), &p.public_key, false, cx),
             preshared_key: input(tr!("Empty: no preshared key"), &p.preshared_key, true, cx),
-            endpoint: input("vpn.empresa.com:51820", &p.endpoint, false, cx),
-            allowed_ips: input("0.0.0.0/0, ::/0 o 10.0.0.0/8", &p.allowed_ips, false, cx),
+            endpoint: input("vpn.example.com:51820", &p.endpoint, false, cx),
+            allowed_ips: input(tr!("0.0.0.0/0, ::/0 or 10.0.0.0/8"), &p.allowed_ips, false, cx),
             keepalive: input(tr!("Empty: 25 s"), &p.keepalive, false, cx),
             extra: p.extra.clone(),
         }
@@ -2067,41 +2067,19 @@ impl GatewayDialog {
                     .when(show_filter, |d| d.child(self.keychain_filter.clone())),
             )
             .child(body)
-            .when_some(self.error.clone(), |d, e| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .px(px(18.))
-                        .py(px(8.))
-                        .border_t_1()
-                        .border_color(to_hsla(t.ansi[1]).opacity(0.3))
-                        .bg(to_hsla(t.ansi[1]).opacity(0.08))
-                        .text_size(px(12.))
-                        .text_color(to_hsla(t.ansi[1]))
-                        .child(e),
-                )
-            })
+            .when_some(self.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(18.))
-                    .py(px(12.))
-                    .border_t_1()
-                    .border_color(crate::theme::hairline(t))
-                    .child(div().flex_1())
-                    .child(
-                        crate::ui::btn("cert-picker-cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost)
-                            .when(busy, |d| d.opacity(0.55).cursor_default())
-                            .on_click(cx.listener(|d, _, window, cx| {
-                                if !d.exporting {
-                                    d.keychain = None;
-                                    window.focus(&d.focus);
-                                    cx.notify();
-                                }
-                            })),
-                    ),
+                crate::ui::sheet_footer().child(div().flex_1()).child(
+                    crate::ui::btn("cert-picker-cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost)
+                        .when(busy, |d| d.opacity(0.55).cursor_default())
+                        .on_click(cx.listener(|d, _, window, cx| {
+                            if !d.exporting {
+                                d.keychain = None;
+                                window.focus(&d.focus);
+                                cx.notify();
+                            }
+                        })),
+                ),
             );
 
         Some(
@@ -2200,7 +2178,7 @@ impl GatewayDialog {
                 None => d.child(field(self.kind.field(), self.value.clone())),
             })
             .when(self.kind.is_vpn(), |d| d.child(self.idle_field(cx)))
-            .child(field("Color", colors));
+            .child(field(tr!("Color"), colors));
         div()
             .flex()
             .flex_col()
@@ -3288,6 +3266,8 @@ impl Render for GatewayDialog {
                             .h(px(24.))
                             .on_click(cx.listener(move |d, _, window, cx| {
                                 d.page = p;
+                                // The error belongs to the page it pointed at.
+                                d.error = None;
                                 d.keychain = None;
                                 window.focus(&d.focus);
                                 cx.notify();
@@ -3323,8 +3303,10 @@ impl Render for GatewayDialog {
             )
         });
 
+        // As tall on every page, so the tabs don't move when changing page.
         let main_dialog = crate::ui::sheet_frame(560.)
             .id("gateway-dialog")
+            .h(px(620.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|d, ev: &KeyDownEvent, window, cx| {
                 if d.folder_picker.is_some() {
@@ -3406,31 +3388,10 @@ impl Render for GatewayDialog {
                     .child(body),
             )
             .when(show_main_error, |d| {
-                d.when_some(self.error.clone(), |d, e| {
-                    d.child(
-                        div()
-                            .flex_none()
-                            .px(px(18.))
-                            .py(px(8.))
-                            .border_t_1()
-                            .border_color(to_hsla(t.ansi[1]).opacity(0.3))
-                            .bg(to_hsla(t.ansi[1]).opacity(0.08))
-                            .text_size(px(12.))
-                            .text_color(to_hsla(t.ansi[1]))
-                            .child(e),
-                    )
-                })
+                d.when_some(self.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
             })
             .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(18.))
-                    .py(px(12.))
-                    .border_t_1()
-                    .border_color(crate::theme::hairline(t))
+                crate::ui::sheet_footer()
                     .when_some(delete_gw, |d, g| {
                         d.child(
                             crate::ui::btn("gw-delete", tr!("Delete…"), crate::ui::ButtonKind::Danger).on_click(

@@ -23,8 +23,11 @@ pub enum Entry {
     },
     Separator,
     /// A row of color dots; None = no color.
-    Colors(Rc<dyn Fn(Option<&'static str>, &mut Window, &mut App)>),
+    Colors(ColorPick),
 }
+
+/// Called with the color picked in a menu's row of dots.
+pub type ColorPick = Rc<dyn Fn(Option<&'static str>, &mut Window, &mut App)>;
 
 impl Entry {
     pub fn item(label: impl Into<SharedString>, action: impl Fn(&mut Window, &mut App) + 'static) -> Self {
@@ -155,7 +158,9 @@ pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Call
         .iter()
         .enumerate()
         .filter_map(|(i, e)| match e {
-            Entry::Item { enabled: true, action, .. } => Some((i, action.clone())),
+            Entry::Item {
+                enabled: true, action, ..
+            } => Some((i, action.clone())),
             _ => None,
         })
         .collect();
@@ -229,7 +234,9 @@ pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Call
                             d.child(
                                 div()
                                     .text_color(if lit { hot_fg.opacity(0.8) } else { to_hsla(t.muted) })
-                                    .when(enabled, |d| d.group_hover(group, move |d| d.text_color(hot_fg.opacity(0.8))))
+                                    .when(enabled, |d| {
+                                        d.group_hover(group, move |d| d.text_color(hot_fg.opacity(0.8)))
+                                    })
                                     .child(s),
                             )
                         })
@@ -271,6 +278,7 @@ pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Call
                             .id(SharedString::from(format!("menu-color-{c}-{i}")))
                             .size(px(16.))
                             .rounded_full()
+                            .cursor_pointer()
                             .bg(to_hsla(color_by_name(c)))
                             .hover(|d| d.border_2().border_color(to_hsla(t.foreground)))
                             .on_click(move |_, window, cx| {
@@ -312,18 +320,12 @@ impl PromptDialog {
         let text = self.input.read(cx).text().to_string();
         let cb = self.on_submit.clone();
         match cb(text, window, cx) {
-            Ok(()) => close_modal(window, cx),
+            Ok(()) => crate::ui::close_active_modal(window, cx),
             Err(e) => {
                 self.error = Some(e);
                 cx.notify();
             }
         }
-    }
-}
-
-fn close_modal(window: &mut Window, cx: &mut App) {
-    if let Some(Some(ws)) = window.root::<Workspace>() {
-        ws.update(cx, |ws, cx| ws.close_modal(window, cx));
     }
 }
 
@@ -347,7 +349,8 @@ pub fn prompt_text(
             window,
             |d: &mut PromptDialog, _, ev: &InputEvent, window, cx| match ev {
                 InputEvent::Submit => d.submit(window, cx),
-                InputEvent::Cancel => close_modal(window, cx),
+                InputEvent::Cancel => crate::ui::close_active_modal(window, cx),
+                InputEvent::Changed if d.error.take().is_some() => cx.notify(),
                 _ => {}
             },
         );
@@ -368,7 +371,6 @@ pub fn prompt_text(
 
 impl Render for PromptDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = theme();
         crate::ui::sheet_frame(380.)
             .id("prompt-dialog")
             .child(
@@ -387,22 +389,15 @@ impl Render for PromptDialog {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .child(self.input.clone())
-                    .when_some(self.error.clone(), |d, e| {
-                        d.child(div().text_size(px(12.)).text_color(to_hsla(t.ansi[1])).child(e))
-                    }),
+                    .child(self.input.clone()),
             )
+            .when_some(self.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
             .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .p(px(14.))
-                    .border_t_1()
-                    .border_color(to_hsla(t.border))
+                crate::ui::sheet_footer()
                     .child(div().flex_1())
                     .child(
                         crate::ui::btn("p-cancel", tr!("Cancel"), crate::ui::ButtonKind::Secondary)
-                            .on_click(|_, window, cx| close_modal(window, cx)),
+                            .on_click(|_, window, cx| crate::ui::close_active_modal(window, cx)),
                     )
                     .child(
                         crate::ui::btn("p-ok", self.confirm.clone(), crate::ui::ButtonKind::Primary)

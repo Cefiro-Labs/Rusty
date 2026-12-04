@@ -164,11 +164,10 @@ impl Decoder {
                         }
                         WONT if opt == ECHO => self.server_echo = false,
                         WILL => reply.extend([IAC, DONT, opt]),
-                        DONT if opt == NAWS
-                            && self.naws => {
-                                self.naws = false;
-                                reply.extend([IAC, WONT, NAWS]);
-                            }
+                        DONT if opt == NAWS && self.naws => {
+                            self.naws = false;
+                            reply.extend([IAC, WONT, NAWS]);
+                        }
                         _ => {}
                     }
                     St::Data
@@ -184,7 +183,11 @@ impl Decoder {
                     // TERMINAL-TYPE SEND -> IS xterm-256color
                     if self.sb.as_slice() == [TTYPE, 1] {
                         reply.extend([IAC, SB, TTYPE, 0]);
-                        let term = if self.term.trim().is_empty() { "xterm-256color" } else { self.term.trim() };
+                        let term = if self.term.trim().is_empty() {
+                            "xterm-256color"
+                        } else {
+                            self.term.trim()
+                        };
                         reply.extend(term.to_ascii_uppercase().bytes().filter(|&b| b != IAC));
                         reply.extend([IAC, SE]);
                     }
@@ -495,10 +498,7 @@ fn run_once(
                         Ok(s) => {
                             *size.lock().unwrap_or_else(|e| e.into_inner()) = s;
                             if naws_on.load(std::sync::atomic::Ordering::Relaxed) {
-                                let _ = writer
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .write_all(&naws(s));
+                                let _ = writer.lock().unwrap_or_else(|e| e.into_inner()).write_all(&naws(s));
                             }
                             true
                         }

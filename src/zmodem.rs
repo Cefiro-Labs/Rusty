@@ -110,7 +110,7 @@ fn safe_name(raw: &[u8]) -> String {
         .collect::<String>();
     let base = base.trim().trim_start_matches('.');
     if base.is_empty() || base == "." || base == ".." {
-        "archivo".into()
+        "file".into()
     } else {
         base.to_string()
     }
@@ -397,7 +397,7 @@ mod tests {
         assert_eq!(detect(b"**\x18B0100000023be50\r\x8a\x11"), Detect::Send(0));
         assert_eq!(detect(b"hola **B00"), Detect::None);
         assert_eq!(safe_name(b"../../etc/passwd"), "passwd");
-        assert_eq!(safe_name(b".."), "archivo");
+        assert_eq!(safe_name(b".."), "file");
         assert_eq!(safe_name(b".zshenv"), "zshenv");
         assert_eq!(safe_name(b"..\\..\\evil\x1b[31m.txt"), "evil[31m.txt");
     }

@@ -147,7 +147,9 @@ impl TextInput {
     }
 
     fn undo(&mut self) -> bool {
-        let Some((text, cursor)) = self.undo.pop() else { return false };
+        let Some((text, cursor)) = self.undo.pop() else {
+            return false;
+        };
         self.redo.push((std::mem::replace(&mut self.text, text), self.cursor));
         self.cursor = cursor;
         self.anchor = None;
@@ -156,7 +158,9 @@ impl TextInput {
     }
 
     fn redo(&mut self) -> bool {
-        let Some((text, cursor)) = self.redo.pop() else { return false };
+        let Some((text, cursor)) = self.redo.pop() else {
+            return false;
+        };
         self.undo.push((std::mem::replace(&mut self.text, text), self.cursor));
         self.cursor = cursor;
         self.anchor = None;
@@ -347,9 +351,11 @@ impl TextInput {
                 if let Some(sel) = self.selection().filter(|_| !self.is_masked()) {
                     let picked: String = self.text.chars().skip(sel.start).take(sel.len()).collect();
                     cx.write_to_clipboard(ClipboardItem::new_string(picked));
-                    if k.key == "x" && self.edit(false, |this| {
-                        this.delete_selection();
-                    }) {
+                    if k.key == "x"
+                        && self.edit(false, |this| {
+                            this.delete_selection();
+                        })
+                    {
                         self.changed(cx);
                     }
                 }
@@ -508,8 +514,8 @@ impl EntityInputHandler for TextInput {
         cx: &mut Context<Self>,
     ) {
         self.edit(false, |this| {
-                        this.delete_selection();
-                    });
+            this.delete_selection();
+        });
         self.marked = (!new_text.is_empty()).then(|| new_text.to_string());
         cx.notify();
     }

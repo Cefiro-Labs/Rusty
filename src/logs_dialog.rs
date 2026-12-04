@@ -60,6 +60,11 @@ pub struct LogsDialog {
     scroll: ScrollHandle,
     /// Follow new lines while the view is at the bottom.
     follow: bool,
+    /// The log was just copied: the button says so for a moment.
+    copied: bool,
+    /// Holds the keyboard while the logs are open, so Esc closes them and
+    /// nothing typed reaches the terminal behind.
+    focus: FocusHandle,
     _poll: Task<()>,
 }
 
@@ -84,12 +89,16 @@ pub fn open(gateway: Option<(String, String)>, window: &mut Window, cx: &mut App
                 cx.background_executor().timer(Duration::from_secs(2)).await;
             }
         });
+        let focus = cx.focus_handle();
+        window.focus(&focus);
         LogsDialog {
             sources,
             current: 0,
             lines: None,
             scroll: ScrollHandle::new(),
             follow: true,
+            copied: false,
+            focus,
             _poll: poll,
         }
     });
@@ -117,6 +126,7 @@ impl LogsDialog {
         }
         self.current = i;
         self.lines = None;
+        self.copied = false;
         let source = self.sources[i].clone();
         cx.spawn(async move |this, cx| {
             let lines = cx.background_executor().spawn(async move { source.read() }).await;
@@ -128,6 +138,26 @@ impl LogsDialog {
         })
         .detach();
         cx.notify();
+    }
+
+    fn copy(&mut self, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.copied = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            let _ = this.update(cx, |d, cx| {
+                d.copied = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+}
+
+impl Focusable for LogsDialog {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus.clone()
     }
 }
 
@@ -162,10 +192,19 @@ impl Render for LogsDialog {
             _ => None,
         };
 
+        let copied = self.copied;
         crate::ui::sheet_frame(760.)
             .id("logs-dialog")
+            .track_focus(&self.focus)
+            .on_key_down(|ev: &KeyDownEvent, window, cx| {
+                if ev.keystroke.key == "escape" {
+                    crate::ui::close_active_modal(window, cx);
+                    cx.stop_propagation();
+                }
+            })
             .child(
                 div()
+                    .flex_none()
                     .px(px(16.))
                     .pt(px(14.))
                     .pb(px(10.))
@@ -187,7 +226,10 @@ impl Render for LogsDialog {
                     .track_scroll(&self.scroll)
                     .overflow_scroll()
                     .mx(px(16.))
+                    .mb(px(12.))
+                    // Shrinks in a small window, so the buttons below stay in view.
                     .h(px(420.))
+                    .min_h(px(120.))
                     .p(px(10.))
                     .rounded(px(6.))
                     .border_1()
@@ -199,19 +241,16 @@ impl Render for LogsDialog {
                     .child(body),
             )
             .child(
-                div()
-                    .flex()
-                    .gap(px(8.))
-                    .px(px(18.))
-                    .py(px(12.))
-                    .mt(px(12.))
-                    .border_t_1()
-                    .border_color(crate::theme::hairline(t))
+                crate::ui::sheet_footer()
                     .when_some(text, |d, text| {
                         d.child(
-                            crate::ui::btn("log-copy", tr!("Copy"), ButtonKind::Ghost).on_click(move |_, _, cx| {
-                                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()))
-                            }),
+                            crate::ui::btn(
+                                "log-copy",
+                                if copied { tr!("Copied!") } else { tr!("Copy") },
+                                ButtonKind::Ghost,
+                            )
+                            .when(copied, |b| b.text_color(to_hsla(t.accent)))
+                            .on_click(cx.listener(move |d, _, _, cx| d.copy(text.clone(), cx))),
                         )
                     })
                     .child(div().flex_1())

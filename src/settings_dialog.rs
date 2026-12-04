@@ -30,7 +30,7 @@ pub fn monospace_fonts(window: &Window) -> Vec<String> {
     CACHED
         .get_or_init(|| {
             let ts = window.text_system();
-            let fallback = ts.resolve_font(&font("Rusty-no-existe"));
+            let fallback = ts.resolve_font(&font("Rusty-no-such-font"));
             let mut v: Vec<String> = ts
                 .all_font_names()
                 .into_iter()
@@ -282,7 +282,14 @@ impl SettingsDialog {
                             d.font_error = None;
                             change(|s| s.font_family = name, cx);
                         }
-                        None if typed.is_empty() => d.font_error = None,
+                        // Still typing a name that some font contains: the
+                        // chips below narrow down to it, no error yet.
+                        None if typed.is_empty()
+                            || (matches!(ev, InputEvent::Changed)
+                                && d.fonts.iter().any(|f| f.to_lowercase().contains(&typed.to_lowercase()))) =>
+                        {
+                            d.font_error = None
+                        }
                         None => {
                             d.font_error = Some(tr!("“{typed}” is not an installed monospaced font.", typed = typed));
                         }
@@ -839,10 +846,23 @@ impl SettingsDialog {
                     .child(cursor_el),
             );
 
+        // While a name is being typed the chips narrow down to the fonts that
+        // contain it; a full name (or nothing) shows them all.
+        let typed = self.font.read(cx).text().trim().to_lowercase();
+        let filter = Some(typed).filter(|q| {
+            let (mut exact, mut partial) = (false, false);
+            for f in self.fonts.iter().map(|f| f.to_lowercase()) {
+                exact |= f == *q;
+                partial |= f.contains(q.as_str());
+            }
+            // Nothing matches: keep every font at hand instead of an empty row.
+            !q.is_empty() && !exact && partial
+        });
         let font_chips = self
             .fonts
             .iter()
             .enumerate()
+            .filter(|(_, f)| filter.as_ref().is_none_or(|q| f.to_lowercase().contains(q)))
             .fold(div().flex().flex_wrap().gap(px(6.)), |d, (i, f)| {
                 let f = f.clone();
                 let input = self.font.clone();
@@ -864,7 +884,7 @@ impl SettingsDialog {
             });
 
         let weight = [
-            (FontWeightChoice::Regular, "Normal"),
+            (FontWeightChoice::Regular, tr!("Regular")),
             (FontWeightChoice::Medium, tr!("Medium (sharper)")),
         ]
         .into_iter()
@@ -905,13 +925,7 @@ impl SettingsDialog {
                         .when_some(self.font_error.clone(), |d, e| {
                             d.child(div().text_size(px(12.)).text_color(to_hsla(t.ansi[1])).child(e))
                         })
-                        .child(
-                            div()
-                                .id("font-list")
-                                .max_h(px(104.))
-                                .overflow_y_scroll()
-                                .child(font_chips),
-                        ),
+                        .child(font_chips),
                 ),
             )
             .child(
@@ -953,7 +967,7 @@ impl SettingsDialog {
                                 weight,
                             ))
                             .child(ui::divider())
-                            .child(setting_row("Cursor", None, cursor)),
+                            .child(setting_row(tr!("Cursor"), None, cursor)),
                     ),
             )
     }
@@ -1130,6 +1144,48 @@ impl SettingsDialog {
 }
 
 impl SettingsDialog {
+    /// Back to the default settings, after asking: it can't be undone.
+    fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            tr!("Reset all settings to their defaults?"),
+            Some(tr!(
+                "Theme, font, behavior and micro-VM resources go back to their initial values. Connections and gateways are not touched."
+            )),
+            &[tr!("Reset"), tr!("Cancel")],
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            if answer.await != Ok(0) {
+                return;
+            }
+            let _ = this.update(cx, |d, cx| {
+                d.font_error = None;
+                let def = Settings::default();
+                // The language and the layout of the window (panel widths,
+                // collapsed folders) are not look-and-feel values: keep them.
+                change(
+                    |s| {
+                        *s = Settings {
+                            language: std::mem::take(&mut s.language),
+                            collapsed_folders: std::mem::take(&mut s.collapsed_folders),
+                            sidebar_width: s.sidebar_width,
+                            sftp_width: s.sftp_width,
+                            ..Settings::default()
+                        }
+                    },
+                    cx,
+                );
+                d.font.update(cx, |i, cx| {
+                    i.set_text(def.font_family);
+                    cx.notify();
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn stop_vm(&mut self, active_count: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.vm_busy {
             return;
@@ -1349,7 +1405,11 @@ impl SettingsDialog {
                             .h(px(24.))
                             .px(px(8.))
                             .text_size(px(11.5))
+                            .when(self.vm_busy, |b| b.opacity(0.55).cursor_default())
                             .on_click(cx.listener(move |d, _, _, cx| {
+                                if d.vm_busy {
+                                    return;
+                                }
                                 let id = gid.clone();
                                 cx.spawn(async move |this, cx| {
                                     let next = cx
@@ -1555,7 +1615,8 @@ impl Render for SettingsDialog {
                     // Right content pane
                     .child(
                         div()
-                            .id("settings-body")
+                            // Keyed by page, so a change of page starts at the top.
+                            .id(("settings-body", self.tab as usize))
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
@@ -1573,26 +1634,8 @@ impl Render for SettingsDialog {
                     .border_t_1()
                     .border_color(hairline(t))
                     .child(
-                        ui::btn("reset", tr!("Reset to defaults"), ButtonKind::Ghost).on_click(cx.listener(
-                            |d, _, _, cx| {
-                                d.font_error = None;
-                                let def = Settings::default();
-                                // The language is not a look-and-feel value: keep it.
-                                change(
-                                    |s| {
-                                        *s = Settings {
-                                            language: std::mem::take(&mut s.language),
-                                            ..Settings::default()
-                                        }
-                                    },
-                                    cx,
-                                );
-                                d.font.update(cx, |i, cx| {
-                                    i.set_text(def.font_family);
-                                    cx.notify();
-                                });
-                            },
-                        )),
+                        ui::btn("reset", tr!("Reset to defaults…"), ButtonKind::Ghost)
+                            .on_click(cx.listener(|d, _, window, cx| d.reset(window, cx))),
                     )
                     .child(div().flex_1())
                     .child(

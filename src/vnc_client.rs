@@ -114,7 +114,9 @@ pub fn connect_session(target: VncTarget) -> Session {
     {
         use std::sync::atomic::Ordering::Relaxed;
         let o = &target.options;
-        remote.offer_clipboard.store(o.clipboard.to_remote() && !o.view_only, Relaxed);
+        remote
+            .offer_clipboard
+            .store(o.clipboard.to_remote() && !o.view_only, Relaxed);
         remote.cmd_as_ctrl.store(o.cmd_as_ctrl, Relaxed);
         remote.actual_size.store(o.actual_size, Relaxed);
     }
@@ -178,7 +180,10 @@ pub fn set_clipboard(text: &str) {
 }
 
 fn is_loopback_host(host: &str) -> bool {
-    matches!(host.trim().to_ascii_lowercase().as_str(), "localhost" | "127.0.0.1" | "::1")
+    matches!(
+        host.trim().to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
 }
 
 async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume::Receiver<Input>) -> Result<()> {
@@ -292,7 +297,10 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
             anyhow!("VNC: {e}")
         })?
         .finish()?;
-    if let (Some(id), Some(p)) = (&target.keychain_id, typed.lock().unwrap_or_else(|e| e.into_inner()).take()) {
+    if let (Some(id), Some(p)) = (
+        &target.keychain_id,
+        typed.lock().unwrap_or_else(|e| e.into_inner()).take(),
+    ) {
         crate::keychain::set(id, &p);
     }
     tty.info(tr!("Connected."));
@@ -303,8 +311,7 @@ async fn run(target: &VncTarget, tty: &Tty, remote: &Arc<Remote>, input: &flume:
     // The server may push clipboard text at any time. It only replaces the
     // local clipboard while the user is working on this desktop.
     let mut last_input: Option<std::time::Instant> = None;
-    let clipboard_ok =
-        |last: Option<std::time::Instant>| last.is_some_and(|t| t.elapsed() < Duration::from_secs(60));
+    let clipboard_ok = |last: Option<std::time::Instant>| last.is_some_and(|t| t.elapsed() < Duration::from_secs(60));
     let to_local = o.clipboard.to_local();
     let pf = if reduced { Pixels::Rgb565 } else { Pixels::Bgra };
     loop {
@@ -402,11 +409,16 @@ fn rgb565() -> PixelFormat {
 /// RGB565 (little endian) to BGRA.
 fn rgb565_to_bgra(data: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(data.len() * 2);
-    for px in data.chunks_exact(2) {
+    for px in data.as_chunks::<2>().0 {
         let v = u16::from_le_bytes([px[0], px[1]]);
         let (r, g, b) = ((v >> 11) & 0x1f, (v >> 5) & 0x3f, v & 0x1f);
         // Spread to 8 bits so white stays white.
-        out.extend_from_slice(&[(b << 3 | b >> 2) as u8, (g << 2 | g >> 4) as u8, (r << 3 | r >> 2) as u8, 255]);
+        out.extend_from_slice(&[
+            (b << 3 | b >> 2) as u8,
+            (g << 2 | g >> 4) as u8,
+            (r << 3 | r >> 2) as u8,
+            255,
+        ]);
     }
     out
 }
@@ -427,18 +439,24 @@ fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool, pf: Pixels
             remote.set_active(true);
         }
         VncEvent::RawImage(r, data) => {
-            let data = if pf == Pixels::Rgb565 { rgb565_to_bgra(&data) } else { data };
-            remote
-                .screen
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .blit(r.x as u32, r.y as u32, r.width as u32, r.height as u32, &data);
+            let data = if pf == Pixels::Rgb565 {
+                rgb565_to_bgra(&data)
+            } else {
+                data
+            };
+            remote.screen.lock().unwrap_or_else(|e| e.into_inner()).blit(
+                r.x as u32,
+                r.y as u32,
+                r.width as u32,
+                r.height as u32,
+                &data,
+            );
         }
         VncEvent::SetCursor(r, data) => {
             let mut slot = remote.cursor.lock().unwrap_or_else(|e| e.into_inner());
             let generation = slot.as_ref().map_or(0, |c| c.generation) + 1;
             let (w, h) = (r.width as u32, r.height as u32);
-            *slot = (w > 0 && h > 0 && data.len() == (w * h * 4) as usize).then(|| crate::remote::RemoteCursor {
+            *slot = (w > 0 && h > 0 && data.len() == (w * h * 4) as usize).then_some(crate::remote::RemoteCursor {
                 width: w,
                 height: h,
                 hot_x: r.x as u32,
@@ -615,7 +633,7 @@ mod tests {
             .port();
         let (server, mut events) = VncServer::new(w, h, "prueba".into(), None);
         let mut rgba = vec![0u8; w as usize * h as usize * 4];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px.copy_from_slice(&[240, 120, 16, 255]);
         }
         let server = std::sync::Arc::new(server);
@@ -657,7 +675,10 @@ mod tests {
         r.input.send(Input::Mouse { x: 5, y: 5, buttons: 1 }).unwrap();
         std::thread::sleep(Duration::from_millis(500));
         while let Ok(ev) = events.try_recv() {
-            assert!(!matches!(ev, ServerEvent::PointerMove { .. }), "solo ver: no debe llegar el ratón");
+            assert!(
+                !matches!(ev, ServerEvent::PointerMove { .. }),
+                "solo ver: no debe llegar el ratón"
+            );
         }
     }
 

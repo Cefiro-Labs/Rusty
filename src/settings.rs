@@ -106,7 +106,11 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: "Rusty".into(),
-            font_family: if has_sf_mono() { "SF Mono".into() } else { "Menlo".into() },
+            font_family: if has_sf_mono() {
+                "SF Mono".into()
+            } else {
+                "Menlo".into()
+            },
             font_size: 13.5,
             line_height: 1.4,
             font_weight: FontWeightChoice::Regular,
@@ -182,7 +186,7 @@ pub fn load() {
                     keep.push(".invalid");
                     let _ = std::fs::copy(&p, &keep);
                     eprintln!(
-                        "rusty: {} no se pudo leer ({e}); se usan los valores por defecto. Copia en {}",
+                        "rusty: could not read {} ({e}); using the defaults. Copy kept at {}",
                         p.display(),
                         std::path::Path::new(&keep).display()
                     );

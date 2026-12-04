@@ -100,7 +100,11 @@ impl TermOptions {
         } else {
             self.font_family.trim()
         };
-        let size = if self.font_size > 0.0 { self.font_size } else { st.font_size };
+        let size = if self.font_size > 0.0 {
+            self.font_size
+        } else {
+            st.font_size
+        };
         (crate::settings::resolved_font_family(family), size)
     }
 
@@ -218,7 +222,13 @@ impl SessionLog {
         std::fs::create_dir_all(dir)?;
         let safe: String = title
             .chars()
-            .map(|c| if c.is_alphanumeric() || "-_.@".contains(c) { c } else { '_' })
+            .map(|c| {
+                if c.is_alphanumeric() || "-_.@".contains(c) {
+                    c
+                } else {
+                    '_'
+                }
+            })
             .collect();
         let safe = if safe.is_empty() { "sesion".to_string() } else { safe };
         let path = dir.join(format!("{safe}-{}.log", stamp()));

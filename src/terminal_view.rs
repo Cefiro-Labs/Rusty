@@ -410,7 +410,10 @@ impl TerminalView {
                 down: true,
             });
             for down in [true, false] {
-                let _ = r.input.send(RemoteInput::Key { key: k.key.clone(), down });
+                let _ = r.input.send(RemoteInput::Key {
+                    key: k.key.clone(),
+                    down,
+                });
             }
             let _ = r.input.send(RemoteInput::Modifier {
                 which: Mod::Control,
@@ -656,12 +659,7 @@ impl TerminalView {
             while end < cols && same(end) {
                 end += 1;
             }
-            return Some(Link {
-                row,
-                start,
-                end,
-                uri,
-            });
+            return Some(Link { row, start, end, uri });
         }
         let chars: Vec<char> = (0..term.columns()).map(|c| grid_row[Column(c)].c).collect();
         find_url(&chars, col).map(|(start, end, uri)| Link { row, start, end, uri })
@@ -932,7 +930,8 @@ impl TerminalView {
         let Some((row, col, side)) = self.cell_at(ev.position) else {
             return;
         };
-        if ev.button == MouseButton::Left && ev.modifiers.platform
+        if ev.button == MouseButton::Left
+            && ev.modifiers.platform
             && let Some(link) = self.link_at(row, col)
             && is_safe_url(&link.uri)
         {
@@ -1750,12 +1749,7 @@ impl Render for TerminalView {
                 .size_full(),
             )
             .when(flash, |d| {
-                d.child(
-                    div()
-                        .absolute()
-                        .inset_0()
-                        .bg(to_hsla(th.foreground).opacity(0.18)),
-                )
+                d.child(div().absolute().inset_0().bg(to_hsla(th.foreground).opacity(0.18)))
             })
             .children(search_bar)
             .children(scroll_bottom_pill)
@@ -1781,7 +1775,27 @@ fn rusty_shortcut(k: &Keystroke) -> bool {
         || m.alt
         || matches!(
             k.key.as_str(),
-            "t" | "n" | "w" | "q" | "d" | "p" | "b" | "m" | "h" | "," | "[" | "]" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "tab"
+            "t" | "n"
+                | "w"
+                | "q"
+                | "d"
+                | "p"
+                | "b"
+                | "m"
+                | "h"
+                | ","
+                | "["
+                | "]"
+                | "1"
+                | "2"
+                | "3"
+                | "4"
+                | "5"
+                | "6"
+                | "7"
+                | "8"
+                | "9"
+                | "tab"
         )
 }
 
@@ -1889,10 +1903,7 @@ impl TerminalView {
                                 }
                             };
                             if let Some(cimg) = cimg {
-                                let at = point(
-                                    mouse.x - px(c.hot_x as f32 * k),
-                                    mouse.y - px(c.hot_y as f32 * k),
-                                );
+                                let at = point(mouse.x - px(c.hot_x as f32 * k), mouse.y - px(c.hot_y as f32 * k));
                                 let csize = size(px(c.width as f32 * k), px(c.height as f32 * k));
                                 let _ = window.paint_image(Bounds::new(at, csize), Corners::default(), cimg, 0, false);
                             }

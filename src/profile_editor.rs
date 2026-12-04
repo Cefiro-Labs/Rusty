@@ -176,7 +176,11 @@ pub(crate) fn folder_selector_control<V: 'static>(
                 "folder"
             },
             14.,
-            if has_folder { to_hsla(t.accent) } else { to_hsla(t.muted) },
+            if has_folder {
+                to_hsla(t.accent)
+            } else {
+                to_hsla(t.muted)
+            },
         ))
         .child(
             div()
@@ -335,13 +339,15 @@ fn render_picker_branch<V: 'static>(
                     .whitespace_nowrap()
                     .text_ellipsis()
                     .text_size(px(13.))
-                    .font_weight(if selected { FontWeight::SEMIBOLD } else { FontWeight::MEDIUM })
+                    .font_weight(if selected {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
                     .text_color(to_hsla(t.foreground))
                     .child(g.name.clone()),
             )
-            .when(selected, |d| {
-                d.child(crate::ui::icon("check", 13., to_hsla(t.accent)))
-            });
+            .when(selected, |d| d.child(crate::ui::icon("check", 13., to_hsla(t.accent))));
 
         *tree = std::mem::replace(tree, div().id("tmp")).child(row);
 
@@ -427,7 +433,11 @@ pub(crate) fn render_folder_picker<V: 'static>(
                 .child(crate::ui::icon(
                     "sidebar",
                     14.,
-                    if root_selected { to_hsla(t.accent) } else { to_hsla(t.muted) },
+                    if root_selected {
+                        to_hsla(t.accent)
+                    } else {
+                        to_hsla(t.muted)
+                    },
                 ))
                 .child(
                     div()
@@ -506,14 +516,7 @@ pub(crate) fn render_folder_picker<V: 'static>(
         )
         .child(tree)
         .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .px(px(18.))
-                .py(px(12.))
-                .border_t_1()
-                .border_color(crate::theme::hairline(t))
+            crate::ui::sheet_footer()
                 .child(div().flex_1())
                 .child(
                     crate::ui::btn("fp-cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost).on_click(cx.listener(
@@ -662,7 +665,7 @@ fn small_x(id: impl Into<ElementId>) -> Stateful<Div> {
 fn proxy_placeholder(k: ProxyKind) -> &'static str {
     match k {
         ProxyKind::Command => "nc -X connect -x proxy:3128 %h %p",
-        _ => "[usuario:clave@]proxy.lan:1080",
+        _ => tr!("[user:password@]proxy.lan:1080"),
     }
 }
 
@@ -941,10 +944,7 @@ impl ProfileEditor {
                     ed.request_close(window, cx);
                 }
             }
-            InputEvent::Changed
-                if ed.error.take().is_some() => {
-                    cx.notify();
-                }
+            InputEvent::Changed if ed.error.take().is_some() => cx.notify(),
             _ => {}
         });
         self._subs.push(sub);
@@ -1054,7 +1054,7 @@ impl ProfileEditor {
         out
     }
 
-    /// Cancelar / Esc: asks before throwing away unsaved edits.
+    /// Cancel / Esc: asks before throwing away unsaved edits.
     fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.fingerprint(cx) == self.initial {
             close_modal(&self.workspace, window, cx);
@@ -1100,20 +1100,25 @@ impl ProfileEditor {
         e.read(cx).text().trim().to_string()
     }
 
-    fn build(&self, cx: &App) -> Result<Profile, String> {
-        let parse_port = |s: String, default: u16| -> Result<u16, String> {
+    /// The profile the form describes, or the error to show and the page of
+    /// the field that causes it.
+    fn build(&self, cx: &App) -> Result<Profile, (EditorTab, String)> {
+        use EditorTab as Tab;
+        let on = |tab: EditorTab| move |e: String| (tab, e);
+        let missing_host = || (Tab::General, tr!("The host is missing.").to_string());
+        let parse_port = |s: String, default: u16| -> Result<u16, (EditorTab, String)> {
             if s.is_empty() {
                 Ok(default)
             } else {
-                s.parse().map_err(|_| tr!("Invalid port: “{s}”", s = s))
+                s.parse().map_err(|_| (Tab::General, tr!("Invalid port: “{s}”", s = s)))
             }
         };
         let kind = match self.kind {
             KindTag::Local => {
-                let env = parse_env(&self.text(&self.env, cx))?;
+                let env = parse_env(&self.text(&self.env, cx)).map_err(on(Tab::General))?;
                 ProfileKind::Local {
                     shell: self.text(&self.shell, cx),
-                    args: split_words(&self.text(&self.args, cx))?,
+                    args: split_words(&self.text(&self.args, cx)).map_err(on(Tab::General))?,
                     cwd: self.text(&self.cwd, cx),
                     env,
                     options: crate::profiles::LocalOptions {
@@ -1125,7 +1130,7 @@ impl ProfileEditor {
             KindTag::Ssh => {
                 let host = self.text(&self.host, cx);
                 if host.is_empty() {
-                    return Err(tr!("The host is missing.").into());
+                    return Err(missing_host());
                 }
                 let mut forwards = Vec::new();
                 for (kind, input) in &self.forwards {
@@ -1134,7 +1139,8 @@ impl ProfileEditor {
                         continue;
                     }
                     let f = Forward { kind: *kind, spec };
-                    f.parse().map_err(|e| tr!("Forwarding “{}”: {e}", f.spec, e = e))?;
+                    f.parse()
+                        .map_err(|e| (Tab::Forwards, tr!("Forwarding “{}”: {e}", f.spec, e = e)))?;
                     forwards.push(f);
                 }
                 let proxy = Proxy {
@@ -1142,7 +1148,7 @@ impl ProfileEditor {
                     value: self.text(&self.proxy, cx),
                 };
                 if proxy.kind != ProxyKind::None && proxy.value.is_empty() {
-                    return Err(tr!("The proxy address or command is missing.").into());
+                    return Err((Tab::Network, tr!("The proxy address or command is missing.").into()));
                 }
                 ProfileKind::Ssh {
                     host,
@@ -1159,7 +1165,7 @@ impl ProfileEditor {
                     proxy,
                     shell: self.text(&self.ssh_shell, cx),
                     options: crate::ssh::SshOptions {
-                        env: parse_env(&self.text(&self.env, cx))?,
+                        env: parse_env(&self.text(&self.env, cx)).map_err(on(Tab::Session))?,
                         term: self.text(&self.term, cx),
                         sftp: crate::sftp_panel::SftpOptions {
                             remote_dir: self.text(&self.sftp_remote, cx),
@@ -1173,7 +1179,7 @@ impl ProfileEditor {
             KindTag::Telnet => {
                 let host = self.text(&self.host, cx);
                 if host.is_empty() {
-                    return Err(tr!("The host is missing.").into());
+                    return Err(missing_host());
                 }
                 ProfileKind::Telnet {
                     host,
@@ -1187,13 +1193,14 @@ impl ProfileEditor {
             KindTag::Serial => {
                 let device = self.text(&self.device, cx);
                 if device.is_empty() {
-                    return Err(tr!("The device is missing.").into());
+                    return Err((Tab::General, tr!("The device is missing.").into()));
                 }
                 let b = self.text(&self.baud, cx);
                 let baud = if b.is_empty() {
                     115_200
                 } else {
-                    b.parse().map_err(|_| tr!("Invalid baud rate: “{b}”", b = b))?
+                    b.parse()
+                        .map_err(|_| (Tab::General, tr!("Invalid baud rate: “{b}”", b = b)))?
                 };
                 ProfileKind::Serial {
                     device,
@@ -1204,7 +1211,7 @@ impl ProfileEditor {
             KindTag::Vnc => {
                 let host = self.text(&self.host, cx);
                 if host.is_empty() {
-                    return Err(tr!("The host is missing.").into());
+                    return Err(missing_host());
                 }
                 ProfileKind::Vnc {
                     host,
@@ -1217,19 +1224,22 @@ impl ProfileEditor {
             KindTag::Rdp => {
                 let host = self.text(&self.host, cx);
                 if host.is_empty() {
-                    return Err(tr!("The host is missing.").into());
+                    return Err(missing_host());
                 }
                 let mut options = self.rdp.clone();
                 options.shared_folder = self.text(&self.rdp_folder, cx);
                 if self.rdp_custom {
-                    let dim = |e: &Entity<TextInput>, what: &str| -> Result<u16, String> {
+                    let dim = |e: &Entity<TextInput>, what: &str| -> Result<u16, (EditorTab, String)> {
                         let t = self.text(e, cx);
                         match t.parse::<u16>() {
                             Ok(v) if (200..=8192).contains(&v) => Ok(v),
-                            _ => Err(tr!(
-                                "Invalid {what}: “{t}” (between 200 and 8192 pixels)",
-                                what = what,
-                                t = t
+                            _ => Err((
+                                Tab::Display,
+                                tr!(
+                                    "Invalid {what}: “{t}” (between 200 and 8192 pixels)",
+                                    what = what,
+                                    t = t
+                                ),
                             )),
                         }
                     };
@@ -1247,9 +1257,12 @@ impl ProfileEditor {
             }
         };
         if !self.kind.uses_gateway() && self.through_gateway() {
-            return Err(tr!(
-                "“{}” can't go through a gateway: choose a remote connection or another folder.",
-                self.kind.label()
+            return Err((
+                Tab::General,
+                tr!(
+                    "“{}” can't go through a gateway: choose a remote connection or another folder.",
+                    self.kind.label()
+                ),
             ));
         }
         let mut name = self.text(&self.name, cx);
@@ -1278,7 +1291,7 @@ impl ProfileEditor {
             })
             .filter(|st| !st.expect.is_empty() || !st.send.is_empty())
             .collect();
-        crate::script::Runner::new(&login_script).map_err(|e| tr!("Login script: {e}", e = e))?;
+        crate::script::Runner::new(&login_script).map_err(|e| (Tab::Login, tr!("Login script: {e}", e = e)))?;
         Ok(Profile {
             id: self.id.clone(),
             name,
@@ -1300,14 +1313,19 @@ impl ProfileEditor {
         })
     }
 
+    /// Show a validation error on the page of the field that causes it.
+    fn invalid(&mut self, (tab, error): (EditorTab, String), cx: &mut Context<Self>) {
+        if EditorTab::for_kind(self.kind).contains(&tab) {
+            self.tab = tab;
+        }
+        self.error = Some(error);
+        cx.notify();
+    }
+
     fn save(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
         let profile = match self.build(cx) {
             Ok(p) => p,
-            Err(e) => {
-                self.error = Some(e);
-                cx.notify();
-                return;
-            }
+            Err(e) => return self.invalid(e, cx),
         };
         fn auth_target(k: &ProfileKind) -> (&'static str, &str, &str) {
             match k {
@@ -1366,11 +1384,7 @@ impl ProfileEditor {
     fn duplicate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut p = match self.build(cx) {
             Ok(p) => p,
-            Err(e) => {
-                self.error = Some(e);
-                cx.notify();
-                return;
-            }
+            Err(e) => return self.invalid(e, cx),
         };
         p.id = new_id("p");
         p.name = tr!("{} (copy)", p.name);
@@ -1380,7 +1394,7 @@ impl ProfileEditor {
             s.save()
         });
         if let Err(e) = res {
-            self.error = Some(e);
+            self.error = Some(tr!("Couldn't save: {e}", e = e));
             cx.notify();
             return;
         }
@@ -1403,14 +1417,22 @@ impl ProfileEditor {
         );
         let id = self.id.clone();
         let ws = self.workspace.clone();
-        cx.spawn_in(window, async move |_, cx| {
+        cx.spawn_in(window, async move |ed, cx| {
             if answer.await != Ok(0) {
                 return;
             }
-            let _ = Store::load().and_then(|mut s| {
+            let res = Store::load().and_then(|mut s| {
                 s.remove_profile(&id);
                 s.save()
             });
+            if let Err(e) = res {
+                // Still in the file: keep the editor open and say why.
+                let _ = ed.update(cx, |ed, cx| {
+                    ed.error = Some(tr!("Couldn't save: {e}", e = e));
+                    cx.notify();
+                });
+                return;
+            }
             let _ = cx.update(|window, cx| {
                 if let Some(ws) = ws.upgrade() {
                     ws.update(cx, |ws, cx| {
@@ -1467,17 +1489,18 @@ impl ProfileEditor {
         let identity = self.identity.clone();
         cx.spawn(async move |_, cx| {
             if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(p) = paths.first() {
-                    let home = dirs::home_dir().unwrap_or_default();
-                    let shown = match p.strip_prefix(&home) {
-                        Ok(rest) => format!("~/{}", rest.display()),
-                        Err(_) => p.display().to_string(),
-                    };
-                    let _ = identity.update(cx, |i, cx| {
-                        i.set_text(shown);
-                        cx.notify();
-                    });
-                }
+                && let Some(p) = paths.first()
+            {
+                let home = dirs::home_dir().unwrap_or_default();
+                let shown = match p.strip_prefix(&home) {
+                    Ok(rest) => format!("~/{}", rest.display()),
+                    Err(_) => p.display().to_string(),
+                };
+                let _ = identity.update(cx, |i, cx| {
+                    i.set_text(shown);
+                    cx.notify();
+                });
+            }
         })
         .detach();
     }
@@ -1589,7 +1612,7 @@ impl ProfileEditor {
                             .flex_none()
                             .text_size(px(11.5))
                             .text_color(to_hsla(t.muted))
-                            .child("escribe"),
+                            .child(tr!("type")),
                     )
                     .child(div().flex_1().min_w_0().child(s.clone()))
                     .child(small_x(("step-del", i)).on_click(cx.listener(move |ed, _, _, cx| {
@@ -1947,20 +1970,30 @@ impl ProfileEditor {
                 cx.notify();
             }))
         }
-        let page = match tab {
+        match tab {
             EditorTab::Port => {
                 let bits = DATA_BITS.iter().copied().fold(row(), |d, b| {
-                    d.child(pick(("ser-bits", b as usize), b.to_string(), o.data_bits == b, cx, move |o| {
-                        o.data_bits = b
-                    }))
+                    d.child(pick(
+                        ("ser-bits", b as usize),
+                        b.to_string(),
+                        o.data_bits == b,
+                        cx,
+                        move |o| o.data_bits = b,
+                    ))
                 });
                 let parity = Parity::ALL.iter().copied().enumerate().fold(row(), |d, (i, p)| {
-                    d.child(pick(("ser-parity", i), p.label(), o.parity == p, cx, move |o| o.parity = p))
+                    d.child(pick(("ser-parity", i), p.label(), o.parity == p, cx, move |o| {
+                        o.parity = p
+                    }))
                 });
                 let stop = [1u8, 2].into_iter().fold(row(), |d, b| {
-                    d.child(pick(("ser-stop", b as usize), b.to_string(), o.stop_bits == b, cx, move |o| {
-                        o.stop_bits = b
-                    }))
+                    d.child(pick(
+                        ("ser-stop", b as usize),
+                        b.to_string(),
+                        o.stop_bits == b,
+                        cx,
+                        move |o| o.stop_bits = b,
+                    ))
                 });
                 let flow = FlowControl::ALL.iter().copied().enumerate().fold(row(), |d, (i, f)| {
                     d.child(pick(("ser-flow", i), f.label(), o.flow == f, cx, move |o| o.flow = f))
@@ -2007,7 +2040,11 @@ impl ProfileEditor {
                         o.send_newline = n
                     }))
                 });
-                let delays = |id: &'static str, current: u32, values: &[u32], set: fn(&mut SerialOptions, u32), cx: &mut Context<Self>| {
+                let delays = |id: &'static str,
+                              current: u32,
+                              values: &[u32],
+                              set: fn(&mut SerialOptions, u32),
+                              cx: &mut Context<Self>| {
                     values.iter().copied().fold(row(), |d, ms| {
                         let label = if ms == 0 {
                             tr!("No delay").to_string()
@@ -2070,25 +2107,29 @@ impl ProfileEditor {
                     ))
                     .child(hint(tr!("BREAK: Edit menu › Send BREAK (⇧⌘B) with the tab open.")))
             }
-            _ => return col,
-        };
-        page
+            _ => col,
+        }
     }
 
     /// Chips that write the TERM input.
     fn term_chips(&self, cx: &mut Context<Self>) -> Div {
         let cur = self.term.read(cx).text().trim().to_string();
-        crate::ssh::TERM_NAMES.iter().enumerate().fold(div().flex().flex_wrap().gap(px(6.)), |d, (i, &name)| {
-            let input = self.term.clone();
-            let on = cur == name || (cur.is_empty() && i == 0);
-            d.child(crate::ui::chip(("term", i), name, on).on_click(cx.listener(move |_, _, _, cx| {
-                input.update(cx, |inp, cx| {
-                    inp.set_text(if i == 0 { "" } else { name });
-                    cx.notify();
-                });
-                cx.notify();
-            })))
-        })
+        crate::ssh::TERM_NAMES
+            .iter()
+            .enumerate()
+            .fold(div().flex().flex_wrap().gap(px(6.)), |d, (i, &name)| {
+                let input = self.term.clone();
+                let on = cur == name || (cur.is_empty() && i == 0);
+                d.child(
+                    crate::ui::chip(("term", i), name, on).on_click(cx.listener(move |_, _, _, cx| {
+                        input.update(cx, |inp, cx| {
+                            inp.set_text(if i == 0 { "" } else { name });
+                            cx.notify();
+                        });
+                        cx.notify();
+                    })),
+                )
+            })
     }
 
     fn render_ssh_page(&self, tab: EditorTab, col: Div, cx: &mut Context<Self>) -> Div {
@@ -2138,9 +2179,13 @@ impl ProfileEditor {
                     ))
                 });
                 let timeout = CONNECT_TIMEOUTS.iter().copied().fold(row(), |d, s| {
-                    d.child(pick(("ssh-timeout", s as usize), format!("{s} s"), o.connect_timeout_secs == s, cx, move |o| {
-                        o.connect_timeout_secs = s
-                    }))
+                    d.child(pick(
+                        ("ssh-timeout", s as usize),
+                        format!("{s} s"),
+                        o.connect_timeout_secs == s,
+                        cx,
+                        move |o| o.connect_timeout_secs = s,
+                    ))
                 });
                 col.child(field(tr!("Keep the connection alive every"), keep))
                     .child(hint(tr!(
@@ -2157,7 +2202,9 @@ impl ProfileEditor {
             }
             EditorTab::Security => {
                 let policy = HostKeyPolicy::ALL.iter().copied().enumerate().fold(row(), |d, (i, p)| {
-                    d.child(pick(("ssh-hostkey", i), p.label(), o.host_key == p, cx, move |o| o.host_key = p))
+                    d.child(pick(("ssh-hostkey", i), p.label(), o.host_key == p, cx, move |o| {
+                        o.host_key = p
+                    }))
                 });
                 col.child(field(tr!("New host keys"), policy))
                     .child(hint(tr!("A key that has changed is always rejected, as in OpenSSH.")))
@@ -2207,12 +2254,18 @@ impl ProfileEditor {
                 use crate::sftp_panel::{OnExists, PARALLEL};
                 let s = &o.sftp;
                 let exists = OnExists::ALL.iter().copied().enumerate().fold(row(), |d, (i, e)| {
-                    d.child(pick(("sftp-exists", i), e.label(), s.on_exists == e, cx, move |o| o.sftp.on_exists = e))
+                    d.child(pick(("sftp-exists", i), e.label(), s.on_exists == e, cx, move |o| {
+                        o.sftp.on_exists = e
+                    }))
                 });
                 let parallel = PARALLEL.iter().copied().fold(row(), |d, p| {
-                    d.child(pick(("sftp-par", p as usize), p.to_string(), s.parallel.max(1) == p, cx, move |o| {
-                        o.sftp.parallel = p
-                    }))
+                    d.child(pick(
+                        ("sftp-par", p as usize),
+                        p.to_string(),
+                        s.parallel.max(1) == p,
+                        cx,
+                        move |o| o.sftp.parallel = p,
+                    ))
                 });
                 col.child(field(tr!("Remote folder on open"), self.sftp_remote.clone()))
                     .child(field(
@@ -2290,7 +2343,9 @@ impl ProfileEditor {
                     o.actual_size = true
                 }));
             let quality = VncQuality::ALL.iter().copied().enumerate().fold(row(), |d, (i, q)| {
-                d.child(pick(("vnc-quality", i), q.label(), o.quality == q, cx, move |o| o.quality = q))
+                d.child(pick(("vnc-quality", i), q.label(), o.quality == q, cx, move |o| {
+                    o.quality = q
+                }))
             });
             return col
                 .child(field(tr!("Scale"), scale))
@@ -2310,7 +2365,9 @@ impl ProfileEditor {
                 )));
         }
         let clip = ClipboardMode::ALL.iter().copied().enumerate().fold(row(), |d, (i, m)| {
-            d.child(pick(("vnc-clip", i), m.label(), o.clipboard == m, cx, move |o| o.clipboard = m))
+            d.child(pick(("vnc-clip", i), m.label(), o.clipboard == m, cx, move |o| {
+                o.clipboard = m
+            }))
         });
         col.child(check(
             "vnc-view",
@@ -2368,10 +2425,14 @@ impl ProfileEditor {
             }))
         }
         let enter = Enter::ALL.iter().copied().enumerate().fold(row(), |d, (i, e)| {
-            d.child(pick(("tel-enter", i), e.label(), o.enter == e, cx, move |o| o.enter = e))
+            d.child(pick(("tel-enter", i), e.label(), o.enter == e, cx, move |o| {
+                o.enter = e
+            }))
         });
         let echo = LocalEcho::ALL.iter().copied().enumerate().fold(row(), |d, (i, e)| {
-            d.child(pick(("tel-echo", i), e.label(), o.local_echo == e, cx, move |o| o.local_echo = e))
+            d.child(pick(("tel-echo", i), e.label(), o.local_echo == e, cx, move |o| {
+                o.local_echo = e
+            }))
         });
         col.child(field(tr!("Return sends"), enter))
             .child(hint(tr!(
@@ -2508,7 +2569,9 @@ impl ProfileEditor {
             })),
             |d, (i, th)| {
                 let name = th.name;
-                d.child(pick(("term-theme", i), name, o.theme == name, cx, move |o| o.theme = name.to_string()))
+                d.child(pick(("term-theme", i), name, o.theme == name, cx, move |o| {
+                    o.theme = name.to_string()
+                }))
             },
         );
         let sizes = FONT_SIZES.iter().copied().enumerate().fold(row(), |d, (i, sz)| {
@@ -2663,7 +2726,9 @@ impl ProfileEditor {
             EditorTab::Security => {
                 let d = crate::ssh::SshOptions::default();
                 let o = &self.ssh;
-                n(o.host_key != d.host_key) + n(o.identities_only != d.identities_only) + n(o.legacy_algorithms != d.legacy_algorithms)
+                n(o.host_key != d.host_key)
+                    + n(o.identities_only != d.identities_only)
+                    + n(o.legacy_algorithms != d.legacy_algorithms)
             }
             EditorTab::Files => {
                 let d = crate::sftp_panel::SftpOptions::default();
@@ -2787,9 +2852,9 @@ impl ProfileEditor {
                     let label = shell_chip_label(path, &self.shells);
                     let short = shell_short_name(path);
                     let path_c = path.clone();
-                    shell_chips = shell_chips.child(
-                        crate::ui::chip(("shell-opt", i), label, cur_shell == *path).on_click(cx.listener(
-                            move |ed, _, _, cx| {
+                    shell_chips =
+                        shell_chips.child(crate::ui::chip(("shell-opt", i), label, cur_shell == *path).on_click(
+                            cx.listener(move |ed, _, _, cx| {
                                 ed.shell.update(cx, |inp, cx| {
                                     inp.set_text(path_c.clone());
                                     cx.notify();
@@ -2805,9 +2870,8 @@ impl ProfileEditor {
                                     });
                                 }
                                 cx.notify();
-                            },
-                        )),
-                    );
+                            }),
+                        ));
                 }
                 col.child(field(
                     "Shell",
@@ -2864,18 +2928,15 @@ impl ProfileEditor {
                 );
                 for sh in ["zsh", "bash", "sh", "fish"] {
                     ssh_shell_chips = ssh_shell_chips.child(
-                        crate::ui::chip(
-                            SharedString::from(format!("ssh-sh-{sh}")),
-                            sh,
-                            cur_ssh_shell == sh,
-                        )
-                        .on_click(cx.listener(move |ed, _, _, cx| {
-                            ed.ssh_shell.update(cx, |i, cx| {
-                                i.set_text(sh);
+                        crate::ui::chip(SharedString::from(format!("ssh-sh-{sh}")), sh, cur_ssh_shell == sh).on_click(
+                            cx.listener(move |ed, _, _, cx| {
+                                ed.ssh_shell.update(cx, |i, cx| {
+                                    i.set_text(sh);
+                                    cx.notify();
+                                });
                                 cx.notify();
-                            });
-                            cx.notify();
-                        })),
+                            }),
+                        ),
                     );
                 }
                 col.child(field("Host", self.host.clone()))
@@ -2960,36 +3021,37 @@ impl ProfileEditor {
                 .child(field("Host", self.host.clone()))
                 .child(div().w(px(120.)).child(field(tr!("Port"), self.port.clone()))),
             KindTag::Serial => {
-                let devs = self
-                    .devices
-                    .iter()
-                    .enumerate()
-                    .fold(div().flex().flex_wrap().gap(px(6.)), |d, (i, dev)| {
-                        let dev = dev.clone();
-                        let input = self.device.clone();
-                        d.child(
-                            crate::ui::chip(("dev", i), dev.trim_start_matches("/dev/").to_string(), false).on_click(cx.listener(
-                                move |_, _, _, cx| {
-                                    input.update(cx, |i, cx| {
-                                        i.set_text(dev.clone());
-                                        cx.notify();
-                                    })
-                                },
-                            )),
-                        )
-                    });
+                let devs =
+                    self.devices
+                        .iter()
+                        .enumerate()
+                        .fold(div().flex().flex_wrap().gap(px(6.)), |d, (i, dev)| {
+                            let dev = dev.clone();
+                            let input = self.device.clone();
+                            d.child(
+                                crate::ui::chip(("dev", i), dev.trim_start_matches("/dev/").to_string(), false)
+                                    .on_click(cx.listener(move |_, _, _, cx| {
+                                        input.update(cx, |i, cx| {
+                                            i.set_text(dev.clone());
+                                            cx.notify();
+                                        })
+                                    })),
+                            )
+                        });
                 let bauds = BAUDS.iter().fold(div().flex().flex_wrap().gap(px(6.)), |d, &b| {
                     let input = self.baud.clone();
                     let current = self.baud.read(cx).text() == b.to_string()
                         || (self.baud.read(cx).text().is_empty() && b == 115_200);
-                    d.child(crate::ui::chip(("baud", b as usize), b.to_string(), current).on_click(cx.listener(
-                        move |_, _, _, cx| {
-                            input.update(cx, |i, cx| {
-                                i.set_text(b.to_string());
-                                cx.notify();
-                            })
-                        },
-                    )))
+                    d.child(
+                        crate::ui::chip(("baud", b as usize), b.to_string(), current).on_click(cx.listener(
+                            move |_, _, _, cx| {
+                                input.update(cx, |i, cx| {
+                                    i.set_text(b.to_string());
+                                    cx.notify();
+                                })
+                            },
+                        )),
+                    )
                 });
                 col.child(field(tr!("Device"), self.device.clone()))
                     .when(!self.devices.is_empty(), |d| d.child(devs))
@@ -3090,9 +3152,11 @@ impl Render for ProfileEditor {
                     .justify_center()
                     .bg(to_hsla(color_by_name(c)))
                     .when(on, |d| {
-                        d.border_2()
-                            .border_color(to_hsla(t.foreground))
-                            .child(crate::ui::icon("check", 11., to_hsla(t.background)))
+                        d.border_2().border_color(to_hsla(t.foreground)).child(crate::ui::icon(
+                            "check",
+                            11.,
+                            to_hsla(t.background),
+                        ))
                     })
                     .on_click(cx.listener(move |ed, _, _, cx| {
                         ed.color = Some(c.to_string());
@@ -3103,7 +3167,11 @@ impl Render for ProfileEditor {
 
         // Tabs for the pages this protocol needs; a count shows on pages with changes.
         let tabs = EditorTab::for_kind(self.kind);
-        let tab = if tabs.contains(&self.tab) { self.tab } else { EditorTab::General };
+        let tab = if tabs.contains(&self.tab) {
+            self.tab
+        } else {
+            EditorTab::General
+        };
         let tab_bar = (tabs.len() > 1).then(|| {
             tabs.iter().copied().fold(
                 div()
@@ -3125,8 +3193,11 @@ impl Render for ProfileEditor {
                     d.child(
                         crate::ui::chip(("editor-tab", tb as usize), label, tb == tab)
                             .h(px(24.))
+                            .px(px(8.))
                             .on_click(cx.listener(move |ed, _, _, cx| {
                                 ed.tab = tb;
+                                // The error belongs to the page it pointed at.
+                                ed.error = None;
                                 cx.notify();
                             })),
                     )
@@ -3134,17 +3205,10 @@ impl Render for ProfileEditor {
             )
         });
 
-        let footer = div()
-            .flex()
-            .items_center()
-            .gap(px(8.))
-            .px(px(18.))
-            .py(px(12.))
-            .border_t_1()
-            .border_color(crate::theme::hairline(t))
+        let footer = crate::ui::sheet_footer()
             .when(self.existing, |d| {
                 d.child(
-                    crate::ui::btn("delete", tr!("Delete"), crate::ui::ButtonKind::Danger)
+                    crate::ui::btn("delete", tr!("Delete…"), crate::ui::ButtonKind::Danger)
                         .on_click(cx.listener(|ed, _, window, cx| ed.delete(window, cx))),
                 )
                 .child(
@@ -3186,8 +3250,11 @@ impl Render for ProfileEditor {
             )
         });
 
-        let main_dialog = crate::ui::sheet_frame(560.)
+        // Wide enough for the eight SSH pages in one row, and as tall on every
+        // page, so the tabs don't move under the pointer when changing page.
+        let main_dialog = crate::ui::sheet_frame(620.)
             .id("profile-editor")
+            .h(px(620.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|ed, ev: &KeyDownEvent, window, cx| {
                 if ed.folder_picker.is_some() {
@@ -3247,7 +3314,8 @@ impl Render for ProfileEditor {
             })
             .child(
                 div()
-                    .id("editor-body")
+                    // Keyed by page, so a change of page starts at the top.
+                    .id(("editor-body", (self.kind as usize) * 32 + tab as usize))
                     .flex_1()
                     .min_h_0()
                     .flex()
@@ -3258,14 +3326,12 @@ impl Render for ProfileEditor {
                     .when(tab == EditorTab::General, |d| {
                         d.child(field(tr!("Name"), self.name.clone()))
                             .child(field(tr!("Location"), folder_field))
-                            .child(field("Color", colors))
+                            .child(field(tr!("Color"), colors))
                             .child(crate::ui::divider())
                     })
-                    .child(self.render_tab_page(tab, cx))
-                    .when_some(self.error.clone(), |d, e| {
-                        d.child(div().text_size(px(12.5)).text_color(to_hsla(t.ansi[1])).child(e))
-                    }),
+                    .child(self.render_tab_page(tab, cx)),
             )
+            .when_some(self.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
             .child(footer);
 
         div()
@@ -3474,20 +3540,11 @@ impl Render for GroupDialog {
                     .flex_col()
                     .gap(px(14.))
                     .child(field(tr!("Name"), self.name.clone()))
-                    .child(field(tr!("Location"), location_field))
-                    .when_some(self.error.clone(), |d, e| {
-                        d.child(div().text_size(px(12.)).text_color(to_hsla(t.ansi[1])).child(e))
-                    }),
+                    .child(field(tr!("Location"), location_field)),
             )
+            .when_some(self.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
             .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .gap(px(8.))
-                    .px(px(18.))
-                    .py(px(12.))
-                    .border_t_1()
-                    .border_color(crate::theme::hairline(t))
+                crate::ui::sheet_footer()
                     .child(div().flex_1())
                     .child(
                         crate::ui::btn("g-cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost)
@@ -3573,7 +3630,10 @@ fn split_words(line: &str) -> Result<Vec<String>, String> {
 
 /// The inverse of `split_words` for one word.
 fn quote_word(word: &str) -> String {
-    let plain = !word.is_empty() && !word.chars().any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\'));
+    let plain = !word.is_empty()
+        && !word
+            .chars()
+            .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '\\'));
     if plain {
         word.to_string()
     } else if !word.contains('\'') {

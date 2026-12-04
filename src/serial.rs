@@ -238,7 +238,13 @@ fn local_time() -> String {
         libc::localtime_r(&secs, &mut tm);
         tm
     };
-    format!("{:02}:{:02}:{:02}.{:03}", tm.tm_hour, tm.tm_min, tm.tm_sec, now.subsec_millis())
+    format!(
+        "{:02}:{:02}:{:02}.{:03}",
+        tm.tm_hour,
+        tm.tm_min,
+        tm.tm_sec,
+        now.subsec_millis()
+    )
 }
 
 /// Raise or lower DTR and RTS.
@@ -400,10 +406,7 @@ pub fn connect_session(device: String, baud: u32, opts: SerialOptions) -> Sessio
                     Some(false) => {}
                 }
             } else {
-                say(format!(
-                    "{}\x1b[31m{e}\x1b[0m\n",
-                    if was_up { "\n" } else { "" },
-                ));
+                say(format!("{}\x1b[31m{e}\x1b[0m\n", if was_up { "\n" } else { "" },));
             }
             say(format!(
                 "\x1b[2m{}\x1b[0m\n",
@@ -445,7 +448,11 @@ fn send_keys(w: &mut File, o: &SerialOptions, bytes: &[u8]) -> std::io::Result<(
     let last = o.send_newline.bytes().last().copied().unwrap_or(b'\r');
     for &b in &wire {
         w.write_all(&[b])?;
-        let pause = if b == last { o.line_delay_ms.max(o.char_delay_ms) } else { o.char_delay_ms };
+        let pause = if b == last {
+            o.line_delay_ms.max(o.char_delay_ms)
+        } else {
+            o.char_delay_ms
+        };
         if pause > 0 {
             std::thread::sleep(std::time::Duration::from_millis(u64::from(pause)));
         }

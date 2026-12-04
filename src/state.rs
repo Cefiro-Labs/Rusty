@@ -44,6 +44,8 @@ pub struct SavedTab {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
+// Lives only while a session is saved or restored: not worth boxing the leaf.
+#[allow(clippy::large_enum_variant)]
 pub enum SavedPane {
     Leaf {
         title: String,
