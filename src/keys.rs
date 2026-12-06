@@ -1,138 +1,377 @@
-//! Translate gpui keystrokes into the bytes a terminal expects.
+//! Translate GPUI keystrokes into terminal byte sequences via `libghostty-vt`'s
+//! `GhosttyKeyEncoder` (xterm legacy, modifyOtherKeys, application cursor/keypad,
+//! Option-as-Meta, and the Kitty Keyboard Protocol).
 
-use alacritty_terminal::term::TermMode;
-use gpui::Keystroke;
+use gpui::{Keystroke, Modifiers};
 
-/// xterm modifier parameter: 1 + shift + 2*alt + 4*ctrl.
-fn modifier_param(k: &Keystroke) -> u8 {
-    1 + k.modifiers.shift as u8 + 2 * k.modifiers.alt as u8 + 4 * k.modifiers.control as u8
+use crate::vt::sys;
+use crate::vt::{KeyEncoder, Terminal};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyAction {
+    Press,
+    Repeat,
+    Release,
 }
 
-/// `option_as_meta`: Option+key sends Esc+key (Meta, for readline, emacs,
-/// tmux) instead of letting macOS compose a symbol (@, #, |, ñ...).
-pub fn to_bytes(k: &Keystroke, mode: TermMode, option_as_meta: bool) -> Option<Vec<u8>> {
+impl KeyAction {
+    fn to_c(self) -> sys::GhosttyKeyAction {
+        match self {
+            Self::Press => sys::GHOSTTY_KEY_ACTION_PRESS,
+            Self::Repeat => sys::GHOSTTY_KEY_ACTION_REPEAT,
+            Self::Release => sys::GHOSTTY_KEY_ACTION_RELEASE,
+        }
+    }
+}
+
+/// Convert GPUI `Modifiers` to `GhosttyMods`.
+pub fn gpui_mods(m: &Modifiers) -> sys::GhosttyMods {
+    let mut out: sys::GhosttyMods = 0;
+    if m.shift {
+        out |= sys::GHOSTTY_MODS_SHIFT;
+    }
+    if m.control {
+        out |= sys::GHOSTTY_MODS_CTRL;
+    }
+    if m.alt {
+        out |= sys::GHOSTTY_MODS_ALT;
+    }
+    if m.platform {
+        out |= sys::GHOSTTY_MODS_SUPER;
+    }
+    out
+}
+
+/// Map GPUI key names to W3C / `GhosttyKey` codes.
+fn map_key(name: &str) -> sys::GhosttyKey {
+    match name {
+        "enter" => sys::GHOSTTY_KEY_ENTER,
+        "tab" => sys::GHOSTTY_KEY_TAB,
+        "escape" => sys::GHOSTTY_KEY_ESCAPE,
+        "backspace" => sys::GHOSTTY_KEY_BACKSPACE,
+        "space" => sys::GHOSTTY_KEY_SPACE,
+        "up" => sys::GHOSTTY_KEY_ARROW_UP,
+        "down" => sys::GHOSTTY_KEY_ARROW_DOWN,
+        "left" => sys::GHOSTTY_KEY_ARROW_LEFT,
+        "right" => sys::GHOSTTY_KEY_ARROW_RIGHT,
+        "home" => sys::GHOSTTY_KEY_HOME,
+        "end" => sys::GHOSTTY_KEY_END,
+        "insert" => sys::GHOSTTY_KEY_INSERT,
+        "delete" => sys::GHOSTTY_KEY_DELETE,
+        "pageup" => sys::GHOSTTY_KEY_PAGE_UP,
+        "pagedown" => sys::GHOSTTY_KEY_PAGE_DOWN,
+        "f1" => sys::GHOSTTY_KEY_F1,
+        "f2" => sys::GHOSTTY_KEY_F2,
+        "f3" => sys::GHOSTTY_KEY_F3,
+        "f4" => sys::GHOSTTY_KEY_F4,
+        "f5" => sys::GHOSTTY_KEY_F5,
+        "f6" => sys::GHOSTTY_KEY_F6,
+        "f7" => sys::GHOSTTY_KEY_F7,
+        "f8" => sys::GHOSTTY_KEY_F8,
+        "f9" => sys::GHOSTTY_KEY_F9,
+        "f10" => sys::GHOSTTY_KEY_F10,
+        "f11" => sys::GHOSTTY_KEY_F11,
+        "f12" => sys::GHOSTTY_KEY_F12,
+        "f13" => sys::GHOSTTY_KEY_F13,
+        "f14" => sys::GHOSTTY_KEY_F14,
+        "f15" => sys::GHOSTTY_KEY_F15,
+        "f16" => sys::GHOSTTY_KEY_F16,
+        "f17" => sys::GHOSTTY_KEY_F17,
+        "f18" => sys::GHOSTTY_KEY_F18,
+        "f19" => sys::GHOSTTY_KEY_F19,
+        "f20" => sys::GHOSTTY_KEY_F20,
+        "a" | "A" => sys::GHOSTTY_KEY_A,
+        "b" | "B" => sys::GHOSTTY_KEY_B,
+        "c" | "C" => sys::GHOSTTY_KEY_C,
+        "d" | "D" => sys::GHOSTTY_KEY_D,
+        "e" | "E" => sys::GHOSTTY_KEY_E,
+        "f" | "F" => sys::GHOSTTY_KEY_F,
+        "g" | "G" => sys::GHOSTTY_KEY_G,
+        "h" | "H" => sys::GHOSTTY_KEY_H,
+        "i" | "I" => sys::GHOSTTY_KEY_I,
+        "j" | "J" => sys::GHOSTTY_KEY_J,
+        "k" | "K" => sys::GHOSTTY_KEY_K,
+        "l" | "L" => sys::GHOSTTY_KEY_L,
+        "m" | "M" => sys::GHOSTTY_KEY_M,
+        "n" | "N" => sys::GHOSTTY_KEY_N,
+        "o" | "O" => sys::GHOSTTY_KEY_O,
+        "p" | "P" => sys::GHOSTTY_KEY_P,
+        "q" | "Q" => sys::GHOSTTY_KEY_Q,
+        "r" | "R" => sys::GHOSTTY_KEY_R,
+        "s" | "S" => sys::GHOSTTY_KEY_S,
+        "t" | "T" => sys::GHOSTTY_KEY_T,
+        "u" | "U" => sys::GHOSTTY_KEY_U,
+        "v" | "V" => sys::GHOSTTY_KEY_V,
+        "w" | "W" => sys::GHOSTTY_KEY_W,
+        "x" | "X" => sys::GHOSTTY_KEY_X,
+        "y" | "Y" => sys::GHOSTTY_KEY_Y,
+        "z" | "Z" => sys::GHOSTTY_KEY_Z,
+        "0" => sys::GHOSTTY_KEY_DIGIT_0,
+        "1" => sys::GHOSTTY_KEY_DIGIT_1,
+        "2" => sys::GHOSTTY_KEY_DIGIT_2,
+        "3" => sys::GHOSTTY_KEY_DIGIT_3,
+        "4" => sys::GHOSTTY_KEY_DIGIT_4,
+        "5" => sys::GHOSTTY_KEY_DIGIT_5,
+        "6" => sys::GHOSTTY_KEY_DIGIT_6,
+        "7" => sys::GHOSTTY_KEY_DIGIT_7,
+        "8" => sys::GHOSTTY_KEY_DIGIT_8,
+        "9" => sys::GHOSTTY_KEY_DIGIT_9,
+        "`" => sys::GHOSTTY_KEY_BACKQUOTE,
+        "-" => sys::GHOSTTY_KEY_MINUS,
+        "=" => sys::GHOSTTY_KEY_EQUAL,
+        "[" => sys::GHOSTTY_KEY_BRACKET_LEFT,
+        "]" => sys::GHOSTTY_KEY_BRACKET_RIGHT,
+        "\\" => sys::GHOSTTY_KEY_BACKSLASH,
+        ";" => sys::GHOSTTY_KEY_SEMICOLON,
+        "'" => sys::GHOSTTY_KEY_QUOTE,
+        "," => sys::GHOSTTY_KEY_COMMA,
+        "." => sys::GHOSTTY_KEY_PERIOD,
+        "/" => sys::GHOSTTY_KEY_SLASH,
+        _ => sys::GHOSTTY_KEY_UNIDENTIFIED,
+    }
+}
+
+fn is_special_key(key: sys::GhosttyKey) -> bool {
+    matches!(
+        key,
+        sys::GHOSTTY_KEY_ENTER
+            | sys::GHOSTTY_KEY_TAB
+            | sys::GHOSTTY_KEY_ESCAPE
+            | sys::GHOSTTY_KEY_BACKSPACE
+            | sys::GHOSTTY_KEY_ARROW_UP
+            | sys::GHOSTTY_KEY_ARROW_DOWN
+            | sys::GHOSTTY_KEY_ARROW_LEFT
+            | sys::GHOSTTY_KEY_ARROW_RIGHT
+            | sys::GHOSTTY_KEY_HOME
+            | sys::GHOSTTY_KEY_END
+            | sys::GHOSTTY_KEY_INSERT
+            | sys::GHOSTTY_KEY_DELETE
+            | sys::GHOSTTY_KEY_PAGE_UP
+            | sys::GHOSTTY_KEY_PAGE_DOWN
+            | sys::GHOSTTY_KEY_F1..=sys::GHOSTTY_KEY_F20
+    )
+}
+
+/// Encode a GPUI keystroke using `libghostty-vt`'s key encoder synced with `term`.
+///
+/// Returns `None` when the event should fall through to macOS text input (IME,
+/// dead keys, Option-composed symbols on international keyboards) or workspace
+/// shortcuts (like `Ctrl+Tab`).
+pub fn encode(
+    encoder: &mut KeyEncoder,
+    term: &Terminal,
+    k: &Keystroke,
+    action: KeyAction,
+    option_as_meta: bool,
+    backspace_ctrl_h: bool,
+) -> Option<Vec<u8>> {
     let m = &k.modifiers;
-    let app_cursor = mode.contains(TermMode::APP_CURSOR);
-    let param = modifier_param(k);
+    // Ctrl+Tab / Ctrl+Shift+Tab switch workspace tabs.
+    if k.key == "tab" && m.control {
+        return None;
+    }
+    if m.platform {
+        return None;
+    }
 
-    // Cursor-style keys: ESC [ X, ESC O X in app mode, ESC [ 1 ; m X with modifiers.
-    let cursor = |c: char| -> Vec<u8> {
-        if param > 1 {
-            format!("\x1b[1;{param}{c}").into_bytes()
-        } else if app_cursor {
-            format!("\x1bO{c}").into_bytes()
-        } else {
-            format!("\x1b[{c}").into_bytes()
-        }
-    };
-    // Tilde-style keys: ESC [ n ~, ESC [ n ; m ~ with modifiers.
-    let tilde = |n: u8| -> Vec<u8> {
-        if param > 1 {
-            format!("\x1b[{n};{param}~").into_bytes()
-        } else {
-            format!("\x1b[{n}~").into_bytes()
-        }
+    let kitty_flags = term.kitty_keyboard_flags();
+    const KITTY_REPORT_EVENTS: u8 = 1 << 1;
+    const KITTY_REPORT_ALL: u8 = 1 << 3;
+
+    if action == KeyAction::Release && (kitty_flags & KITTY_REPORT_EVENTS) == 0 {
+        return None;
+    }
+
+    let key = map_key(&k.key);
+    let special = is_special_key(key);
+    let space_with_mod = key == sys::GHOSTTY_KEY_SPACE && (m.control || (option_as_meta && m.alt));
+
+    // Decide whether this keystroke should be encoded directly or left to the
+    // macOS text input system (so international layouts, dead keys and IME work).
+    let handle_directly = special
+        || space_with_mod
+        || m.control
+        || (option_as_meta && m.alt && (k.key.chars().count() == 1 || key != sys::GHOSTTY_KEY_UNIDENTIFIED))
+        || (kitty_flags & KITTY_REPORT_ALL) != 0
+        || (action == KeyAction::Release && (kitty_flags & KITTY_REPORT_EVENTS) != 0);
+
+    if !handle_directly {
+        return None;
+    }
+
+    // Determine unshifted codepoint and UTF-8 text payload.
+    let single_char = if k.key == "space" {
+        Some(' ')
+    } else if k.key.chars().count() == 1 {
+        k.key.chars().next()
+    } else {
+        None
     };
 
-    let bytes = match k.key.as_str() {
-        "enter" if m.alt => b"\x1b\r".to_vec(),
-        "enter" => b"\r".to_vec(),
-        "tab" if m.control => return None,
-        "tab" if m.shift => b"\x1b[Z".to_vec(),
-        "tab" => b"\t".to_vec(),
-        "escape" => b"\x1b".to_vec(),
-        "backspace" if m.alt && m.control => b"\x1b\x08".to_vec(),
-        "backspace" if m.alt => b"\x1b\x7f".to_vec(),
-        "backspace" if m.control => b"\x08".to_vec(),
-        "backspace" => b"\x7f".to_vec(),
-        "up" => cursor('A'),
-        "down" => cursor('B'),
-        "right" => cursor('C'),
-        "left" => cursor('D'),
-        "home" => cursor('H'),
-        "end" => cursor('F'),
-        "insert" => tilde(2),
-        "delete" => tilde(3),
-        "pageup" => tilde(5),
-        "pagedown" => tilde(6),
-        "f1" => cursor_ss3('P', param),
-        "f2" => cursor_ss3('Q', param),
-        "f3" => cursor_ss3('R', param),
-        "f4" => cursor_ss3('S', param),
-        "f5" => tilde(15),
-        "f6" => tilde(17),
-        "f7" => tilde(18),
-        "f8" => tilde(19),
-        "f9" => tilde(20),
-        "f10" => tilde(21),
-        "f11" => tilde(23),
-        "f12" => tilde(24),
-        "space" if m.control => vec![0],
-        key if m.control && !m.platform => {
-            // Ctrl + letter / a few symbols -> C0 control codes.
-            let c = key.chars().next()?;
-            if key.chars().count() != 1 {
-                return None;
-            }
-            let code = match c.to_ascii_lowercase() {
-                c @ 'a'..='z' => c as u8 - b'a' + 1,
-                '@' | '2' => 0,
-                '[' | '3' => 0x1b,
-                '\\' | '4' => 0x1c,
-                ']' | '5' => 0x1d,
-                '^' | '6' => 0x1e,
-                '_' | '-' | '/' | '7' => 0x1f,
-                '?' | '8' => 0x7f,
-                _ => return None,
-            };
-            let mut v = Vec::new();
+    let unshifted_cp = single_char.map(|c| c.to_ascii_lowercase() as u32).unwrap_or(0);
+    let mut utf8_owned = String::new();
+    let utf8: &str = if let Some(kc) = k.key_char.as_deref()
+        && !m.control
+        && !(option_as_meta && m.alt)
+    {
+        kc
+    } else if let Some(c) = single_char
+        && !m.control
+    {
+        let c = if m.shift { c.to_ascii_uppercase() } else { c };
+        utf8_owned.push(c);
+        &utf8_owned
+    } else {
+        ""
+    };
+
+    let mods = gpui_mods(m);
+    let consumed_mods = if !utf8.is_empty() && m.shift && !m.control {
+        sys::GHOSTTY_MODS_SHIFT
+    } else {
+        0
+    };
+
+    encoder.sync_from_terminal(term, option_as_meta, backspace_ctrl_h);
+    let mut encoded = encoder.encode(action.to_c(), key, mods, consumed_mods, false, utf8, unshifted_cp);
+    if backspace_ctrl_h
+        && let Some(bytes) = &mut encoded
+        && matches!(bytes.as_slice(), [0x7f] | [0x1b, 0x7f])
+    {
+        *bytes.last_mut().unwrap() = 0x08;
+    }
+
+    // For Ctrl+symbol combinations on layouts where GPUI sends shifted symbol
+    // names (e.g. `ctrl-@`, `ctrl-^`, `ctrl-_`, `ctrl-?`) that map to
+    // `GHOSTTY_KEY_UNIDENTIFIED`, provide the classic C0 fallback when Kitty
+    // keyboard protocol is off. Ctrl+Shift+letter gets the same control byte as
+    // Ctrl+letter (as xterm and the previous engine did), instead of nothing.
+    if encoded.is_none()
+        && m.control
+        && kitty_flags == 0
+        && action != KeyAction::Release
+        && let Some(c) = single_char
+    {
+        let code = match c.to_ascii_lowercase() {
+            '@' | '2' => Some(0x00u8),
+            '[' | '3' => Some(0x1bu8),
+            '\\' | '4' => Some(0x1cu8),
+            ']' | '5' => Some(0x1du8),
+            '^' | '6' => Some(0x1eu8),
+            '_' | '-' | '/' | '7' => Some(0x1fu8),
+            '?' | '8' => Some(0x7fu8),
+            l @ 'a'..='z' => Some(l as u8 - b'a' + 1),
+            _ => None,
+        };
+        if let Some(code) = code {
+            let mut v = Vec::with_capacity(2);
             if m.alt {
                 v.push(0x1b);
             }
             v.push(code);
-            v
+            return Some(v);
         }
-        key if option_as_meta && m.alt && !m.control && !m.platform && key.chars().count() == 1 => {
-            let c = key.chars().next()?;
-            let c = if m.shift { c.to_ascii_uppercase() } else { c };
-            let mut v = vec![0x1b];
-            v.extend_from_slice(c.to_string().as_bytes());
-            v
-        }
-        "space" if option_as_meta && m.alt && !m.control && !m.platform => b"\x1b ".to_vec(),
-        // Plain text (including Option+key on intl layouts, dead keys, IME)
-        // is left to the platform text input system, which calls back into
-        // the view's input handler with the composed text (á, ñ, @...).
-        _ => return None,
-    };
-    Some(bytes)
-}
-
-fn cursor_ss3(c: char, param: u8) -> Vec<u8> {
-    if param > 1 {
-        format!("\x1b[1;{param}{c}").into_bytes()
-    } else {
-        format!("\x1bO{c}").into_bytes()
     }
+
+    encoded
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vt::TerminalCallbacks;
 
     fn ks(s: &str) -> Keystroke {
         Keystroke::parse(s).unwrap()
     }
 
+    fn make_term() -> Terminal {
+        Terminal::new(
+            80,
+            24,
+            TerminalCallbacks {
+                write_pty: Box::new(|_| {}),
+                on_bell: Box::new(|| {}),
+                on_title: Box::new(|_| {}),
+                on_pwd: Box::new(|_| {}),
+                on_clipboard_write: Box::new(|_| {}),
+                on_render_hold: Box::new(|_| {}),
+                on_notify: Box::new(|_, _| {}),
+                on_progress: Box::new(|_| {}),
+                on_semantic_prompt: Box::new(|_| {}),
+            },
+        )
+    }
+
     #[test]
-    fn option_as_meta() {
-        let mode = TermMode::empty();
+    fn option_as_meta_and_arrows() {
+        let term = make_term();
+        let mut enc = KeyEncoder::new();
         // Off: Option+b is left to macOS (it composes a symbol).
-        assert_eq!(to_bytes(&ks("alt-b"), mode, false), None);
+        assert_eq!(
+            encode(&mut enc, &term, &ks("alt-b"), KeyAction::Press, false, false),
+            None
+        );
         // On: Esc + b, as readline expects for word-back.
-        assert_eq!(to_bytes(&ks("alt-b"), mode, true), Some(b"\x1bb".to_vec()));
-        assert_eq!(to_bytes(&ks("alt-shift-b"), mode, true), Some(b"\x1bB".to_vec()));
+        assert_eq!(
+            encode(&mut enc, &term, &ks("alt-b"), KeyAction::Press, true, false),
+            Some(b"\x1bb".to_vec())
+        );
+        assert_eq!(
+            encode(&mut enc, &term, &ks("alt-shift-b"), KeyAction::Press, true, false),
+            Some(b"\x1bB".to_vec())
+        );
         // Arrows keep their xterm encoding either way.
-        assert_eq!(to_bytes(&ks("alt-left"), mode, true), Some(b"\x1b[1;3D".to_vec()));
+        assert_eq!(
+            encode(&mut enc, &term, &ks("alt-left"), KeyAction::Press, true, false),
+            Some(b"\x1b[1;3D".to_vec())
+        );
+        // Backspace DEL vs ^H.
+        assert_eq!(
+            encode(&mut enc, &term, &ks("backspace"), KeyAction::Press, false, false),
+            Some(vec![0x7f])
+        );
+        assert_eq!(
+            encode(&mut enc, &term, &ks("backspace"), KeyAction::Press, false, true),
+            Some(vec![0x08])
+        );
+        assert_eq!(
+            encode(&mut enc, &term, &ks("alt-backspace"), KeyAction::Press, true, true),
+            Some(vec![0x1b, 0x08])
+        );
+    }
+
+    #[test]
+    fn kitty_keyboard_protocol() {
+        let mut term = make_term();
+        let mut enc = KeyEncoder::new();
+        // Enable Kitty disambiguate mode (CSI > 1 u).
+        term.vt_write(b"\x1b[>1u");
+        assert_eq!(term.kitty_keyboard_flags(), 1);
+        assert_eq!(
+            encode(&mut enc, &term, &ks("escape"), KeyAction::Press, false, false),
+            Some(b"\x1b[27u".to_vec())
+        );
+        assert_eq!(
+            encode(&mut enc, &term, &ks("ctrl-i"), KeyAction::Press, false, false),
+            Some(b"\x1b[105;5u".to_vec())
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_letter_sends_control_byte() {
+        let term = make_term();
+        let mut enc = KeyEncoder::new();
+        for (key, byte) in [("ctrl-shift-a", 0x01u8), ("ctrl-shift-c", 0x03), ("ctrl-shift-z", 0x1a)] {
+            assert_eq!(
+                encode(&mut enc, &term, &ks(key), KeyAction::Press, false, false),
+                Some(vec![byte]),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            encode(&mut enc, &term, &ks("ctrl-c"), KeyAction::Press, false, false),
+            Some(vec![0x03])
+        );
     }
 }

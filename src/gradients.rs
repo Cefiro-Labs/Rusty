@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::f32::consts::{FRAC_1_SQRT_2, TAU};
 use std::sync::{Arc, LazyLock, Mutex};
 
-use alacritty_terminal::vte::ansi::Rgb;
+use crate::theme::Rgb;
 use gpui::{
     App, BorderStyle, Bounds, ColorSpace, ContentMask, Corners, Edges, FontWeight, Hsla, Path, Pixels, Point,
     RenderImage, Rgba, TextRun, Window, fill, font, linear_color_stop, linear_gradient, point, px, quad, size,

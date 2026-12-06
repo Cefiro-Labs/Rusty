@@ -316,18 +316,31 @@ impl Resizer for NawsResizer {
     }
 }
 
+#[cfg(test)]
 pub fn connect_session(
     host: String,
     port: u16,
     opts: TelnetOptions,
     gateway: Option<crate::gateway::Gateway>,
 ) -> Session {
+    connect_session_with_snapshot(host, port, opts, gateway, None)
+}
+
+/// Opens the connection, restoring a saved screen and scrollback first,
+/// before anything the connection prints.
+pub fn connect_session_with_snapshot(
+    host: String,
+    port: u16,
+    opts: TelnetOptions,
+    gateway: Option<crate::gateway::Gateway>,
+    snapshot: Option<&[u8]>,
+) -> Session {
     // Bounded: a flood of output blocks this reader (and so TCP) instead of
     // growing without limit.
     let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
     let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
     let (resize_tx, resize_rx) = flume::unbounded::<GridSize>();
-    let mut session = Session::from_streams(
+    let mut session = Session::from_streams_with_snapshot(
         GridSize { cols: 80, rows: 24 },
         Box::new(ChanReader {
             rx: screen_rx,
@@ -335,6 +348,7 @@ pub fn connect_session(
         }),
         Box::new(ChanWriter(keys_tx)),
         Box::new(NawsResizer(resize_tx)),
+        snapshot,
     );
     session.launch = Some(Launch::Telnet {
         host: host.clone(),
@@ -628,20 +642,7 @@ mod tests {
             got
         });
         let s = connect_session("127.0.0.1".into(), port, Default::default(), None);
-        let screen = || {
-            use alacritty_terminal::grid::Dimensions;
-            use alacritty_terminal::index::{Column, Line, Point};
-            let t = s.term.lock();
-            let g = t.grid();
-            (0..g.screen_lines() as i32)
-                .map(|l| {
-                    (0..g.columns())
-                        .map(|c| g[Point::new(Line(l), Column(c))].c)
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        let screen = || s.screen_text();
         let start = std::time::Instant::now();
         while !screen().contains("login:") {
             assert!(start.elapsed() < Duration::from_secs(5), "{}", screen());
@@ -679,20 +680,7 @@ mod tests {
         let (sport, seen) = crate::gateway::testing::socks5_server("router-interno");
         let gw = crate::gateway::testing::socks5_gateway(sport);
         let s = connect_session("router-interno".into(), port, Default::default(), Some(gw));
-        let screen = || {
-            use alacritty_terminal::grid::Dimensions;
-            use alacritty_terminal::index::{Column, Line, Point};
-            let t = s.term.lock();
-            let g = t.grid();
-            (0..g.screen_lines() as i32)
-                .map(|l| {
-                    (0..g.columns())
-                        .map(|c| g[Point::new(Line(l), Column(c))].c)
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        let screen = || s.screen_text();
         let start = std::time::Instant::now();
         while !screen().contains("login:") {
             assert!(start.elapsed() < Duration::from_secs(5), "{}", screen());

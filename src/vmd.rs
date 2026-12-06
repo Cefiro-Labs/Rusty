@@ -811,8 +811,9 @@ pub fn console_session(gw: Gateway) -> crate::session::Session {
     );
     session.transient = true;
     let link = session.link.clone();
+    let tty = Tty::new(screen_tx, keys_rx.clone());
+    session.secret_prompt = tty.secret_prompt.clone();
     std::thread::spawn(move || {
-        let tty = Tty::new(screen_tx, keys_rx.clone());
         loop {
             set_link(&link, LINK_CONNECTING);
             match bring_up(&gw, &tty) {

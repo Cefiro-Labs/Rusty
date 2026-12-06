@@ -409,23 +409,11 @@ mod tests {
 mod real {
     use std::time::{Duration, Instant};
 
-    use alacritty_terminal::grid::Dimensions;
-    use alacritty_terminal::index::{Column, Line, Point};
-
     use crate::profiles::LocalOpts;
     use crate::session::{GridSize, Session, SessionEvent};
 
     fn screen(s: &Session) -> String {
-        let t = s.term.lock();
-        let g = t.grid();
-        (0..g.screen_lines() as i32)
-            .map(|l| {
-                (0..g.columns())
-                    .map(|c| g[Point::new(Line(l), Column(c))].c)
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        s.screen_text()
     }
 
     fn run(cmd: &str) -> Session {

@@ -6,8 +6,6 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::index::{Column, Line, Point};
 use russh::server::{Auth, ChannelOpenHandle, Msg, Session as SrvSession};
 use russh::{Channel, ChannelId};
 use russh_sftp::protocol::{File, FileAttributes, Handle, Name, SftpHandle, SftpString, Status, StatusCode, Version};
@@ -155,16 +153,7 @@ impl russh_sftp::server::Handler for Sftp {
 // ---- helpers ---------------------------------------------------------------------
 
 fn screen(s: &Session) -> String {
-    let term = s.term.lock();
-    let grid = term.grid();
-    let mut out = String::new();
-    for line in 0..grid.screen_lines() as i32 {
-        for col in 0..grid.columns() {
-            out.push(grid[Point::new(Line(line), Column(col))].c);
-        }
-        out.push('\n');
-    }
-    out
+    s.screen_text()
 }
 
 fn wait_count(s: &Session, needle: &str, n: usize) {

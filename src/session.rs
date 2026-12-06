@@ -1,17 +1,84 @@
-//! A terminal session: an emulated screen (alacritty_terminal) fed by a byte
-//! stream from some backend (local PTY today, SSH channel later).
+//! A terminal session: an emulated screen (`libghostty-vt`) fed by a byte
+//! stream from some backend (local PTY, SSH, Telnet, serial).
 
 use std::io::{Read, Write};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
+use std::time::{Duration, Instant};
 
-use alacritty_terminal::event::{Event, EventListener};
-use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::sync::FairMutex;
-use alacritty_terminal::term::{Config, Term};
-use alacritty_terminal::vte::ansi::Processor;
 use anyhow::Result;
 use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
+
+use crate::vt::{CursorShape, ProgressReport, SemanticPromptEvent, Terminal, TerminalCallbacks};
+
+/// Safety ceiling for synchronized output (DEC 2026): past this, frames render anyway.
+const RENDER_HOLD_CEILING: Duration = Duration::from_millis(150);
+
+/// True while a DEC 2026 hold is active and still under [`RENDER_HOLD_CEILING`].
+fn render_hold_active(hold: &AtomicBool, since: &Mutex<Option<Instant>>) -> bool {
+    hold.load(Ordering::Acquire)
+        && since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| t.elapsed() < RENDER_HOLD_CEILING)
+}
+
+/// Coalesced on-demand watchdog for synchronized output (DEC 2026): spawns at
+/// most one timer task on the shared Tokio runtime while holds are occurring,
+/// waking the UI if a hold outlives [`RENDER_HOLD_CEILING`].
+fn arm_render_hold_watchdog(
+    hold: Arc<AtomicBool>,
+    since: Arc<Mutex<Option<Instant>>>,
+    armed: Arc<AtomicBool>,
+    ui: flume::Sender<SessionEvent>,
+) {
+    if armed.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    crate::ssh::runtime().spawn(async move {
+        loop {
+            if ui.is_disconnected() {
+                armed.store(false, Ordering::Release);
+                break;
+            }
+            let target = if hold.load(Ordering::Acquire) {
+                *since.lock().unwrap_or_else(|e| e.into_inner())
+            } else {
+                None
+            };
+            let Some(start) = target else {
+                armed.store(false, Ordering::Release);
+                if hold.load(Ordering::Acquire) && !armed.swap(true, Ordering::AcqRel) {
+                    continue;
+                }
+                break;
+            };
+            let deadline = start + RENDER_HOLD_CEILING + Duration::from_millis(5);
+            if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
+                tokio::time::sleep(wait).await;
+            }
+            let current = if hold.load(Ordering::Acquire) {
+                *since.lock().unwrap_or_else(|e| e.into_inner())
+            } else {
+                None
+            };
+            if current == Some(start) {
+                let sent = ui.send(SessionEvent::Wakeup).is_ok();
+                armed.store(false, Ordering::Release);
+                if !sent {
+                    break;
+                }
+                let newer =
+                    hold.load(Ordering::Acquire) && *since.lock().unwrap_or_else(|e| e.into_inner()) != Some(start);
+                if newer && !armed.swap(true, Ordering::AcqRel) {
+                    continue;
+                }
+                break;
+            }
+        }
+    });
+}
 
 /// Events the UI cares about.
 #[derive(Debug)]
@@ -20,6 +87,17 @@ pub enum SessionEvent {
     Wakeup,
     Title(String),
     Bell,
+    /// Remote/local program wrote text to the clipboard via OSC 52.
+    SetClipboard(String),
+    /// Desktop notification (OSC 9 / OSC 777).
+    Notify {
+        title: String,
+        body: String,
+    },
+    /// Progress bar report (ConEmu OSC 9;4).
+    Progress(ProgressReport),
+    /// Semantic prompt lifecycle event (OSC 133 A/B/C/D).
+    SemanticPrompt(SemanticPromptEvent),
     /// The process or connection on the other side is gone.
     Exited,
     /// `rz` started on the other side: pick files to send
@@ -48,53 +126,11 @@ pub struct GridSize {
     pub rows: u16,
 }
 
-impl Dimensions for GridSize {
-    fn total_lines(&self) -> usize {
-        self.rows as usize
-    }
-    fn screen_lines(&self) -> usize {
-        self.rows as usize
-    }
-    fn columns(&self) -> usize {
-        self.cols as usize
-    }
-}
-
-/// Forwards emulator events to the UI and terminal replies to the backend.
-#[derive(Clone)]
-pub struct Listener {
-    ui: flume::Sender<SessionEvent>,
-    to_backend: flume::Sender<BackendMsg>,
-}
-
 /// Messages for the writer thread.
 pub enum BackendMsg {
     Data(Vec<u8>),
     /// The session is gone: release the backend so the connection/process ends.
     Close,
-}
-
-impl EventListener for Listener {
-    fn send_event(&self, event: Event) {
-        match event {
-            Event::PtyWrite(text) => {
-                let _ = self.to_backend.send(BackendMsg::Data(text.into_bytes()));
-            }
-            Event::Title(title) => {
-                let _ = self.ui.send(SessionEvent::Title(title));
-            }
-            Event::ResetTitle => {
-                let _ = self.ui.send(SessionEvent::Title("Rusty".into()));
-            }
-            Event::Bell => {
-                let _ = self.ui.send(SessionEvent::Bell);
-            }
-            Event::Exit | Event::ChildExit(_) => {
-                let _ = self.ui.send(SessionEvent::Exited);
-            }
-            _ => {}
-        }
-    }
 }
 
 /// Connection state of a remote session, shared with its backend thread.
@@ -207,6 +243,10 @@ pub trait Resizer: Send {
     fn exit_code(&self) -> Option<u32> {
         None
     }
+    /// True when the local PTY is in canonical no-echo mode (password prompt).
+    fn is_password_prompt(&self) -> bool {
+        false
+    }
 }
 
 /// What a new tab carries over from its profile besides how to connect.
@@ -217,7 +257,10 @@ pub struct TabSetup {
 }
 
 pub struct Session {
-    pub term: Arc<FairMutex<Term<Listener>>>,
+    pub term: Arc<Mutex<Terminal>>,
+    /// Synchronized output (DEC mode 2026) hold state & timestamp for timeout guard.
+    render_hold: Arc<AtomicBool>,
+    render_hold_since: Arc<Mutex<Option<Instant>>>,
     to_backend: flume::Sender<BackendMsg>,
     /// How this session was started (used to clone it on split).
     pub launch: Option<crate::profiles::Launch>,
@@ -244,7 +287,9 @@ pub struct Session {
     shared: Arc<Shared>,
     zmodem_pick: flume::Sender<Option<Vec<std::path::PathBuf>>>,
     /// Directory reported by the shell with OSC 7 (`file://host/path`).
-    pub reported_cwd: Arc<std::sync::Mutex<Option<String>>>,
+    pub reported_cwd: Arc<Mutex<Option<String>>>,
+    /// Set by Rusty's own interactive secret prompts (SSH/VNC/RDP/VPN password).
+    pub secret_prompt: Arc<AtomicBool>,
     settings_gen: u64,
     resizer: Box<dyn Resizer>,
     size: GridSize,
@@ -255,23 +300,98 @@ impl Session {
     /// Build a session around any reader/writer pair.
     pub fn from_streams(
         size: GridSize,
+        reader: Box<dyn Read + Send>,
+        writer: Box<dyn Write + Send>,
+        resizer: Box<dyn Resizer>,
+    ) -> Self {
+        Self::from_streams_with_snapshot(size, reader, writer, resizer, None)
+    }
+
+    /// Build a session around any reader/writer pair, optionally restoring an
+    /// encoded `libghostty-vt` screen/scrollback snapshot before reading live output.
+    pub fn from_streams_with_snapshot(
+        size: GridSize,
         mut reader: Box<dyn Read + Send>,
         mut writer: Box<dyn Write + Send>,
         resizer: Box<dyn Resizer>,
+        snapshot: Option<&[u8]>,
     ) -> Self {
         let (ui_tx, ui_rx) = flume::unbounded();
         let (backend_tx, backend_rx) = flume::unbounded::<BackendMsg>();
-        let listener = Listener {
-            ui: ui_tx.clone(),
-            to_backend: backend_tx.clone(),
-        };
-        let term = Arc::new(FairMutex::new(Term::new(
-            term_config(&Default::default()),
-            &size,
-            listener,
-        )));
-        let reported_cwd: Arc<std::sync::Mutex<Option<String>>> = Arc::default();
-        let cwd_r = reported_cwd.clone();
+        let reported_cwd: Arc<Mutex<Option<String>>> = Arc::default();
+        let render_hold = Arc::new(AtomicBool::new(false));
+        let render_hold_since: Arc<Mutex<Option<Instant>>> = Arc::default();
+
+        let cb_backend = backend_tx.clone();
+        let cb_ui_bell = ui_tx.clone();
+        let cb_ui_title = ui_tx.clone();
+        let cb_ui_clip = ui_tx.clone();
+        let cb_ui_hold = ui_tx.clone();
+        let cb_ui_notify = ui_tx.clone();
+        let cb_ui_progress = ui_tx.clone();
+        let cb_ui_prompt = ui_tx.clone();
+        let cb_cwd = reported_cwd.clone();
+        let cb_hold = render_hold.clone();
+        let cb_hold_since = render_hold_since.clone();
+        let cb_hold_armed = Arc::new(AtomicBool::new(false));
+
+        let mut raw_term = Terminal::new(
+            size.cols,
+            size.rows,
+            TerminalCallbacks {
+                write_pty: Box::new(move |bytes| {
+                    let _ = cb_backend.send(BackendMsg::Data(bytes.to_vec()));
+                }),
+                on_bell: Box::new(move || {
+                    let _ = cb_ui_bell.send(SessionEvent::Bell);
+                }),
+                on_title: Box::new(move |title| {
+                    let t = if title.is_empty() { "Rusty".into() } else { title };
+                    let _ = cb_ui_title.send(SessionEvent::Title(t));
+                }),
+                on_pwd: Box::new(move |path| {
+                    *cb_cwd.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+                }),
+                on_clipboard_write: Box::new(move |text| {
+                    let _ = cb_ui_clip.send(SessionEvent::SetClipboard(text));
+                }),
+                on_render_hold: Box::new(move |held| {
+                    if !held {
+                        cb_hold.store(false, Ordering::Release);
+                        *cb_hold_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        let _ = cb_ui_hold.send(SessionEvent::Wakeup);
+                    } else if !cb_hold.load(Ordering::Acquire) {
+                        // A repeated `?2026h` keeps the original start. Arm the watchdog:
+                        // if the app never ends the frame, the UI still gets a repaint
+                        // once the safety ceiling expires.
+                        let t = Instant::now();
+                        *cb_hold_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
+                        cb_hold.store(true, Ordering::Release);
+                        arm_render_hold_watchdog(
+                            cb_hold.clone(),
+                            cb_hold_since.clone(),
+                            cb_hold_armed.clone(),
+                            cb_ui_hold.clone(),
+                        );
+                    }
+                }),
+                on_notify: Box::new(move |title, body| {
+                    let _ = cb_ui_notify.send(SessionEvent::Notify { title, body });
+                }),
+                on_progress: Box::new(move |report| {
+                    let _ = cb_ui_progress.send(SessionEvent::Progress(report));
+                }),
+                on_semantic_prompt: Box::new(move |ev| {
+                    let _ = cb_ui_prompt.send(SessionEvent::SemanticPrompt(ev));
+                }),
+            },
+        );
+        if let Some(snap) = snapshot {
+            let _ = raw_term.restore_snapshot(snap);
+        }
+        apply_term_settings(&mut raw_term, &Default::default());
+        let term = Arc::new(Mutex::new(raw_term));
+
         let shared: Arc<Shared> = Arc::default();
         let shared_r = shared.clone();
         let to_backend_r = backend_tx.clone();
@@ -280,16 +400,19 @@ impl Session {
         // Reader: bytes from the backend -> emulator.
         let term_r = term.clone();
         let ui_r = ui_tx.clone();
+        let hold_r = render_hold.clone();
+        let hold_since_r = render_hold_since.clone();
         thread::Builder::new()
             .name("rusty-reader".into())
             .spawn(move || {
-                let mut parser: Processor = Processor::new();
                 let mut buf = vec![0u8; 64 * 1024];
-                let mut osc_carry: Vec<u8> = Vec::new();
                 let mut zmodem_tail: Vec<u8> = Vec::new();
-                let show = |parser: &mut Processor, bytes: &[u8]| {
-                    let mut t = term_r.lock();
-                    parser.advance(&mut *t, bytes);
+                let show = |bytes: &[u8]| {
+                    if bytes.is_empty() {
+                        return;
+                    }
+                    let mut t = term_r.lock().unwrap_or_else(|e| e.into_inner());
+                    t.vt_write(bytes);
                 };
                 loop {
                     match reader.read(&mut buf) {
@@ -297,31 +420,16 @@ impl Session {
                         Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                         Ok(n) => {
-                            let chunk = buf[..n].to_vec();
+                            let raw = &buf[..n];
                             let mut log = shared_r.log.lock().unwrap_or_else(|e| e.into_inner());
                             if let Some(log) = log.as_mut() {
-                                log.write(&chunk);
-                            }
-                            // Sequences can straddle two reads: an unfinished
-                            // OSC 7 is carried over to the next chunk.
-                            let found = if osc_carry.is_empty() {
-                                let found = sniff_osc7(&chunk);
-                                osc_carry = osc7_unfinished(&chunk);
-                                found
-                            } else {
-                                osc_carry.extend_from_slice(&chunk);
-                                let found = sniff_osc7(&osc_carry);
-                                osc_carry = osc7_unfinished(&osc_carry);
-                                found
-                            };
-                            if let Some(dir) = found {
-                                *cwd_r.lock().unwrap_or_else(|e| e.into_inner()) = Some(dir);
+                                log.write(raw);
                             }
                             {
                                 let mut script = shared_r.script.lock().unwrap_or_else(|e| e.into_inner());
                                 match script.as_mut() {
                                     Some(r) => {
-                                        for reply in r.feed(&chunk) {
+                                        for reply in r.feed(raw) {
                                             let _ = to_backend_r.send(BackendMsg::Data(reply));
                                         }
                                         if r.done() {
@@ -330,7 +438,7 @@ impl Session {
                                     }
                                     None => {
                                         let mut recent = shared_r.recent.lock().unwrap_or_else(|e| e.into_inner());
-                                        recent.extend_from_slice(&chunk);
+                                        recent.extend_from_slice(raw);
                                         if recent.len() > 8192 {
                                             let cut = recent.len() - 8192;
                                             recent.drain(..cut);
@@ -344,29 +452,30 @@ impl Session {
                             let mut joined = Vec::new();
                             if !zmodem_tail.is_empty() {
                                 let mut edge = zmodem_tail.clone();
-                                edge.extend_from_slice(&chunk[..chunk.len().min(crate::zmodem::SIGNATURE_LEN - 1)]);
+                                edge.extend_from_slice(&raw[..raw.len().min(crate::zmodem::SIGNATURE_LEN - 1)]);
                                 match crate::zmodem::detect(&edge) {
                                     crate::zmodem::Detect::Receive(a) | crate::zmodem::Detect::Send(a)
                                         if a < zmodem_tail.len() =>
                                     {
                                         joined = zmodem_tail[a..].to_vec();
-                                        joined.extend_from_slice(&chunk);
+                                        joined.extend_from_slice(raw);
                                     }
                                     _ => {}
                                 }
                             }
-                            let chunk = if joined.is_empty() { chunk } else { joined };
+                            let chunk: &[u8] = if joined.is_empty() { raw } else { &joined };
                             let keep = chunk.len().min(crate::zmodem::SIGNATURE_LEN - 1);
-                            zmodem_tail = chunk[chunk.len() - keep..].to_vec();
-                            match crate::zmodem::detect(&chunk) {
-                                crate::zmodem::Detect::None => show(&mut parser, &chunk),
+                            zmodem_tail.clear();
+                            zmodem_tail.extend_from_slice(&chunk[chunk.len() - keep..]);
+                            match crate::zmodem::detect(chunk) {
+                                crate::zmodem::Detect::None => show(chunk),
                                 d => {
                                     zmodem_tail.clear();
                                     let at = match d {
                                         crate::zmodem::Detect::Receive(a) | crate::zmodem::Detect::Send(a) => a,
                                         crate::zmodem::Detect::None => 0,
                                     };
-                                    show(&mut parser, &chunk[..at]);
+                                    show(&chunk[..at]);
                                     let _ = ui_r.send(SessionEvent::Wakeup);
                                     let rest = run_zmodem(
                                         d,
@@ -377,17 +486,20 @@ impl Session {
                                         &ui_r,
                                         &pick_rx,
                                         &mut |text: &str| {
-                                            let mut t = term_r.lock();
-                                            parser.advance(&mut *t, text.as_bytes());
+                                            let mut t = term_r.lock().unwrap_or_else(|e| e.into_inner());
+                                            t.vt_write(text.as_bytes());
                                             drop(t);
                                             let _ = ui_r.send(SessionEvent::Wakeup);
                                         },
                                     );
-                                    show(&mut parser, &rest);
+                                    show(&rest);
                                 }
                             }
-                            // Coalescing happens on the UI side.
-                            let _ = ui_r.send(SessionEvent::Wakeup);
+                            // Coalescing happens on the UI side; skip wakeups while
+                            // synchronized output (DEC mode 2026) holds rendering.
+                            if !render_hold_active(&hold_r, &hold_since_r) {
+                                let _ = ui_r.send(SessionEvent::Wakeup);
+                            }
                         }
                     }
                 }
@@ -410,6 +522,8 @@ impl Session {
 
         Self {
             term,
+            render_hold,
+            render_hold_since,
             to_backend: backend_tx,
             resizer,
             size,
@@ -424,6 +538,7 @@ impl Session {
             link: Link::default(),
             ui: ui_tx.clone(),
             reported_cwd,
+            secret_prompt: Arc::new(AtomicBool::new(false)),
             script: Vec::new(),
             terminal: Default::default(),
             shared,
@@ -432,24 +547,50 @@ impl Session {
         }
     }
 
+    /// True while synchronized output (DEC mode 2026) is actively holding frames,
+    /// with a 150 ms safety ceiling so a crashed app can never freeze the view.
+    pub fn is_render_held(&self) -> bool {
+        render_hold_active(&self.render_hold, &self.render_hold_since)
+    }
+
+    /// True when the local PTY or Rusty's own interactive prompt is awaiting a password.
+    pub fn is_password_prompt(&self) -> bool {
+        self.secret_prompt.load(Ordering::Relaxed) || self.resizer.is_password_prompt()
+    }
+
+    /// Encode the current terminal screen and scrollback for session persistence.
+    pub fn encode_snapshot(&self) -> Option<Vec<u8>> {
+        self.term.lock().unwrap_or_else(|e| e.into_inner()).encode_snapshot()
+    }
+
+    /// Plain text currently visible on screen (used by tests and diagnostics).
+    #[allow(dead_code)]
+    pub fn screen_text(&self) -> String {
+        self.term.lock().unwrap_or_else(|e| e.into_inner()).format_plain()
+    }
+
     /// Sends repaint requests to the view (for remote desktops).
     pub fn waker(&self) -> flume::Sender<SessionEvent> {
         self.ui.clone()
     }
 
-    /// Re-apply scrollback / cursor settings if they changed.
-    pub fn refresh_settings(&mut self) {
+    /// Re-apply scrollback, cursor and theme settings if they changed.
+    pub fn refresh_settings(&mut self) -> bool {
         let g = crate::settings::generation();
         if g != self.settings_gen {
             self.settings_gen = g;
-            self.term.lock().set_options(term_config(&self.terminal));
+            let mut t = self.term.lock().unwrap_or_else(|e| e.into_inner());
+            apply_term_settings(&mut t, &self.terminal);
+            return true;
         }
+        false
     }
 
-    /// Apply the profile's terminal options: scrollback and session log.
+    /// Apply the profile's terminal options: scrollback, theme and session log.
     pub fn set_terminal(&mut self, opts: crate::term_options::TermOptions, title: &str) {
-        if opts.scrollback > 0 {
-            self.term.lock().set_options(term_config(&opts));
+        {
+            let mut t = self.term.lock().unwrap_or_else(|e| e.into_inner());
+            apply_term_settings(&mut t, &opts);
         }
         if opts.log && self.remote.is_none() {
             let dir = opts.log_folder();
@@ -516,15 +657,26 @@ impl Session {
     }
 
     /// Spawn the user's login shell in a local PTY.
+    #[cfg(test)]
     pub fn local_shell(size: GridSize, opts: &crate::profiles::LocalOpts) -> Result<Self> {
+        Self::local_shell_with_snapshot(size, opts, None)
+    }
+
+    /// Spawn the user's login shell in a local PTY, optionally pre-populating
+    /// screen & scrollback from a saved snapshot before the shell writes.
+    pub fn local_shell_with_snapshot(
+        size: GridSize,
+        opts: &crate::profiles::LocalOpts,
+        snapshot: Option<&[u8]>,
+    ) -> Result<Self> {
         let pty = native_pty_system().openpty(PtySize {
             rows: size.rows,
             cols: size.cols,
             pixel_width: 0,
             pixel_height: 0,
         })?;
-        let configured_default = crate::settings::get().default_shell;
-        let configured_default = configured_default.trim();
+        let st = crate::settings::get();
+        let configured_default = st.default_shell.trim();
         let shell_override: Option<String> = opts
             .shell
             .as_deref()
@@ -538,36 +690,37 @@ impl Session {
                         .to_string()
                 })
             });
-        let mut cmd = match shell_override.as_deref() {
-            Some(shell) => {
-                let mut c = CommandBuilder::new(shell);
-                if !opts.args.is_empty() {
-                    c.args(&opts.args);
-                } else if !opts.no_login && crate::profiles::is_login_shell_bin(shell) {
-                    c.arg("-l");
-                }
-                if !opts.env.iter().any(|(k, _)| k == "SHELL") {
-                    c.env("SHELL", shell);
-                }
-                c
-            }
-            None if opts.no_login => {
-                let shell = crate::settings::effective_default_shell();
-                let mut c = CommandBuilder::new(&shell);
-                c.env("SHELL", &shell);
-                c
-            }
-            None => CommandBuilder::new_default_prog(),
-        };
+        let effective_shell = shell_override.unwrap_or_else(crate::settings::effective_default_shell);
+        let want_login = !opts.no_login && crate::profiles::is_login_shell_bin(&effective_shell);
+        let mut cmd = CommandBuilder::new(&effective_shell);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
         cmd.env("TERM_PROGRAM", "Rusty");
+        if !opts.env.iter().any(|(k, _)| k == "SHELL") {
+            cmd.env("SHELL", &effective_shell);
+        }
         // Launched from Finder there is no LANG: UTF-8 would break.
         if std::env::var_os("LANG").is_none_or(|v| v.is_empty()) {
             cmd.env("LANG", default_lang());
         }
         for (k, v) in &opts.env {
             cmd.env(k, v);
+        }
+        let si_handled_args = if st.shell_integration {
+            crate::shell_integration::configure_command(
+                &mut cmd,
+                &effective_shell,
+                want_login,
+                !opts.args.is_empty(),
+                &opts.env,
+            )
+        } else {
+            false
+        };
+        if !opts.args.is_empty() {
+            cmd.args(&opts.args);
+        } else if want_login && !si_handled_args {
+            cmd.arg("-l");
         }
         match opts.cwd.as_ref().filter(|d| d.is_dir()) {
             Some(dir) => cmd.cwd(dir),
@@ -597,7 +750,7 @@ impl Session {
             child: std::sync::Mutex::new(Some(child)),
             closed,
         });
-        let mut s = Self::from_streams(size, reader, writer, resizer);
+        let mut s = Self::from_streams_with_snapshot(size, reader, writer, resizer, snapshot);
         s.launch = Some(crate::profiles::Launch::Local(opts.clone()));
         s.pid = pid;
         let startup = opts.startup_command.trim();
@@ -621,8 +774,10 @@ impl Session {
     }
 
     pub fn write_to_screen(&self, text: impl AsRef<[u8]>) {
-        let mut parser: Processor = Processor::new();
-        parser.advance(&mut *self.term.lock(), text.as_ref());
+        self.term
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .vt_write(text.as_ref());
     }
 
     pub fn write(&self, bytes: impl Into<Vec<u8>>) {
@@ -695,7 +850,10 @@ impl Session {
             return;
         }
         self.size = size;
-        self.term.lock().resize(size);
+        self.term
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .resize(size.cols, size.rows, cell_w as u32, cell_h as u32);
         self.resizer.resize(size, cell_w, cell_h);
     }
 }
@@ -789,6 +947,19 @@ impl Resizer for LocalPty {
     fn exit_code(&self) -> Option<u32> {
         let mut child = self.child.lock().unwrap_or_else(|e| e.into_inner());
         child.as_mut()?.try_wait().ok().flatten().map(|s| s.exit_code())
+    }
+
+    fn is_password_prompt(&self) -> bool {
+        let Some(fd) = self.master.as_ref().and_then(|m| m.as_raw_fd()) else {
+            return false;
+        };
+        let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+        // SAFETY: `fd` is the open PTY master descriptor; `termios` is initialized by `tcgetattr`.
+        if unsafe { libc::tcgetattr(fd, termios.as_mut_ptr()) } != 0 {
+            return false;
+        }
+        let t = unsafe { termios.assume_init() };
+        (t.c_lflag & libc::ICANON) != 0 && (t.c_lflag & libc::ECHO) == 0
     }
 }
 
@@ -914,21 +1085,16 @@ fn run_zmodem(
     }
 }
 
-fn term_config(opts: &crate::term_options::TermOptions) -> Config {
-    use alacritty_terminal::vte::ansi::{CursorShape, CursorStyle};
+fn apply_term_settings(term: &mut Terminal, opts: &crate::term_options::TermOptions) {
     let st = crate::settings::get();
-    Config {
-        scrolling_history: opts.scrollback_or(st.scrollback),
-        default_cursor_style: CursorStyle {
-            shape: match st.cursor {
-                crate::settings::CursorKind::Block => CursorShape::Block,
-                crate::settings::CursorKind::Beam => CursorShape::Beam,
-                crate::settings::CursorKind::Underline => CursorShape::Underline,
-            },
-            blinking: false,
-        },
-        ..Config::default()
-    }
+    term.set_scrollback_lines(opts.scrollback_or(st.scrollback));
+    let shape = match st.cursor {
+        crate::settings::CursorKind::Block => CursorShape::Block,
+        crate::settings::CursorKind::Beam => CursorShape::Bar,
+        crate::settings::CursorKind::Underline => CursorShape::Underline,
+    };
+    term.set_default_cursor(shape, false);
+    term.apply_theme(opts.theme());
 }
 
 /// e.g. "es_ES.UTF-8" from the macOS locale (cached once).
@@ -993,67 +1159,6 @@ pub fn process_cwd(pid: u32) -> Option<std::path::PathBuf> {
     }
 }
 
-/// Find an OSC 7 cwd report (`ESC ] 7 ; file://host/path BEL|ST`) in a chunk.
-pub fn sniff_osc7(buf: &[u8]) -> Option<String> {
-    let start = buf.windows(4).rposition(|w| w == b"\x1b]7;")? + 4;
-    let rest = &buf[start..];
-    let end = rest.iter().position(|&b| b == 0x07 || b == 0x1b)?;
-    let url = std::str::from_utf8(&rest[..end]).ok()?;
-    let path = url.strip_prefix("file://")?;
-    let path = &path[path.find('/')?..];
-    Some(percent_decode(path))
-}
-
-/// The part of `buf` that may be the beginning of an OSC 7 report whose end
-/// has not arrived yet (empty when there is none).
-fn osc7_unfinished(buf: &[u8]) -> Vec<u8> {
-    const START: &[u8] = b"\x1b]7;";
-    const MAX: usize = 4096;
-    if let Some(at) = buf.windows(START.len()).rposition(|w| w == START) {
-        let rest = &buf[at + START.len()..];
-        let open = !rest.iter().any(|&b| b == 0x07 || b == 0x1b);
-        return if open && buf.len() - at <= MAX {
-            buf[at..].to_vec()
-        } else {
-            Vec::new()
-        };
-    }
-    // The introducer itself may be cut in the middle.
-    (1..START.len())
-        .rev()
-        .find(|&n| buf.ends_with(&START[..n]))
-        .map(|n| buf[buf.len() - n..].to_vec())
-        .unwrap_or_default()
-}
-
-fn hex_val(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
-fn percent_decode(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'%'
-            && i + 2 < b.len()
-            && let (Some(hi), Some(lo)) = (hex_val(b[i + 1]), hex_val(b[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(b[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1086,15 +1191,72 @@ mod tests {
 
     #[test]
     fn osc7() {
-        assert_eq!(
-            sniff_osc7(b"x\x1b]7;file://web1/var/log\x07$ ").as_deref(),
-            Some("/var/log")
+        struct NoResize;
+        impl Resizer for NoResize {
+            fn resize(&self, _: GridSize, _: u16, _: u16) {}
+        }
+        let s = Session::from_streams(
+            GridSize { cols: 80, rows: 10 },
+            Box::new(std::io::empty()),
+            Box::new(std::io::sink()),
+            Box::new(NoResize),
         );
-        assert_eq!(
-            sniff_osc7(b"\x1b]7;file://h/home/ana/Mis%20cosas\x1b\\").as_deref(),
-            Some("/home/ana/Mis cosas")
+        s.write_to_screen(b"x\x1b]7;file://web1/var/log\x07$ ");
+        assert_eq!(s.reported_cwd.lock().unwrap().as_deref(), Some("/var/log"));
+        s.write_to_screen(b"\x1b]7;file://h/home/ana/Mis%20cosas\x1b\\");
+        assert_eq!(s.reported_cwd.lock().unwrap().as_deref(), Some("/home/ana/Mis cosas"));
+    }
+
+    /// An app that starts synchronized output and never ends it must not freeze
+    /// the view: the watchdog wakes the UI once the safety ceiling has passed.
+    #[test]
+    fn unreleased_sync_output_still_wakes_ui() {
+        struct NoResize;
+        impl Resizer for NoResize {
+            fn resize(&self, _: GridSize, _: u16, _: u16) {}
+        }
+        let s = Session::from_streams(
+            GridSize { cols: 80, rows: 10 },
+            Box::new(std::io::empty()),
+            Box::new(std::io::sink()),
+            Box::new(NoResize),
         );
-        assert_eq!(sniff_osc7(b"no osc here"), None);
+        // Let the reader hit EOF so its own events are out of the way.
+        std::thread::sleep(Duration::from_millis(50));
+        while s.events.try_recv().is_ok() {}
+
+        let start = Instant::now();
+        s.write_to_screen(b"\x1b[?2026hframe without end");
+        assert!(s.is_render_held());
+        let woke = loop {
+            match s.events.recv_timeout(Duration::from_secs(2)) {
+                Ok(SessionEvent::Wakeup) => break start.elapsed(),
+                Ok(_) => {}
+                Err(e) => panic!("no wakeup after an unreleased hold: {e:?}"),
+            }
+        };
+        assert!(woke >= RENDER_HOLD_CEILING, "woke too early: {woke:?}");
+        assert!(!s.is_render_held());
+
+        // Subsequent normal holds followed by another unreleased hold still re-arm cleanly.
+        s.write_to_screen(b"\x1b[?2026l");
+        while s.events.try_recv().is_ok() {}
+        for _ in 0..5 {
+            s.write_to_screen(b"\x1b[?2026hshort\x1b[?2026l");
+        }
+        while s.events.try_recv().is_ok() {}
+        let start2 = Instant::now();
+        s.write_to_screen(b"\x1b[?2026hsecond unreleased");
+        assert!(s.is_render_held());
+        let woke2 = loop {
+            match s.events.recv_timeout(Duration::from_secs(2)) {
+                Ok(SessionEvent::Wakeup) => break start2.elapsed(),
+                Ok(_) => {}
+                Err(e) => panic!("no wakeup after second unreleased hold: {e:?}"),
+            }
+        };
+        assert!(woke2 >= RENDER_HOLD_CEILING, "second woke too early: {woke2:?}");
+        assert!(!s.is_render_held());
     }
 
     #[test]
@@ -1161,15 +1323,7 @@ mod tests {
         ]);
         let start = std::time::Instant::now();
         loop {
-            let text: String = {
-                use alacritty_terminal::index::{Column, Line, Point};
-                let t = s.term.lock();
-                let g = t.grid();
-                (0..g.screen_lines() as i32)
-                    .flat_map(|l| (0..g.columns()).map(move |c| (l, c)))
-                    .map(|(l, c)| g[Point::new(Line(l), Column(c))].c)
-                    .collect()
-            };
+            let text = s.screen_text();
             if text.contains("OK-ana-s3cr3t") {
                 break;
             }

@@ -1,6 +1,6 @@
 # Rusty
 
-Terminal nativa para macOS escrita en Rust (gpui + alacritty_terminal + russh), con perfiles
+Terminal nativa para macOS escrita en Rust (gpui + libghostty-vt + russh), con perfiles
 Local, SSH, Telnet, Serie, RDP y VNC, carpetas y SFTP.
 
 ## Instalar
@@ -20,6 +20,8 @@ Crea `dist/Rusty.app` (con icono). Arrástrala a Aplicaciones. Para desarrollo:
 | ⌘N | Nueva ventana |
 | ⌘W | Cerrar panel / pestaña (pregunta si hay algo en marcha) |
 | ⌘D / ⇧⌘D | Dividir a la derecha / abajo |
+| ⇧⌘↵ | Maximizar / restaurar el panel dividido activo |
+| ⌥⌘= | Igualar tamaños de los paneles divididos (también doble clic en el separador) |
 | ⌘[ / ⌘] | Panel anterior / siguiente |
 | ⇧⌘[ / ⇧⌘], ⌃Tab | Pestaña anterior / siguiente |
 | ⌘1…⌘9 | Ir a la pestaña N (⌘9 = última) |
@@ -27,6 +29,10 @@ Crea `dist/Rusty.app` (con icono). Arrástrala a Aplicaciones. Para desarrollo:
 | ⌘B | Mostrar / ocultar barra lateral |
 | ⇧⌘F | Panel SFTP de la pestaña SSH activa |
 | ⌘F | Buscar en el terminal (↑/Intro = más antiguo, ↓ = más reciente, Esc cierra) |
+| ⌘↑ / ⌘↓ | Saltar al prompt anterior / siguiente (OSC 133) |
+| ⇧⌘O | Seleccionar la salida del último comando (o clic derecho sobre una salida) |
+| ⌘+ / ⌘- / ⌘0 | Aumentar / reducir / restablecer el tamaño de letra del panel |
+| ⇧⌘L | Activar / desactivar el modo solo lectura del panel |
 | ⌘, | Ajustes |
 | ⌘M / ⌘H / ⌥⌘H | Minimizar / ocultar Rusty / ocultar las demás apps |
 | ⌘C / ⌘V / ⌘A / ⌘K | Copiar / pegar / seleccionar todo / limpiar |
@@ -44,13 +50,32 @@ Crea `dist/Rusty.app` (con icono). Arrástrala a Aplicaciones. Para desarrollo:
   nueva, cerrar las demás / las de la derecha.
 - Si hay muchas pestañas, la barra se desplaza; la activa siempre queda a la vista. Un punto
   ámbar en el icono indica que la conexión se está estableciendo y uno rojo que se ha caído.
-- Arrastra el separador entre paneles para cambiar su tamaño. Los paneles sin foco se
-  atenúan un poco (se desactiva en Ajustes → Apariencia).
+- Arrastra el separador entre paneles para cambiar su tamaño, o haz doble clic (o **⌥⌘=**)
+  para igualar las divisiones. **⇧⌘↵** maximiza temporalmente el panel activo. Los paneles sin
+  foco se atenúan un poco (se desactiva en Ajustes → Apariencia).
+- **Modo solo lectura** (**⇧⌘L** o menú contextual): bloquea teclado, pegado y clics al PTY
+  mientras sigues pudiendo seleccionar, copiar, buscar y hacer scroll.
+- **Pegado seguro**: antes de pegar varias líneas, comandos con salto de línea sin *bracketed
+  paste* o texto con secuencias de escape peligrosas (`\e[201~`), Rusty muestra una vista previa
+  para confirmar (**Intro**) o cancelar (**Esc**).
+- **Progreso y notificaciones**: las barras de progreso OSC 9;4 aparecen en el panel y en su
+  pestaña, y las notificaciones OSC 9 / 777 se muestran como notificaciones nativas de macOS.
+- El historial en reposo se comprime automáticamente en segundo plano con LZ4.
 - La barra lateral y el panel SFTP se redimensionan arrastrando su borde.
 - Clic derecho en el terminal: copiar, pegar, buscar, dividir, SFTP, limpiar, cerrar
   (o pegar directamente, según Ajustes).
-- Al reabrir Rusty vuelven las ventanas (con su posición y tamaño), pestañas y divisiones
-  (los shells locales en su carpeta; las SSH se reconectan). Se desactiva en Ajustes.
+- **Integración automática de shell** (`zsh`, `bash` y `fish`, activada por defecto en
+  Ajustes → Comportamiento): inyecta seguimiento de carpeta OSC 7 y marcas de prompt OSC 133
+  sin modificar `~/.zshrc` ni `~/.bashrc`. Permite saltar entre prompts (**⌘↑** / **⌘↓**),
+  seleccionar la salida de un comando (**⇧⌘O** o clic derecho) y recibir una notificación
+  nativa de macOS al terminar comandos largos en pestañas sin foco.
+- **Entrada segura automática**: al escribir contraseñas en un PTY local (`sudo`, `ssh`,
+  `passwd`…) o en los prompts de Rusty (SSH, VNC, RDP, VPN), se activa automáticamente el
+  *Secure Keyboard Input* de macOS (`EnableSecureEventInput`) y se libera al salir o perder foco.
+- Al reabrir Rusty vuelven las ventanas (con su posición y tamaño), pestañas, divisiones y
+  **el contenido de la pantalla e historial** (snapshots binarios de `libghostty-vt` en
+  `~/.config/rusty/snapshots/`, los shells locales en su carpeta y las SSH reconectadas). Se
+  desactiva en Ajustes.
 - Si una conexión SSH, Telnet o serie se cae, la pestaña no se cierra: **R** o **Intro**
   reconecta y **Esc** cierra la pestaña. Las demás teclas se ignoran.
 - Antes de cerrar un panel, pestaña o ventana, o de salir, Rusty pregunta si hay un programa
@@ -59,11 +84,14 @@ Crea `dist/Rusty.app` (con icono). Arrástrala a Aplicaciones. Para desarrollo:
 ## Ajustes (⌘,)
 
 34 temas: 14 de color fijo (Rusty, Obsidian, Catppuccin Mocha/Latte, Dracula, Nord,
-Gruvbox, Solarized, One Dark, Tokyo Night…) y 20 con fondo de gradiente animado. Además:
-fuente, tamaño, interlineado, cursor, opacidad con desenfoque, copiar al seleccionar,
-clic derecho, reabrir sesión, historial, confirmar antes de cerrar y **Option como tecla
-Meta** (⌥B, ⌥F… envían Esc + tecla, útil en bash, zsh y emacs). Se aplican al momento y se
-guardan en `~/.config/rusty/settings.toml`.
+Gruvbox, Solarized, One Dark, Tokyo Night…) y 20 con fondo de gradiente animado, con modo
+automático **Claro/Oscuro siguiendo macOS** (eligiendo un tema distinto para cada modo).
+Además: **contraste mínimo WCAG** (3:1, AA 4.5:1, AAA 7:1), fuente, tamaño, interlineado,
+cursor, opacidad con desenfoque, copiar al seleccionar, **ocultar puntero al escribir**,
+clic derecho, reabrir sesión con historial, historial, integración automática de shell,
+avisos tras comandos largos, confirmar antes de cerrar y **Option como tecla Meta** (⌥B,
+⌥F… envían Esc + tecla, útil en bash, zsh y emacs). Se aplican al momento y se guardan en
+`~/.config/rusty/settings.toml`.
 
 **Idioma**: la interfaz está en inglés por defecto; en Ajustes › Behavior › Language se cambia
 a español (los menús de la barra se actualizan en un par de segundos).

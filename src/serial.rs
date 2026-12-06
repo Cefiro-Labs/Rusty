@@ -353,11 +353,23 @@ fn open_port(device: &str, baud: u32, o: &SerialOptions) -> std::io::Result<File
     }
 }
 
+#[cfg(test)]
 pub fn connect_session(device: String, baud: u32, opts: SerialOptions) -> Session {
+    connect_session_with_snapshot(device, baud, opts, None)
+}
+
+/// Opens the connection, restoring a saved screen and scrollback first,
+/// before anything the port prints.
+pub fn connect_session_with_snapshot(
+    device: String,
+    baud: u32,
+    opts: SerialOptions,
+    snapshot: Option<&[u8]>,
+) -> Session {
     let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
     let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
     let (break_tx, break_rx) = flume::unbounded::<()>();
-    let mut session = Session::from_streams(
+    let mut session = Session::from_streams_with_snapshot(
         GridSize { cols: 80, rows: 24 },
         Box::new(ChanReader {
             rx: screen_rx,
@@ -365,6 +377,7 @@ pub fn connect_session(device: String, baud: u32, opts: SerialOptions) -> Sessio
         }),
         Box::new(ChanWriter(keys_tx)),
         Box::new(NoResize),
+        snapshot,
     );
     session.launch = Some(Launch::Serial {
         device: device.clone(),
@@ -604,9 +617,6 @@ mod tests {
     use std::os::fd::FromRawFd;
     use std::time::{Duration, Instant};
 
-    use alacritty_terminal::grid::Dimensions;
-    use alacritty_terminal::index::{Column, Line, Point};
-
     /// A pseudo-terminal pair stands in for a USB serial adapter.
     #[test]
     fn talks_to_a_pty() {
@@ -629,18 +639,7 @@ mod tests {
         };
         let mut master = unsafe { std::fs::File::from_raw_fd(master) };
         let s = super::connect_session(slave_path.clone(), 9600, Default::default());
-        let screen = || {
-            let t = s.term.lock();
-            let g = t.grid();
-            (0..g.screen_lines() as i32)
-                .map(|l| {
-                    (0..g.columns())
-                        .map(|c| g[Point::new(Line(l), Column(c))].c)
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        let screen = || s.screen_text();
         let start = Instant::now();
         while !screen().contains("Connected") {
             assert!(start.elapsed() < Duration::from_secs(5), "{}", screen());
@@ -666,11 +665,7 @@ mod tests {
         let s = super::connect_session("/dev/cu.no-existe".into(), 9600, Default::default());
         let start = Instant::now();
         loop {
-            let text: String = {
-                let t = s.term.lock();
-                let g = t.grid();
-                (0..g.columns()).map(|c| g[Point::new(Line(0), Column(c))].c).collect()
-            };
+            let text = s.screen_text();
             if text.contains("Couldn't open") {
                 break;
             }

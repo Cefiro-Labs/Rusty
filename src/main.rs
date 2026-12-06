@@ -21,11 +21,13 @@ mod rdp_client;
 mod remote;
 mod saml;
 mod script;
+mod secure_input;
 mod serial;
 mod session;
 mod settings;
 mod settings_dialog;
 mod sftp_panel;
+mod shell_integration;
 mod sidebar;
 mod ssh;
 mod ssh_config;
@@ -40,16 +42,20 @@ mod theme;
 mod ui;
 mod vmd;
 mod vnc_client;
+mod vt;
 mod workspace;
 mod x11;
 mod zmodem;
 
 use gpui::*;
-use terminal_view::{ClearBuffer, Copy, Find, Paste, SelectAll, SendBreak};
+use terminal_view::{
+    ClearBuffer, Copy, Find, JumpToNextPrompt, JumpToPrevPrompt, Paste, SelectAll, SelectLastOutput, SendBreak,
+    ToggleReadOnly, ZoomIn, ZoomOut, ZoomReset,
+};
 use workspace::{
-    About, CloseActive, ConnectGateway, DisconnectGateway, Hide, HideOthers, Minimize, NewTab, NewWindow, NextTab,
-    OpenSettings, OpenVmSettings, PrevTab, QuickConnect, Quit, ShowAll, SplitDown, SplitRight, ToggleSftp,
-    ToggleSidebar, Zoom,
+    About, CloseActive, ConnectGateway, DisconnectGateway, EqualizeSplits, Hide, HideOthers, Minimize, NewTab,
+    NewWindow, NextTab, OpenSettings, OpenVmSettings, PrevTab, QuickConnect, Quit, ShowAll, SplitDown, SplitRight,
+    ToggleSftp, ToggleSidebar, ToggleSplitZoom, Zoom,
 };
 
 fn load_system_mono_fonts(cx: &App) {
@@ -105,10 +111,12 @@ fn install_menus(gateways: &[gateway::Gateway], cx: &mut App) {
                 MenuItem::os_action(tr!("Copy"), Copy, OsAction::Copy),
                 MenuItem::os_action(tr!("Paste"), Paste, OsAction::Paste),
                 MenuItem::os_action(tr!("Select All"), SelectAll, OsAction::SelectAll),
+                MenuItem::action(tr!("Select Command Output"), SelectLastOutput),
                 MenuItem::separator(),
                 MenuItem::action(tr!("Find…"), Find),
                 MenuItem::action(tr!("Clear Buffer"), ClearBuffer),
                 MenuItem::separator(),
+                MenuItem::action(tr!("Read-Only Mode"), ToggleReadOnly),
                 MenuItem::action(tr!("Send BREAK (serial)"), SendBreak),
             ],
         },
@@ -117,6 +125,16 @@ fn install_menus(gateways: &[gateway::Gateway], cx: &mut App) {
             items: vec![
                 MenuItem::action(tr!("Sidebar"), ToggleSidebar),
                 MenuItem::action(tr!("Files (SFTP)"), ToggleSftp),
+                MenuItem::separator(),
+                MenuItem::action(tr!("Zoom In"), ZoomIn),
+                MenuItem::action(tr!("Zoom Out"), ZoomOut),
+                MenuItem::action(tr!("Actual Size"), ZoomReset),
+                MenuItem::separator(),
+                MenuItem::action(tr!("Zoom Pane"), ToggleSplitZoom),
+                MenuItem::action(tr!("Equalize Panes"), EqualizeSplits),
+                MenuItem::separator(),
+                MenuItem::action(tr!("Previous Prompt"), JumpToPrevPrompt),
+                MenuItem::action(tr!("Next Prompt"), JumpToNextPrompt),
             ],
         },
         gateways_menu(gateways),
@@ -220,6 +238,11 @@ fn main() {
         vmd::run_daemon();
     }
     Application::new().with_assets(icons::Assets).run(|cx: &mut App| {
+        let dark = matches!(
+            cx.window_appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        let _ = settings::set_system_dark(dark);
         load_system_mono_fonts(cx);
         workspace::bind_keys(cx);
         menu::install_keyboard(cx);
