@@ -154,6 +154,8 @@ pub struct Remote {
     pub cmd_as_ctrl: AtomicBool,
     /// One remote pixel per point, panned with the pointer, instead of fitted.
     pub actual_size: AtomicBool,
+    /// Watch-only session (no keyboard or mouse goes to the server).
+    pub view_only: AtomicBool,
     /// The remote pointer, drawn locally where the mouse is.
     pub cursor: Mutex<Option<RemoteCursor>>,
     wake: flume::Sender<SessionEvent>,
@@ -197,6 +199,7 @@ impl Remote {
             offer_clipboard: AtomicBool::new(false),
             cmd_as_ctrl: AtomicBool::new(false),
             actual_size: AtomicBool::new(false),
+            view_only: AtomicBool::new(false),
             cursor: Mutex::new(None),
             wake,
         });
@@ -224,6 +227,158 @@ impl Remote {
     /// Pane size in points and its backing scale.
     pub fn pane(&self) -> (f32, f32, f32) {
         *self.viewport.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Replace the local macOS pointer with a 1×1 transparent `NSCursor` so only
+/// the remote desktop cursor is visible over an active RDP/VNC screen.
+///
+/// Unlike `[NSCursor setHiddenUntilMouseMoves:YES]` (what GPUI 0.2 uses for
+/// `CursorStyle::None`), a transparent `NSCursor` stays invisible while moving
+/// the mouse and automatically resets whenever the pointer leaves the window
+/// or GPUI sets another cursor style.
+pub fn hide_local_cursor() {
+    #[cfg(target_os = "macos")]
+    mac_cursor::set_transparent();
+}
+
+/// Restore the default arrow cursor if our transparent remote cursor is still
+/// active (leaving any cursor already set by GPUI untouched).
+pub fn restore_local_cursor() {
+    #[cfg(target_os = "macos")]
+    mac_cursor::restore_if_transparent();
+}
+
+#[cfg(target_os = "macos")]
+mod mac_cursor {
+    use std::ffi::{c_char, c_void};
+    use std::sync::OnceLock;
+
+    /// 1×1 fully-transparent RGBA8 PNG (`[0, 0, 0, 0]`).
+    pub(super) const TRANSPARENT_PNG_1X1: [u8; 68] = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00,
+        0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00,
+        0x0b, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x00, 0x02, 0x00, 0x00, 0x05, 0x00, 0x01, 0x7a, 0x5e,
+        0xab, 0x3f, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    type Id = *mut c_void;
+    type Sel = *mut c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct NSPoint {
+        x: f64,
+        y: f64,
+    }
+
+    #[link(name = "AppKit", kind = "framework")]
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+        fn objc_msgSend();
+    }
+
+    struct CursorPtr(Id);
+    // SAFETY: only accessed from the AppKit main thread (GPUI UI callbacks).
+    unsafe impl Send for CursorPtr {}
+    unsafe impl Sync for CursorPtr {}
+
+    static TRANSPARENT: OnceLock<CursorPtr> = OnceLock::new();
+
+    unsafe fn msg_id(obj: Id, sel: Sel) -> Id {
+        let f: unsafe extern "C" fn(Id, Sel) -> Id = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { f(obj, sel) }
+    }
+
+    unsafe fn msg_void(obj: Id, sel: Sel) {
+        let f: unsafe extern "C" fn(Id, Sel) = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { f(obj, sel) }
+    }
+
+    pub(super) unsafe fn transparent_cursor() -> Id {
+        TRANSPARENT
+            .get_or_init(|| unsafe {
+                let pool = objc_autoreleasePoolPush();
+                let ns_data = objc_getClass(c"NSData".as_ptr());
+                let ns_image = objc_getClass(c"NSImage".as_ptr());
+                let ns_cursor = objc_getClass(c"NSCursor".as_ptr());
+                if ns_data.is_null() || ns_image.is_null() || ns_cursor.is_null() {
+                    objc_autoreleasePoolPop(pool);
+                    return CursorPtr(std::ptr::null_mut());
+                }
+
+                let data_fn: unsafe extern "C" fn(Id, Sel, *const c_void, usize) -> Id =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                let data = data_fn(
+                    ns_data,
+                    sel_registerName(c"dataWithBytes:length:".as_ptr()),
+                    TRANSPARENT_PNG_1X1.as_ptr().cast(),
+                    TRANSPARENT_PNG_1X1.len(),
+                );
+                if data.is_null() {
+                    objc_autoreleasePoolPop(pool);
+                    return CursorPtr(std::ptr::null_mut());
+                }
+
+                let alloc_sel = sel_registerName(c"alloc".as_ptr());
+                let init_data_fn: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                let img = init_data_fn(
+                    msg_id(ns_image, alloc_sel),
+                    sel_registerName(c"initWithData:".as_ptr()),
+                    data,
+                );
+                if img.is_null() {
+                    objc_autoreleasePoolPop(pool);
+                    return CursorPtr(std::ptr::null_mut());
+                }
+
+                let init_cursor_fn: unsafe extern "C" fn(Id, Sel, Id, NSPoint) -> Id =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                let cursor = init_cursor_fn(
+                    msg_id(ns_cursor, alloc_sel),
+                    sel_registerName(c"initWithImage:hotSpot:".as_ptr()),
+                    img,
+                    NSPoint { x: 0.0, y: 0.0 },
+                );
+                // `NSCursor` retains the image; balance our `alloc`/`initWithData:`.
+                msg_void(img, sel_registerName(c"release".as_ptr()));
+                objc_autoreleasePoolPop(pool);
+                CursorPtr(cursor)
+            })
+            .0
+    }
+
+    pub fn set_transparent() {
+        unsafe {
+            let cursor = transparent_cursor();
+            if !cursor.is_null() {
+                msg_void(cursor, sel_registerName(c"set".as_ptr()));
+            }
+        }
+    }
+
+    pub fn restore_if_transparent() {
+        unsafe {
+            let Some(CursorPtr(cursor)) = TRANSPARENT.get() else {
+                return;
+            };
+            if cursor.is_null() {
+                return;
+            }
+            let ns_cursor = objc_getClass(c"NSCursor".as_ptr());
+            let current = msg_id(ns_cursor, sel_registerName(c"currentCursor".as_ptr()));
+            if current == *cursor {
+                let arrow = msg_id(ns_cursor, sel_registerName(c"arrowCursor".as_ptr()));
+                if !arrow.is_null() {
+                    msg_void(arrow, sel_registerName(c"set".as_ptr()));
+                }
+            }
+        }
     }
 }
 
@@ -373,5 +528,16 @@ mod tests {
         // Clipped at the edge.
         s.blit(3, 0, 2, 1, &[9; 8]);
         assert_eq!(&s.bgra[12..16], &[9, 9, 9, 255]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn transparent_cursor_png_decodes_to_clear_pixel() {
+        let img = image::load_from_memory(&mac_cursor::TRANSPARENT_PNG_1X1)
+            .expect("valid 1x1 PNG")
+            .to_rgba8();
+        assert_eq!(img.dimensions(), (1, 1));
+        assert_eq!(img.get_pixel(0, 0).0, [0, 0, 0, 0]);
+        assert!(!unsafe { mac_cursor::transparent_cursor() }.is_null());
     }
 }

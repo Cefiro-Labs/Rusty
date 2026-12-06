@@ -325,8 +325,9 @@ Se guarda en texto plano en `profiles.toml`: para contraseñas mejor el Llavero.
 
 Perfiles de tipo **RDP** (Windows; IronRDP) y **VNC** (vnc-rs). El panel muestra primero la
 consola de conexión (contraseña, huella del servidor) y, al conectar, se convierte en el
-escritorio remoto, ajustado al panel. Las pestañas, divisiones y la restauración de sesión
-funcionan igual que con un terminal.
+escritorio remoto, ajustado al panel. Al pasar el ratón sobre la imagen remota (salvo en modo
+solo ver), el puntero local de macOS se oculta para ver únicamente el del escritorio remoto.
+Las pestañas, divisiones y la restauración de sesión funcionan igual que con un terminal.
 
 - **RDP**: TLS + NLA (CredSSP/NTLM). La primera vez muestra la huella SHA-256 de la clave
   del servidor y la recuerda en `~/.config/rusty/rdp_known_hosts`. En la pestaña

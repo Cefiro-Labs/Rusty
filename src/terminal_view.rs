@@ -132,6 +132,10 @@ pub struct TerminalView {
     remote_mods: Modifiers,
     /// Keys sent as key-down, to send their key-up.
     remote_keys: HashSet<String>,
+    /// True while the pointer is hovering the remote desktop pane (not behind a modal).
+    remote_hovered: bool,
+    /// True while the local macOS cursor is replaced with a transparent cursor over `video_rect`.
+    remote_over_video: bool,
     /// Highlighted words of the profile, and those currently on screen.
     words: Option<Regex>,
     words_visible: Vec<ViewportSpan>,
@@ -186,6 +190,9 @@ pub struct TerminalView {
 impl Drop for TerminalView {
     fn drop(&mut self) {
         crate::secure_input::release(self.secure_id);
+        if self.remote_over_video {
+            crate::remote::restore_local_cursor();
+        }
     }
 }
 
@@ -474,6 +481,10 @@ impl TerminalView {
                 let active = window.is_window_active();
                 if !active {
                     view.release_remote_input();
+                    if view.remote_over_video {
+                        view.remote_over_video = false;
+                        crate::remote::restore_local_cursor();
+                    }
                 }
                 let focused_here = active && view.focus.is_focused(window);
                 view.is_pane_focused = focused_here;
@@ -510,6 +521,8 @@ impl TerminalView {
             remote_buttons: 0,
             remote_mods: Modifiers::default(),
             remote_keys: Default::default(),
+            remote_hovered: false,
+            remote_over_video: false,
             words,
             words_visible: Vec::new(),
             flash_until: None,
@@ -795,6 +808,25 @@ impl TerminalView {
                 y,
                 buttons: self.remote_buttons,
             });
+        }
+    }
+
+    /// Hide the local macOS cursor with a transparent `NSCursor` while the
+    /// pointer is over an active, interactive remote desktop picture so only
+    /// the remote cursor is visible.
+    fn sync_remote_cursor(&mut self, r: &Remote, pos: Point<Pixels>, active: bool, cx: &mut Context<Self>) {
+        let want = active
+            && self.remote_hovered
+            && !r.view_only.load(std::sync::atomic::Ordering::Relaxed)
+            && self.video_rect.is_some_and(|rect| rect.contains(&pos));
+        if want {
+            crate::remote::hide_local_cursor();
+        } else if self.remote_over_video {
+            crate::remote::restore_local_cursor();
+        }
+        if want != self.remote_over_video {
+            self.remote_over_video = want;
+            cx.notify();
         }
     }
 
@@ -1546,6 +1578,8 @@ impl TerminalView {
         }
         window.focus(&self.focus);
         if let Some(r) = self.active_remote() {
+            self.remote_hovered = true;
+            self.sync_remote_cursor(&r, ev.position, window.is_window_active(), cx);
             if (r.clipboard_sync.load(std::sync::atomic::Ordering::Relaxed)
                 || r.offer_clipboard.load(std::sync::atomic::Ordering::Relaxed))
                 && let Some(t) = cx.read_from_clipboard().and_then(|c| c.text())
@@ -1631,12 +1665,14 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.mouse_hidden {
             self.mouse_hidden = false;
             cx.notify();
         }
         if let Some(r) = self.active_remote() {
+            self.remote_hovered = true;
+            self.sync_remote_cursor(&r, ev.position, window.is_window_active(), cx);
             self.remote_mouse(&r, ev.position);
             if r.actual_size.load(std::sync::atomic::Ordering::Relaxed)
                 || r.cursor.lock().unwrap_or_else(|e| e.into_inner()).is_some()
@@ -2864,7 +2900,12 @@ fn paint_cached_rows(
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(r) = self.active_remote() {
-            return self.render_remote(r, cx).into_any_element();
+            return self.render_remote(r, window, cx).into_any_element();
+        }
+        if self.remote_over_video || self.remote_hovered {
+            self.remote_hovered = false;
+            self.remote_over_video = false;
+            crate::remote::restore_local_cursor();
         }
         let th = self.session.terminal.theme();
         let own_theme = !self.session.terminal.theme.is_empty();
@@ -3325,14 +3366,35 @@ fn rusty_shortcut(k: &Keystroke) -> bool {
 
 impl TerminalView {
     /// The remote desktop, fitted to the pane.
-    fn render_remote(&mut self, r: Arc<Remote>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_remote(&mut self, r: Arc<Remote>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let entity = cx.entity();
         let focus = self.focus.clone();
         let rp = r.clone();
-        let has_cursor = r.cursor.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let view_only = r.view_only.load(std::sync::atomic::Ordering::Relaxed);
+        let mouse = window.mouse_position();
+        let over_video = !view_only
+            && self.remote_hovered
+            && window.is_window_active()
+            && self.video_rect.is_some_and(|rect| rect.contains(&mouse));
+        self.remote_over_video = over_video;
+        if over_video {
+            crate::remote::hide_local_cursor();
+        } else {
+            crate::remote::restore_local_cursor();
+        }
         div()
             .id("remote")
             .track_focus(&self.focus)
+            .on_hover(cx.listener(|v, &hovered, window, cx| {
+                v.remote_hovered = hovered;
+                if let Some(r) = v.active_remote() {
+                    v.sync_remote_cursor(&r, window.mouse_position(), window.is_window_active(), cx);
+                } else if v.remote_over_video {
+                    v.remote_over_video = false;
+                    crate::remote::restore_local_cursor();
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(Self::on_key))
             .on_key_up(cx.listener(Self::on_key_up))
             .on_modifiers_changed(cx.listener(|v, ev: &ModifiersChangedEvent, _, _| {
@@ -3350,7 +3412,11 @@ impl TerminalView {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .size_full()
             .bg(black())
-            .when(has_cursor, |d| d.cursor(CursorStyle::None))
+            .cursor(if over_video {
+                CursorStyle::None
+            } else {
+                CursorStyle::Arrow
+            })
             .child(
                 canvas(
                     {
@@ -3407,11 +3473,27 @@ impl TerminalView {
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
                             let _ = window.paint_image(dest, Corners::default(), img, 0, false);
                         });
-                        entity.update(cx, |v, _| v.video_rect = Some(dest));
+                        entity.update(cx, |v, cx| {
+                            v.video_rect = Some(dest);
+                            let want = v.remote_hovered
+                                && window.is_window_active()
+                                && !rp.view_only.load(std::sync::atomic::Ordering::Relaxed)
+                                && dest.contains(&mouse);
+                            if want != v.remote_over_video {
+                                v.remote_over_video = want;
+                                if want {
+                                    crate::remote::hide_local_cursor();
+                                } else {
+                                    crate::remote::restore_local_cursor();
+                                }
+                                cx.notify();
+                            }
+                        });
                         // The remote pointer, where the mouse is.
                         let cursor = rp.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        if let Some(c) = cursor
-                            && bounds.contains(&mouse)
+                        if !rp.view_only.load(std::sync::atomic::Ordering::Relaxed)
+                            && let Some(c) = cursor
+                            && dest.contains(&mouse)
                         {
                             let cached = entity.read(cx).cursor_img.clone();
                             let cimg = match cached {
