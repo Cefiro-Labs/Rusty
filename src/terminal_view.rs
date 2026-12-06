@@ -2081,11 +2081,15 @@ impl TerminalView {
             sw: p.source_width,
             sh: p.source_height,
         };
-        let needed: Vec<(KittyImageKey, u32, u64)> = self
+        let mut seen = HashSet::new();
+        let needed: Vec<(KittyImageKey, u32)> = self
             .kitty_placements
             .iter()
-            .map(|p| (key_of(p), p.image_id, p.generation))
-            .filter(|(key, _, generation)| self.kitty_images.get(key).is_none_or(|(g, _)| g != generation))
+            .filter_map(|p| {
+                let key = key_of(p);
+                (self.kitty_images.get(&key).is_none_or(|(g, _)| *g != p.generation) && seen.insert(key))
+                    .then_some((key, p.image_id))
+            })
             .collect();
         if !needed.is_empty() {
             // Decoding needs the terminal; take the lock again only for that.
@@ -2093,7 +2097,7 @@ impl TerminalView {
                 let term = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
                 needed
                     .into_iter()
-                    .filter_map(|(key, id, _)| term.kitty_image_rgba(id).map(|(w, h, g, rgba)| (key, g, w, h, rgba)))
+                    .filter_map(|(key, id)| term.kitty_image_rgba(id).map(|(w, h, g, rgba)| (key, g, w, h, rgba)))
                     .collect()
             };
             for (key, generation, iw, ih, rgba) in pending {
@@ -2961,10 +2965,15 @@ impl Render for TerminalView {
                 .child(format!("{} pt · ⌘0", eff_size.round() as i32))
                 .on_click(cx.listener(|v, _, _, cx| v.zoom_reset(cx)))
         });
+        let notice_bottom = if scrolled_up || self.font_size_delta.abs() > 0.01 {
+            px(48.)
+        } else {
+            px(14.)
+        };
         let clipboard_notice = self.clipboard_notice_until.is_some().then(|| {
             div()
                 .absolute()
-                .bottom(px(14.))
+                .bottom(notice_bottom)
                 .left_0()
                 .right_0()
                 .flex()

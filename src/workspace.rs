@@ -835,6 +835,7 @@ impl Workspace {
                 let title = match &launch {
                     Launch::Local(o)
                         if o.shell.as_deref().is_none_or(|s| s.trim().is_empty())
+                            && !title.contains('/')
                             && crate::profiles::is_login_shell_bin(&title) =>
                     {
                         None

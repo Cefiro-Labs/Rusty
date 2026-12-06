@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use portable_pty::CommandBuilder;
 
-const ZSH_ENV: &str = r#"# Rusty automatic zsh integration bootstrap (restores user ZDOTDIR immediately).
+const ZSH_ENV: &str = r#"# Rusty automatic zsh integration bootstrap (forwards user .zshenv, keeps ZDOTDIR until .zshrc).
 if [[ -n "${RUSTY_ORIG_ZDOTDIR+x}" ]]; then
     builtin export ZDOTDIR="$RUSTY_ORIG_ZDOTDIR"
     builtin unset RUSTY_ORIG_ZDOTDIR
@@ -22,17 +22,75 @@ fi
         builtin source -- "$_rusty_user_zshenv"
     fi
 } always {
-    if [[ -o interactive && -n "${RUSTY_SHELL_INTEGRATION_DIR:-}" ]]; then
-        builtin typeset _rusty_si="${RUSTY_SHELL_INTEGRATION_DIR}/zsh/rusty.zsh"
+    builtin unset _rusty_user_zshenv
+    if [[ -o interactive && -o rcs && -n "${RUSTY_SHELL_INTEGRATION_DIR:-}" ]]; then
+        if [[ -n "${ZDOTDIR+x}" ]]; then
+            builtin typeset -g _rusty_zdotdir_set=1
+            builtin typeset -g _rusty_zdotdir_val="$ZDOTDIR"
+        else
+            builtin typeset -g _rusty_zdotdir_set=0
+            builtin typeset -g _rusty_zdotdir_val=""
+        fi
+        builtin export ZDOTDIR="${RUSTY_SHELL_INTEGRATION_DIR}/zsh"
+    else
         builtin unset RUSTY_SHELL_INTEGRATION_DIR
+    fi
+}
+"#;
+
+const ZSH_PROFILE: &str = r#"# Rusty automatic zsh integration bootstrap (forwards login .zprofile before .zshrc).
+if (( ${_rusty_zdotdir_set:-0} )); then
+    builtin export ZDOTDIR="${_rusty_zdotdir_val:-}"
+else
+    builtin unset ZDOTDIR
+fi
+
+{
+    builtin typeset _rusty_user_zprofile="${ZDOTDIR:-$HOME}/.zprofile"
+    if [[ -f "$_rusty_user_zprofile" && -r "$_rusty_user_zprofile" ]]; then
+        builtin source -- "$_rusty_user_zprofile"
+    fi
+} always {
+    builtin unset _rusty_user_zprofile
+    if [[ -o interactive && -o rcs && -n "${RUSTY_SHELL_INTEGRATION_DIR:-}" ]]; then
+        if [[ -n "${ZDOTDIR+x}" ]]; then
+            _rusty_zdotdir_set=1
+            _rusty_zdotdir_val="$ZDOTDIR"
+        else
+            _rusty_zdotdir_set=0
+            _rusty_zdotdir_val=""
+        fi
+        builtin export ZDOTDIR="${RUSTY_SHELL_INTEGRATION_DIR}/zsh"
+    else
+        builtin unset _rusty_zdotdir_set _rusty_zdotdir_val RUSTY_SHELL_INTEGRATION_DIR
+    fi
+}
+"#;
+
+const ZSH_RC: &str = r#"# Rusty automatic zsh integration bootstrap (restores ZDOTDIR, sources user .zshrc, then hooks).
+if (( ${_rusty_zdotdir_set:-0} )); then
+    builtin export ZDOTDIR="${_rusty_zdotdir_val:-}"
+else
+    builtin unset ZDOTDIR
+fi
+builtin typeset _rusty_si_dir="${RUSTY_SHELL_INTEGRATION_DIR:-}"
+builtin unset _rusty_zdotdir_set _rusty_zdotdir_val RUSTY_SHELL_INTEGRATION_DIR
+
+{
+    builtin typeset _rusty_user_zshrc="${ZDOTDIR:-$HOME}/.zshrc"
+    if [[ -f "$_rusty_user_zshrc" && -r "$_rusty_user_zshrc" ]]; then
+        builtin source -- "$_rusty_user_zshrc"
+    fi
+} always {
+    builtin unset _rusty_user_zshrc
+    if [[ -n "${_rusty_si_dir:-}" ]]; then
+        builtin typeset _rusty_si="${_rusty_si_dir}/zsh/rusty.zsh"
         if [[ -f "$_rusty_si" && -r "$_rusty_si" ]]; then
             builtin source -- "$_rusty_si"
         fi
         builtin unset _rusty_si
-    else
-        builtin unset RUSTY_SHELL_INTEGRATION_DIR
     fi
-    builtin unset _rusty_user_zshenv
+    builtin unset _rusty_si_dir
 }
 "#;
 
@@ -55,9 +113,9 @@ _rusty_osc7() {
 _rusty_precmd() {
     builtin local st=$?
     builtin emulate -L zsh
-    # Run after the hooks that .zshrc and prompt themes add later, so the
-    # prompt marks wrap the final PS1.
-    if [[ "${precmd_functions[-1]}" != _rusty_precmd ]]; then
+    # Run after any hooks added later (e.g. lazy themes), so the prompt marks
+    # wrap the final PS1.
+    if [[ "${precmd_functions[-1]:-}" != _rusty_precmd ]]; then
         precmd_functions=(${precmd_functions:#_rusty_precmd} _rusty_precmd)
     fi
     if (( _rusty_si_cmd_active )); then
@@ -129,10 +187,8 @@ _rusty_si_at_prompt=0
 _rusty_osc7() {
     local host="${HOSTNAME:-localhost}"
     local dir="$PWD"
-    host="${host//$'\e'/}"
-    host="${host//$'\a'/}"
-    dir="${dir//$'\e'/}"
-    dir="${dir//$'\a'/}"
+    host="${host//[[:cntrl:]]/}"
+    dir="${dir//[[:cntrl:]]/}"
     dir="${dir//%/%25}"
     dir="${dir// /%20}"
     dir="${dir//#/%23}"
@@ -163,6 +219,10 @@ _rusty_prompt_ready() {
     return $st
 }
 
+_rusty_ret() {
+    return "$1"
+}
+
 _rusty_debug_trap() {
     [[ "$_rusty_si_at_prompt" == "1" ]] || return 0
     [[ "$BASH_COMMAND" == "_rusty_precmd"* ]] && return 0
@@ -171,10 +231,7 @@ _rusty_debug_trap() {
     local cmd="${BASH_COMMAND:0:200}"
     cmd="${cmd//%/%25}"
     cmd="${cmd//;/%3B}"
-    cmd="${cmd//$'\n'/%20}"
-    cmd="${cmd//$'\r'/%20}"
-    cmd="${cmd//$'\e'/}"
-    cmd="${cmd//$'\a'/}"
+    cmd="${cmd//[[:cntrl:]]/%20}"
     if [[ -n "$cmd" ]]; then
         printf '\e]133;C;cmdline_url=%s\a' "$cmd"
     else
@@ -184,7 +241,7 @@ _rusty_debug_trap() {
 }
 
 # Keep a DEBUG trap the user already had (bash-preexec, for example) and run
-# it after ours.
+# it after ours, preserving $? for the chained handler.
 _rusty_prev_debug_trap="$(trap -p DEBUG)"
 if [[ -n "$_rusty_prev_debug_trap" ]]; then
     # `trap -p` prints: trap -- 'command' DEBUG
@@ -193,7 +250,7 @@ if [[ -n "$_rusty_prev_debug_trap" ]]; then
     eval "_rusty_prev_debug_trap=$_rusty_prev_debug_trap"
 fi
 if [[ -n "$_rusty_prev_debug_trap" ]]; then
-    trap '_rusty_debug_trap; eval -- "$_rusty_prev_debug_trap"' DEBUG
+    trap '_rusty_rc=$?; _rusty_debug_trap; _rusty_ret "$_rusty_rc"; eval -- "$_rusty_prev_debug_trap"' DEBUG
 else
     trap '_rusty_debug_trap' DEBUG
 fi
@@ -201,10 +258,12 @@ fi
 if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
     PROMPT_COMMAND=(_rusty_precmd "${PROMPT_COMMAND[@]}" _rusty_prompt_ready)
 elif [[ -n "${PROMPT_COMMAND:-}" ]]; then
-    PROMPT_COMMAND="_rusty_precmd; ${PROMPT_COMMAND}
+    PROMPT_COMMAND="_rusty_precmd
+${PROMPT_COMMAND}
 _rusty_prompt_ready"
 else
-    PROMPT_COMMAND="_rusty_precmd; _rusty_prompt_ready"
+    PROMPT_COMMAND="_rusty_precmd
+_rusty_prompt_ready"
 fi
 "#;
 
@@ -274,6 +333,8 @@ pub fn base_dir() -> Option<PathBuf> {
 pub fn ensure_installed(root: &Path) -> std::io::Result<()> {
     let files = [
         (root.join("zsh/.zshenv"), ZSH_ENV),
+        (root.join("zsh/.zprofile"), ZSH_PROFILE),
+        (root.join("zsh/.zshrc"), ZSH_RC),
         (root.join("zsh/rusty.zsh"), ZSH_INTEGRATION),
         (root.join("bash/rusty.bash"), BASH_INTEGRATION),
         (root.join("fish/vendor_conf.d/rusty.fish"), FISH_INTEGRATION),
@@ -374,11 +435,183 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         ensure_installed(&dir).unwrap();
         assert!(dir.join("zsh/.zshenv").is_file());
+        assert!(dir.join("zsh/.zprofile").is_file());
+        assert!(dir.join("zsh/.zshrc").is_file());
         assert!(dir.join("zsh/rusty.zsh").is_file());
         assert!(dir.join("bash/rusty.bash").is_file());
         assert!(dir.join("fish/vendor_conf.d/rusty.fish").is_file());
         // Second call is a no-op and succeeds.
         ensure_installed(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn run_pty_transcript(cmd: CommandBuilder, script: &[(&str, &str)]) -> String {
+        use std::io::{Read, Write};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let pty = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .unwrap();
+        let mut child = pty.slave.spawn_command(cmd).unwrap();
+        drop(pty.slave);
+        let mut reader = pty.master.try_clone_reader().unwrap();
+        let mut writer = pty.master.take_writer().unwrap();
+
+        let (tx, rx) = mpsc::channel::<Vec<u8>>();
+        let reader_thread = std::thread::spawn(move || {
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                if tx.send(buf[..n].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut out = String::new();
+        let mut cursor = 0usize;
+        let mut wait_for = |needle: &str| {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            loop {
+                if let Some(pos) = out[cursor..].find(needle) {
+                    cursor += pos + needle.len();
+                    return;
+                }
+                let rem = deadline.saturating_duration_since(Instant::now());
+                assert!(!rem.is_zero(), "timed out waiting for {needle:?} in {out:?}");
+                match rx.recv_timeout(rem) {
+                    Ok(chunk) => out.push_str(&String::from_utf8_lossy(&chunk)),
+                    Err(e) => panic!("PTY closed while waiting for {needle:?} ({e:?}): {out:?}"),
+                }
+            }
+        };
+
+        for (expect, send) in script {
+            if !expect.is_empty() {
+                wait_for(expect);
+            }
+            if !send.is_empty() {
+                writer.write_all(send.as_bytes()).unwrap();
+                writer.flush().unwrap();
+            }
+        }
+        drop(writer);
+        let _ = child.wait();
+        drop(pty.master);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while let Ok(chunk) = rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            out.push_str(&String::from_utf8_lossy(&chunk));
+        }
+        let _ = reader_thread.join();
+        out
+    }
+
+    #[test]
+    fn zsh_first_prompt_keeps_osc133_with_theme_precmd() {
+        let root = std::env::temp_dir().join(format!("rusty-si-zsh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let si = root.join("si");
+        let home = root.join("home");
+        let custom_z = root.join("custom_z");
+        ensure_installed(&si).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&custom_z).unwrap();
+
+        std::fs::write(
+            home.join(".zshenv"),
+            format!("export ZDOTDIR=\"{}\"\necho \"<USER_ZSHENV>\"\n", custom_z.display()),
+        )
+        .unwrap();
+        std::fs::write(custom_z.join(".zprofile"), "echo \"<USER_ZPROFILE:$ZDOTDIR>\"\n").unwrap();
+        std::fs::write(
+            custom_z.join(".zshrc"),
+            "echo \"<USER_ZSHRC:$ZDOTDIR:${RUSTY_SHELL_INTEGRATION_DIR-<unset>}>\"\n\
+             theme_precmd() { local rc=$?; PS1=\"THEME($rc)> \"; }\n\
+             precmd_functions+=(theme_precmd)\n",
+        )
+        .unwrap();
+        std::fs::write(custom_z.join(".zlogin"), "echo \"<USER_ZLOGIN:$ZDOTDIR>\"\n").unwrap();
+
+        let mut cmd = CommandBuilder::new("/bin/zsh");
+        cmd.arg("-l");
+        cmd.env("HOME", &home);
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("ZDOTDIR", si.join("zsh"));
+        cmd.env("RUSTY_SHELL_INTEGRATION_DIR", &si);
+
+        let out = run_pty_transcript(
+            cmd,
+            &[
+                ("THEME(0)> ", "false\n"),
+                ("THEME(1)> ", "echo hi; echo 100%\n"),
+                ("THEME(0)> ", "exit\n"),
+            ],
+        );
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(out.contains("<USER_ZSHENV>"), "{out:?}");
+        assert!(
+            out.contains(&format!("<USER_ZPROFILE:{}>", custom_z.display())),
+            "{out:?}"
+        );
+        assert!(
+            out.contains(&format!("<USER_ZSHRC:{}:<unset>>", custom_z.display())),
+            "{out:?}"
+        );
+        assert!(
+            out.contains(&format!("<USER_ZLOGIN:{}>", custom_z.display())),
+            "{out:?}"
+        );
+        assert!(
+            out.contains("\x1b]133;A\x07THEME(0)> \x1b]133;B\x07"),
+            "first prompt missing OSC 133 marks: {out:?}"
+        );
+        assert!(out.contains("\x1b]133;D;1\x07"), "{out:?}");
+        assert!(
+            out.contains("\x1b]133;C;cmdline_url=echo hi%3B echo 100%25\x07"),
+            "{out:?}"
+        );
+    }
+
+    #[test]
+    fn bash_chained_debug_trap_preserves_exit_status() {
+        let root = std::env::temp_dir().join(format!("rusty-si-bash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let si = root.join("si");
+        let home = root.join("home");
+        ensure_installed(&si).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+
+        std::fs::write(
+            home.join(".bashrc"),
+            "my_prev_trap() { local rc=$?; printf '<PREV cmd=%s rc=%d>\\n' \"$BASH_COMMAND\" \"$rc\"; }\n\
+             trap 'my_prev_trap' DEBUG\n\
+             my_pc() { local rc=$?; printf '<PC rc=%d>\\n' \"$rc\"; return $rc; }\n\
+             PROMPT_COMMAND='my_pc'\n\
+             PS1='B$ '\n",
+        )
+        .unwrap();
+
+        let mut cmd = CommandBuilder::new("/bin/bash");
+        cmd.arg("--init-file");
+        cmd.arg(si.join("bash/rusty.bash"));
+        cmd.env("HOME", &home);
+        cmd.env("TERM", "xterm-256color");
+
+        let out = run_pty_transcript(cmd, &[("B$ ", "false\n"), ("B$ ", "echo ok\n"), ("B$ ", "exit\n")]);
+        let _ = std::fs::remove_dir_all(&root);
+
+        assert!(out.contains("<PREV cmd=_rusty_precmd rc=1>"), "{out:?}");
+        assert!(out.contains("<PREV cmd=echo ok rc=1>"), "{out:?}");
+        assert!(out.contains("<PC rc=1>"), "{out:?}");
+        assert!(out.contains("\x1b]133;D;1\x07"), "{out:?}");
     }
 }

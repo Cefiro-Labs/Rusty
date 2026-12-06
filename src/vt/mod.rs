@@ -2994,6 +2994,7 @@ mod tests {
         term.scroll_viewport(ScrollViewport::Top);
         assert!(term.scrollbar().is_scrolled_up());
         assert!(term.select_last_output().is_some());
+        assert!(!term.scrollbar().is_scrolled_up());
         let selected = term.selection_to_string().unwrap_or_default();
         assert!(
             selected.contains("out-1") && selected.contains("out-2"),

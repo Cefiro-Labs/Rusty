@@ -17,11 +17,67 @@ const RENDER_HOLD_CEILING: Duration = Duration::from_millis(150);
 
 /// True while a DEC 2026 hold is active and still under [`RENDER_HOLD_CEILING`].
 fn render_hold_active(hold: &AtomicBool, since: &Mutex<Option<Instant>>) -> bool {
-    hold.load(Ordering::Relaxed)
+    hold.load(Ordering::Acquire)
         && since
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some_and(|t| t.elapsed() < RENDER_HOLD_CEILING)
+}
+
+/// Coalesced on-demand watchdog for synchronized output (DEC 2026): spawns at
+/// most one timer task on the shared Tokio runtime while holds are occurring,
+/// waking the UI if a hold outlives [`RENDER_HOLD_CEILING`].
+fn arm_render_hold_watchdog(
+    hold: Arc<AtomicBool>,
+    since: Arc<Mutex<Option<Instant>>>,
+    armed: Arc<AtomicBool>,
+    ui: flume::Sender<SessionEvent>,
+) {
+    if armed.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    crate::ssh::runtime().spawn(async move {
+        loop {
+            if ui.is_disconnected() {
+                armed.store(false, Ordering::Release);
+                break;
+            }
+            let target = if hold.load(Ordering::Acquire) {
+                *since.lock().unwrap_or_else(|e| e.into_inner())
+            } else {
+                None
+            };
+            let Some(start) = target else {
+                armed.store(false, Ordering::Release);
+                if hold.load(Ordering::Acquire) && !armed.swap(true, Ordering::AcqRel) {
+                    continue;
+                }
+                break;
+            };
+            let deadline = start + RENDER_HOLD_CEILING + Duration::from_millis(5);
+            if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
+                tokio::time::sleep(wait).await;
+            }
+            let current = if hold.load(Ordering::Acquire) {
+                *since.lock().unwrap_or_else(|e| e.into_inner())
+            } else {
+                None
+            };
+            if current == Some(start) {
+                let sent = ui.send(SessionEvent::Wakeup).is_ok();
+                armed.store(false, Ordering::Release);
+                if !sent {
+                    break;
+                }
+                let newer =
+                    hold.load(Ordering::Acquire) && *since.lock().unwrap_or_else(|e| e.into_inner()) != Some(start);
+                if newer && !armed.swap(true, Ordering::AcqRel) {
+                    continue;
+                }
+                break;
+            }
+        }
+    });
 }
 
 /// Events the UI cares about.
@@ -277,31 +333,7 @@ impl Session {
         let cb_cwd = reported_cwd.clone();
         let cb_hold = render_hold.clone();
         let cb_hold_since = render_hold_since.clone();
-
-        // Synchronized-output watchdog (DEC 2026): wakes the UI when a hold outlives
-        // RENDER_HOLD_CEILING, so an app that never sends `?2026l` cannot freeze the view.
-        let (hold_watch_tx, hold_watch_rx) = flume::unbounded::<Instant>();
-        {
-            let hold = render_hold.clone();
-            let since = render_hold_since.clone();
-            let ui = ui_tx.clone();
-            thread::Builder::new()
-                .name("rusty-render-hold".into())
-                .spawn(move || {
-                    while let Ok(start) = hold_watch_rx.recv() {
-                        let deadline = start + RENDER_HOLD_CEILING + Duration::from_millis(5);
-                        if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
-                            thread::sleep(wait);
-                        }
-                        let same_hold = hold.load(Ordering::Relaxed)
-                            && *since.lock().unwrap_or_else(|e| e.into_inner()) == Some(start);
-                        if same_hold && ui.send(SessionEvent::Wakeup).is_err() {
-                            break;
-                        }
-                    }
-                })
-                .expect("spawn render-hold watchdog");
-        }
+        let cb_hold_armed = Arc::new(AtomicBool::new(false));
 
         let mut raw_term = Terminal::new(
             size.cols,
@@ -324,17 +356,23 @@ impl Session {
                     let _ = cb_ui_clip.send(SessionEvent::SetClipboard(text));
                 }),
                 on_render_hold: Box::new(move |held| {
-                    let was_held = cb_hold.swap(held, Ordering::Relaxed);
                     if !held {
+                        cb_hold.store(false, Ordering::Release);
                         *cb_hold_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         let _ = cb_ui_hold.send(SessionEvent::Wakeup);
-                    } else if !was_held {
+                    } else if !cb_hold.load(Ordering::Acquire) {
                         // A repeated `?2026h` keeps the original start. Arm the watchdog:
                         // if the app never ends the frame, the UI still gets a repaint
                         // once the safety ceiling expires.
                         let t = Instant::now();
                         *cb_hold_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
-                        let _ = hold_watch_tx.send(t);
+                        cb_hold.store(true, Ordering::Release);
+                        arm_render_hold_watchdog(
+                            cb_hold.clone(),
+                            cb_hold_since.clone(),
+                            cb_hold_armed.clone(),
+                            cb_ui_hold.clone(),
+                        );
                     }
                 }),
                 on_notify: Box::new(move |title, body| {
@@ -1198,6 +1236,26 @@ mod tests {
             }
         };
         assert!(woke >= RENDER_HOLD_CEILING, "woke too early: {woke:?}");
+        assert!(!s.is_render_held());
+
+        // Subsequent normal holds followed by another unreleased hold still re-arm cleanly.
+        s.write_to_screen(b"\x1b[?2026l");
+        while s.events.try_recv().is_ok() {}
+        for _ in 0..5 {
+            s.write_to_screen(b"\x1b[?2026hshort\x1b[?2026l");
+        }
+        while s.events.try_recv().is_ok() {}
+        let start2 = Instant::now();
+        s.write_to_screen(b"\x1b[?2026hsecond unreleased");
+        assert!(s.is_render_held());
+        let woke2 = loop {
+            match s.events.recv_timeout(Duration::from_secs(2)) {
+                Ok(SessionEvent::Wakeup) => break start2.elapsed(),
+                Ok(_) => {}
+                Err(e) => panic!("no wakeup after second unreleased hold: {e:?}"),
+            }
+        };
+        assert!(woke2 >= RENDER_HOLD_CEILING, "second woke too early: {woke2:?}");
         assert!(!s.is_render_held());
     }
 
