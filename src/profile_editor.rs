@@ -84,13 +84,25 @@ impl EditorTab {
     }
 
     /// The pages a protocol shows, General first.
-    fn for_kind(kind: KindTag) -> &'static [EditorTab] {
+    fn for_kind(
+        kind: KindTag,
+        proxmox_mode: crate::proxmox::ProxmoxMode,
+        proxmox_console: crate::proxmox::ConsoleKind,
+    ) -> &'static [EditorTab] {
         use EditorTab::*;
         match kind {
             KindTag::Ssh => &[General, Network, Security, Forwards, Session, Terminal, Files, Login],
             KindTag::Rdp => &[General, Display, Devices, Experience, Input],
             // The login script answers terminal output; VNC has none.
             KindTag::Vnc => &[General, Display, Control],
+            KindTag::Proxmox => match proxmox_mode {
+                crate::proxmox::ProxmoxMode::Server => &[General, Display, Control],
+                crate::proxmox::ProxmoxMode::Machine => match proxmox_console {
+                    crate::proxmox::ConsoleKind::Auto => &[General, Display, Control, Terminal],
+                    crate::proxmox::ConsoleKind::Novnc => &[General, Display, Control],
+                    crate::proxmox::ConsoleKind::Terminal => &[General, Terminal],
+                },
+            },
             KindTag::Serial => &[General, Port, Text, Terminal, Login],
             KindTag::Telnet => &[General, Text, Terminal, Login],
             KindTag::Local => &[General, Startup, Terminal, Login],
@@ -558,6 +570,61 @@ pub(crate) fn render_folder_picker<V: 'static>(
         .child(sheet)
 }
 
+struct ProxmoxPicker {
+    request_id: u64,
+    host: String,
+    port: u16,
+    fallback_hosts: Vec<String>,
+    auth: crate::proxmox::ProxmoxAuth,
+    user: String,
+    keychain_id: Option<String>,
+    gateway: Option<crate::gateway::Gateway>,
+    loading: bool,
+    topology: Option<crate::proxmox::ClusterTopology>,
+    resources: Vec<crate::proxmox::ProxmoxResource>,
+    show_incompatible: bool,
+    selected: Option<usize>,
+    filter: Entity<TextInput>,
+    /// `(host_to_trust, key_id, fingerprint, changed)`.
+    untrusted_cert: Option<(String, String, String, bool)>,
+    error: Option<String>,
+    _sub: Subscription,
+}
+
+impl ProxmoxPicker {
+    fn filtered_indices(&self, cx: &App) -> Vec<usize> {
+        let q = self.filter.read(cx).text().trim().to_ascii_lowercase();
+        self.resources
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                if !self.show_incompatible && !r.probe.compatible {
+                    return false;
+                }
+                if q.is_empty() {
+                    return true;
+                }
+                r.name.to_ascii_lowercase().contains(&q)
+                    || r.node.to_ascii_lowercase().contains(&q)
+                    || r.vmid.is_some_and(|id| id.to_string().contains(&q))
+                    || r.resource.short().to_ascii_lowercase().contains(&q)
+                    || r.status.to_ascii_lowercase().contains(&q)
+                    || r.probe.tag.badge().to_ascii_lowercase().contains(&q)
+                    || r.probe.detail.to_ascii_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+}
+
+struct ProxmoxTestState {
+    request_id: u64,
+    testing: bool,
+    summary: Option<String>,
+    detail: Option<String>,
+    untrusted_cert: Option<(String, String, String, bool)>,
+}
+
 // ---- profile editor -------------------------------------------------------------
 
 pub struct ProfileEditor {
@@ -590,6 +657,23 @@ pub struct ProfileEditor {
     device: Entity<TextInput>,
     baud: Entity<TextInput>,
     domain: Entity<TextInput>,
+    proxmox_mode: crate::proxmox::ProxmoxMode,
+    proxmox_servers: Vec<Profile>,
+    proxmox_server_id: Option<String>,
+    proxmox_fallbacks: Vec<String>,
+    proxmox_auto_start: bool,
+    proxmox_node: Entity<TextInput>,
+    proxmox_vmid: Entity<TextInput>,
+    proxmox_secret: Entity<TextInput>,
+    proxmox_resource: crate::proxmox::ResourceKind,
+    proxmox_console: crate::proxmox::ConsoleKind,
+    proxmox_auth: crate::proxmox::ProxmoxAuth,
+    proxmox_has_saved_secret: bool,
+    proxmox_auto_name: Option<String>,
+    proxmox_detected_probe: Option<crate::proxmox::ConsoleProbe>,
+    proxmox_test: Option<ProxmoxTestState>,
+    proxmox_picker: Option<ProxmoxPicker>,
+    proxmox_req_seq: u64,
     forwards: Vec<(ForwardKind, Entity<TextInput>)>,
     agent_forward: bool,
     x11: bool,
@@ -679,7 +763,12 @@ impl ProfileEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (groups, gateways) = Store::load().map(|s| (s.groups, s.gateways)).unwrap_or_default();
+        let (groups, gateways, proxmox_servers) = Store::load()
+            .map(|s| {
+                let srvs: Vec<Profile> = s.proxmox_servers().into_iter().filter(|p| p.id != profile.id).collect();
+                (s.groups, s.gateways, srvs)
+            })
+            .unwrap_or_default();
         let mk = |ph: &str, text: String, cx: &mut Context<Self>| {
             cx.new(|cx| TextInput::new(ph.to_string(), cx).with_text(text))
         };
@@ -700,6 +789,14 @@ impl ProfileEditor {
             String::new(),
         );
         let (mut device, mut baud, mut domain) = (String::new(), String::new(), String::new());
+        let (mut pve_node, mut pve_vmid) = (String::new(), String::new());
+        let mut pve_mode = crate::proxmox::ProxmoxMode::Server;
+        let mut pve_server_id: Option<String> = None;
+        let mut pve_fallbacks: Vec<String> = Vec::new();
+        let mut pve_auto_start = false;
+        let mut pve_resource = crate::proxmox::ResourceKind::default();
+        let mut pve_console = crate::proxmox::ConsoleKind::default();
+        let mut pve_auth = crate::proxmox::ProxmoxAuth::default();
         let (mut auth, mut save_password) = (AuthMethod::Auto, false);
         let (mut fwds, mut agent_forward, mut x11, mut proxy) = (Vec::new(), false, false, Proxy::default());
         let mut rdp = crate::rdp_client::RdpOptions::default();
@@ -815,6 +912,43 @@ impl ProfileEditor {
                 save_password = *sp;
                 rdp = options.clone();
             }
+            ProfileKind::Proxmox {
+                mode,
+                host: h,
+                port: p,
+                fallback_hosts,
+                server_id,
+                node,
+                resource,
+                vmid,
+                console,
+                auto_start,
+                auth: pa,
+                user: u,
+                save_password: sp,
+                vnc_options,
+            } => {
+                pve_mode = *mode;
+                host = h.clone();
+                port = if *p == crate::proxmox::DEFAULT_PORT {
+                    String::new()
+                } else {
+                    p.to_string()
+                };
+                pve_fallbacks = fallback_hosts.clone();
+                pve_server_id = server_id
+                    .clone()
+                    .filter(|sid| proxmox_servers.iter().any(|s| s.id == *sid));
+                pve_node = node.clone();
+                pve_vmid = vmid.map(|id| id.to_string()).unwrap_or_default();
+                pve_resource = *resource;
+                pve_console = *console;
+                pve_auto_start = *auto_start;
+                pve_auth = *pa;
+                user = u.clone();
+                save_password = *sp;
+                vnc = vnc_options.clone();
+            }
         }
 
         let (sftp_remote, sftp_local) = (ssh.sftp.remote_dir.clone(), ssh.sftp.local_dir.clone());
@@ -847,6 +981,27 @@ impl ProfileEditor {
             device: mk("/dev/cu.usbserial-…", device, cx),
             baud: mk("115200", baud, cx),
             domain: mk(tr!("(optional) COMPANY"), domain, cx),
+            proxmox_mode: pve_mode,
+            proxmox_servers,
+            proxmox_server_id: pve_server_id,
+            proxmox_fallbacks: pve_fallbacks,
+            proxmox_auto_start: pve_auto_start,
+            proxmox_node: mk("pve", pve_node, cx),
+            proxmox_vmid: mk("100", pve_vmid, cx),
+            proxmox_secret: cx.new(|cx| {
+                TextInput::new("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", cx)
+                    .masked()
+                    .revealable()
+            }),
+            proxmox_resource: pve_resource,
+            proxmox_console: pve_console,
+            proxmox_auth: pve_auth,
+            proxmox_has_saved_secret: false,
+            proxmox_auto_name: None,
+            proxmox_detected_probe: None,
+            proxmox_test: None,
+            proxmox_picker: None,
+            proxmox_req_seq: 0,
             forwards: fwds
                 .iter()
                 .map(|f| (f.kind, mk(fwd_placeholder(f.kind), f.spec.clone(), cx)))
@@ -922,6 +1077,21 @@ impl ProfileEditor {
             this.watch(&input, window, cx);
         }
         this.update_port_placeholder(cx);
+        if existing && this.kind == KindTag::Proxmox && this.save_password {
+            let pid = this.id.clone();
+            cx.spawn_in(window, async move |ed, cx| {
+                let has = cx
+                    .background_executor()
+                    .spawn(async move { crate::keychain::get(&pid).is_some() })
+                    .await;
+                let _ = ed.update(cx, |ed, cx| {
+                    ed.proxmox_has_saved_secret = has;
+                    ed.update_port_placeholder(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
         this.name.read(cx).focus(window);
         this
     }
@@ -930,7 +1100,9 @@ impl ProfileEditor {
     fn watch(&mut self, input: &Entity<TextInput>, window: &mut Window, cx: &mut Context<Self>) {
         let sub = cx.subscribe_in(input, window, |ed, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Submit => {
-                if let Some(p) = ed.folder_picker.take() {
+                if ed.proxmox_picker.is_some() {
+                    ed.confirm_proxmox_picker(cx);
+                } else if let Some(p) = ed.folder_picker.take() {
                     ed.group = p.selected;
                     cx.notify();
                 } else {
@@ -938,7 +1110,7 @@ impl ProfileEditor {
                 }
             }
             InputEvent::Cancel => {
-                if ed.folder_picker.take().is_some() {
+                if ed.proxmox_picker.take().is_some() || ed.folder_picker.take().is_some() {
                     cx.notify();
                 } else {
                     ed.request_close(window, cx);
@@ -993,6 +1165,9 @@ impl ProfileEditor {
             self.device.clone(),
             self.baud.clone(),
             self.domain.clone(),
+            self.proxmox_node.clone(),
+            self.proxmox_vmid.clone(),
+            self.proxmox_secret.clone(),
             self.rdp_w.clone(),
             self.rdp_h.clone(),
             self.rdp_folder.clone(),
@@ -1044,8 +1219,19 @@ impl ProfileEditor {
         }
         out.push_str(&format!("{:?}|{}|", self.rdp, self.rdp_custom));
         out.push_str(&format!(
-            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|",
-            self.local, self.term_opts, self.serial, self.ssh, self.telnet, self.vnc
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{:?}|{}|",
+            self.local,
+            self.term_opts,
+            self.serial,
+            self.ssh,
+            self.telnet,
+            self.vnc,
+            self.proxmox_mode,
+            self.proxmox_server_id,
+            self.proxmox_resource,
+            self.proxmox_console,
+            self.proxmox_auth,
+            self.proxmox_auto_start,
         ));
         for input in self.inputs() {
             out.push('\u{1f}');
@@ -1080,6 +1266,7 @@ impl ProfileEditor {
             KindTag::Telnet => "23",
             KindTag::Vnc => "5900",
             KindTag::Rdp => "3389",
+            KindTag::Proxmox => "8006",
             _ => "22",
         };
         self.port.update(cx, |i, cx| {
@@ -1088,10 +1275,45 @@ impl ProfileEditor {
         });
         let name_ph = match self.kind {
             KindTag::Local => tr!("zsh, sh, Project…"),
+            KindTag::Proxmox => match self.proxmox_mode {
+                crate::proxmox::ProxmoxMode::Server => tr!("Homelab cluster, pve…"),
+                crate::proxmox::ProxmoxMode::Machine => tr!("Ubuntu VM, pve…"),
+            },
             _ => tr!("My server"),
         };
         self.name.update(cx, |i, cx| {
             i.set_placeholder(name_ph);
+            cx.notify();
+        });
+        let host_ph = match self.kind {
+            KindTag::Proxmox => tr!("pve.example.com or 192.168.1.10"),
+            _ => tr!("server.com, IP or ~/.ssh/config alias"),
+        };
+        self.host.update(cx, |i, cx| {
+            i.set_placeholder(host_ph);
+            cx.notify();
+        });
+        let user_ph = match self.kind {
+            KindTag::Proxmox => match self.proxmox_auth {
+                crate::proxmox::ProxmoxAuth::ApiToken => "root@pam!rusty".to_string(),
+                crate::proxmox::ProxmoxAuth::Password => "root@pam".to_string(),
+            },
+            _ => std::env::var("USER").unwrap_or_default(),
+        };
+        self.user.update(cx, |i, cx| {
+            i.set_placeholder(user_ph);
+            cx.notify();
+        });
+        let secret_ph = if self.proxmox_has_saved_secret && self.save_password {
+            tr!("Saved in Keychain (leave blank to keep)")
+        } else {
+            match self.proxmox_auth {
+                crate::proxmox::ProxmoxAuth::ApiToken => "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
+                crate::proxmox::ProxmoxAuth::Password => tr!("Leave blank to prompt on connect"),
+            }
+        };
+        self.proxmox_secret.update(cx, |i, cx| {
+            i.set_placeholder(secret_ph);
             cx.notify();
         });
     }
@@ -1255,6 +1477,89 @@ impl ProfileEditor {
                     options,
                 }
             }
+            KindTag::Proxmox => match self.proxmox_mode {
+                crate::proxmox::ProxmoxMode::Server => {
+                    let host = self.text(&self.host, cx);
+                    if host.is_empty() {
+                        return Err(missing_host());
+                    }
+                    let port = parse_port(self.text(&self.port, cx), crate::proxmox::DEFAULT_PORT)?;
+                    let user = self.text(&self.user, cx);
+                    if user.is_empty() {
+                        return Err((Tab::General, tr!("The Proxmox user or API token ID is missing.").into()));
+                    }
+                    ProfileKind::Proxmox {
+                        mode: crate::proxmox::ProxmoxMode::Server,
+                        host,
+                        port,
+                        fallback_hosts: self.proxmox_fallbacks.clone(),
+                        server_id: None,
+                        node: String::new(),
+                        resource: crate::proxmox::ResourceKind::Qemu,
+                        vmid: None,
+                        console: crate::proxmox::ConsoleKind::Auto,
+                        auto_start: false,
+                        auth: self.proxmox_auth,
+                        user,
+                        save_password: self.save_password,
+                        vnc_options: self.vnc.clone(),
+                    }
+                }
+                crate::proxmox::ProxmoxMode::Machine => {
+                    let linked = self
+                        .proxmox_server_id
+                        .clone()
+                        .filter(|sid| self.proxmox_servers.iter().any(|s| s.id == *sid));
+                    let (host, port, user, save_password) = if linked.is_some() {
+                        (String::new(), crate::proxmox::DEFAULT_PORT, String::new(), false)
+                    } else {
+                        let host = self.text(&self.host, cx);
+                        if host.is_empty() {
+                            return Err(missing_host());
+                        }
+                        let port = parse_port(self.text(&self.port, cx), crate::proxmox::DEFAULT_PORT)?;
+                        let user = self.text(&self.user, cx);
+                        if user.is_empty() {
+                            return Err((Tab::General, tr!("The Proxmox user or API token ID is missing.").into()));
+                        }
+                        (host, port, user, self.save_password)
+                    };
+                    let node = self.text(&self.proxmox_node, cx);
+                    if node.is_empty() {
+                        return Err((Tab::General, tr!("The Proxmox node is missing.").into()));
+                    }
+                    let vmid = if self.proxmox_resource == crate::proxmox::ResourceKind::Node {
+                        None
+                    } else {
+                        let s = self.text(&self.proxmox_vmid, cx);
+                        match s.parse::<u32>() {
+                            Ok(id) if id > 0 => Some(id),
+                            _ => return Err((Tab::General, tr!("Enter a valid VMID (e.g. 100).").into())),
+                        }
+                    };
+                    ProfileKind::Proxmox {
+                        mode: crate::proxmox::ProxmoxMode::Machine,
+                        host,
+                        port,
+                        fallback_hosts: if linked.is_some() {
+                            Vec::new()
+                        } else {
+                            self.proxmox_fallbacks.clone()
+                        },
+                        server_id: linked,
+                        node,
+                        resource: self.proxmox_resource,
+                        vmid,
+                        console: self.proxmox_console,
+                        auto_start: self.proxmox_auto_start
+                            && self.proxmox_resource != crate::proxmox::ResourceKind::Node,
+                        auth: self.proxmox_auth,
+                        user,
+                        save_password,
+                        vnc_options: self.vnc.clone(),
+                    }
+                }
+            },
         };
         if !self.kind.uses_gateway() && self.through_gateway() {
             return Err((
@@ -1279,6 +1584,30 @@ impl ProfileEditor {
                 | ProfileKind::Telnet { host, .. }
                 | ProfileKind::Vnc { host, .. }
                 | ProfileKind::Rdp { host, .. } => host.clone(),
+                ProfileKind::Proxmox {
+                    mode,
+                    host,
+                    node,
+                    resource,
+                    vmid,
+                    ..
+                } => {
+                    if *mode == crate::proxmox::ProxmoxMode::Server {
+                        host.clone()
+                    } else {
+                        match (resource, vmid) {
+                            (crate::proxmox::ResourceKind::Node, _) if !node.is_empty() => {
+                                if host.is_empty() {
+                                    node.clone()
+                                } else {
+                                    format!("{host}/{node}")
+                                }
+                            }
+                            (_, Some(id)) if !node.is_empty() => format!("{node}/{id}"),
+                            _ => host.clone(),
+                        }
+                    }
+                }
                 ProfileKind::Serial { device, .. } => device.trim_start_matches("/dev/").into(),
             };
         }
@@ -1299,7 +1628,11 @@ impl ProfileEditor {
             color: self.color.clone(),
             gateway: None,
             login_script,
-            terminal: if matches!(self.kind, KindTag::Vnc | KindTag::Rdp) {
+            terminal: if matches!(self.kind, KindTag::Vnc | KindTag::Rdp)
+                || (self.kind == KindTag::Proxmox
+                    && (self.proxmox_mode == crate::proxmox::ProxmoxMode::Server
+                        || self.proxmox_console == crate::proxmox::ConsoleKind::Novnc))
+            {
                 Default::default()
             } else {
                 crate::term_options::TermOptions {
@@ -1315,7 +1648,7 @@ impl ProfileEditor {
 
     /// Show a validation error on the page of the field that causes it.
     fn invalid(&mut self, (tab, error): (EditorTab, String), cx: &mut Context<Self>) {
-        if EditorTab::for_kind(self.kind).contains(&tab) {
+        if EditorTab::for_kind(self.kind, self.proxmox_mode, self.proxmox_console).contains(&tab) {
             self.tab = tab;
         }
         self.error = Some(error);
@@ -1332,10 +1665,49 @@ impl ProfileEditor {
                 ProfileKind::Ssh { host, user, .. } => ("ssh", host.as_str(), user.as_str()),
                 ProfileKind::Rdp { host, user, .. } => ("rdp", host.as_str(), user.as_str()),
                 ProfileKind::Vnc { host, user, .. } => ("vnc", host.as_str(), user.as_str()),
+                ProfileKind::Proxmox { host, user, auth, .. } => (
+                    match auth {
+                        crate::proxmox::ProxmoxAuth::ApiToken => "proxmox-token",
+                        crate::proxmox::ProxmoxAuth::Password => "proxmox-pw",
+                    },
+                    host.as_str(),
+                    user.as_str(),
+                ),
                 ProfileKind::Telnet { host, .. } => ("telnet", host.as_str(), ""),
                 ProfileKind::Serial { device, .. } => ("serial", device.as_str(), ""),
                 ProfileKind::Local { .. } => ("local", "", ""),
             }
+        }
+        let proxmox_secret = if self.kind == KindTag::Proxmox
+            && (self.proxmox_mode == crate::proxmox::ProxmoxMode::Server || self.proxmox_server_id.is_none())
+        {
+            self.proxmox_secret.read(cx).text().trim().to_string()
+        } else {
+            String::new()
+        };
+        let keep_password = matches!(
+            profile.kind,
+            ProfileKind::Ssh {
+                save_password: true,
+                ..
+            } | ProfileKind::Vnc {
+                save_password: true,
+                ..
+            } | ProfileKind::Rdp {
+                save_password: true,
+                ..
+            } | ProfileKind::Proxmox {
+                save_password: true,
+                ..
+            }
+        );
+        if keep_password
+            && !proxmox_secret.is_empty()
+            && let Err(e) = crate::keychain::try_set(&profile.id, &proxmox_secret)
+        {
+            self.error = Some(tr!("Couldn't save: {e}", e = e));
+            cx.notify();
+            return;
         }
         let mut target_changed = false;
         let res = Store::load().and_then(|mut s| {
@@ -1352,21 +1724,8 @@ impl ProfileEditor {
             cx.notify();
             return;
         }
-        // Forget stored password if disabled OR if protocol/host/user changed (prevents credential leak).
-        let keep_password = matches!(
-            profile.kind,
-            ProfileKind::Ssh {
-                save_password: true,
-                ..
-            } | ProfileKind::Vnc {
-                save_password: true,
-                ..
-            } | ProfileKind::Rdp {
-                save_password: true,
-                ..
-            }
-        );
-        if !keep_password || target_changed {
+        // Forget stored password if disabled OR if protocol/host/user changed without a fresh secret.
+        if !keep_password || (target_changed && proxmox_secret.is_empty()) {
             crate::keychain::forget(&profile.id);
         }
         let ws = self.workspace.clone();
@@ -2686,7 +3045,9 @@ impl ProfileEditor {
             EditorTab::Startup => self.render_startup_page(col, cx),
             EditorTab::Terminal => self.render_terminal_page(col, cx),
             EditorTab::Port | EditorTab::Text => self.render_serial_page(tab, col, cx),
-            EditorTab::Display | EditorTab::Control if self.kind == KindTag::Vnc => self.render_vnc_page(tab, col, cx),
+            EditorTab::Display | EditorTab::Control if matches!(self.kind, KindTag::Vnc | KindTag::Proxmox) => {
+                self.render_vnc_page(tab, col, cx)
+            }
             EditorTab::Control => col,
             EditorTab::Display | EditorTab::Devices | EditorTab::Experience | EditorTab::Input => {
                 self.render_rdp_page(tab, col, cx)
@@ -2710,7 +3071,7 @@ impl ProfileEditor {
                     + n(o.raw != d.raw)
                     + n(o.auto_reconnect != d.auto_reconnect)
             }
-            EditorTab::Display | EditorTab::Control if self.kind == KindTag::Vnc => {
+            EditorTab::Display | EditorTab::Control if matches!(self.kind, KindTag::Vnc | KindTag::Proxmox) => {
                 let d = crate::vnc_client::VncOptions::default();
                 let o = &self.vnc;
                 if tab == EditorTab::Display {
@@ -3020,6 +3381,394 @@ impl ProfileEditor {
             KindTag::Telnet => col
                 .child(field("Host", self.host.clone()))
                 .child(div().w(px(120.)).child(field(tr!("Port"), self.port.clone()))),
+            KindTag::Proxmox => {
+                use crate::proxmox::{ConsoleKind, ProxmoxAuth, ProxmoxMode, ResourceKind};
+                let mode_row = ProxmoxMode::ALL
+                    .iter()
+                    .copied()
+                    .fold(div().flex().flex_wrap().gap(px(6.)), |d, m| {
+                        d.child(
+                            crate::ui::chip(
+                                SharedString::from(format!("pve-mode-{}", m.label())),
+                                m.label(),
+                                self.proxmox_mode == m,
+                            )
+                            .on_click(cx.listener(move |ed, _, _, cx| {
+                                ed.proxmox_mode = m;
+                                if m == ProxmoxMode::Machine
+                                    && ed.proxmox_server_id.is_none()
+                                    && ed.host.read(cx).text().trim().is_empty()
+                                    && let Some(first) = ed.proxmox_servers.first()
+                                {
+                                    ed.proxmox_server_id = Some(first.id.clone());
+                                }
+                                ed.error = None;
+                                ed.proxmox_test = None;
+                                ed.update_port_placeholder(cx);
+                                cx.notify();
+                            })),
+                        )
+                    });
+                let mode_hint = match self.proxmox_mode {
+                    ProxmoxMode::Server => tr!(
+                        "Opens a live dashboard listing running and stopped machines, lets you start them and auto-detects cluster vs standalone."
+                    ),
+                    ProxmoxMode::Machine => tr!(
+                        "Connects directly to one VM, LXC container, or node shell and adapts automatically to its video/serial hardware."
+                    ),
+                };
+
+                let is_server_mode = self.proxmox_mode == ProxmoxMode::Server;
+                let linked_server = if !is_server_mode {
+                    self.proxmox_server_id
+                        .as_deref()
+                        .and_then(|sid| self.proxmox_servers.iter().find(|s| s.id == sid))
+                } else {
+                    None
+                };
+
+                let auth_row = ProxmoxAuth::ALL
+                    .iter()
+                    .copied()
+                    .fold(div().flex().flex_wrap().gap(px(6.)), |d, m| {
+                        d.child(
+                            crate::ui::chip(
+                                SharedString::from(format!("pve-auth-{}", m.label())),
+                                m.label(),
+                                self.proxmox_auth == m,
+                            )
+                            .on_click(cx.listener(move |ed, _, _, cx| {
+                                ed.proxmox_auth = m;
+                                ed.error = None;
+                                ed.proxmox_test = None;
+                                ed.update_port_placeholder(cx);
+                                cx.notify();
+                            })),
+                        )
+                    });
+
+                let user_label = match self.proxmox_auth {
+                    ProxmoxAuth::ApiToken => tr!("API token ID"),
+                    ProxmoxAuth::Password => tr!("User"),
+                };
+                let secret_label = match self.proxmox_auth {
+                    ProxmoxAuth::ApiToken => tr!("Token secret"),
+                    ProxmoxAuth::Password => tr!("Password"),
+                };
+                let auth_hint = match self.proxmox_auth {
+                    ProxmoxAuth::ApiToken => tr!(
+                        "Format: user@realm!tokenid (e.g. root@pam!rusty). Needs VM.Console / Sys.Console (plus VM.Audit for auto-detect & VM.PowerMgmt to start VMs)."
+                    ),
+                    ProxmoxAuth::Password => {
+                        tr!("Supports 2FA (TOTP) when connecting. API tokens are recommended for instant login.")
+                    }
+                };
+
+                let mut c = col
+                    .child(field(tr!("Connection mode"), mode_row))
+                    .child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(mode_hint));
+
+                if !is_server_mode && !self.proxmox_servers.is_empty() {
+                    let mut srv_chips = div().flex().flex_wrap().gap(px(6.));
+                    for (i, srv) in self.proxmox_servers.iter().enumerate() {
+                        let sid = srv.id.clone();
+                        let on = self.proxmox_server_id.as_deref() == Some(sid.as_str());
+                        srv_chips =
+                            srv_chips.child(crate::ui::chip(("pve-srv-pick", i), srv.name.clone(), on).on_click(
+                                cx.listener(move |ed, _, _, cx| {
+                                    ed.proxmox_server_id = Some(sid.clone());
+                                    ed.proxmox_detected_probe = None;
+                                    ed.error = None;
+                                    cx.notify();
+                                }),
+                            ));
+                    }
+                    srv_chips = srv_chips.child(
+                        crate::ui::chip(
+                            "pve-srv-direct",
+                            tr!("Direct connection"),
+                            self.proxmox_server_id.is_none(),
+                        )
+                        .on_click(cx.listener(|ed, _, _, cx| {
+                            ed.proxmox_server_id = None;
+                            ed.proxmox_detected_probe = None;
+                            ed.error = None;
+                            ed.update_port_placeholder(cx);
+                            cx.notify();
+                        })),
+                    );
+                    c = c.child(field(tr!("Server / Cluster"), srv_chips));
+                }
+
+                if let Some(srv) = linked_server {
+                    let summary = srv.subtitle();
+                    c = c.child(
+                        div()
+                            .px(px(10.))
+                            .py(px(8.))
+                            .rounded(px(8.))
+                            .bg(to_hsla(t.background))
+                            .border_1()
+                            .border_color(crate::theme::hairline(t))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(div().text_size(px(12.)).text_color(to_hsla(t.muted)).child(tr!(
+                                "Inherits host, credentials and gateway from “{}” ({}).",
+                                srv.name,
+                                summary
+                            ))),
+                    );
+                } else {
+                    c = c
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(10.))
+                                .child(div().flex_1().child(field("Host", self.host.clone())))
+                                .child(div().w(px(96.)).child(field(tr!("Port"), self.port.clone()))),
+                        )
+                        .child(field(tr!("Authentication"), auth_row))
+                        .child(field(user_label, self.user.clone()))
+                        .child(field(secret_label, self.proxmox_secret.clone()))
+                        .child(
+                            checkbox("save-pw-proxmox", self.save_password, tr!("Save in the macOS Keychain"))
+                                .on_click(cx.listener(|ed, _, _, cx| {
+                                    ed.save_password = !ed.save_password;
+                                    ed.update_port_placeholder(cx);
+                                    cx.notify();
+                                })),
+                        )
+                        .child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(auth_hint));
+                }
+
+                if is_server_mode {
+                    let testing = self.proxmox_test.as_ref().is_some_and(|st| st.testing);
+                    c = c.child(crate::ui::divider()).child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(to_hsla(t.muted))
+                                    .child(tr!("Verify connection and detect cluster vs standalone topology.")),
+                            )
+                            .child(
+                                crate::ui::btn(
+                                    "pve-test-conn",
+                                    if testing {
+                                        tr!("Testing…")
+                                    } else {
+                                        tr!("Test & detect")
+                                    },
+                                    crate::ui::ButtonKind::Secondary,
+                                )
+                                .when(testing, |d| d.opacity(0.55).cursor_default())
+                                .on_click(cx.listener(move |ed, _, window, cx| {
+                                    if !testing {
+                                        ed.test_proxmox_connection(window, cx);
+                                    }
+                                })),
+                            ),
+                    );
+                    if let Some(st) = &self.proxmox_test {
+                        if let Some((_host, key_id, fp, changed)) = &st.untrusted_cert {
+                            let warn_col = to_hsla(if *changed { t.ansi[1] } else { t.ansi[3] });
+                            c = c.child(
+                                div()
+                                    .p(px(12.))
+                                    .rounded(px(8.))
+                                    .bg(to_hsla(t.background))
+                                    .border_1()
+                                    .border_color(warn_col.opacity(0.5))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(warn_col)
+                                            .child(if *changed {
+                                                tr!("The Proxmox server certificate has changed!")
+                                            } else {
+                                                tr!("Untrusted Proxmox certificate")
+                                            }),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_family(crate::theme::mono_font())
+                                            .text_size(px(11.))
+                                            .text_color(to_hsla(t.muted))
+                                            .child(format!("{key_id} · {fp}")),
+                                    )
+                                    .child(
+                                        div().pt(px(2.)).child(
+                                            crate::ui::btn(
+                                                "pve-test-trust",
+                                                tr!("Trust certificate"),
+                                                if *changed {
+                                                    crate::ui::ButtonKind::Danger
+                                                } else {
+                                                    crate::ui::ButtonKind::Primary
+                                                },
+                                            )
+                                            .on_click(cx.listener(
+                                                |ed, _, window, cx| {
+                                                    ed.trust_proxmox_test_cert_and_retry(window, cx);
+                                                },
+                                            )),
+                                        ),
+                                    ),
+                            );
+                        } else if let Some(summary) = &st.summary {
+                            c = c.child(
+                                div()
+                                    .p(px(10.))
+                                    .rounded(px(8.))
+                                    .bg(to_hsla(t.ansi[2]).opacity(0.1))
+                                    .border_1()
+                                    .border_color(to_hsla(t.ansi[2]).opacity(0.4))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(3.))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(to_hsla(t.ansi[2]))
+                                            .child(summary.clone()),
+                                    )
+                                    .when_some(st.detail.clone(), |d, det| {
+                                        d.child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(det))
+                                    }),
+                            );
+                        }
+                    }
+                    return c;
+                }
+
+                // Machine mode fields
+                let res_row = ResourceKind::ALL
+                    .iter()
+                    .copied()
+                    .fold(div().flex().flex_wrap().gap(px(6.)), |d, r| {
+                        d.child(
+                            crate::ui::chip(
+                                SharedString::from(format!("pve-res-{}", r.label())),
+                                r.label(),
+                                self.proxmox_resource == r,
+                            )
+                            .on_click(cx.listener(move |ed, _, _, cx| {
+                                ed.proxmox_resource = r;
+                                ed.proxmox_detected_probe = None;
+                                ed.error = None;
+                                cx.notify();
+                            })),
+                        )
+                    });
+                let console_row =
+                    ConsoleKind::ALL
+                        .iter()
+                        .copied()
+                        .fold(div().flex().flex_wrap().gap(px(6.)), |d, c| {
+                            d.child(
+                                crate::ui::chip(
+                                    SharedString::from(format!("pve-con-{}", c.label())),
+                                    c.label(),
+                                    self.proxmox_console == c,
+                                )
+                                .on_click(cx.listener(move |ed, _, _, cx| {
+                                    ed.proxmox_console = c;
+                                    ed.error = None;
+                                    cx.notify();
+                                })),
+                            )
+                        });
+                let loading_vms = self.proxmox_picker.as_ref().is_some_and(|p| p.loading);
+                let console_hint: String = match (self.proxmox_console, &self.proxmox_detected_probe) {
+                    (ConsoleKind::Auto, Some(probe)) if probe.compatible => {
+                        let primary = probe
+                            .primary
+                            .map(crate::proxmox::ResolvedConsole::label)
+                            .unwrap_or("noVNC");
+                        tr!(
+                            "Auto-detected: {} ({}) → will open {}. Adapts automatically if you change VM video settings later.",
+                            probe.tag.badge(),
+                            probe.detail,
+                            primary
+                        )
+                    }
+                    (ConsoleKind::Auto, _) => tr!(
+                        "Automatically inspects vga, serial0 and LXC settings on connect and opens noVNC or native Terminal."
+                    )
+                    .into(),
+                    (ConsoleKind::Novnc, _) => tr!(
+                        "Graphical console with paced paste (⌘V / ⇧⌘V) and Vision OCR text copy (⌥+drag / ⇧⌘C)."
+                    )
+                    .into(),
+                    (ConsoleKind::Terminal, _) => tr!(
+                        "Native terminal via termproxy (works on LXC, Node shell, and QEMU with serial0)."
+                    )
+                    .into(),
+                };
+                c.child(crate::ui::divider())
+                    .child(field(
+                        tr!("Resource"),
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.))
+                            .child(res_row)
+                            .child(
+                                crate::ui::btn(
+                                    "pve-load-vms",
+                                    tr!("Detect compatible VMs…"),
+                                    crate::ui::ButtonKind::Secondary,
+                                )
+                                .when(loading_vms, |d| d.opacity(0.5).cursor_default())
+                                .on_click(cx.listener(move |ed, _, window, cx| {
+                                    if !loading_vms {
+                                        ed.open_proxmox_picker(window, cx);
+                                    }
+                                })),
+                            ),
+                    ))
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(10.))
+                            .child(div().flex_1().child(field(tr!("Node"), self.proxmox_node.clone())))
+                            .when(self.proxmox_resource != ResourceKind::Node, |d| {
+                                d.child(div().w(px(110.)).child(field("VMID", self.proxmox_vmid.clone())))
+                            }),
+                    )
+                    .child(field(tr!("Console"), console_row))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(to_hsla(t.muted))
+                            .child(console_hint),
+                    )
+                    .when(self.proxmox_resource != ResourceKind::Node, |d| {
+                        d.child(
+                            checkbox(
+                                "pve-auto-start",
+                                self.proxmox_auto_start,
+                                tr!("Start automatically if stopped when connecting"),
+                            )
+                            .on_click(cx.listener(|ed, _, _, cx| {
+                                ed.proxmox_auto_start = !ed.proxmox_auto_start;
+                                cx.notify();
+                            })),
+                        )
+                    })
+            }
             KindTag::Serial => {
                 let devs =
                     self.devices
@@ -3068,6 +3817,891 @@ impl ProfileEditor {
             }
         }
     }
+
+    fn proxmox_gateway_for(&self, group: Option<&str>) -> Option<crate::gateway::Gateway> {
+        Store {
+            groups: self.groups.clone(),
+            gateways: self.gateways.clone(),
+            ..Default::default()
+        }
+        .gateway_chain(group)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn resolve_proxmox_api_params(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<(
+        String,
+        u16,
+        Vec<String>,
+        crate::proxmox::ProxmoxAuth,
+        String,
+        String,
+        Option<String>,
+        Option<crate::gateway::Gateway>,
+    )> {
+        if self.proxmox_mode == crate::proxmox::ProxmoxMode::Machine
+            && let Some(sid) = self.proxmox_server_id.as_deref()
+            && let Some(srv) = self.proxmox_servers.iter().find(|s| s.id == sid)
+            && let ProfileKind::Proxmox {
+                host,
+                port,
+                fallback_hosts,
+                auth,
+                user,
+                save_password,
+                ..
+            } = &srv.kind
+        {
+            let gw = self
+                .proxmox_gateway_for(self.group.as_deref())
+                .or_else(|| self.proxmox_gateway_for(srv.group.as_deref()));
+            return Some((
+                host.clone(),
+                *port,
+                fallback_hosts.clone(),
+                *auth,
+                user.clone(),
+                String::new(),
+                save_password.then(|| srv.id.clone()),
+                gw,
+            ));
+        }
+
+        let host = self.text(&self.host, cx);
+        if host.is_empty() {
+            self.host.read(cx).focus(window);
+            return None;
+        }
+        let port_s = self.text(&self.port, cx);
+        let port = if port_s.is_empty() {
+            crate::proxmox::DEFAULT_PORT
+        } else {
+            match port_s.parse::<u16>() {
+                Ok(p) if p > 0 => p,
+                _ => {
+                    self.port.read(cx).focus(window);
+                    return None;
+                }
+            }
+        };
+        let user = self.text(&self.user, cx);
+        if user.is_empty() {
+            self.user.read(cx).focus(window);
+            return None;
+        }
+        let typed_secret = self.text(&self.proxmox_secret, cx);
+        if typed_secret.is_empty() && !self.proxmox_has_saved_secret {
+            self.proxmox_secret.read(cx).focus(window);
+            return None;
+        }
+        let keychain_id = self.proxmox_has_saved_secret.then(|| self.id.clone());
+        let gw = self.proxmox_gateway_for(self.group.as_deref());
+        Some((
+            host,
+            port,
+            self.proxmox_fallbacks.clone(),
+            self.proxmox_auth,
+            user,
+            typed_secret,
+            keychain_id,
+            gw,
+        ))
+    }
+
+    fn validate_proxmox_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if self.proxmox_mode == crate::proxmox::ProxmoxMode::Machine
+            && let Some(sid) = self.proxmox_server_id.as_deref()
+            && self.proxmox_servers.iter().any(|s| s.id == sid)
+        {
+            return true;
+        }
+        if self.text(&self.host, cx).is_empty() {
+            self.error = Some(tr!("The host is missing.").into());
+            self.host.read(cx).focus(window);
+            cx.notify();
+            return false;
+        }
+        let port_s = self.text(&self.port, cx);
+        if !port_s.is_empty() && port_s.parse::<u16>().is_err_and(|_| true) {
+            self.error = Some(tr!("Invalid port: “{s}”", s = port_s));
+            self.port.read(cx).focus(window);
+            cx.notify();
+            return false;
+        }
+        if self.text(&self.user, cx).is_empty() {
+            self.error = Some(tr!("The Proxmox user or API token ID is missing.").into());
+            self.user.read(cx).focus(window);
+            cx.notify();
+            return false;
+        }
+        if self.text(&self.proxmox_secret, cx).is_empty() && !self.proxmox_has_saved_secret {
+            self.error = Some(tr!("Enter the API token secret or password to load VMs.").into());
+            self.proxmox_secret.read(cx).focus(window);
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
+    fn test_proxmox_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.validate_proxmox_inputs(window, cx) {
+            return;
+        }
+        let Some((host, port, fallbacks, auth, user, typed_secret, keychain_id, gw)) =
+            self.resolve_proxmox_api_params(window, cx)
+        else {
+            return;
+        };
+        self.error = None;
+        self.proxmox_req_seq = self.proxmox_req_seq.wrapping_add(1);
+        let req_id = self.proxmox_req_seq;
+        self.proxmox_test = Some(ProxmoxTestState {
+            request_id: req_id,
+            testing: true,
+            summary: None,
+            detail: None,
+            untrusted_cert: None,
+        });
+        cx.notify();
+
+        let (tx, rx) = flume::bounded(1);
+        crate::ssh::runtime().spawn(async move {
+            let secret = if !typed_secret.is_empty() {
+                typed_secret
+            } else {
+                crate::keychain::get_async(keychain_id).await.unwrap_or_default()
+            };
+            if secret.is_empty() {
+                let _ = tx.send(Err(crate::proxmox::ListError::Other(
+                    tr!("Enter the API token secret or password to load VMs.").into(),
+                )));
+                return;
+            }
+            let res =
+                crate::proxmox::discover_cluster(&host, port, &fallbacks, auth, &user, &secret, gw.as_ref(), false)
+                    .await;
+            let _ = tx.send(res);
+        });
+
+        cx.spawn_in(window, async move |ed, cx| {
+            let Ok(res) = rx.recv_async().await else { return };
+            let _ = ed.update(cx, |ed, cx| {
+                let Some(st) = &mut ed.proxmox_test else { return };
+                if st.request_id != req_id {
+                    return;
+                }
+                st.testing = false;
+                match res {
+                    Ok(snap) => {
+                        let guests: Vec<_> = snap
+                            .resources
+                            .iter()
+                            .filter(|r| r.resource != crate::proxmox::ResourceKind::Node && !r.template)
+                            .collect();
+                        let running = guests.iter().filter(|r| r.status == "running").count();
+                        let stopped = guests.len().saturating_sub(running);
+                        if !snap.fallback_hosts.is_empty() {
+                            ed.proxmox_fallbacks = snap.fallback_hosts.clone();
+                        }
+                        let (summary, detail) = match &snap.topology {
+                            crate::proxmox::ClusterTopology::Standalone { node, .. } => (
+                                tr!("Standalone server detected: “{node}”", node = node),
+                                tr!(
+                                    "{total} machines ({running} running, {stopped} stopped)",
+                                    total = guests.len(),
+                                    running = running,
+                                    stopped = stopped
+                                ),
+                            ),
+                            crate::proxmox::ClusterTopology::Cluster { name, quorate, nodes } => {
+                                let online = nodes.iter().filter(|n| n.online).count();
+                                let cname = name.as_deref().unwrap_or("Proxmox");
+                                let q = match quorate {
+                                    Some(true) => tr!("Quorum OK"),
+                                    Some(false) => tr!("No quorum"),
+                                    None => "",
+                                };
+                                let sum = if q.is_empty() {
+                                    tr!(
+                                        "Cluster detected: “{cname}” ({online}/{total} nodes)",
+                                        cname = cname,
+                                        online = online,
+                                        total = nodes.len()
+                                    )
+                                } else {
+                                    tr!(
+                                        "Cluster detected: “{cname}” ({online}/{total} nodes · {q})",
+                                        cname = cname,
+                                        online = online,
+                                        total = nodes.len(),
+                                        q = q
+                                    )
+                                };
+                                (
+                                    sum,
+                                    tr!(
+                                        "{total} machines ({running} running, {stopped} stopped) · failover nodes saved",
+                                        total = guests.len(),
+                                        running = running,
+                                        stopped = stopped
+                                    ),
+                                )
+                            }
+                        };
+                        st.summary = Some(summary);
+                        st.detail = Some(detail);
+                        st.untrusted_cert = None;
+                        ed.error = None;
+                    }
+                    Err(crate::proxmox::ListError::UntrustedCert {
+                        host,
+                        key_id,
+                        fingerprint,
+                        changed,
+                    }) => {
+                        st.untrusted_cert = Some((host, key_id, fingerprint, changed));
+                        ed.error = None;
+                    }
+                    Err(crate::proxmox::ListError::Other(msg)) => {
+                        ed.proxmox_test = None;
+                        ed.error = Some(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trust_proxmox_test_cert_and_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let gw = self.proxmox_gateway_for(self.group.as_deref());
+        let port = self
+            .text(&self.port, cx)
+            .parse::<u16>()
+            .unwrap_or(crate::proxmox::DEFAULT_PORT);
+        let Some((host, _, fp, _)) = self.proxmox_test.as_mut().and_then(|st| st.untrusted_cert.take()) else {
+            return;
+        };
+        if let Err(e) = crate::proxmox::trust_host_fingerprint(gw.as_ref(), &host, port, &fp) {
+            self.error = Some(format!("{e:#}"));
+            cx.notify();
+            return;
+        }
+        self.test_proxmox_connection(window, cx);
+    }
+
+    fn open_proxmox_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.validate_proxmox_inputs(window, cx) {
+            return;
+        }
+        let Some((host, port, fallbacks, auth, user, typed_secret, keychain_id, gw)) =
+            self.resolve_proxmox_api_params(window, cx)
+        else {
+            return;
+        };
+
+        self.error = None;
+        self.proxmox_req_seq = self.proxmox_req_seq.wrapping_add(1);
+        let req_id = self.proxmox_req_seq;
+        let filter = cx.new(|cx| TextInput::new(tr!("Filter by name, VMID, node or video…"), cx));
+        let sub = cx.subscribe_in(&filter, window, |ed, _, ev: &InputEvent, _, cx| match ev {
+            InputEvent::Cancel => {
+                ed.proxmox_picker = None;
+                cx.notify();
+            }
+            InputEvent::Submit => ed.confirm_proxmox_picker(cx),
+            InputEvent::Changed => {
+                if let Some(p) = &mut ed.proxmox_picker {
+                    let indices = p.filtered_indices(cx);
+                    if p.selected.is_none_or(|s| !indices.contains(&s)) {
+                        p.selected = indices
+                            .iter()
+                            .copied()
+                            .find(|&i| p.resources.get(i).is_some_and(|r| r.probe.compatible));
+                    }
+                }
+                cx.notify();
+            }
+            _ => {}
+        });
+        self.proxmox_picker = Some(ProxmoxPicker {
+            request_id: req_id,
+            host: host.clone(),
+            port,
+            fallback_hosts: fallbacks.clone(),
+            auth,
+            user: user.clone(),
+            keychain_id: keychain_id.clone(),
+            gateway: gw.clone(),
+            loading: true,
+            topology: None,
+            resources: Vec::new(),
+            show_incompatible: false,
+            selected: None,
+            filter,
+            untrusted_cert: None,
+            error: None,
+            _sub: sub,
+        });
+        cx.notify();
+        self.fetch_proxmox_resources(
+            req_id,
+            host,
+            port,
+            fallbacks,
+            auth,
+            user,
+            typed_secret,
+            keychain_id,
+            gw,
+            window,
+            cx,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn fetch_proxmox_resources(
+        &mut self,
+        req_id: u64,
+        host: String,
+        port: u16,
+        fallback_hosts: Vec<String>,
+        auth: crate::proxmox::ProxmoxAuth,
+        user: String,
+        typed_secret: String,
+        keychain_id: Option<String>,
+        gw: Option<crate::gateway::Gateway>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let (tx, rx) = flume::bounded(1);
+        crate::ssh::runtime().spawn(async move {
+            let secret = if !typed_secret.is_empty() {
+                typed_secret
+            } else {
+                crate::keychain::get_async(keychain_id).await.unwrap_or_default()
+            };
+            if secret.is_empty() {
+                let _ = tx.send(Err(crate::proxmox::ListError::Other(
+                    tr!("Enter the API token secret or password to load VMs.").into(),
+                )));
+                return;
+            }
+            let res =
+                crate::proxmox::discover_cluster(&host, port, &fallback_hosts, auth, &user, &secret, gw.as_ref(), true)
+                    .await;
+            let _ = tx.send(res);
+        });
+        cx.spawn_in(window, async move |ed, cx| {
+            let Ok(res) = rx.recv_async().await else { return };
+            let _ = ed.update_in(cx, |ed, window, cx| {
+                let Some(p) = &mut ed.proxmox_picker else { return };
+                if p.request_id != req_id {
+                    return;
+                }
+                p.loading = false;
+                match res {
+                    Ok(snap) => {
+                        p.untrusted_cert = None;
+                        p.error = None;
+                        p.topology = Some(snap.topology);
+                        if ed.proxmox_server_id.is_none() && !snap.fallback_hosts.is_empty() {
+                            ed.proxmox_fallbacks = snap.fallback_hosts;
+                        }
+                        p.selected = snap.resources.iter().position(|r| r.probe.compatible);
+                        p.resources = snap.resources;
+                        p.filter.read(cx).focus(window);
+                    }
+                    Err(crate::proxmox::ListError::UntrustedCert {
+                        host,
+                        key_id,
+                        fingerprint,
+                        changed,
+                    }) => {
+                        p.error = None;
+                        p.untrusted_cert = Some((host, key_id, fingerprint, changed));
+                    }
+                    Err(crate::proxmox::ListError::Other(msg)) => {
+                        p.untrusted_cert = None;
+                        p.error = Some(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trust_proxmox_cert_and_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(p) = &mut self.proxmox_picker else { return };
+        if p.loading {
+            return;
+        }
+        let Some((trust_host, _, fp, _)) = p.untrusted_cert.take() else {
+            return;
+        };
+        let gw = p.gateway.clone();
+        let port = p.port;
+        if let Err(e) = crate::proxmox::trust_host_fingerprint(gw.as_ref(), &trust_host, port, &fp) {
+            p.error = Some(format!("{e:#}"));
+            cx.notify();
+            return;
+        }
+        self.proxmox_req_seq = self.proxmox_req_seq.wrapping_add(1);
+        let req_id = self.proxmox_req_seq;
+        p.request_id = req_id;
+        p.loading = true;
+        p.error = None;
+        let host = p.host.clone();
+        let fallbacks = p.fallback_hosts.clone();
+        let auth = p.auth;
+        let user = p.user.clone();
+        let keychain_id = p.keychain_id.clone();
+        let typed_secret = if self.proxmox_server_id.is_none() {
+            self.text(&self.proxmox_secret, cx)
+        } else {
+            String::new()
+        };
+        cx.notify();
+        self.fetch_proxmox_resources(
+            req_id,
+            host,
+            port,
+            fallbacks,
+            auth,
+            user,
+            typed_secret,
+            keychain_id,
+            gw,
+            window,
+            cx,
+        );
+    }
+
+    fn apply_proxmox_resource(&mut self, r: crate::proxmox::ProxmoxResource, cx: &mut Context<Self>) {
+        if !r.probe.compatible {
+            return;
+        }
+        self.proxmox_resource = r.resource;
+        self.proxmox_detected_probe = Some(r.probe);
+        self.proxmox_node.update(cx, |i, cx| {
+            i.set_text(r.node.clone());
+            cx.notify();
+        });
+        self.proxmox_vmid.update(cx, |i, cx| {
+            i.set_text(r.vmid.map(|id| id.to_string()).unwrap_or_default());
+            cx.notify();
+        });
+        let cur_name = self.name.read(cx).text().trim().to_string();
+        let auto_ok = cur_name.is_empty() || self.proxmox_auto_name.as_deref() == Some(cur_name.as_str());
+        if auto_ok && !r.name.trim().is_empty() {
+            self.name.update(cx, |i, cx| {
+                i.set_text(r.name.clone());
+                cx.notify();
+            });
+            self.proxmox_auto_name = Some(r.name);
+        }
+        self.error = None;
+        self.proxmox_picker = None;
+        cx.notify();
+    }
+
+    fn confirm_proxmox_picker(&mut self, cx: &mut Context<Self>) {
+        let picked = self.proxmox_picker.as_ref().and_then(|p| {
+            if p.loading || p.untrusted_cert.is_some() {
+                return None;
+            }
+            let visible = p.filtered_indices(cx);
+            let idx = p.selected.filter(|s| visible.contains(s)).or_else(|| {
+                visible
+                    .iter()
+                    .copied()
+                    .find(|&i| p.resources.get(i).is_some_and(|r| r.probe.compatible))
+            })?;
+            p.resources.get(idx).filter(|r| r.probe.compatible).cloned()
+        });
+        if let Some(r) = picked {
+            self.apply_proxmox_resource(r, cx);
+        }
+    }
+
+    fn render_proxmox_picker(&self, picker: &ProxmoxPicker, cx: &mut Context<Self>) -> Stateful<Div> {
+        let t = theme();
+        let visible = picker.filtered_indices(cx);
+        let selected_idx = picker
+            .selected
+            .filter(|s| visible.contains(s) && picker.resources.get(*s).is_some_and(|r| r.probe.compatible))
+            .or_else(|| {
+                visible
+                    .iter()
+                    .copied()
+                    .find(|&i| picker.resources.get(i).is_some_and(|r| r.probe.compatible))
+            });
+        let is_cluster = picker.topology.as_ref().is_some_and(|tp| tp.is_cluster());
+        let incompat_count = picker.resources.iter().filter(|r| !r.probe.compatible).count();
+        let subtitle = match &picker.topology {
+            Some(crate::proxmox::ClusterTopology::Standalone { node, .. }) => {
+                format!(
+                    "{}:{} · {}",
+                    picker.host,
+                    picker.port,
+                    tr!("Standalone server · {node}", node = node)
+                )
+            }
+            Some(crate::proxmox::ClusterTopology::Cluster { name, nodes, .. }) => {
+                let cname = name.as_deref().unwrap_or("cluster");
+                format!(
+                    "{}:{} · {}",
+                    picker.host,
+                    picker.port,
+                    tr!("Cluster “{cname}” · {n} nodes", cname = cname, n = nodes.len())
+                )
+            }
+            None => format!("{}:{}", picker.host, picker.port),
+        };
+        let can_select = !picker.loading && picker.untrusted_cert.is_none() && selected_idx.is_some();
+
+        let body: AnyElement = if picker.loading {
+            div()
+                .flex_1()
+                .min_h(px(200.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.5))
+                .text_color(to_hsla(t.muted))
+                .child(tr!("Detecting topology and compatible machines…"))
+                .into_any_element()
+        } else if let Some((_h, key_id, fp, changed)) = &picker.untrusted_cert {
+            let warn_col = to_hsla(if *changed { t.ansi[1] } else { t.ansi[3] });
+            div()
+                .flex_1()
+                .min_h(px(200.))
+                .p(px(18.))
+                .flex()
+                .flex_col()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(warn_col)
+                        .child(if *changed {
+                            tr!("The Proxmox server certificate has changed!")
+                        } else {
+                            tr!("Untrusted Proxmox certificate")
+                        }),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(to_hsla(t.muted))
+                        .child(if *changed {
+                            tr!(
+                                "Server {id} presented a different TLS certificate. Only trust it if you regenerated it.",
+                                id = key_id
+                            )
+                        } else {
+                            tr!(
+                                "Server {id} uses a self-signed certificate. Verify its SHA-256 fingerprint before trusting it.",
+                                id = key_id
+                            )
+                        }),
+                )
+                .child(
+                    div()
+                        .p(px(10.))
+                        .rounded(px(7.))
+                        .bg(to_hsla(t.background))
+                        .border_1()
+                        .border_color(crate::theme::hairline(t))
+                        .font_family(crate::theme::mono_font())
+                        .text_size(px(11.))
+                        .text_color(to_hsla(t.foreground))
+                        .child(fp.clone()),
+                )
+                .child(
+                    div()
+                        .pt(px(4.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            crate::ui::btn(
+                                "pve-trust-cert",
+                                tr!("Trust certificate"),
+                                if *changed {
+                                    crate::ui::ButtonKind::Danger
+                                } else {
+                                    crate::ui::ButtonKind::Primary
+                                },
+                            )
+                            .on_click(cx.listener(|ed, _, window, cx| ed.trust_proxmox_cert_and_retry(window, cx))),
+                        ),
+                )
+                .into_any_element()
+        } else {
+            let mut list = div()
+                .id("pve-picker-list")
+                .flex_1()
+                .min_h(px(190.))
+                .max_h(px(310.))
+                .overflow_y_scroll()
+                .py(px(6.))
+                .flex()
+                .flex_col()
+                .gap(px(2.));
+            if visible.is_empty() {
+                list = list.child(
+                    div()
+                        .px(px(18.))
+                        .py(px(18.))
+                        .text_size(px(12.))
+                        .text_color(to_hsla(t.muted))
+                        .child(if picker.resources.is_empty() {
+                            tr!("No VMs, containers or nodes were returned.")
+                        } else {
+                            tr!("No matching compatible resources.")
+                        }),
+                );
+            } else {
+                for idx in visible {
+                    let r = &picker.resources[idx];
+                    let compat = r.probe.compatible;
+                    let is_sel = selected_idx == Some(idx);
+                    let online = matches!(r.status.as_str(), "running" | "online");
+                    let dot_color = to_hsla(if online { t.ansi[2] } else { t.muted });
+                    let badge_bg = to_hsla(t.surface_hover);
+                    let video_col = to_hsla(match r.probe.tag {
+                        crate::proxmox::VideoTag::Serial
+                        | crate::proxmox::VideoTag::SerialHeadless
+                        | crate::proxmox::VideoTag::LxcTerminal
+                        | crate::proxmox::VideoTag::NodeShell => t.accent,
+                        crate::proxmox::VideoTag::NovncAndSerial => t.ansi[2],
+                        crate::proxmox::VideoTag::NovncQxl => t.ansi[3],
+                        crate::proxmox::VideoTag::NoConsole | crate::proxmox::VideoTag::Template => t.ansi[1],
+                        crate::proxmox::VideoTag::Novnc | crate::proxmox::VideoTag::AutoUnknown => t.muted,
+                    });
+                    let r_click = r.clone();
+                    list = list.child(
+                        div()
+                            .id(("pve-res-row", idx))
+                            .flex_none()
+                            .mx(px(8.))
+                            .px(px(10.))
+                            .py(px(6.))
+                            .rounded(px(7.))
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .when(compat, |d| d.cursor_pointer())
+                            .when(!compat, |d| d.opacity(0.55))
+                            .when(is_sel, |d| d.bg(to_hsla(t.accent).opacity(0.16)))
+                            .when(!is_sel && compat, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
+                            .on_click(cx.listener(move |ed, ev: &ClickEvent, _, cx| {
+                                cx.stop_propagation();
+                                if !r_click.probe.compatible {
+                                    return;
+                                }
+                                if ev.click_count() >= 2 {
+                                    ed.apply_proxmox_resource(r_click.clone(), cx);
+                                } else if let Some(p) = &mut ed.proxmox_picker {
+                                    p.selected = Some(idx);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(div().flex_none().size(px(7.)).rounded_full().bg(dot_color))
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .w(px(36.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(badge_bg)
+                                    .flex()
+                                    .justify_center()
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_hsla(t.muted))
+                                    .child(r.resource.short()),
+                            )
+                            .when_some(r.vmid, |d, id| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .w(px(40.))
+                                        .font_family(crate::theme::mono_font())
+                                        .text_size(px(11.5))
+                                        .text_color(to_hsla(t.muted))
+                                        .child(id.to_string()),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_ellipsis()
+                                            .text_size(px(12.5))
+                                            .font_weight(if is_sel {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(to_hsla(t.foreground))
+                                            .child(r.name.clone()),
+                                    )
+                                    .when(!compat && !r.probe.detail.is_empty(), |d| {
+                                        d.child(
+                                            div()
+                                                .text_size(px(10.5))
+                                                .text_color(to_hsla(t.ansi[1]))
+                                                .overflow_hidden()
+                                                .whitespace_nowrap()
+                                                .text_ellipsis()
+                                                .child(r.probe.detail.clone()),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(to_hsla(t.background))
+                                    .border_1()
+                                    .border_color(video_col.opacity(0.35))
+                                    .font_family(crate::theme::mono_font())
+                                    .text_size(px(10.5))
+                                    .text_color(video_col)
+                                    .child(r.probe.tag.badge()),
+                            )
+                            .when(is_cluster, |d| {
+                                d.child(
+                                    div()
+                                        .flex_none()
+                                        .font_family(crate::theme::mono_font())
+                                        .text_size(px(11.))
+                                        .text_color(to_hsla(t.muted))
+                                        .child(r.node.clone()),
+                                )
+                            }),
+                    );
+                }
+            }
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(12.))
+                        .pt(px(10.))
+                        .pb(px(6.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(div().flex_1().child(picker.filter.clone()))
+                        .when(incompat_count > 0, |d| {
+                            d.child(
+                                crate::ui::chip(
+                                    "pve-pk-incompat",
+                                    tr!("Incompatible ({n})", n = incompat_count),
+                                    picker.show_incompatible,
+                                )
+                                .on_click(cx.listener(|ed, _, _, cx| {
+                                    if let Some(p) = &mut ed.proxmox_picker {
+                                        p.show_incompatible = !p.show_incompatible;
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                        }),
+                )
+                .child(list)
+                .into_any_element()
+        };
+
+        let sheet = crate::ui::sheet_frame(540.)
+            .id("proxmox-picker-dialog")
+            .child(
+                div()
+                    .px(px(18.))
+                    .pt(px(15.))
+                    .pb(px(11.))
+                    .border_b_1()
+                    .border_color(crate::theme::hairline(t))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(14.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tr!("Compatible Proxmox machines")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_family(crate::theme::mono_font())
+                            .text_color(to_hsla(t.muted))
+                            .child(subtitle),
+                    ),
+            )
+            .child(body)
+            .when_some(picker.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
+            .child(
+                crate::ui::sheet_footer()
+                    .child(div().flex_1())
+                    .child(
+                        crate::ui::btn("pve-pk-cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost).on_click(
+                            cx.listener(|ed, _, _, cx| {
+                                ed.proxmox_picker = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        crate::ui::btn("pve-pk-ok", tr!("Select"), crate::ui::ButtonKind::Primary)
+                            .when(!can_select, |d| d.opacity(0.45).cursor_default())
+                            .on_click(cx.listener(move |ed, _, _, cx| {
+                                if can_select {
+                                    ed.confirm_proxmox_picker(cx);
+                                }
+                            })),
+                    ),
+            );
+
+        div()
+            .id("proxmox-picker-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(black().opacity(0.45))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ed, _, _, cx| {
+                    cx.stop_propagation();
+                    ed.proxmox_picker = None;
+                    cx.notify();
+                }),
+            )
+            .child(sheet)
+    }
 }
 
 impl Focusable for ProfileEditor {
@@ -3093,6 +4727,9 @@ impl Render for ProfileEditor {
                     )
                     .on_click(cx.listener(move |ed, _, _, cx| {
                         ed.kind = k;
+                        if !ed.existing && k == KindTag::Proxmox {
+                            ed.save_password = true;
+                        }
                         ed.error = None;
                         ed.tab = EditorTab::General;
                         ed.update_port_placeholder(cx);
@@ -3166,7 +4803,7 @@ impl Render for ProfileEditor {
         }
 
         // Tabs for the pages this protocol needs; a count shows on pages with changes.
-        let tabs = EditorTab::for_kind(self.kind);
+        let tabs = EditorTab::for_kind(self.kind, self.proxmox_mode, self.proxmox_console);
         let tab = if tabs.contains(&self.tab) {
             self.tab
         } else {
@@ -3230,6 +4867,9 @@ impl Render for ProfileEditor {
                     "save-connect",
                     if self.kind == KindTag::Local {
                         tr!("Open")
+                    } else if self.kind == KindTag::Proxmox && self.proxmox_mode == crate::proxmox::ProxmoxMode::Server
+                    {
+                        tr!("Open explorer")
                     } else {
                         tr!("Connect")
                     },
@@ -3250,6 +4890,11 @@ impl Render for ProfileEditor {
             )
         });
 
+        let proxmox_overlay = self
+            .proxmox_picker
+            .as_ref()
+            .map(|picker| self.render_proxmox_picker(picker, cx));
+
         // Wide enough for the eight SSH pages in one row, and as tall on every
         // page, so the tabs don't move under the pointer when changing page.
         let main_dialog = crate::ui::sheet_frame(620.)
@@ -3257,6 +4902,17 @@ impl Render for ProfileEditor {
             .h(px(620.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|ed, ev: &KeyDownEvent, window, cx| {
+                if ed.proxmox_picker.is_some() {
+                    if ev.keystroke.key == "escape" {
+                        ed.proxmox_picker = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if ev.keystroke.key == "enter" {
+                        ed.confirm_proxmox_picker(cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
                 if ed.folder_picker.is_some() {
                     if ev.keystroke.key == "escape" {
                         ed.folder_picker = None;
@@ -3342,6 +4998,7 @@ impl Render for ProfileEditor {
             .justify_center()
             .child(main_dialog)
             .children(picker_overlay)
+            .children(proxmox_overlay)
     }
 }
 

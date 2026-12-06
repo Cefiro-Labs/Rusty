@@ -889,7 +889,21 @@ impl Workspace {
                     {
                         opts.cwd = Some(cwd);
                     }
-                    let snapshot = if include_snapshots && !matches!(launch, Launch::Vnc(_) | Launch::Rdp(_)) {
+                    let is_remote_or_browser = v.session().remote.as_ref().is_some_and(|r| r.is_active())
+                        || matches!(
+                            launch,
+                            Launch::Vnc(_)
+                                | Launch::Rdp(_)
+                                | Launch::Proxmox(crate::proxmox::ProxmoxTarget {
+                                    mode: crate::proxmox::ProxmoxMode::Server,
+                                    ..
+                                })
+                                | Launch::Proxmox(crate::proxmox::ProxmoxTarget {
+                                    console: crate::proxmox::ConsoleKind::Novnc,
+                                    ..
+                                })
+                        );
+                    let snapshot = if include_snapshots && !is_remote_or_browser {
                         v.session().encode_snapshot().and_then(|bytes| {
                             let id = crate::profiles::new_id("snap");
                             let saved_id = crate::state::write_snapshot(&id, &bytes)?;
@@ -1024,6 +1038,7 @@ impl Workspace {
             }
             Launch::Vnc(t) => crate::vnc_client::connect_session(t.clone()),
             Launch::Rdp(t) => crate::rdp_client::connect_session(t.clone()),
+            Launch::Proxmox(t) => crate::proxmox::connect_session_with_snapshot(t.clone(), snapshot),
         };
         self.add_terminal(session, title, color, setup, window, cx)
     }
@@ -1051,6 +1066,32 @@ impl Workspace {
         let sub = cx.subscribe_in(term, window, |ws, term, ev, window, cx| match ev {
             TerminalEvent::TitleChanged | TerminalEvent::ProgressChanged => cx.notify(),
             TerminalEvent::Exited => ws.close_pane(term.entity_id(), window, cx),
+            TerminalEvent::OpenLaunch {
+                launch,
+                title,
+                in_split,
+            } => {
+                if *in_split {
+                    ws.open_in_split(
+                        launch.as_ref().clone(),
+                        title.clone(),
+                        None,
+                        Default::default(),
+                        window,
+                        cx,
+                    );
+                } else {
+                    ws.open_tab_with(
+                        launch.as_ref().clone(),
+                        title.clone(),
+                        None,
+                        Default::default(),
+                        window,
+                        cx,
+                    );
+                }
+            }
+            TerminalEvent::ProfilesChanged => ws.profiles_changed(cx),
         });
         self.subs.insert(term.entity_id(), sub);
     }
@@ -1499,11 +1540,26 @@ impl Workspace {
             Some(Launch::Local(_)) | None => s
                 .busy_program()
                 .map(|p| tr!("“{p}” is still running in “{name}”", p = p, name = name)),
+            Some(Launch::Proxmox(crate::proxmox::ProxmoxTarget {
+                mode: crate::proxmox::ProxmoxMode::Server,
+                ..
+            })) => None,
             Some(Launch::Vnc(_) | Launch::Rdp(_)) => matches!(
                 s.link.load(std::sync::atomic::Ordering::Relaxed),
                 LINK_UP | LINK_CONNECTING
             )
             .then(|| tr!("remote desktop “{name}”", name = name)),
+            Some(Launch::Proxmox(_)) => matches!(
+                s.link.load(std::sync::atomic::Ordering::Relaxed),
+                LINK_UP | LINK_CONNECTING
+            )
+            .then(|| {
+                if s.remote.as_ref().is_some_and(|r| r.is_active()) {
+                    tr!("remote desktop “{name}”", name = name)
+                } else {
+                    tr!("connection “{name}”", name = name)
+                }
+            }),
             Some(_) => matches!(
                 s.link.load(std::sync::atomic::Ordering::Relaxed),
                 LINK_UP | LINK_CONNECTING
@@ -2827,7 +2883,7 @@ impl Workspace {
                                     "welcome-new-conn",
                                     "plus",
                                     tr!("New connection…"),
-                                    tr!("SSH · Local · VNC · RDP · Telnet · Serial").into(),
+                                    tr!("SSH · Local · VNC · RDP · Proxmox · Telnet · Serial").into(),
                                     None,
                                 )
                                 .on_click(cx.listener(|ws, _, window, cx| {

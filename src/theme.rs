@@ -1052,6 +1052,7 @@ pub fn kind_color(kind: crate::profiles::KindTag) -> Rgb {
         KindTag::Telnet => theme().ansi[3],
         KindTag::Serial => theme().ansi[5],
         KindTag::Vnc | KindTag::Rdp => theme().ansi[4],
+        KindTag::Proxmox => theme().ansi[6],
     }
 }
 

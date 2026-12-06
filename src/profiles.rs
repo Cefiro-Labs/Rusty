@@ -1,5 +1,5 @@
 //! Connection profiles, folders and gateways, stored in ~/.config/rusty/profiles.toml.
-//! Six kinds: local shell, SSH, Telnet, serial port, VNC and RDP.
+//! Seven kinds: local shell, SSH, Telnet, serial port, VNC, RDP and Proxmox VE.
 //!
 //! Folders and gateways are both containers: profiles, folders and gateways
 //! hang from either. A connection goes out through the nearest gateway above
@@ -165,6 +165,41 @@ pub enum ProfileKind {
         #[serde(default)]
         options: crate::rdp_client::RdpOptions,
     },
+    Proxmox {
+        #[serde(default)]
+        mode: crate::proxmox::ProxmoxMode,
+        #[serde(default, skip_serializing_if = "is_empty")]
+        host: String,
+        #[serde(default = "default_proxmox_port")]
+        port: u16,
+        /// Additional cluster node IPs/hosts learned for automatic failover.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        fallback_hosts: Vec<String>,
+        /// Optional saved Proxmox Server/Cluster profile id to inherit host, auth, Keychain and gateway from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_id: Option<String>,
+        /// Cluster node name (e.g. `pve`).
+        #[serde(default, skip_serializing_if = "is_empty")]
+        node: String,
+        #[serde(default)]
+        resource: crate::proxmox::ResourceKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        vmid: Option<u32>,
+        #[serde(default)]
+        console: crate::proxmox::ConsoleKind,
+        /// Automatically start a stopped VM/LXC when connecting directly.
+        #[serde(default, skip_serializing_if = "is_false")]
+        auto_start: bool,
+        #[serde(default)]
+        auth: crate::proxmox::ProxmoxAuth,
+        /// User (`root@pam`) or API token id (`root@pam!rusty`).
+        #[serde(default, skip_serializing_if = "is_empty")]
+        user: String,
+        #[serde(default)]
+        save_password: bool,
+        #[serde(default)]
+        vnc_options: crate::vnc_client::VncOptions,
+    },
 }
 
 fn default_vnc_port() -> u16 {
@@ -172,6 +207,9 @@ fn default_vnc_port() -> u16 {
 }
 fn default_rdp_port() -> u16 {
     3389
+}
+fn default_proxmox_port() -> u16 {
+    crate::proxmox::DEFAULT_PORT
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,16 +220,18 @@ pub enum KindTag {
     Serial,
     Vnc,
     Rdp,
+    Proxmox,
 }
 
 impl KindTag {
-    pub const ALL: [KindTag; 6] = [
+    pub const ALL: [KindTag; 7] = [
         KindTag::Local,
         KindTag::Ssh,
         KindTag::Telnet,
         KindTag::Serial,
         KindTag::Vnc,
         KindTag::Rdp,
+        KindTag::Proxmox,
     ];
 
     pub fn label(self) -> &'static str {
@@ -202,12 +242,16 @@ impl KindTag {
             KindTag::Serial => tr!("Serial"),
             KindTag::Vnc => "VNC",
             KindTag::Rdp => "RDP",
+            KindTag::Proxmox => "Proxmox",
         }
     }
 
     /// Whether it connects over the network, and so can use a gateway.
     pub fn uses_gateway(self) -> bool {
-        matches!(self, KindTag::Ssh | KindTag::Telnet | KindTag::Vnc | KindTag::Rdp)
+        matches!(
+            self,
+            KindTag::Ssh | KindTag::Telnet | KindTag::Vnc | KindTag::Rdp | KindTag::Proxmox
+        )
     }
 
     /// Icon name (see `src/icons.rs`).
@@ -219,6 +263,7 @@ impl KindTag {
             KindTag::Serial => "cpu",
             KindTag::Vnc => "monitor",
             KindTag::Rdp => "remote-desktop",
+            KindTag::Proxmox => "proxmox",
         }
     }
 }
@@ -232,6 +277,7 @@ impl ProfileKind {
             ProfileKind::Serial { .. } => KindTag::Serial,
             ProfileKind::Vnc { .. } => KindTag::Vnc,
             ProfileKind::Rdp { .. } => KindTag::Rdp,
+            ProfileKind::Proxmox { .. } => KindTag::Proxmox,
         }
     }
 }
@@ -332,6 +378,7 @@ pub enum Launch {
     },
     Vnc(crate::vnc_client::VncTarget),
     Rdp(crate::rdp_client::RdpTarget),
+    Proxmox(crate::proxmox::ProxmoxTarget),
 }
 
 impl Launch {
@@ -347,6 +394,7 @@ impl Launch {
             Launch::Serial { .. } => KindTag::Serial,
             Launch::Vnc(_) => KindTag::Vnc,
             Launch::Rdp(_) => KindTag::Rdp,
+            Launch::Proxmox(_) => KindTag::Proxmox,
         }
     }
 
@@ -357,6 +405,7 @@ impl Launch {
             Launch::Telnet { gateway, .. } => gateway.as_ref(),
             Launch::Vnc(t) => t.gateway.as_ref(),
             Launch::Rdp(t) => t.gateway.as_ref(),
+            Launch::Proxmox(t) => t.gateway.as_ref(),
             Launch::Local(_) | Launch::Serial { .. } => None,
         }
     }
@@ -368,6 +417,7 @@ impl Launch {
             Launch::Telnet { gateway, .. } => *gateway = gw,
             Launch::Vnc(t) => t.gateway = gw,
             Launch::Rdp(t) => t.gateway = gw,
+            Launch::Proxmox(t) => t.gateway = gw,
             Launch::Local(_) | Launch::Serial { .. } => {}
         }
     }
@@ -385,6 +435,7 @@ impl Launch {
             Launch::Serial { device, .. } => device.trim_start_matches("/dev/").to_string(),
             Launch::Vnc(t) => t.label(),
             Launch::Rdp(t) => t.label(),
+            Launch::Proxmox(t) => t.label(),
         }
     }
 }
@@ -520,6 +571,52 @@ impl Profile {
                     }
                 )
             }
+            ProfileKind::Proxmox {
+                mode,
+                host,
+                port,
+                fallback_hosts,
+                node,
+                resource,
+                vmid,
+                console,
+                ..
+            } => {
+                let p = if *port == crate::proxmox::DEFAULT_PORT {
+                    String::new()
+                } else {
+                    format!(":{port}")
+                };
+                if *mode == crate::proxmox::ProxmoxMode::Server {
+                    let kind_lbl = if fallback_hosts.is_empty() {
+                        tr!("server")
+                    } else {
+                        tr!("cluster")
+                    };
+                    return format!("pve {host}{p} · {kind_lbl}");
+                }
+                let con = match console {
+                    crate::proxmox::ConsoleKind::Auto => "auto",
+                    crate::proxmox::ConsoleKind::Novnc => "noVNC",
+                    crate::proxmox::ConsoleKind::Terminal => "xterm",
+                };
+                match (resource, vmid) {
+                    (crate::proxmox::ResourceKind::Node, _) if !node.is_empty() => {
+                        if host.is_empty() {
+                            format!("pve {node} · {con}")
+                        } else {
+                            format!("pve {host}{p}/{node} · {con}")
+                        }
+                    }
+                    (crate::proxmox::ResourceKind::Qemu, Some(id)) if !node.is_empty() => {
+                        format!("pve {node}/vm/{id} · {con}")
+                    }
+                    (crate::proxmox::ResourceKind::Lxc, Some(id)) if !node.is_empty() => {
+                        format!("pve {node}/lxc/{id} · {con}")
+                    }
+                    _ => format!("pve {host}{p} · {con}"),
+                }
+            }
         }
     }
 
@@ -628,6 +725,43 @@ impl Profile {
                 keychain_id: save_password.then(|| self.id.clone()),
                 name: Some(self.name.clone()),
                 options: options.clone(),
+                gateway: None,
+            }),
+            ProfileKind::Proxmox {
+                mode,
+                host,
+                port,
+                fallback_hosts,
+                server_id,
+                node,
+                resource,
+                vmid,
+                console,
+                auto_start,
+                auth,
+                user,
+                save_password,
+                vnc_options,
+            } => Launch::Proxmox(crate::proxmox::ProxmoxTarget {
+                mode: *mode,
+                host: host.clone(),
+                port: *port,
+                fallback_hosts: fallback_hosts.clone(),
+                server_id: if *mode == crate::proxmox::ProxmoxMode::Server {
+                    Some(self.id.clone())
+                } else {
+                    server_id.clone()
+                },
+                node: node.clone(),
+                resource: *resource,
+                vmid: *vmid,
+                console: *console,
+                auto_start: *auto_start,
+                auth: *auth,
+                user: user.clone(),
+                keychain_id: save_password.then(|| self.id.clone()),
+                name: Some(self.name.clone()),
+                vnc_options: vnc_options.clone(),
                 gateway: None,
             }),
         }
@@ -776,11 +910,112 @@ impl Store {
         store
     }
 
-    /// How a profile opens, with the gateways it hangs from.
+    /// Saved Proxmox Server/Cluster profiles (for Machine profile linking).
+    pub fn proxmox_servers(&self) -> Vec<Profile> {
+        self.profiles
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p.kind,
+                    ProfileKind::Proxmox {
+                        mode: crate::proxmox::ProxmoxMode::Server,
+                        ..
+                    }
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Update learned cluster failover hosts on a saved Proxmox Server profile.
+    pub fn update_proxmox_fallbacks(&mut self, profile_id: &str, fallbacks: Vec<String>) -> bool {
+        if let Some(p) = self.profiles.iter_mut().find(|p| p.id == profile_id)
+            && let ProfileKind::Proxmox { fallback_hosts, .. } = &mut p.kind
+            && *fallback_hosts != fallbacks
+        {
+            *fallback_hosts = fallbacks;
+            return true;
+        }
+        false
+    }
+
+    /// Before deleting a Proxmox Server profile, detach any Machine profiles
+    /// referencing it by copying its host/port/auth/user inline so they keep working.
+    pub fn detach_proxmox_machines(&mut self, server_id: &str) {
+        let srv_info = self.profiles.iter().find(|p| p.id == server_id).and_then(|p| {
+            if let ProfileKind::Proxmox {
+                host,
+                port,
+                fallback_hosts,
+                auth,
+                user,
+                ..
+            } = &p.kind
+            {
+                Some((host.clone(), *port, fallback_hosts.clone(), *auth, user.clone()))
+            } else {
+                None
+            }
+        });
+        let Some((shost, sport, sfallbacks, sauth, suser)) = srv_info else {
+            return;
+        };
+        for p in &mut self.profiles {
+            if let ProfileKind::Proxmox {
+                server_id: sid,
+                host,
+                port,
+                fallback_hosts,
+                auth,
+                user,
+                ..
+            } = &mut p.kind
+                && sid.as_deref() == Some(server_id)
+            {
+                *sid = None;
+                if host.is_empty() {
+                    *host = shost.clone();
+                    *port = sport;
+                    *fallback_hosts = sfallbacks.clone();
+                    *auth = sauth;
+                    *user = suser.clone();
+                }
+            }
+        }
+    }
+
+    /// How a profile opens, with the gateways it hangs from (and resolving any
+    /// linked Proxmox Server/Cluster profile).
     pub fn launch(&self, p: &Profile, ssh: &SshConfig) -> Launch {
         let mut l = p.launch(ssh);
+        let mut inherited_group: Option<&str> = None;
+        if let Launch::Proxmox(t) = &mut l
+            && t.mode == crate::proxmox::ProxmoxMode::Machine
+            && let Some(sid) = t.server_id.clone()
+            && let Some(srv) = self.profiles.iter().find(|x| x.id == sid)
+            && let ProfileKind::Proxmox {
+                host,
+                port,
+                fallback_hosts,
+                auth,
+                user,
+                save_password,
+                ..
+            } = &srv.kind
+        {
+            t.host = host.clone();
+            t.port = *port;
+            t.fallback_hosts = fallback_hosts.clone();
+            t.auth = *auth;
+            t.user = user.clone();
+            t.keychain_id = save_password.then(|| srv.id.clone());
+            inherited_group = srv.group.as_deref();
+        }
         if p.kind.tag().uses_gateway() {
-            l.set_gateway(self.gateway_chain(p.group.as_deref()));
+            let gw = self
+                .gateway_chain(p.group.as_deref())
+                .or_else(|| inherited_group.and_then(|g| self.gateway_chain(Some(g))));
+            l.set_gateway(gw);
         }
         l
     }
@@ -1145,6 +1380,7 @@ impl Store {
     }
 
     pub fn remove_profile(&mut self, id: &str) {
+        self.detach_proxmox_machines(id);
         self.profiles.retain(|p| p.id != id);
         crate::keychain::forget(id);
     }
@@ -1705,5 +1941,114 @@ host = "h"
 
         let detected = available_shells();
         assert!(detected.iter().any(|s| s == "/bin/sh"));
+    }
+
+    #[test]
+    fn proxmox_profile_roundtrip_and_launch() {
+        let mut s = Store::default();
+        s.profiles.push(Profile {
+            id: "pve-srv".into(),
+            name: "Homelab Cluster".into(),
+            group: None,
+            color: None,
+            login_script: Vec::new(),
+            terminal: Default::default(),
+            gateway: None,
+            kind: ProfileKind::Proxmox {
+                mode: crate::proxmox::ProxmoxMode::Server,
+                host: "pve1.lab.local".into(),
+                port: 8006,
+                fallback_hosts: vec!["10.0.0.12".into()],
+                server_id: None,
+                node: String::new(),
+                resource: crate::proxmox::ResourceKind::Qemu,
+                vmid: None,
+                console: crate::proxmox::ConsoleKind::Auto,
+                auto_start: false,
+                auth: crate::proxmox::ProxmoxAuth::ApiToken,
+                user: "root@pam!rusty".into(),
+                save_password: true,
+                vnc_options: Default::default(),
+            },
+        });
+        s.profiles.push(Profile {
+            id: "pve1".into(),
+            name: "Ubuntu VM".into(),
+            group: None,
+            color: None,
+            login_script: Vec::new(),
+            terminal: Default::default(),
+            gateway: None,
+            kind: ProfileKind::Proxmox {
+                mode: crate::proxmox::ProxmoxMode::Machine,
+                host: String::new(),
+                port: 8006,
+                fallback_hosts: Vec::new(),
+                server_id: Some("pve-srv".into()),
+                node: "pve1".into(),
+                resource: crate::proxmox::ResourceKind::Qemu,
+                vmid: Some(100),
+                console: crate::proxmox::ConsoleKind::Auto,
+                auto_start: true,
+                auth: crate::proxmox::ProxmoxAuth::ApiToken,
+                user: String::new(),
+                save_password: false,
+                vnc_options: Default::default(),
+            },
+        });
+        let raw = toml::to_string_pretty(&s).unwrap();
+        let back: Store = toml::from_str(&raw).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.proxmox_servers().len(), 1);
+        assert_eq!(back.profiles[0].subtitle(), "pve pve1.lab.local · cluster");
+        assert_eq!(back.profiles[1].subtitle(), "pve pve1/vm/100 · auto");
+        assert!(back.profiles[1].kind.tag().uses_gateway());
+        // Linked machine inherits host, fallbacks, user & keychain_id from server profile.
+        let Launch::Proxmox(t) = back.launch(&back.profiles[1], &SshConfig::default()) else {
+            panic!("expected Launch::Proxmox");
+        };
+        assert_eq!(t.host, "pve1.lab.local");
+        assert_eq!(t.fallback_hosts, vec!["10.0.0.12"]);
+        assert_eq!(t.port, 8006);
+        assert_eq!(t.node, "pve1");
+        assert_eq!(t.vmid, Some(100));
+        assert!(t.auto_start);
+        assert_eq!(t.keychain_id.as_deref(), Some("pve-srv"));
+        assert_eq!(t.label(), "Ubuntu VM");
+
+        // Detaching a deleted server copies connection fields inline.
+        let mut detached = back.clone();
+        detached.remove_profile("pve-srv");
+        let Launch::Proxmox(t2) = detached.launch(&detached.profiles[0], &SshConfig::default()) else {
+            panic!("expected Launch::Proxmox");
+        };
+        assert_eq!(t2.host, "pve1.lab.local");
+        assert_eq!(t2.user, "root@pam!rusty");
+        assert_eq!(t2.server_id, None);
+
+        // Legacy Proxmox TOML (without `mode`, `server_id`, `auto_start`, `fallback_hosts`) still loads cleanly.
+        let legacy_toml = r#"
+[[profiles]]
+id = "old1"
+name = "Legacy VM"
+type = "proxmox"
+host = "192.168.1.50"
+port = 8006
+node = "pve"
+resource = "qemu"
+vmid = 101
+console = "novnc"
+auth = "api_token"
+user = "root@pam!tok"
+save_password = true
+"#;
+        let parsed: Store = toml::from_str(legacy_toml).unwrap();
+        let Launch::Proxmox(lt) = parsed.launch(&parsed.profiles[0], &SshConfig::default()) else {
+            panic!("expected legacy Launch::Proxmox");
+        };
+        assert_eq!(lt.mode, crate::proxmox::ProxmoxMode::Machine);
+        assert_eq!(lt.console, crate::proxmox::ConsoleKind::Novnc);
+        assert_eq!(lt.vmid, Some(101));
+        assert!(!lt.auto_start);
     }
 }

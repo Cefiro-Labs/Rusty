@@ -76,6 +76,12 @@ pub enum TerminalEvent {
     TitleChanged,
     ProgressChanged,
     Exited,
+    OpenLaunch {
+        launch: Box<Launch>,
+        title: Option<String>,
+        in_split: bool,
+    },
+    ProfilesChanged,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
@@ -91,10 +97,12 @@ enum SelectionKind {
 /// Short bottom pill shown after copying text to the clipboard.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClipboardNotice {
-    /// Triggered by the user (e.g. right-click on a selection).
+    /// Triggered by the user (e.g. right-click on a selection or OCR copy).
     Copied,
     /// Triggered by the program inside the terminal via OSC 52.
     ProgramCopied,
+    /// OCR capture finished without detecting readable text.
+    OcrNoText,
 }
 
 pub struct TerminalView {
@@ -134,8 +142,16 @@ pub struct TerminalView {
     remote_keys: HashSet<String>,
     /// True while the pointer is hovering the remote desktop pane (not behind a modal).
     remote_hovered: bool,
+    /// True while the pointer is hovering the floating remote toolbar.
+    remote_toolbar_hovered: bool,
     /// True while the local macOS cursor is replaced with a transparent cursor over `video_rect`.
     remote_over_video: bool,
+    /// Remote desktop OCR capture mode (`⇧⌘C` or toolbar button): next drag copies text via Vision.
+    ocr_mode: bool,
+    /// Active OCR drag rectangle in window coordinates `(start, end)`.
+    ocr_drag: Option<(Point<Pixels>, Point<Pixels>)>,
+    /// True while a background Vision OCR request is in flight.
+    ocr_busy: bool,
     /// Highlighted words of the profile, and those currently on screen.
     words: Option<Regex>,
     words_visible: Vec<ViewportSpan>,
@@ -182,6 +198,8 @@ pub struct TerminalView {
     secure_id: u64,
     /// True while Carbon Secure Keyboard Input is actively held by this pane.
     secure_input_on: bool,
+    /// Proxmox Server/Cluster interactive dashboard (mounted when `Launch::Proxmox` has `ProxmoxMode::Server`).
+    proxmox_browser: Option<Entity<crate::proxmox_view::ProxmoxView>>,
     _focus_subs: Vec<Subscription>,
     _events: Task<()>,
     _compress: Task<()>,
@@ -461,7 +479,7 @@ impl TerminalView {
         });
         let focus = cx.focus_handle();
         let secure_id = cx.entity_id().as_u64();
-        let focus_subs = vec![
+        let mut focus_subs = vec![
             cx.on_focus(&focus, window, |view, window, cx| {
                 let active = window.is_window_active();
                 view.is_pane_focused = active;
@@ -472,6 +490,7 @@ impl TerminalView {
             cx.on_blur(&focus, window, |view, _, cx| {
                 view.is_pane_focused = false;
                 view.mouse_hidden = false;
+                view.ocr_drag = None;
                 view.release_remote_input();
                 view.send_focus(false);
                 view.sync_secure_input(false);
@@ -480,6 +499,8 @@ impl TerminalView {
             cx.observe_window_activation(window, |view, window, cx| {
                 let active = window.is_window_active();
                 if !active {
+                    view.ocr_drag = None;
+                    view.remote_toolbar_hovered = false;
                     view.release_remote_input();
                     if view.remote_over_video {
                         view.remote_over_video = false;
@@ -495,10 +516,34 @@ impl TerminalView {
                 cx.notify();
             }),
         ];
+        let proxmox_browser = match &session.launch {
+            Some(Launch::Proxmox(t)) if t.mode == crate::proxmox::ProxmoxMode::Server => {
+                let target = t.clone();
+                let link = session.link.clone();
+                let view = cx.new(|cx| crate::proxmox_view::ProxmoxView::new(target, link, window, cx));
+                let sub = cx.subscribe(&view, |_, _, ev: &crate::proxmox_view::ProxmoxViewEvent, cx| match ev {
+                    crate::proxmox_view::ProxmoxViewEvent::OpenMachine { target, in_split } => {
+                        let title = Some(target.label());
+                        cx.emit(TerminalEvent::OpenLaunch {
+                            launch: Box::new(Launch::Proxmox(target.as_ref().clone())),
+                            title,
+                            in_split: *in_split,
+                        });
+                    }
+                    crate::proxmox_view::ProxmoxViewEvent::ProfilesChanged => {
+                        cx.emit(TerminalEvent::ProfilesChanged);
+                    }
+                });
+                focus_subs.push(sub);
+                Some(view)
+            }
+            _ => None,
+        };
         let th = session.terminal.theme();
         Self {
             session,
             focus,
+            proxmox_browser,
             _focus_subs: focus_subs,
             scroll_accum: 0.0,
             title: title.into(),
@@ -522,7 +567,11 @@ impl TerminalView {
             remote_mods: Modifiers::default(),
             remote_keys: Default::default(),
             remote_hovered: false,
+            remote_toolbar_hovered: false,
             remote_over_video: false,
+            ocr_mode: false,
+            ocr_drag: None,
+            ocr_busy: false,
             words,
             words_visible: Vec::new(),
             flash_until: None,
@@ -596,7 +645,7 @@ impl TerminalView {
     fn show_clipboard_notice(&mut self, kind: ClipboardNotice, cx: &mut Context<Self>) {
         let d = match kind {
             ClipboardNotice::Copied => std::time::Duration::from_millis(1200),
-            ClipboardNotice::ProgramCopied => std::time::Duration::from_millis(1800),
+            ClipboardNotice::ProgramCopied | ClipboardNotice::OcrNoText => std::time::Duration::from_millis(1800),
         };
         let until = std::time::Instant::now() + d;
         self.clipboard_notice = Some((until, kind));
@@ -811,14 +860,21 @@ impl TerminalView {
         }
     }
 
+    fn wants_hidden_remote_cursor(&self, r: &Remote, pos: Point<Pixels>, active: bool) -> bool {
+        active
+            && self.remote_hovered
+            && !self.remote_toolbar_hovered
+            && !self.ocr_mode
+            && self.ocr_drag.is_none()
+            && !r.view_only.load(std::sync::atomic::Ordering::Relaxed)
+            && self.video_rect.is_some_and(|rect| rect.contains(&pos))
+    }
+
     /// Hide the local macOS cursor with a transparent `NSCursor` while the
     /// pointer is over an active, interactive remote desktop picture so only
     /// the remote cursor is visible.
     fn sync_remote_cursor(&mut self, r: &Remote, pos: Point<Pixels>, active: bool, cx: &mut Context<Self>) {
-        let want = active
-            && self.remote_hovered
-            && !r.view_only.load(std::sync::atomic::Ordering::Relaxed)
-            && self.video_rect.is_some_and(|rect| rect.contains(&pos));
+        let want = self.wants_hidden_remote_cursor(r, pos, active);
         if want {
             crate::remote::hide_local_cursor();
         } else if self.remote_over_video {
@@ -828,6 +884,121 @@ impl TerminalView {
             self.remote_over_video = want;
             cx.notify();
         }
+    }
+
+    /// Type the macOS clipboard into the remote desktop as paced keystrokes so
+    /// pasting works even without guest clipboard agents (Proxmox noVNC, BIOS,
+    /// GRUB, Linux TTYs, login screens).
+    fn type_clipboard_to_remote(&mut self, r: &Remote, cx: &mut Context<Self>) {
+        if r.view_only.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            return;
+        };
+        if t.is_empty() {
+            return;
+        }
+        let t: String = t.chars().take(10_000).collect();
+        let _ = r.input.send(RemoteInput::TypeText(t));
+        cx.notify();
+    }
+
+    /// Crop the selected region of the remote framebuffer and run macOS Vision
+    /// text recognition on a background thread, copying recognized text.
+    fn finish_ocr_drag(&mut self, r: &Remote, start: Point<Pixels>, end: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(rect) = self.video_rect else {
+            return;
+        };
+        let rw = f32::from(rect.size.width);
+        let rh = f32::from(rect.size.height);
+        if rw <= 0.0 || rh <= 0.0 {
+            return;
+        }
+        let lx0 = f32::from(start.x.min(end.x) - rect.origin.x).clamp(0.0, rw);
+        let ly0 = f32::from(start.y.min(end.y) - rect.origin.y).clamp(0.0, rh);
+        let lx1 = f32::from(start.x.max(end.x) - rect.origin.x).clamp(0.0, rw);
+        let ly1 = f32::from(start.y.max(end.y) - rect.origin.y).clamp(0.0, rh);
+        if lx1 - lx0 < 4.0 || ly1 - ly0 < 4.0 {
+            return;
+        }
+        let cropped = {
+            let s = r.screen.lock().unwrap_or_else(|e| e.into_inner());
+            if s.width == 0 || s.height == 0 {
+                None
+            } else {
+                let sx = ((lx0 / rw) * s.width as f32).floor().clamp(0.0, (s.width - 1) as f32) as u32;
+                let sy = ((ly0 / rh) * s.height as f32).floor().clamp(0.0, (s.height - 1) as f32) as u32;
+                let sx2 = ((lx1 / rw) * s.width as f32).ceil().clamp(0.0, s.width as f32) as u32;
+                let sy2 = ((ly1 / rh) * s.height as f32).ceil().clamp(0.0, s.height as f32) as u32;
+                s.crop_rgba(sx, sy, sx2.saturating_sub(sx), sy2.saturating_sub(sy))
+            }
+        };
+        let Some((cw, ch, rgba)) = cropped else {
+            self.show_clipboard_notice(ClipboardNotice::OcrNoText, cx);
+            return;
+        };
+        self.ocr_busy = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { crate::remote::recognize_text_rgba(cw, ch, &rgba) })
+                .await;
+            let _ = this.update(cx, |v, cx| {
+                v.ocr_busy = false;
+                match result {
+                    Ok(text) if !text.trim().is_empty() => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        v.show_clipboard_notice(ClipboardNotice::Copied, cx);
+                    }
+                    _ => {
+                        v.show_clipboard_notice(ClipboardNotice::OcrNoText, cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn render_clipboard_notice(&self, bottom: Pixels, th: &Theme) -> Option<AnyElement> {
+        let (_, kind) = self.clipboard_notice?;
+        let (icon_name, icon_color, text) = match kind {
+            ClipboardNotice::Copied => ("check", to_hsla(th.ansi[2]), tr!("Copied to clipboard")),
+            ClipboardNotice::ProgramCopied => ("check", to_hsla(th.ansi[2]), tr!("Copied to clipboard by the program")),
+            ClipboardNotice::OcrNoText => ("scan-text", to_hsla(th.muted), tr!("No text found")),
+        };
+        Some(
+            div()
+                .absolute()
+                .bottom(bottom)
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("clipboard-notice")
+                        .px(px(10.))
+                        .h(px(26.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .rounded_full()
+                        .bg(crate::theme::surface_elevated(th))
+                        .border_1()
+                        .border_color(crate::theme::hairline_strong(th))
+                        .shadow_md()
+                        .font_family(".SystemUIFont")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_hsla(th.foreground))
+                        .child(crate::ui::icon(icon_name, 12., icon_color))
+                        .child(text),
+                )
+                .into_any_element(),
+        )
     }
 
     fn button_bit(b: MouseButton) -> u8 {
@@ -841,9 +1012,39 @@ impl TerminalView {
 
     /// Keys for the remote desktop. Text goes through the input handler
     /// (accents, dead keys); here go special keys and Ctrl combinations.
-    fn remote_key(&mut self, ev: &KeyDownEvent, r: &Remote, cx: &mut Context<Self>) {
+    fn remote_key(&mut self, ev: &KeyDownEvent, r: &Remote, window: &mut Window, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
         let m = k.modifiers;
+        if !m.platform && k.key == "escape" {
+            if self.ocr_drag.is_some() || self.ocr_mode {
+                self.ocr_drag = None;
+                self.ocr_mode = false;
+                self.sync_remote_cursor(r, window.mouse_position(), window.is_window_active(), cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if r.typing_paste.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = r.input.send(RemoteInput::CancelType);
+                cx.stop_propagation();
+                return;
+            }
+        }
+        if m.platform && m.shift && !m.alt && !m.control {
+            if k.key.eq_ignore_ascii_case("v") {
+                self.type_clipboard_to_remote(r, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if k.key.eq_ignore_ascii_case("c") {
+                self.ocr_mode = !self.ocr_mode;
+                self.ocr_drag = None;
+                self.sync_remote_cursor(r, window.mouse_position(), window.is_window_active(), cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+        }
         if m.platform && r.cmd_as_ctrl.load(std::sync::atomic::Ordering::Relaxed) && !rusty_shortcut(k) {
             if k.key == "v"
                 && r.offer_clipboard.load(std::sync::atomic::Ordering::Relaxed)
@@ -885,8 +1086,7 @@ impl TerminalView {
                             down: false,
                         });
                     } else {
-                        let t: String = t.chars().take(10_000).collect();
-                        let _ = r.input.send(RemoteInput::Text(t));
+                        self.type_clipboard_to_remote(r, cx);
                     }
                 }
                 cx.stop_propagation();
@@ -1245,7 +1445,7 @@ impl TerminalView {
             return;
         }
         if let Some(r) = self.active_remote() {
-            self.remote_key(ev, &r, cx);
+            self.remote_key(ev, &r, window, cx);
             return;
         }
         let k = &ev.keystroke;
@@ -1579,6 +1779,22 @@ impl TerminalView {
         window.focus(&self.focus);
         if let Some(r) = self.active_remote() {
             self.remote_hovered = true;
+            if ev.button == MouseButton::Right && self.ocr_mode {
+                self.ocr_mode = false;
+                self.ocr_drag = None;
+                self.sync_remote_cursor(&r, ev.position, window.is_window_active(), cx);
+                cx.notify();
+                return;
+            }
+            if ev.button == MouseButton::Left
+                && (self.ocr_mode || ev.modifiers.alt)
+                && self.video_rect.is_some_and(|rect| rect.contains(&ev.position))
+            {
+                self.ocr_drag = Some((ev.position, ev.position));
+                self.sync_remote_cursor(&r, ev.position, window.is_window_active(), cx);
+                cx.notify();
+                return;
+            }
             self.sync_remote_cursor(&r, ev.position, window.is_window_active(), cx);
             if (r.clipboard_sync.load(std::sync::atomic::Ordering::Relaxed)
                 || r.offer_clipboard.load(std::sync::atomic::Ordering::Relaxed))
@@ -1672,7 +1888,16 @@ impl TerminalView {
         }
         if let Some(r) = self.active_remote() {
             self.remote_hovered = true;
+            if let Some((start, _)) = self.ocr_drag {
+                self.ocr_drag = Some((start, ev.position));
+                self.sync_remote_cursor(&r, ev.position, window.is_window_active(), cx);
+                cx.notify();
+                return;
+            }
             self.sync_remote_cursor(&r, ev.position, window.is_window_active(), cx);
+            if self.ocr_mode {
+                return;
+            }
             self.remote_mouse(&r, ev.position);
             if r.actual_size.load(std::sync::atomic::Ordering::Relaxed)
                 || r.cursor.lock().unwrap_or_else(|e| e.into_inner()).is_some()
@@ -1723,8 +1948,17 @@ impl TerminalView {
         }
     }
 
-    fn on_mouse_up(&mut self, ev: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, ev: &MouseUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(r) = self.active_remote() {
+            if ev.button == MouseButton::Left
+                && let Some((start, end)) = self.ocr_drag.take()
+            {
+                self.ocr_mode = false;
+                self.finish_ocr_drag(&r, start, end, cx);
+                self.sync_remote_cursor(&r, ev.position, window.is_window_active(), cx);
+                cx.notify();
+                return;
+            }
             self.remote_buttons &= !Self::button_bit(ev.button);
             if let Some((x, y)) = self.remote_point_opt(&r, ev.position, true) {
                 let _ = r.input.send(RemoteInput::Mouse {
@@ -2899,12 +3133,29 @@ fn paint_cached_rows(
 
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(browser) = self.proxmox_browser.clone() {
+            self.sync_secure_input(false);
+            return div()
+                .id("proxmox-pane")
+                .size_full()
+                .track_focus(&self.focus)
+                .child(browser)
+                .into_any_element();
+        }
         if let Some(r) = self.active_remote() {
             return self.render_remote(r, window, cx).into_any_element();
         }
-        if self.remote_over_video || self.remote_hovered {
+        if self.remote_over_video
+            || self.remote_hovered
+            || self.remote_toolbar_hovered
+            || self.ocr_mode
+            || self.ocr_drag.is_some()
+        {
             self.remote_hovered = false;
+            self.remote_toolbar_hovered = false;
             self.remote_over_video = false;
+            self.ocr_mode = false;
+            self.ocr_drag = None;
             crate::remote::restore_local_cursor();
         }
         let th = self.session.terminal.theme();
@@ -3057,39 +3308,7 @@ impl Render for TerminalView {
         } else {
             px(14.)
         };
-        let clipboard_notice = self.clipboard_notice.map(|(_, kind)| {
-            let text = match kind {
-                ClipboardNotice::Copied => tr!("Copied to clipboard"),
-                ClipboardNotice::ProgramCopied => tr!("Copied to clipboard by the program"),
-            };
-            div()
-                .absolute()
-                .bottom(notice_bottom)
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .id("clipboard-notice")
-                        .px(px(10.))
-                        .h(px(26.))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .rounded_full()
-                        .bg(crate::theme::surface_elevated(th))
-                        .border_1()
-                        .border_color(crate::theme::hairline_strong(th))
-                        .shadow_md()
-                        .font_family(".SystemUIFont")
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(to_hsla(th.foreground))
-                        .child(crate::ui::icon("check", 12., to_hsla(th.ansi[2])))
-                        .child(text),
-                )
-        });
+        let clipboard_notice = self.render_clipboard_notice(notice_bottom, th);
         let paste_modal = self
             .pending_paste
             .as_ref()
@@ -3367,26 +3586,180 @@ fn rusty_shortcut(k: &Keystroke) -> bool {
 impl TerminalView {
     /// The remote desktop, fitted to the pane.
     fn render_remote(&mut self, r: Arc<Remote>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let th = crate::theme::theme();
         let entity = cx.entity();
         let focus = self.focus.clone();
         let rp = r.clone();
         let view_only = r.view_only.load(std::sync::atomic::Ordering::Relaxed);
+        let typing_paste = r.typing_paste.load(std::sync::atomic::Ordering::Relaxed);
+        let ocr_mode = self.ocr_mode;
+        let ocr_busy = self.ocr_busy;
+        let ocr_active = ocr_mode || self.ocr_drag.is_some();
         let mouse = window.mouse_position();
-        let over_video = !view_only
-            && self.remote_hovered
-            && window.is_window_active()
-            && self.video_rect.is_some_and(|rect| rect.contains(&mouse));
+        let over_video = self.wants_hidden_remote_cursor(&r, mouse, window.is_window_active());
         self.remote_over_video = over_video;
         if over_video {
             crate::remote::hide_local_cursor();
         } else {
             crate::remote::restore_local_cursor();
         }
+        let accent = to_hsla(th.accent);
+        let toolbar_btn = |id: &'static str, active: bool, danger: bool| {
+            let hover_bg = to_hsla(th.surface_hover);
+            let active_bg = accent.opacity(0.2);
+            let danger_bg = to_hsla(th.ansi[1]).opacity(0.18);
+            div()
+                .id(id)
+                .h(px(22.))
+                .px(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .rounded_full()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(if danger {
+                    to_hsla(th.ansi[1])
+                } else if active {
+                    accent
+                } else {
+                    to_hsla(th.foreground)
+                })
+                .when(danger, |d| d.bg(danger_bg))
+                .when(active && !danger, |d| d.bg(active_bg))
+                .cursor_pointer()
+                .hover(move |d| d.bg(hover_bg))
+        };
+        let r_paste = r.clone();
+        let r_cad = r.clone();
+        let toolbar = div()
+            .id("remote-toolbar")
+            .absolute()
+            .top(px(10.))
+            .right(px(12.))
+            .h(px(28.))
+            .px(px(4.))
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .rounded_full()
+            .bg(crate::theme::surface_elevated(th).opacity(0.9))
+            .border_1()
+            .border_color(crate::theme::hairline_strong(th))
+            .shadow_md()
+            .font_family(".SystemUIFont")
+            .cursor(CursorStyle::Arrow)
+            .occlude()
+            .on_hover(cx.listener(|v, &hovered, window, cx| {
+                v.remote_toolbar_hovered = hovered;
+                if let Some(r) = v.active_remote() {
+                    v.sync_remote_cursor(&r, window.mouse_position(), window.is_window_active(), cx);
+                }
+                cx.notify();
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_move(|_, _, cx| cx.stop_propagation())
+            .when(!view_only, |d| {
+                if typing_paste {
+                    let r_cancel = r_paste.clone();
+                    d.child(
+                        toolbar_btn("remote-cancel-paste", false, true)
+                            .child(crate::ui::icon("close", 11., to_hsla(th.ansi[1])))
+                            .child(tr!("Stop pasting"))
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                let _ = r_cancel.input.send(RemoteInput::CancelType);
+                                window.focus(&v.focus);
+                                cx.notify();
+                            })),
+                    )
+                } else {
+                    let r_type = r_paste.clone();
+                    d.child(
+                        toolbar_btn("remote-paste", false, false)
+                            .child(crate::ui::icon("clipboard", 12., to_hsla(th.foreground)))
+                            .child(tr!("Paste"))
+                            .child(div().text_size(px(10.)).text_color(to_hsla(th.muted)).child("⇧⌘V"))
+                            .on_click(cx.listener(move |v, _, window, cx| {
+                                v.type_clipboard_to_remote(&r_type, cx);
+                                window.focus(&v.focus);
+                            })),
+                    )
+                }
+            })
+            .child(
+                toolbar_btn("remote-ocr", ocr_mode, false)
+                    .when(ocr_busy, |d| d.opacity(0.6).cursor_default())
+                    .child(crate::ui::icon(
+                        "scan-text",
+                        12.,
+                        if ocr_mode { accent } else { to_hsla(th.foreground) },
+                    ))
+                    .child(if ocr_busy { tr!("Reading…") } else { tr!("Copy text") })
+                    .child(div().text_size(px(10.)).text_color(to_hsla(th.muted)).child("⇧⌘C"))
+                    .on_click(cx.listener(|v, _, window, cx| {
+                        if v.ocr_busy {
+                            return;
+                        }
+                        v.ocr_mode = !v.ocr_mode;
+                        v.ocr_drag = None;
+                        if let Some(r) = v.active_remote() {
+                            v.sync_remote_cursor(&r, window.mouse_position(), window.is_window_active(), cx);
+                        }
+                        window.focus(&v.focus);
+                        cx.notify();
+                    })),
+            )
+            .when(!view_only, |d| {
+                d.child(div().mx(px(2.)).w(px(1.)).h(px(14.)).bg(crate::theme::hairline(th)))
+                    .child(
+                        toolbar_btn("remote-cad", false, false)
+                            .child("Ctrl+Alt+Del")
+                            .on_click(cx.listener(move |v, _, window, _| {
+                                let _ = r_cad.input.send(RemoteInput::CtrlAltDel);
+                                window.focus(&v.focus);
+                            })),
+                    )
+            });
+        let ocr_hint = (ocr_active && self.clipboard_notice.is_none()).then(|| {
+            div()
+                .absolute()
+                .bottom(px(14.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("ocr-hint")
+                        .px(px(10.))
+                        .h(px(26.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .rounded_full()
+                        .bg(crate::theme::surface_elevated(th))
+                        .border_1()
+                        .border_color(accent.opacity(0.55))
+                        .shadow_md()
+                        .font_family(".SystemUIFont")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_hsla(th.foreground))
+                        .child(crate::ui::icon("scan-text", 12., accent))
+                        .child(tr!("Drag over text to copy · Esc to cancel")),
+                )
+        });
+        let clipboard_notice = self.render_clipboard_notice(px(14.), th);
         div()
             .id("remote")
+            .relative()
             .track_focus(&self.focus)
             .on_hover(cx.listener(|v, &hovered, window, cx| {
                 v.remote_hovered = hovered;
+                if !hovered {
+                    v.remote_toolbar_hovered = false;
+                }
                 if let Some(r) = v.active_remote() {
                     v.sync_remote_cursor(&r, window.mouse_position(), window.is_window_active(), cx);
                 } else if v.remote_over_video {
@@ -3412,7 +3785,9 @@ impl TerminalView {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .size_full()
             .bg(black())
-            .cursor(if over_video {
+            .cursor(if ocr_active {
+                CursorStyle::Crosshair
+            } else if over_video {
                 CursorStyle::None
             } else {
                 CursorStyle::Arrow
@@ -3470,15 +3845,29 @@ impl TerminalView {
                             ),
                             size(px(dw), px(dh)),
                         );
+                        let ocr_drag = entity.read(cx).ocr_drag;
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
                             let _ = window.paint_image(dest, Corners::default(), img, 0, false);
+                            if let Some((start, end)) = ocr_drag {
+                                let x0 = start.x.min(end.x).max(dest.origin.x);
+                                let y0 = start.y.min(end.y).max(dest.origin.y);
+                                let x1 = start.x.max(end.x).min(dest.origin.x + dest.size.width);
+                                let y1 = start.y.max(end.y).min(dest.origin.y + dest.size.height);
+                                if x1 > x0 && y1 > y0 {
+                                    window.paint_quad(quad(
+                                        Bounds::new(point(x0, y0), size(x1 - x0, y1 - y0)),
+                                        px(3.),
+                                        accent.opacity(0.18),
+                                        px(1.5),
+                                        accent,
+                                        BorderStyle::Solid,
+                                    ));
+                                }
+                            }
                         });
-                        entity.update(cx, |v, cx| {
+                        let hide_remote_pointer = entity.update(cx, |v, cx| {
                             v.video_rect = Some(dest);
-                            let want = v.remote_hovered
-                                && window.is_window_active()
-                                && !rp.view_only.load(std::sync::atomic::Ordering::Relaxed)
-                                && dest.contains(&mouse);
+                            let want = v.wants_hidden_remote_cursor(&rp, mouse, window.is_window_active());
                             if want != v.remote_over_video {
                                 v.remote_over_video = want;
                                 if want {
@@ -3488,10 +3877,12 @@ impl TerminalView {
                                 }
                                 cx.notify();
                             }
+                            v.ocr_mode || v.ocr_drag.is_some() || v.remote_toolbar_hovered
                         });
                         // The remote pointer, where the mouse is.
                         let cursor = rp.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        if !rp.view_only.load(std::sync::atomic::Ordering::Relaxed)
+                        if !hide_remote_pointer
+                            && !rp.view_only.load(std::sync::atomic::Ordering::Relaxed)
                             && let Some(c) = cursor
                             && dest.contains(&mouse)
                         {
@@ -3518,6 +3909,9 @@ impl TerminalView {
                 )
                 .size_full(),
             )
+            .child(toolbar)
+            .children(ocr_hint)
+            .children(clipboard_notice)
             .into_any_element()
     }
 }

@@ -1,7 +1,7 @@
 # Rusty
 
 Terminal nativa para macOS escrita en Rust (gpui + libghostty-vt + russh), con perfiles
-Local, SSH, Telnet, Serie, RDP y VNC, carpetas y SFTP.
+Local, SSH, Telnet, Serie, RDP, VNC y Proxmox VE, carpetas y SFTP.
 
 ## Instalar
 
@@ -120,6 +120,8 @@ La barra lateral muestra tus perfiles en carpetas (que pueden anidarse) y, apart
 | SSH | host (o alias de `~/.ssh/config`), puerto, usuario, autenticación, clave, ProxyJump, guardar contraseña |
 | Telnet | host, puerto |
 | Serie | dispositivo (`/dev/cu.*`, detectados automáticamente), baudios; puerto y texto en sus pestañas |
+| VNC / RDP | host, puerto, usuario, dominio (RDP), guardar contraseña; pantalla y control en sus pestañas |
+| Proxmox VE | host, puerto (`8006`), token API o usuario+contraseña (2FA), nodo, recurso (QEMU/LXC/Nodo), VMID, consola (`noVNC` o `Terminal`) y selector **Cargar VMs…** |
 
 Se guardan en `~/.config/rusty/profiles.toml`; los hosts del antiguo `config.toml` se
 importan la primera vez.
@@ -131,7 +133,7 @@ Mac: un proxy **SOCKS5** o **HTTP CONNECT** (`[usuario:clave@]host:puerto`), un
 **comando** que conecta su entrada y salida con el destino (`%h %p %r`, como
 `ProxyCommand`) o un **salto SSH** (alias de `~/.ssh/config`, `usuario@host[:puerto]` o una
 cadena `a,b`, como `ssh -J`). Sirve para SSH (también para el primer salto de ProxyJump y
-para SFTP), Telnet, VNC y RDP.
+para SFTP), Telnet, VNC, RDP y Proxmox VE.
 
 - Un gateway es una carpeta más del árbol: **todo lo que cuelga de él sale por él**, sin
   elegir nada en el editor de la conexión. Clic derecho en un gateway › **Nueva conexión
@@ -351,9 +353,51 @@ Las pestañas, divisiones y la restauración de sesión funcionan igual que con 
     hacia el Mac o ninguno; lo copiado en el Mac pasa al hacer clic), enviar ⌘ como Ctrl
     para PC o Linux, compartir la sesión con otros visores y reconectar sola.
 - Teclado: el texto (con tildes, ñ y teclas muertas) va como texto; las teclas especiales y
-  ⌃+tecla como teclas. ⌘V pega el portapapeles en el remoto; el resto de atajos con ⌘ siguen
-  siendo de Rusty.
+  ⌃+tecla como teclas. ⌘V pega el portapapeles en el remoto; **⇧⌘V** teclea siempre el
+  portapapeles carácter a carácter (cancelable con **Esc**); **⌥ + arrastrar** o **⇧⌘C**
+  copia texto de la pantalla mediante **OCR nativo (Apple Vision)**; el resto de atajos con ⌘
+  siguen siendo de Rusty. Una barra flotante discreta en la esquina superior derecha ofrece
+  acceso rápido a **Pegar**, **Copiar texto** y **Ctrl+Alt+Del**.
 - La contraseña se puede guardar en el Llavero.
+
+### Proxmox VE (`Servidor / Clúster`, `Máquina`, `noVNC` y `termproxy`)
+
+Perfiles de tipo **Proxmox** con conexión directa a la API HTTPS de Proxmox VE (puerto `8006`),
+compatibles con gateways (VPN, salto SSH, proxy), en **dos modos**:
+
+- **Modo Servidor / Clúster**:
+  - Detecta automáticamente si el destino es un **servidor único** o un **clúster multinodo**
+    (mostrando nombre del clúster, quórum, estado por nodo y guardando los demás nodos como
+    respaldo automático en caso de caída).
+  - Abre una **pestaña Dashboard interactiva** que separa las máquinas **encendidas** (listas
+    para conectar en 1 clic, con soporte para abrir en panel dividido con `⌥+clic`) de las
+    **apagadas**, permitiendo **Encender**, **Encender y conectar** (espera al arranque y abre
+    la consola sola), **Reiniciar**, **Apagar (ACPI)**, abrir el **Shell del nodo** o guardar
+    cualquier máquina como perfil vinculado (**+ Perfil**).
+- **Modo Máquina específica**:
+  - Puedes vincularla a un perfil **Servidor / Clúster** ya guardado (heredando host, puerto,
+    token del Llavero, nodos de respaldo y gateway sin duplicar credenciales) o introducir
+    datos directos.
+  - Botón **Detectar VMs compatibles…**: consulta el servidor/clúster e inspecciona cada
+    máquina para mostrar solo las configuraciones compatibles junto con su formato de vídeo
+    detectado (las plantillas o VMs con `vga: none` sin `serial0` quedan filtradas con un
+    selector opcional para inspeccionar el motivo).
+  - **Migración HA y arranque automático**: si una VM migró a otro nodo del clúster, Rusty
+    localiza el nodo actual automáticamente; si está apagada, pregunta para encenderla (o la
+    enciende sola con la opción *«Encender automáticamente si está apagada»*).
+- **Autodetección automática de vídeo y consola (`Auto`)**:
+  - Inspecciona `vga`, `serial0` y `cmode` de cada máquina y elige automáticamente **noVNC**
+    (gráfico, incluyendo `std`/`virtio`/`vmware`/`qxl`) o **Terminal nativo (`termproxy`)**
+    (para `vga: serial0`, `vga: none + serial0`, contenedores LXC y shell de nodo). En VMs
+    híbridas (`vga` + `serial0`) ofrece ambos modos con cambio rápido.
+  - En **noVNC**, resuelve el problema clásico de copiar y pegar mediante **pegado tecleado
+    con cadencia** (**⌘V** / **⇧⌘V**, que funciona en BIOS, GRUB, TTY de Linux y pantallas de
+    login sin agentes instalados, cancelable con **Esc**), portapapeles RFB cuando hay agente,
+    y **copia de texto por OCR nativo de macOS Vision** (**⌥ + arrastrar** o **⇧⌘C**).
+- **Autenticación y TLS (TOFU)**: **Token API** (`PVEAPIToken=usuario@realm!tokenid=secreto`,
+  recomendado) o **Usuario y contraseña** con **2FA / TOTP** interactivo, guardando secretos en
+  el Llavero de macOS y fijando certificados autofirmados por gateway en
+  `~/.config/rusty/proxmox_known_hosts` antes de enviar credenciales.
 
 ### Zmodem
 
