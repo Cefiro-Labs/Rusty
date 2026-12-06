@@ -316,6 +316,7 @@ impl Resizer for NawsResizer {
     }
 }
 
+#[cfg(test)]
 pub fn connect_session(
     host: String,
     port: u16,
@@ -325,7 +326,7 @@ pub fn connect_session(
     connect_session_with_snapshot(host, port, opts, gateway, None)
 }
 
-/// Like [`connect_session`], restoring a saved screen and scrollback first,
+/// Opens the connection, restoring a saved screen and scrollback first,
 /// before anything the connection prints.
 pub fn connect_session_with_snapshot(
     host: String,

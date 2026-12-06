@@ -2071,11 +2071,6 @@ fn compute_word_spans(regex: &Regex, rows: &[CachedRow]) -> Vec<ViewportSpan> {
 }
 
 impl TerminalView {
-    /// Two-phase snapshot + incremental row cache update:
-    /// 1. Under a single brief terminal lock: `render_state.begin_update`, search spans,
-    ///    scrollbar state, and any new Kitty Graphics pixel buffers.
-    /// 2. Outside the lock: `render_state.end_update`, dirty-row cell copy, and
-    ///    `ShapedLine` rebuilding ONLY for rows whose cells or overlays changed.
     /// Uploads new or changed Kitty Graphics textures for the current placements
     /// and drops cached textures that no placement references any more.
     fn sync_kitty_textures(&mut self, window: &mut Window) {
@@ -2123,6 +2118,12 @@ impl TerminalView {
         }
     }
 
+    /// Two-phase snapshot + incremental row cache update:
+    /// 1. Under a single brief terminal lock: `render_state.begin_update`, search spans
+    ///    and scrollbar state.
+    /// 2. Outside the lock: `render_state.end_update`, Kitty Graphics
+    ///    textures, dirty-row cell copy, and
+    ///    `ShapedLine` rebuilding ONLY for rows whose cells or overlays changed.
     fn sync_render_cache(&mut self, bounds: Bounds<Pixels>, m: Metrics, focused: bool, window: &mut Window) {
         let st = crate::settings::get();
         let th = self.session.terminal.theme();

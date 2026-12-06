@@ -1074,6 +1074,8 @@ impl Terminal {
                 continue;
             };
             if let Some(sel) = self.select_output_at(r) {
+                // The output ends next to the cursor: bring it into view.
+                self.scroll_viewport(ScrollViewport::Bottom);
                 return Some(sel);
             }
         }

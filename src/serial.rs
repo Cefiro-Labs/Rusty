@@ -353,11 +353,12 @@ fn open_port(device: &str, baud: u32, o: &SerialOptions) -> std::io::Result<File
     }
 }
 
+#[cfg(test)]
 pub fn connect_session(device: String, baud: u32, opts: SerialOptions) -> Session {
     connect_session_with_snapshot(device, baud, opts, None)
 }
 
-/// Like [`connect_session`], restoring a saved screen and scrollback first,
+/// Opens the connection, restoring a saved screen and scrollback first,
 /// before anything the port prints.
 pub fn connect_session_with_snapshot(
     device: String,

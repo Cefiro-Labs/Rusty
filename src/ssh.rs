@@ -1317,11 +1317,12 @@ impl Resizer for ChanResizer {
 
 /// Start an SSH session. Returns immediately; connection progress, prompts and
 /// errors appear inside the terminal.
+#[cfg(test)]
 pub fn connect_session(target: SshTarget) -> Session {
     connect_session_with_snapshot(target, None)
 }
 
-/// Like [`connect_session`], restoring a saved screen and scrollback first,
+/// Opens the connection, restoring a saved screen and scrollback first,
 /// before anything the connection prints.
 pub fn connect_session_with_snapshot(target: SshTarget, snapshot: Option<&[u8]>) -> Session {
     let (screen_tx, screen_rx) = flume::unbounded::<Vec<u8>>();
