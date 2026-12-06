@@ -12,6 +12,18 @@ use portable_pty::{CommandBuilder, MasterPty, PtySize, native_pty_system};
 
 use crate::vt::{CursorShape, ProgressReport, SemanticPromptEvent, Terminal, TerminalCallbacks};
 
+/// Safety ceiling for synchronized output (DEC 2026): past this, frames render anyway.
+const RENDER_HOLD_CEILING: Duration = Duration::from_millis(150);
+
+/// True while a DEC 2026 hold is active and still under [`RENDER_HOLD_CEILING`].
+fn render_hold_active(hold: &AtomicBool, since: &Mutex<Option<Instant>>) -> bool {
+    hold.load(Ordering::Relaxed)
+        && since
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_some_and(|t| t.elapsed() < RENDER_HOLD_CEILING)
+}
+
 /// Events the UI cares about.
 #[derive(Debug)]
 pub enum SessionEvent {
@@ -266,6 +278,31 @@ impl Session {
         let cb_hold = render_hold.clone();
         let cb_hold_since = render_hold_since.clone();
 
+        // Synchronized-output watchdog (DEC 2026): wakes the UI when a hold outlives
+        // RENDER_HOLD_CEILING, so an app that never sends `?2026l` cannot freeze the view.
+        let (hold_watch_tx, hold_watch_rx) = flume::unbounded::<Instant>();
+        {
+            let hold = render_hold.clone();
+            let since = render_hold_since.clone();
+            let ui = ui_tx.clone();
+            thread::Builder::new()
+                .name("rusty-render-hold".into())
+                .spawn(move || {
+                    while let Ok(start) = hold_watch_rx.recv() {
+                        let deadline = start + RENDER_HOLD_CEILING + Duration::from_millis(5);
+                        if let Some(wait) = deadline.checked_duration_since(Instant::now()) {
+                            thread::sleep(wait);
+                        }
+                        let same_hold = hold.load(Ordering::Relaxed)
+                            && *since.lock().unwrap_or_else(|e| e.into_inner()) == Some(start);
+                        if same_hold && ui.send(SessionEvent::Wakeup).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .expect("spawn render-hold watchdog");
+        }
+
         let mut raw_term = Terminal::new(
             size.cols,
             size.rows,
@@ -287,10 +324,17 @@ impl Session {
                     let _ = cb_ui_clip.send(SessionEvent::SetClipboard(text));
                 }),
                 on_render_hold: Box::new(move |held| {
-                    cb_hold.store(held, Ordering::Relaxed);
-                    *cb_hold_since.lock().unwrap_or_else(|e| e.into_inner()) = held.then(Instant::now);
+                    let was_held = cb_hold.swap(held, Ordering::Relaxed);
                     if !held {
+                        *cb_hold_since.lock().unwrap_or_else(|e| e.into_inner()) = None;
                         let _ = cb_ui_hold.send(SessionEvent::Wakeup);
+                    } else if !was_held {
+                        // A repeated `?2026h` keeps the original start. Arm the watchdog:
+                        // if the app never ends the frame, the UI still gets a repaint
+                        // once the safety ceiling expires.
+                        let t = Instant::now();
+                        *cb_hold_since.lock().unwrap_or_else(|e| e.into_inner()) = Some(t);
+                        let _ = hold_watch_tx.send(t);
                     }
                 }),
                 on_notify: Box::new(move |title, body| {
@@ -319,6 +363,7 @@ impl Session {
         let term_r = term.clone();
         let ui_r = ui_tx.clone();
         let hold_r = render_hold.clone();
+        let hold_since_r = render_hold_since.clone();
         thread::Builder::new()
             .name("rusty-reader".into())
             .spawn(move || {
@@ -414,7 +459,7 @@ impl Session {
                             }
                             // Coalescing happens on the UI side; skip wakeups while
                             // synchronized output (DEC mode 2026) holds rendering.
-                            if !hold_r.load(Ordering::Relaxed) {
+                            if !render_hold_active(&hold_r, &hold_since_r) {
                                 let _ = ui_r.send(SessionEvent::Wakeup);
                             }
                         }
@@ -467,11 +512,7 @@ impl Session {
     /// True while synchronized output (DEC mode 2026) is actively holding frames,
     /// with a 150 ms safety ceiling so a crashed app can never freeze the view.
     pub fn is_render_held(&self) -> bool {
-        if !self.render_hold.load(Ordering::Relaxed) {
-            return false;
-        }
-        let since = *self.render_hold_since.lock().unwrap_or_else(|e| e.into_inner());
-        since.is_some_and(|t| t.elapsed() < Duration::from_millis(150))
+        render_hold_active(&self.render_hold, &self.render_hold_since)
     }
 
     /// True when the local PTY or Rusty's own interactive prompt is awaiting a password.
@@ -1137,6 +1178,38 @@ mod tests {
         assert_eq!(s.reported_cwd.lock().unwrap().as_deref(), Some("/var/log"));
         s.write_to_screen(b"\x1b]7;file://h/home/ana/Mis%20cosas\x1b\\");
         assert_eq!(s.reported_cwd.lock().unwrap().as_deref(), Some("/home/ana/Mis cosas"));
+    }
+
+    /// An app that starts synchronized output and never ends it must not freeze
+    /// the view: the watchdog wakes the UI once the safety ceiling has passed.
+    #[test]
+    fn unreleased_sync_output_still_wakes_ui() {
+        struct NoResize;
+        impl Resizer for NoResize {
+            fn resize(&self, _: GridSize, _: u16, _: u16) {}
+        }
+        let s = Session::from_streams(
+            GridSize { cols: 80, rows: 10 },
+            Box::new(std::io::empty()),
+            Box::new(std::io::sink()),
+            Box::new(NoResize),
+        );
+        // Let the reader hit EOF so its own events are out of the way.
+        std::thread::sleep(Duration::from_millis(50));
+        while s.events.try_recv().is_ok() {}
+
+        let start = Instant::now();
+        s.write_to_screen(b"\x1b[?2026hframe without end");
+        assert!(s.is_render_held());
+        let woke = loop {
+            match s.events.recv_timeout(Duration::from_secs(2)) {
+                Ok(SessionEvent::Wakeup) => break start.elapsed(),
+                Ok(_) => {}
+                Err(e) => panic!("no wakeup after an unreleased hold: {e:?}"),
+            }
+        };
+        assert!(woke >= RENDER_HOLD_CEILING, "woke too early: {woke:?}");
+        assert!(!s.is_render_held());
     }
 
     #[test]

@@ -718,30 +718,10 @@ impl Terminal {
         let cols = cols.max(2);
         let rows = rows.max(1);
         *self.state.size.lock().unwrap_or_else(|e| e.into_inner()) = (rows, cols, cell_w_px, cell_h_px);
+        // With DEC 2048 on, libghostty-vt already sends the in-band size report
+        // through `write_pty` on resize; encoding another one here duplicated it.
         unsafe {
             let _ = sys::ghostty_terminal_resize(self.raw, cols, rows, cell_w_px, cell_h_px);
-        }
-        if self.mode(sys::GHOSTTY_MODE_IN_BAND_SIZE_REPORTS) {
-            let sz = sys::GhosttySizeReportSize {
-                rows,
-                columns: cols,
-                cell_width: cell_w_px,
-                cell_height: cell_h_px,
-            };
-            let mut buf = [0u8; 64];
-            let mut written: usize = 0;
-            let r = unsafe {
-                sys::ghostty_size_report_encode(
-                    sys::GHOSTTY_SIZE_REPORT_MODE_2048,
-                    &sz,
-                    buf.as_mut_ptr(),
-                    buf.len(),
-                    &mut written,
-                )
-            };
-            if r == sys::GHOSTTY_SUCCESS && written > 0 {
-                (self.state.cb.write_pty)(&buf[..written]);
-            }
         }
     }
 
@@ -2939,5 +2919,45 @@ mod tests {
         assert!(restored.scrollbar().total > 6);
         let text = restored.format_plain();
         assert!(text.contains("last-a") && text.contains("last-b"), "restored={text:?}");
+    }
+
+    #[test]
+    fn in_band_size_report_sent_once_per_resize() {
+        let replies = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let r_c = replies.clone();
+        let mut term = Terminal::new(
+            80,
+            24,
+            TerminalCallbacks {
+                write_pty: Box::new(move |b| r_c.lock().unwrap().push(b.to_vec())),
+                ..dummy_callbacks()
+            },
+        );
+        term.vt_write(b"\x1b[?2048h");
+        replies.lock().unwrap().clear();
+        term.resize(100, 30, 9, 18);
+        let got = replies.lock().unwrap().concat();
+        assert_eq!(got, b"\x1b[48;30;100;540;900t".to_vec());
+    }
+
+    #[test]
+    fn sync_output_hold_stays_until_released() {
+        // libghostty-vt has no timeout of its own: the session's watchdog relies on
+        // getting exactly one `true` per hold so it can wake the UI after the ceiling.
+        let holds = Arc::new(Mutex::new(Vec::<bool>::new()));
+        let h_c = holds.clone();
+        let mut term = Terminal::new(
+            40,
+            10,
+            TerminalCallbacks {
+                on_render_hold: Box::new(move |held| h_c.lock().unwrap().push(held)),
+                ..dummy_callbacks()
+            },
+        );
+        term.vt_write(b"\x1b[?2026hframe");
+        term.vt_write(b"more");
+        assert_eq!(*holds.lock().unwrap(), vec![true]);
+        term.vt_write(b"\x1b[?2026l");
+        assert_eq!(*holds.lock().unwrap(), vec![true, false]);
     }
 }

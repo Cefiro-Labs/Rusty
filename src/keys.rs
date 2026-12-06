@@ -244,7 +244,8 @@ pub fn encode(
     // For Ctrl+symbol combinations on layouts where GPUI sends shifted symbol
     // names (e.g. `ctrl-@`, `ctrl-^`, `ctrl-_`, `ctrl-?`) that map to
     // `GHOSTTY_KEY_UNIDENTIFIED`, provide the classic C0 fallback when Kitty
-    // keyboard protocol is off.
+    // keyboard protocol is off. Ctrl+Shift+letter gets the same control byte as
+    // Ctrl+letter (as xterm and the previous engine did), instead of nothing.
     if encoded.is_none()
         && m.control
         && kitty_flags == 0
@@ -259,6 +260,7 @@ pub fn encode(
             '^' | '6' => Some(0x1eu8),
             '_' | '-' | '/' | '7' => Some(0x1fu8),
             '?' | '8' => Some(0x7fu8),
+            l @ 'a'..='z' => Some(l as u8 - b'a' + 1),
             _ => None,
         };
         if let Some(code) = code {
@@ -353,6 +355,23 @@ mod tests {
         assert_eq!(
             encode(&mut enc, &term, &ks("ctrl-i"), KeyAction::Press, false, false),
             Some(b"\x1b[105;5u".to_vec())
+        );
+    }
+
+    #[test]
+    fn ctrl_shift_letter_sends_control_byte() {
+        let term = make_term();
+        let mut enc = KeyEncoder::new();
+        for (key, byte) in [("ctrl-shift-a", 0x01u8), ("ctrl-shift-c", 0x03), ("ctrl-shift-z", 0x1a)] {
+            assert_eq!(
+                encode(&mut enc, &term, &ks(key), KeyAction::Press, false, false),
+                Some(vec![byte]),
+                "{key}"
+            );
+        }
+        assert_eq!(
+            encode(&mut enc, &term, &ks("ctrl-c"), KeyAction::Press, false, false),
+            Some(vec![0x03])
         );
     }
 }
