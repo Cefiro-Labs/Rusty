@@ -830,9 +830,20 @@ impl Workspace {
                     launch.set_gateway(Some(current));
                 }
                 let snap_bytes = snapshot.as_deref().and_then(crate::state::read_snapshot);
+                // A local tab without its own shell starts the current default
+                // shell: a saved title that is just the old shell's name would lie.
+                let title = match &launch {
+                    Launch::Local(o)
+                        if o.shell.as_deref().is_none_or(|s| s.trim().is_empty())
+                            && crate::profiles::is_login_shell_bin(&title) =>
+                    {
+                        None
+                    }
+                    _ => Some(title),
+                };
                 Pane::Leaf(self.make_terminal_with_snapshot(
                     launch,
-                    Some(title),
+                    title,
                     Some(Rgb { r, g, b }),
                     crate::session::TabSetup { script, terminal },
                     snap_bytes.as_deref(),
@@ -992,31 +1003,23 @@ impl Workspace {
                     ),
                 }
             }),
-            Launch::Ssh(target) => {
-                let s = crate::ssh::connect_session(target.clone());
-                if let Some(snap) = snapshot {
-                    let _ = s.restore_snapshot(snap);
-                }
-                s
-            }
+            // The snapshot goes in before the connection starts printing, so
+            // "Connecting…" and the first output land below the old history.
+            Launch::Ssh(target) => crate::ssh::connect_session_with_snapshot(target.clone(), snapshot),
             Launch::Telnet {
                 host,
                 port,
                 options,
                 gateway,
-            } => {
-                let s = crate::telnet::connect_session(host.clone(), *port, options.clone(), gateway.clone());
-                if let Some(snap) = snapshot {
-                    let _ = s.restore_snapshot(snap);
-                }
-                s
-            }
+            } => crate::telnet::connect_session_with_snapshot(
+                host.clone(),
+                *port,
+                options.clone(),
+                gateway.clone(),
+                snapshot,
+            ),
             Launch::Serial { device, baud, options } => {
-                let s = crate::serial::connect_session(device.clone(), *baud, options.clone());
-                if let Some(snap) = snapshot {
-                    let _ = s.restore_snapshot(snap);
-                }
-                s
+                crate::serial::connect_session_with_snapshot(device.clone(), *baud, options.clone(), snapshot)
             }
             Launch::Vnc(t) => crate::vnc_client::connect_session(t.clone()),
             Launch::Rdp(t) => crate::rdp_client::connect_session(t.clone()),

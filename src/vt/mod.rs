@@ -935,11 +935,23 @@ impl Terminal {
         self.vt_write(b"\x1b[3J");
     }
 
+    /// Untracked reference to the cell at `col`/`row` of the viewport. Valid
+    /// only until the terminal is next modified: never keep it across writes.
     pub fn viewport_grid_ref(&self, col: u16, row: u16) -> Option<sys::GhosttyGridRef> {
+        self.grid_ref_at(sys::GHOSTTY_POINT_TAG_VIEWPORT, col, row as u32)
+    }
+
+    /// Untracked reference to the cell at `col`/`row` of the whole screen
+    /// (scrollback included), as returned by [`Self::grid_ref_to_screen`].
+    pub fn screen_grid_ref(&self, col: u16, row: u32) -> Option<sys::GhosttyGridRef> {
+        self.grid_ref_at(sys::GHOSTTY_POINT_TAG_SCREEN, col, row)
+    }
+
+    fn grid_ref_at(&self, tag: sys::GhosttyPointTag, col: u16, row: u32) -> Option<sys::GhosttyGridRef> {
         let pt = sys::GhosttyPoint {
-            tag: sys::GHOSTTY_POINT_TAG_VIEWPORT,
+            tag,
             value: sys::GhosttyPointValue {
-                coordinate: sys::GhosttyPointCoordinate { x: col, y: row as u32 },
+                coordinate: sys::GhosttyPointCoordinate { x: col, y: row },
             },
         };
         let mut out = sys::GhosttyGridRef::default();
@@ -1032,6 +1044,10 @@ impl Terminal {
     /// Select the semantic command output (OSC 133) covering `(col, row)`.
     pub fn select_output(&mut self, col: u16, row: u16) -> Option<Selection> {
         let r = self.viewport_grid_ref(col, row)?;
+        self.select_output_at(r)
+    }
+
+    fn select_output_at(&mut self, r: sys::GhosttyGridRef) -> Option<Selection> {
         let mut sel = sys::GhosttySelection::default();
         let res = unsafe { sys::ghostty_terminal_select_output(self.raw, &r, &mut sel) };
         if res == sys::GHOSTTY_SUCCESS {
@@ -1043,7 +1059,9 @@ impl Terminal {
         }
     }
 
-    /// Select the most recent command output visible in the viewport (walking up from cursor/bottom).
+    /// Select the most recent command output, walking up the active area from
+    /// the cursor row (the cursor is in active coordinates, whatever the
+    /// viewport scroll position is).
     pub fn select_last_output(&mut self) -> Option<Selection> {
         let rows = self.rows();
         if rows == 0 {
@@ -1052,7 +1070,10 @@ impl Terminal {
         let (_, cy) = self.cursor_pos();
         let start_row = cy.min(rows - 1);
         for row in (0..=start_row).rev() {
-            if let Some(sel) = self.select_output(0, row) {
+            let Some(r) = self.grid_ref_at(sys::GHOSTTY_POINT_TAG_ACTIVE, 0, row as u32) else {
+                continue;
+            };
+            if let Some(sel) = self.select_output_at(r) {
                 return Some(sel);
             }
         }
@@ -2938,6 +2959,59 @@ mod tests {
         term.resize(100, 30, 9, 18);
         let got = replies.lock().unwrap().concat();
         assert_eq!(got, b"\x1b[48;30;100;540;900t".to_vec());
+    }
+
+    #[test]
+    fn cmdline_url_keeps_semicolons() {
+        let evs = Arc::new(Mutex::new(Vec::new()));
+        let e_c = evs.clone();
+        let mut term = Terminal::new(
+            40,
+            6,
+            TerminalCallbacks {
+                on_semantic_prompt: Box::new(move |ev| e_c.lock().unwrap().push(ev)),
+                ..dummy_callbacks()
+            },
+        );
+        // What the zsh/bash/fish integration scripts send for `sleep 11; false`.
+        term.vt_write(b"\x1b]133;A\x07$ \x1b]133;B\x07\x1b]133;C;cmdline_url=sleep 11%3B false%2550\x07");
+        assert!(evs.lock().unwrap().contains(&SemanticPromptEvent::OutputStart {
+            command: "sleep 11; false%50".into(),
+        }));
+    }
+
+    #[test]
+    fn select_last_output_while_scrolled_up() {
+        let mut term = Terminal::new(40, 6, dummy_callbacks());
+        term.set_scrollback_lines(200);
+        for i in 0..20 {
+            term.vt_write(format!("noise {i}\r\n").as_bytes());
+        }
+        term.vt_write(b"\x1b]133;A\x07$ \x1b]133;B\x07ls\r\n\x1b]133;C\x07out-1\r\nout-2\r\n\x1b]133;D;0\x07");
+        term.vt_write(b"\x1b]133;A\x07$ \x1b]133;B\x07");
+        term.scroll_viewport(ScrollViewport::Top);
+        assert!(term.scrollbar().is_scrolled_up());
+        assert!(term.select_last_output().is_some());
+        let selected = term.selection_to_string().unwrap_or_default();
+        assert!(
+            selected.contains("out-1") && selected.contains("out-2"),
+            "selected={selected:?}"
+        );
+    }
+
+    #[test]
+    fn screen_grid_ref_round_trips() {
+        let mut term = Terminal::new(20, 4, dummy_callbacks());
+        term.set_scrollback_lines(100);
+        for i in 0..10 {
+            term.vt_write(format!("line {i}\r\n").as_bytes());
+        }
+        let r = term.viewport_grid_ref(3, 1).unwrap();
+        let (x, y) = term.grid_ref_to_screen(&r).unwrap();
+        // More output scrolls the viewport; the screen coordinate still names the cell.
+        term.vt_write(b"more\r\nmore\r\n");
+        let again = term.screen_grid_ref(x, y).unwrap();
+        assert_eq!(term.grid_ref_to_screen(&again), Some((x, y)));
     }
 
     #[test]

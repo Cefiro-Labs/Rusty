@@ -103,7 +103,10 @@ pub struct TerminalView {
     /// Mouse button held down while reporting to the app (vim, htop...).
     reporting_button: Option<MouseButton>,
     selecting: bool,
-    sel_anchor: Option<sys::GhosttyGridRef>,
+    /// Selection anchor in screen coordinates (column, row incl. scrollback).
+    /// Grid refs are untracked and go stale on the next write, so only the
+    /// coordinates are kept between mouse events.
+    sel_anchor: Option<(u16, u32)>,
     sel_kind: SelectionKind,
     sel_dragged: bool,
     search: Option<Search>,
@@ -125,6 +128,8 @@ pub struct TerminalView {
     words_visible: Vec<ViewportSpan>,
     /// Visual bell: flash the pane until then.
     flash_until: Option<std::time::Instant>,
+    /// A program set the clipboard (OSC 52): show a short notice until then.
+    clipboard_notice_until: Option<std::time::Instant>,
     /// The shell ended and the tab stays open until Intro or Esc.
     exit_hold: bool,
     /// `libghostty-vt` incremental render state & input encoders.
@@ -319,6 +324,7 @@ impl TerminalView {
                             }
                             SessionEvent::SetClipboard(text) => {
                                 cx.write_to_clipboard(ClipboardItem::new_string(text));
+                                view.show_clipboard_notice(cx);
                             }
                             SessionEvent::Notify { title, body } => {
                                 let heading = if title.is_empty() {
@@ -498,6 +504,7 @@ impl TerminalView {
             words,
             words_visible: Vec::new(),
             flash_until: None,
+            clipboard_notice_until: None,
             exit_hold: false,
             render_state: RenderState::new(),
             key_encoder: KeyEncoder::new(),
@@ -561,6 +568,25 @@ impl TerminalView {
                 .detach();
             }
         }
+    }
+
+    /// Tells the user that the program in the pane replaced the clipboard,
+    /// which otherwise happens silently.
+    fn show_clipboard_notice(&mut self, cx: &mut Context<Self>) {
+        let d = std::time::Duration::from_millis(1800);
+        let until = std::time::Instant::now() + d;
+        self.clipboard_notice_until = Some(until);
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(d).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.clipboard_notice_until == Some(until) {
+                    v.clipboard_notice_until = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     /// A local shell ended: whether its profile keeps the tab open. If so,
@@ -1540,7 +1566,9 @@ impl TerminalView {
         let mut t = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
         self.sel_kind = kind;
         self.sel_dragged = false;
-        self.sel_anchor = t.viewport_grid_ref(col as u16, row as u16);
+        self.sel_anchor = t
+            .viewport_grid_ref(col as u16, row as u16)
+            .and_then(|r| t.grid_ref_to_screen(&r));
         match kind {
             SelectionKind::Word => {
                 t.select_word(col as u16, row as u16);
@@ -1594,7 +1622,8 @@ impl TerminalView {
         }
         if self.selecting && ev.pressed_button == Some(MouseButton::Left) {
             let mut t = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
-            if let (Some(anchor), Some(end)) = (self.sel_anchor, t.viewport_grid_ref(col as u16, row as u16)) {
+            let anchor = self.sel_anchor.and_then(|(x, y)| t.screen_grid_ref(x, y));
+            if let (Some(anchor), Some(end)) = (anchor, t.viewport_grid_ref(col as u16, row as u16)) {
                 if anchor != end {
                     self.sel_dragged = true;
                 }
@@ -2047,6 +2076,53 @@ impl TerminalView {
     ///    scrollbar state, and any new Kitty Graphics pixel buffers.
     /// 2. Outside the lock: `render_state.end_update`, dirty-row cell copy, and
     ///    `ShapedLine` rebuilding ONLY for rows whose cells or overlays changed.
+    /// Uploads new or changed Kitty Graphics textures for the current placements
+    /// and drops cached textures that no placement references any more.
+    fn sync_kitty_textures(&mut self, window: &mut Window) {
+        let key_of = |p: &ImagePlacement| KittyImageKey {
+            image_id: p.image_id,
+            sx: p.source_x,
+            sy: p.source_y,
+            sw: p.source_width,
+            sh: p.source_height,
+        };
+        let needed: Vec<(KittyImageKey, u32, u64)> = self
+            .kitty_placements
+            .iter()
+            .map(|p| (key_of(p), p.image_id, p.generation))
+            .filter(|(key, _, generation)| self.kitty_images.get(key).is_none_or(|(g, _)| g != generation))
+            .collect();
+        if !needed.is_empty() {
+            // Decoding needs the terminal; take the lock again only for that.
+            let pending: Vec<_> = {
+                let term = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
+                needed
+                    .into_iter()
+                    .filter_map(|(key, id, _)| term.kitty_image_rgba(id).map(|(w, h, g, rgba)| (key, g, w, h, rgba)))
+                    .collect()
+            };
+            for (key, generation, iw, ih, rgba) in pending {
+                if let Some(img) = build_kitty_render_image(iw, ih, rgba, key)
+                    && let Some((_, old)) = self.kitty_images.insert(key, (generation, img))
+                {
+                    let _ = window.drop_image(old);
+                }
+            }
+        }
+        let active: HashSet<KittyImageKey> = self.kitty_placements.iter().map(key_of).collect();
+        let stale: Vec<KittyImageKey> = self
+            .kitty_images
+            .keys()
+            .copied()
+            .filter(|k| !active.contains(k))
+            .collect();
+        for k in stale {
+            if let Some((_, old)) = self.kitty_images.remove(&k) {
+                let _ = window.drop_image(old);
+            }
+        }
+    }
+
     fn sync_render_cache(&mut self, bounds: Bounds<Pixels>, m: Metrics, focused: bool, window: &mut Window) {
         let st = crate::settings::get();
         let th = self.session.terminal.theme();
@@ -2079,7 +2155,6 @@ impl TerminalView {
         }
 
         // ---- Phase 1: brief terminal lock -----------------------------------
-        let mut pending_kitty_uploads: Vec<(KittyImageKey, u64, u32, u32, Vec<u8>)> = Vec::new();
         {
             let term = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
             self.scrolled_up = term.scrollbar().is_scrolled_up();
@@ -2098,62 +2173,18 @@ impl TerminalView {
                     s.current.clear();
                 }
             }
-
-            let img_gen = self.render_state.image_placements_generation();
-            if img_gen != self.kitty_placements_gen {
-                self.kitty_placements_gen = img_gen;
-                self.kitty_placements = self.render_state.image_placements();
-                for p in &self.kitty_placements {
-                    let key = KittyImageKey {
-                        image_id: p.image_id,
-                        sx: p.source_x,
-                        sy: p.source_y,
-                        sw: p.source_width,
-                        sh: p.source_height,
-                    };
-                    let needs_upload = self.kitty_images.get(&key).is_none_or(|(g, _)| *g != p.generation);
-                    if needs_upload && let Some((iw, ih, g, rgba)) = term.kitty_image_rgba(p.image_id) {
-                        pending_kitty_uploads.push((key, g, iw, ih, rgba));
-                    }
-                }
-            }
         }
 
         // ---- Phase 2: work outside the terminal lock ------------------------
+        // The render state is incomplete until `end_update`, so image placements
+        // (like everything else in it) are only read afterwards.
         self.render_state.end_update();
 
-        // Upload any new/changed Kitty Graphics textures into GPUI Metal cache.
-        if !pending_kitty_uploads.is_empty() {
-            for (key, generation, iw, ih, rgba) in pending_kitty_uploads {
-                if let Some(img) = build_kitty_render_image(iw, ih, rgba, key)
-                    && let Some((_, old)) = self.kitty_images.insert(key, (generation, img))
-                {
-                    let _ = window.drop_image(old);
-                }
-            }
-            // Drop cached textures no longer referenced by any placement.
-            let active_keys: HashSet<KittyImageKey> = self
-                .kitty_placements
-                .iter()
-                .map(|p| KittyImageKey {
-                    image_id: p.image_id,
-                    sx: p.source_x,
-                    sy: p.source_y,
-                    sw: p.source_width,
-                    sh: p.source_height,
-                })
-                .collect();
-            let stale: Vec<KittyImageKey> = self
-                .kitty_images
-                .keys()
-                .copied()
-                .filter(|k| !active_keys.contains(k))
-                .collect();
-            for k in stale {
-                if let Some((_, old)) = self.kitty_images.remove(&k) {
-                    let _ = window.drop_image(old);
-                }
-            }
+        let img_gen = self.render_state.image_placements_generation();
+        if img_gen != self.kitty_placements_gen {
+            self.kitty_placements_gen = img_gen;
+            self.kitty_placements = self.render_state.image_placements();
+            self.sync_kitty_textures(window);
         }
 
         let dirty = self.render_state.dirty();
@@ -2929,6 +2960,35 @@ impl Render for TerminalView {
                 .child(format!("{} pt · ⌘0", eff_size.round() as i32))
                 .on_click(cx.listener(|v, _, _, cx| v.zoom_reset(cx)))
         });
+        let clipboard_notice = self.clipboard_notice_until.is_some().then(|| {
+            div()
+                .absolute()
+                .bottom(px(14.))
+                .left_0()
+                .right_0()
+                .flex()
+                .justify_center()
+                .child(
+                    div()
+                        .id("clipboard-notice")
+                        .px(px(10.))
+                        .h(px(26.))
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .rounded_full()
+                        .bg(crate::theme::surface_elevated(th))
+                        .border_1()
+                        .border_color(crate::theme::hairline_strong(th))
+                        .shadow_md()
+                        .font_family(".SystemUIFont")
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(to_hsla(th.foreground))
+                        .child(crate::ui::icon("check", 12., to_hsla(th.ansi[2])))
+                        .child(tr!("Copied to clipboard by the program")),
+                )
+        });
         let paste_modal = self
             .pending_paste
             .as_ref()
@@ -3153,6 +3213,7 @@ impl Render for TerminalView {
             .children(read_only_pill)
             .children(secure_input_pill)
             .children(font_zoom_pill)
+            .children(clipboard_notice)
             .children(search_bar)
             .children(scroll_bottom_pill)
             .children(paste_modal)

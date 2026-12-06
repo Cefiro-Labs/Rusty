@@ -525,17 +525,6 @@ impl Session {
         self.term.lock().unwrap_or_else(|e| e.into_inner()).encode_snapshot()
     }
 
-    /// Restore a saved terminal snapshot into this session.
-    pub fn restore_snapshot(&self, bytes: &[u8]) -> bool {
-        let mut t = self.term.lock().unwrap_or_else(|e| e.into_inner());
-        if t.restore_snapshot(bytes) {
-            apply_term_settings(&mut t, &self.terminal);
-            true
-        } else {
-            false
-        }
-    }
-
     /// Plain text currently visible on screen (used by tests and diagnostics).
     #[allow(dead_code)]
     pub fn screen_text(&self) -> String {

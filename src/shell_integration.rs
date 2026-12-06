@@ -55,6 +55,11 @@ _rusty_osc7() {
 _rusty_precmd() {
     builtin local st=$?
     builtin emulate -L zsh
+    # Run after the hooks that .zshrc and prompt themes add later, so the
+    # prompt marks wrap the final PS1.
+    if [[ "${precmd_functions[-1]}" != _rusty_precmd ]]; then
+        precmd_functions=(${precmd_functions:#_rusty_precmd} _rusty_precmd)
+    fi
     if (( _rusty_si_cmd_active )); then
         builtin printf '\e]133;D;%d\a' "$st"
         _rusty_si_cmd_active=0
@@ -81,11 +86,13 @@ _rusty_preexec() {
     if [[ -n "${_rusty_saved_ps1+x}" && "$PS1" == "$_rusty_marked_ps1" ]]; then
         PS1="$_rusty_saved_ps1"
     fi
-    builtin local cmd="${1//[[:cntrl:]]/ }"
-    cmd="${cmd//;/ }"
-    cmd="${cmd:0:200}"
+    # Percent-encoded (cmdline_url) so ';' and '%' survive the OSC parameters.
+    builtin local cmd="${1:0:200}"
+    cmd="${cmd//\%/%25}"
+    cmd="${cmd//;/%3B}"
+    cmd="${cmd//[[:cntrl:]]/%20}"
     if [[ -n "$cmd" ]]; then
-        builtin printf '\e]133;C;cmdline=%s\a' "$cmd"
+        builtin printf '\e]133;C;cmdline_url=%s\a' "$cmd"
     else
         builtin printf '\e]133;C\a'
     fi
@@ -133,8 +140,10 @@ _rusty_osc7() {
     printf '\e]7;file://%s%s\a' "$host" "$dir"
 }
 
+# First entry of PROMPT_COMMAND. Keeps $? for the entries and the PS1 after it.
 _rusty_precmd() {
     local st=$?
+    _rusty_si_at_prompt=0
     if [[ "$_rusty_si_cmd_active" == "1" ]]; then
         printf '\e]133;D;%d\a' "$st"
         _rusty_si_cmd_active=0
@@ -143,35 +152,59 @@ _rusty_precmd() {
     if [[ "$PS1" != *'133;A'* ]]; then
         PS1='\[\e]133;A\a\]'"$PS1"'\[\e]133;B\a\]'
     fi
+    return $st
+}
+
+# Last entry of PROMPT_COMMAND: from here on the DEBUG trap sees what the
+# user runs, not the other PROMPT_COMMAND entries.
+_rusty_prompt_ready() {
+    local st=$?
     _rusty_si_at_prompt=1
+    return $st
 }
 
 _rusty_debug_trap() {
     [[ "$_rusty_si_at_prompt" == "1" ]] || return 0
     [[ "$BASH_COMMAND" == "_rusty_precmd"* ]] && return 0
     _rusty_si_at_prompt=0
+    # Percent-encoded (cmdline_url) so ';' and '%' survive the OSC parameters.
     local cmd="${BASH_COMMAND:0:200}"
-    cmd="${cmd//$'\n'/ }"
-    cmd="${cmd//$'\r'/ }"
+    cmd="${cmd//%/%25}"
+    cmd="${cmd//;/%3B}"
+    cmd="${cmd//$'\n'/%20}"
+    cmd="${cmd//$'\r'/%20}"
     cmd="${cmd//$'\e'/}"
     cmd="${cmd//$'\a'/}"
-    cmd="${cmd//;/ }"
     if [[ -n "$cmd" ]]; then
-        printf '\e]133;C;cmdline=%s\a' "$cmd"
+        printf '\e]133;C;cmdline_url=%s\a' "$cmd"
     else
         printf '\e]133;C\a'
     fi
     _rusty_si_cmd_active=1
 }
 
-trap '_rusty_debug_trap' DEBUG
+# Keep a DEBUG trap the user already had (bash-preexec, for example) and run
+# it after ours.
+_rusty_prev_debug_trap="$(trap -p DEBUG)"
+if [[ -n "$_rusty_prev_debug_trap" ]]; then
+    # `trap -p` prints: trap -- 'command' DEBUG
+    _rusty_prev_debug_trap="${_rusty_prev_debug_trap#trap -- }"
+    _rusty_prev_debug_trap="${_rusty_prev_debug_trap% DEBUG}"
+    eval "_rusty_prev_debug_trap=$_rusty_prev_debug_trap"
+fi
+if [[ -n "$_rusty_prev_debug_trap" ]]; then
+    trap '_rusty_debug_trap; eval -- "$_rusty_prev_debug_trap"' DEBUG
+else
+    trap '_rusty_debug_trap' DEBUG
+fi
 
 if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
-    PROMPT_COMMAND=(_rusty_precmd "${PROMPT_COMMAND[@]}")
+    PROMPT_COMMAND=(_rusty_precmd "${PROMPT_COMMAND[@]}" _rusty_prompt_ready)
 elif [[ -n "${PROMPT_COMMAND:-}" ]]; then
-    PROMPT_COMMAND="_rusty_precmd; ${PROMPT_COMMAND}"
+    PROMPT_COMMAND="_rusty_precmd; ${PROMPT_COMMAND}
+_rusty_prompt_ready"
 else
-    PROMPT_COMMAND="_rusty_precmd"
+    PROMPT_COMMAND="_rusty_precmd; _rusty_prompt_ready"
 fi
 "#;
 
@@ -191,10 +224,13 @@ function _rusty_osc7 --on-variable PWD
 end
 
 function _rusty_preexec --on-event fish_preexec
-    set -l cmd (string sub -l 200 -- "$argv[1]")
-    set cmd (string replace -ra '[\x00-\x1f\x7f;]' ' ' -- "$cmd")
+    # Percent-encoded (cmdline_url) so ';' and '%' survive the OSC parameters.
+    set -l cmd (string replace -ra '[\x00-\x1f\x7f]' ' ' -- "$argv[1]")
+    set cmd (string sub -l 200 -- "$cmd")
+    set cmd (string replace -a '%' '%25' -- "$cmd")
+    set cmd (string replace -a ';' '%3B' -- "$cmd")
     if test -n "$cmd"
-        printf '\e]133;C;cmdline=%s\a' "$cmd"
+        printf '\e]133;C;cmdline_url=%s\a' "$cmd"
     else
         printf '\e]133;C\a'
     end

@@ -1318,11 +1318,17 @@ impl Resizer for ChanResizer {
 /// Start an SSH session. Returns immediately; connection progress, prompts and
 /// errors appear inside the terminal.
 pub fn connect_session(target: SshTarget) -> Session {
+    connect_session_with_snapshot(target, None)
+}
+
+/// Like [`connect_session`], restoring a saved screen and scrollback first,
+/// before anything the connection prints.
+pub fn connect_session_with_snapshot(target: SshTarget, snapshot: Option<&[u8]>) -> Session {
     let (screen_tx, screen_rx) = flume::unbounded::<Vec<u8>>();
     let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
     let (resize_tx, resize_rx) = flume::unbounded();
     let initial = GridSize { cols: 80, rows: 24 };
-    let mut session = Session::from_streams(
+    let mut session = Session::from_streams_with_snapshot(
         initial,
         Box::new(ChanReader {
             rx: screen_rx,
@@ -1330,6 +1336,7 @@ pub fn connect_session(target: SshTarget) -> Session {
         }),
         Box::new(ChanWriter(keys_tx)),
         Box::new(ChanResizer(resize_tx)),
+        snapshot,
     );
     session.launch = Some(Launch::Ssh(target.clone()));
     let forwards = crate::forward::Forwards::new(&target.forwards);

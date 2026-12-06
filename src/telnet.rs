@@ -322,12 +322,24 @@ pub fn connect_session(
     opts: TelnetOptions,
     gateway: Option<crate::gateway::Gateway>,
 ) -> Session {
+    connect_session_with_snapshot(host, port, opts, gateway, None)
+}
+
+/// Like [`connect_session`], restoring a saved screen and scrollback first,
+/// before anything the connection prints.
+pub fn connect_session_with_snapshot(
+    host: String,
+    port: u16,
+    opts: TelnetOptions,
+    gateway: Option<crate::gateway::Gateway>,
+    snapshot: Option<&[u8]>,
+) -> Session {
     // Bounded: a flood of output blocks this reader (and so TCP) instead of
     // growing without limit.
     let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
     let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
     let (resize_tx, resize_rx) = flume::unbounded::<GridSize>();
-    let mut session = Session::from_streams(
+    let mut session = Session::from_streams_with_snapshot(
         GridSize { cols: 80, rows: 24 },
         Box::new(ChanReader {
             rx: screen_rx,
@@ -335,6 +347,7 @@ pub fn connect_session(
         }),
         Box::new(ChanWriter(keys_tx)),
         Box::new(NawsResizer(resize_tx)),
+        snapshot,
     );
     session.launch = Some(Launch::Telnet {
         host: host.clone(),

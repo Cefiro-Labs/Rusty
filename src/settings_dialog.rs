@@ -1121,9 +1121,11 @@ impl SettingsDialog {
         );
 
         let current = crate::i18n::Lang::from_code(&st.language);
+        // No wrapping: inside the row's fixed-width slot a wrapping row sizes
+        // to its first chip and the other languages end up out of sight.
         let languages = crate::i18n::Lang::ALL
             .into_iter()
-            .fold(div().flex().flex_wrap().gap(px(6.)), |d, lang| {
+            .fold(div().flex().gap(px(6.)), |d, lang| {
                 d.child(
                     ui::chip(("lang", lang as usize), lang.name(), current == lang).on_click(move |_, _, cx| {
                         // English is the default, so it leaves no line in settings.toml.

@@ -354,10 +354,21 @@ fn open_port(device: &str, baud: u32, o: &SerialOptions) -> std::io::Result<File
 }
 
 pub fn connect_session(device: String, baud: u32, opts: SerialOptions) -> Session {
+    connect_session_with_snapshot(device, baud, opts, None)
+}
+
+/// Like [`connect_session`], restoring a saved screen and scrollback first,
+/// before anything the port prints.
+pub fn connect_session_with_snapshot(
+    device: String,
+    baud: u32,
+    opts: SerialOptions,
+    snapshot: Option<&[u8]>,
+) -> Session {
     let (screen_tx, screen_rx) = flume::bounded::<Vec<u8>>(256);
     let (keys_tx, keys_rx) = flume::unbounded::<Vec<u8>>();
     let (break_tx, break_rx) = flume::unbounded::<()>();
-    let mut session = Session::from_streams(
+    let mut session = Session::from_streams_with_snapshot(
         GridSize { cols: 80, rows: 24 },
         Box::new(ChanReader {
             rx: screen_rx,
@@ -365,6 +376,7 @@ pub fn connect_session(device: String, baud: u32, opts: SerialOptions) -> Sessio
         }),
         Box::new(ChanWriter(keys_tx)),
         Box::new(NoResize),
+        snapshot,
     );
     session.launch = Some(Launch::Serial {
         device: device.clone(),
