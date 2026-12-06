@@ -60,6 +60,9 @@ fn icon_bytes(path: &str) -> Option<&'static [u8]> {
         "icons/layers.svg" => svg_icon!(r#"<polygon points="8 2.2 13.8 5.4 8 8.6 2.2 5.4 8 2.2"/><polyline points="2.2 8.4 8 11.6 13.8 8.4"/><polyline points="2.2 11.2 8 14.2 13.8 11.2"/>"#),
         "icons/lock.svg" => svg_icon!(r#"<rect x="3.2" y="7.2" width="9.6" height="6.3" rx="1.4"/><path d="M5.2 7.2V5.3a2.8 2.8 0 0 1 5.6 0v1.9"/>"#),
         "icons/maximize.svg" => svg_icon!(r#"<polyline points="9.5 2.8 13.2 2.8 13.2 6.5"/><polyline points="6.5 13.2 2.8 13.2 2.8 9.5"/><line x1="13.2" y1="2.8" x2="9" y2="7"/><line x1="2.8" y1="13.2" x2="7" y2="9"/>"#),
+        "icons/proxmox.svg" => svg_icon!(r#"<polyline points="2.8 4.2 6.4 8 2.8 11.8"/><polyline points="13.2 4.2 9.6 8 13.2 11.8"/><polyline points="4.8 2.8 8 6 11.2 2.8"/><polyline points="4.8 13.2 8 10 11.2 13.2"/>"#),
+        "icons/clipboard.svg" => svg_icon!(r#"<rect x="3.2" y="3.5" width="9.6" height="10.3" rx="1.4"/><path d="M6 3.5V2.8a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v.7"/><line x1="5.6" y1="7.5" x2="10.4" y2="7.5"/><line x1="5.6" y1="10.3" x2="9.2" y2="10.3"/>"#),
+        "icons/scan-text.svg" => svg_icon!(r#"<path d="M2.5 5.2V3.5a1 1 0 0 1 1-1h1.7"/><path d="M10.8 2.5h1.7a1 1 0 0 1 1 1v1.7"/><path d="M13.5 10.8v1.7a1 1 0 0 1-1 1h-1.7"/><path d="M5.2 13.5H3.5a1 1 0 0 1-1-1v-1.7"/><line x1="5.2" y1="6.4" x2="10.8" y2="6.4"/><line x1="5.2" y1="9.6" x2="9.2" y2="9.6"/>"#),
         "icons/rusty-mark.svg" => br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><rect x="2.25" y="3.25" width="19.5" height="17.5" rx="3.5" stroke="black" stroke-width="1.75"/><path d="M7.2 8.7L11.4 12L7.2 15.3" stroke="black" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/><rect x="12.6" y="13.8" width="4.7" height="2.1" rx="0.4" fill="black"/></svg>"#,
         _ => return None,
     })

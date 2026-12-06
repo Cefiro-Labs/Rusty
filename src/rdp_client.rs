@@ -1246,18 +1246,30 @@ fn operations(i: &Input, db: &Database, swap_buttons: bool) -> Vec<Operation> {
                 Operation::KeyReleased(code)
             }]
         }
-        Input::Text(t) => t
+        Input::Text(t) | Input::TypeText(t) => normalize_newlines(t)
             .chars()
             .flat_map(|c| {
-                if c == '\n' || c == '\r' {
+                if c == '\n' {
                     [Operation::KeyPressed(sc(0x1c)), Operation::KeyReleased(sc(0x1c))]
                 } else {
                     [Operation::UnicodeKeyPressed(c), Operation::UnicodeKeyReleased(c)]
                 }
             })
             .collect(),
-        Input::Clipboard(_) | Input::Close => Vec::new(),
+        Input::CtrlAltDel => vec![
+            Operation::KeyPressed(sc(mod_scancode(crate::remote::Mod::Control))),
+            Operation::KeyPressed(sc(mod_scancode(crate::remote::Mod::Alt))),
+            Operation::KeyPressed(sc(0xe053)),
+            Operation::KeyReleased(sc(0xe053)),
+            Operation::KeyReleased(sc(mod_scancode(crate::remote::Mod::Alt))),
+            Operation::KeyReleased(sc(mod_scancode(crate::remote::Mod::Control))),
+        ],
+        Input::CancelType | Input::Clipboard(_) | Input::Close => Vec::new(),
     }
+}
+
+fn normalize_newlines(s: &str) -> String {
+    s.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 #[cfg(test)]

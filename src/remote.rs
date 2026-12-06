@@ -92,6 +92,30 @@ impl Screen {
         }
         self.blit(dx, dy, w, h, &tmp);
     }
+
+    /// Crop a clamped rectangle from the BGRA framebuffer and return it as RGBA8.
+    pub fn crop_rgba(&self, x: u32, y: u32, w: u32, h: u32) -> Option<(u32, u32, Vec<u8>)> {
+        if self.width == 0 || self.height == 0 || x >= self.width || y >= self.height || w == 0 || h == 0 {
+            return None;
+        }
+        let cw = w.min(self.width - x);
+        let ch = h.min(self.height - y);
+        let cap = (cw as usize).checked_mul(ch as usize)?.checked_mul(4)?;
+        let mut rgba = Vec::with_capacity(cap);
+        let stride = (self.width as usize).checked_mul(4)?;
+        for row in 0..ch as usize {
+            let start = (y as usize + row)
+                .checked_mul(stride)?
+                .checked_add((x as usize).checked_mul(4)?)?;
+            let end = start.checked_add((cw as usize).checked_mul(4)?)?;
+            let slice = self.bgra.get(start..end)?;
+            for px in slice.as_chunks::<4>().0 {
+                // BGRA -> RGBA (opaque)
+                rgba.extend_from_slice(&[px[2], px[1], px[0], 255]);
+            }
+        }
+        Some((cw, ch, rgba))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -121,6 +145,12 @@ pub enum Input {
     },
     /// Typed text (after IME, accents, dead keys).
     Text(String),
+    /// Multi-character clipboard paste typed with pacing so QEMU/VNC doesn't drop keys.
+    TypeText(String),
+    /// Cancel an in-progress paced [`Input::TypeText`].
+    CancelType,
+    /// Send Ctrl+Alt+Del to the remote desktop.
+    CtrlAltDel,
     /// The Mac clipboard's text, offered to the remote clipboard.
     Clipboard(String),
     Close,
@@ -156,6 +186,8 @@ pub struct Remote {
     pub actual_size: AtomicBool,
     /// Watch-only session (no keyboard or mouse goes to the server).
     pub view_only: AtomicBool,
+    /// True while a paced clipboard paste (`Input::TypeText`) is actively typing.
+    pub typing_paste: AtomicBool,
     /// The remote pointer, drawn locally where the mouse is.
     pub cursor: Mutex<Option<RemoteCursor>>,
     wake: flume::Sender<SessionEvent>,
@@ -200,6 +232,7 @@ impl Remote {
             cmd_as_ctrl: AtomicBool::new(false),
             actual_size: AtomicBool::new(false),
             view_only: AtomicBool::new(false),
+            typing_paste: AtomicBool::new(false),
             cursor: Mutex::new(None),
             wake,
         });
@@ -227,6 +260,240 @@ impl Remote {
     /// Pane size in points and its backing scale.
     pub fn pane(&self) -> (f32, f32, f32) {
         *self.viewport.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Extract text from an RGBA8 image crop using macOS Vision (`VNRecognizeTextRequest`).
+///
+/// Runs offline with `usesLanguageCorrection = false` so IP addresses, paths,
+/// UUIDs and CLI output aren't autocorrected into prose. Small crops are
+/// upscaled 2× so crisp 10–14 px console fonts recognize reliably.
+pub fn recognize_text_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<String, String> {
+    #[cfg(target_os = "macos")]
+    {
+        mac_ocr::recognize_text_rgba(width, height, rgba)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (width, height, rgba);
+        Err("OCR is only available on macOS".into())
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod mac_ocr {
+    use std::ffi::{CStr, c_char, c_void};
+    use std::io::Cursor;
+
+    type Id = *mut c_void;
+    type Sel = *mut c_void;
+
+    #[link(name = "Vision", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" {}
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn objc_getClass(name: *const c_char) -> Id;
+        fn sel_registerName(name: *const c_char) -> Sel;
+        fn objc_autoreleasePoolPush() -> *mut c_void;
+        fn objc_autoreleasePoolPop(pool: *mut c_void);
+        fn objc_msgSend();
+    }
+
+    unsafe fn msg_id(obj: Id, sel: Sel) -> Id {
+        let f: unsafe extern "C" fn(Id, Sel) -> Id = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { f(obj, sel) }
+    }
+
+    unsafe fn msg_void(obj: Id, sel: Sel) {
+        let f: unsafe extern "C" fn(Id, Sel) = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { f(obj, sel) }
+    }
+
+    pub fn recognize_text_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<String, String> {
+        let img = image::RgbaImage::from_raw(width, height, rgba.to_vec())
+            .ok_or_else(|| "invalid image buffer".to_string())?;
+        // Upscale small terminal crops (e.g. a single 16px-tall console line) so
+        // Vision has enough pixel height per glyph.
+        let prepared = if width < 400 || height < 120 {
+            image::imageops::resize(
+                &img,
+                width.saturating_mul(2).min(4096),
+                height.saturating_mul(2).min(4096),
+                image::imageops::FilterType::CatmullRom,
+            )
+        } else {
+            img
+        };
+        let mut png = Vec::new();
+        prepared
+            .write_to(&mut Cursor::new(&mut png), image::ImageFormat::Png)
+            .map_err(|e| format!("PNG encode failed: {e}"))?;
+
+        unsafe {
+            let pool = objc_autoreleasePoolPush();
+            let result = recognize_png(&png);
+            objc_autoreleasePoolPop(pool);
+            result
+        }
+    }
+
+    unsafe fn recognize_png(png: &[u8]) -> Result<String, String> {
+        let ns_data = unsafe { objc_getClass(c"NSData".as_ptr()) };
+        let ns_dict = unsafe { objc_getClass(c"NSDictionary".as_ptr()) };
+        let ns_array = unsafe { objc_getClass(c"NSArray".as_ptr()) };
+        let vn_req_cls = unsafe { objc_getClass(c"VNRecognizeTextRequest".as_ptr()) };
+        let vn_handler_cls = unsafe { objc_getClass(c"VNImageRequestHandler".as_ptr()) };
+        if ns_data.is_null()
+            || ns_dict.is_null()
+            || ns_array.is_null()
+            || vn_req_cls.is_null()
+            || vn_handler_cls.is_null()
+        {
+            return Err("Vision framework unavailable".into());
+        }
+
+        let alloc_sel = unsafe { sel_registerName(c"alloc".as_ptr()) };
+        let init_sel = unsafe { sel_registerName(c"init".as_ptr()) };
+        let release_sel = unsafe { sel_registerName(c"release".as_ptr()) };
+
+        let data_fn: unsafe extern "C" fn(Id, Sel, *const c_void, usize) -> Id =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        let data = unsafe {
+            data_fn(
+                ns_data,
+                sel_registerName(c"dataWithBytes:length:".as_ptr()),
+                png.as_ptr().cast(),
+                png.len(),
+            )
+        };
+        if data.is_null() {
+            return Err("NSData allocation failed".into());
+        }
+
+        let req = unsafe { msg_id(msg_id(vn_req_cls, alloc_sel), init_sel) };
+        if req.is_null() {
+            return Err("VNRecognizeTextRequest init failed".into());
+        }
+        // VNRequestTextRecognitionLevelAccurate = 0
+        let set_level_fn: unsafe extern "C" fn(Id, Sel, isize) =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { set_level_fn(req, sel_registerName(c"setRecognitionLevel:".as_ptr()), 0) };
+        // Disable prose autocorrection so IPs, commands, and hex strings stay exact.
+        let set_corr_fn: unsafe extern "C" fn(Id, Sel, u8) =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        unsafe { set_corr_fn(req, sel_registerName(c"setUsesLanguageCorrection:".as_ptr()), 0) };
+
+        let empty_dict = unsafe { msg_id(ns_dict, sel_registerName(c"dictionary".as_ptr())) };
+        let init_handler_fn: unsafe extern "C" fn(Id, Sel, Id, Id) -> Id =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        let handler = unsafe {
+            init_handler_fn(
+                msg_id(vn_handler_cls, alloc_sel),
+                sel_registerName(c"initWithData:options:".as_ptr()),
+                data,
+                empty_dict,
+            )
+        };
+        if handler.is_null() {
+            unsafe { msg_void(req, release_sel) };
+            return Err("VNImageRequestHandler init failed".into());
+        }
+
+        let array_with_obj_fn: unsafe extern "C" fn(Id, Sel, Id) -> Id =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        let requests = unsafe { array_with_obj_fn(ns_array, sel_registerName(c"arrayWithObject:".as_ptr()), req) };
+
+        let perform_fn: unsafe extern "C" fn(Id, Sel, Id, *mut Id) -> u8 =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        let mut err: Id = std::ptr::null_mut();
+        let ok = unsafe {
+            perform_fn(
+                handler,
+                sel_registerName(c"performRequests:error:".as_ptr()),
+                requests,
+                &mut err,
+            )
+        };
+
+        let mut lines = Vec::new();
+        if ok != 0 {
+            let results = unsafe { msg_id(req, sel_registerName(c"results".as_ptr())) };
+            if !results.is_null() {
+                let count_fn: unsafe extern "C" fn(Id, Sel) -> usize =
+                    unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+                let obj_at_fn: unsafe extern "C" fn(Id, Sel, usize) -> Id =
+                    unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+                let top_fn: unsafe extern "C" fn(Id, Sel, usize) -> Id =
+                    unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+                let utf8_fn: unsafe extern "C" fn(Id, Sel) -> *const c_char =
+                    unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+
+                let count_sel = unsafe { sel_registerName(c"count".as_ptr()) };
+                let obj_at_sel = unsafe { sel_registerName(c"objectAtIndex:".as_ptr()) };
+                let top_sel = unsafe { sel_registerName(c"topCandidates:".as_ptr()) };
+                let first_sel = unsafe { sel_registerName(c"firstObject".as_ptr()) };
+                let string_sel = unsafe { sel_registerName(c"string".as_ptr()) };
+                let utf8_sel = unsafe { sel_registerName(c"UTF8String".as_ptr()) };
+
+                let n = unsafe { count_fn(results, count_sel) };
+                for i in 0..n {
+                    let obs = unsafe { obj_at_fn(results, obj_at_sel, i) };
+                    if obs.is_null() {
+                        continue;
+                    }
+                    let cands = unsafe { top_fn(obs, top_sel, 1) };
+                    if cands.is_null() {
+                        continue;
+                    }
+                    let top = unsafe { msg_id(cands, first_sel) };
+                    if top.is_null() {
+                        continue;
+                    }
+                    let ns_str = unsafe { msg_id(top, string_sel) };
+                    if ns_str.is_null() {
+                        continue;
+                    }
+                    let ptr = unsafe { utf8_fn(ns_str, utf8_sel) };
+                    if !ptr.is_null() {
+                        let s = unsafe { CStr::from_ptr(ptr) }.to_string_lossy().into_owned();
+                        if !s.is_empty() {
+                            lines.push(s);
+                        }
+                    }
+                }
+            }
+        }
+
+        let err_msg = if ok == 0 {
+            if !err.is_null() {
+                let desc = unsafe { msg_id(err, sel_registerName(c"localizedDescription".as_ptr())) };
+                let utf8_fn: unsafe extern "C" fn(Id, Sel) -> *const c_char =
+                    unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+                let p = if !desc.is_null() {
+                    unsafe { utf8_fn(desc, sel_registerName(c"UTF8String".as_ptr())) }
+                } else {
+                    std::ptr::null()
+                };
+                if !p.is_null() {
+                    unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
+                } else {
+                    "Vision OCR failed".into()
+                }
+            } else {
+                "Vision OCR failed".into()
+            }
+        } else {
+            String::new()
+        };
+
+        unsafe {
+            msg_void(handler, release_sel);
+            msg_void(req, release_sel);
+        }
+
+        if ok == 0 { Err(err_msg) } else { Ok(lines.join("\n")) }
     }
 }
 
@@ -539,5 +806,58 @@ mod tests {
         assert_eq!(img.dimensions(), (1, 1));
         assert_eq!(img.get_pixel(0, 0).0, [0, 0, 0, 0]);
         assert!(!unsafe { mac_cursor::transparent_cursor() }.is_null());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn vision_ocr_reads_screen_crop() {
+        // Minimal crisp 5x7 bitmap glyphs for digits & dot, rendered onto a white Screen.
+        fn glyph(c: char) -> [u8; 7] {
+            match c {
+                '0' => [0x0E, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0E],
+                '1' => [0x04, 0x0C, 0x04, 0x04, 0x04, 0x04, 0x0E],
+                '2' => [0x0E, 0x11, 0x01, 0x06, 0x08, 0x10, 0x1F],
+                '4' => [0x02, 0x06, 0x0A, 0x12, 0x1F, 0x02, 0x02],
+                '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0C, 0x0C],
+                _ => [0; 7],
+            }
+        }
+        let text = "10.0.1.42";
+        let scale = 6u32;
+        let pad = 32u32;
+        let step = 7 * scale;
+        let w = pad * 2 + (text.len() as u32) * step;
+        let h = pad * 2 + 7 * scale;
+        let mut s = Screen::default();
+        s.resize(w, h);
+        // White background in BGRA.
+        for px in s.bgra.as_chunks_mut::<4>().0 {
+            px.copy_from_slice(&[255, 255, 255, 255]);
+        }
+        for (i, ch) in text.chars().enumerate() {
+            let rows = glyph(ch);
+            let gx = pad + (i as u32) * step;
+            for (ry, bits) in rows.iter().enumerate() {
+                for rx in 0..5u32 {
+                    if (bits & (1 << (4 - rx))) != 0 {
+                        for dy in 0..scale {
+                            for dx in 0..scale {
+                                let px_x = gx + rx * scale + dx;
+                                let px_y = pad + (ry as u32) * scale + dy;
+                                let off = ((px_y * w + px_x) * 4) as usize;
+                                s.bgra[off..off + 4].copy_from_slice(&[0, 0, 0, 255]);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let (cw, ch, rgba) = s.crop_rgba(8, 8, w - 16, h - 16).expect("crop");
+        let recognized = recognize_text_rgba(cw, ch, &rgba).expect("Vision OCR");
+        let compact: String = recognized.chars().filter(|c| !c.is_whitespace()).collect();
+        assert!(
+            compact.contains("10.0.1.42"),
+            "expected Vision OCR to recognize 10.0.1.42, got: {recognized:?}"
+        );
     }
 }

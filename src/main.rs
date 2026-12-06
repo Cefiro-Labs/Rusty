@@ -16,6 +16,8 @@ mod logs_dialog;
 mod menu;
 mod profile_editor;
 mod profiles;
+mod proxmox;
+mod proxmox_view;
 mod proxy;
 mod rdp_client;
 mod remote;
