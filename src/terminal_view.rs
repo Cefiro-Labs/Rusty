@@ -88,6 +88,15 @@ enum SelectionKind {
     Block,
 }
 
+/// Short bottom pill shown after copying text to the clipboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardNotice {
+    /// Triggered by the user (e.g. right-click on a selection).
+    Copied,
+    /// Triggered by the program inside the terminal via OSC 52.
+    ProgramCopied,
+}
+
 pub struct TerminalView {
     session: Session,
     focus: FocusHandle,
@@ -123,13 +132,17 @@ pub struct TerminalView {
     remote_mods: Modifiers,
     /// Keys sent as key-down, to send their key-up.
     remote_keys: HashSet<String>,
+    /// True while the pointer is hovering the remote desktop pane (not behind a modal).
+    remote_hovered: bool,
+    /// True while the local macOS cursor is replaced with a transparent cursor over `video_rect`.
+    remote_over_video: bool,
     /// Highlighted words of the profile, and those currently on screen.
     words: Option<Regex>,
     words_visible: Vec<ViewportSpan>,
     /// Visual bell: flash the pane until then.
     flash_until: Option<std::time::Instant>,
-    /// A program set the clipboard (OSC 52): show a short notice until then.
-    clipboard_notice_until: Option<std::time::Instant>,
+    /// Short pill shown when copying via right-click or OSC 52.
+    clipboard_notice: Option<(std::time::Instant, ClipboardNotice)>,
     /// The shell ended and the tab stays open until Intro or Esc.
     exit_hold: bool,
     /// `libghostty-vt` incremental render state & input encoders.
@@ -177,6 +190,9 @@ pub struct TerminalView {
 impl Drop for TerminalView {
     fn drop(&mut self) {
         crate::secure_input::release(self.secure_id);
+        if self.remote_over_video {
+            crate::remote::restore_local_cursor();
+        }
     }
 }
 
@@ -324,7 +340,7 @@ impl TerminalView {
                             }
                             SessionEvent::SetClipboard(text) => {
                                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                view.show_clipboard_notice(cx);
+                                view.show_clipboard_notice(ClipboardNotice::ProgramCopied, cx);
                             }
                             SessionEvent::Notify { title, body } => {
                                 let heading = if title.is_empty() {
@@ -465,6 +481,10 @@ impl TerminalView {
                 let active = window.is_window_active();
                 if !active {
                     view.release_remote_input();
+                    if view.remote_over_video {
+                        view.remote_over_video = false;
+                        crate::remote::restore_local_cursor();
+                    }
                 }
                 let focused_here = active && view.focus.is_focused(window);
                 view.is_pane_focused = focused_here;
@@ -501,10 +521,12 @@ impl TerminalView {
             remote_buttons: 0,
             remote_mods: Modifiers::default(),
             remote_keys: Default::default(),
+            remote_hovered: false,
+            remote_over_video: false,
             words,
             words_visible: Vec::new(),
             flash_until: None,
-            clipboard_notice_until: None,
+            clipboard_notice: None,
             exit_hold: false,
             render_state: RenderState::new(),
             key_encoder: KeyEncoder::new(),
@@ -570,18 +592,20 @@ impl TerminalView {
         }
     }
 
-    /// Tells the user that the program in the pane replaced the clipboard,
-    /// which otherwise happens silently.
-    fn show_clipboard_notice(&mut self, cx: &mut Context<Self>) {
-        let d = std::time::Duration::from_millis(1800);
+    /// Shows a brief clipboard confirmation pill at the bottom of the pane.
+    fn show_clipboard_notice(&mut self, kind: ClipboardNotice, cx: &mut Context<Self>) {
+        let d = match kind {
+            ClipboardNotice::Copied => std::time::Duration::from_millis(1200),
+            ClipboardNotice::ProgramCopied => std::time::Duration::from_millis(1800),
+        };
         let until = std::time::Instant::now() + d;
-        self.clipboard_notice_until = Some(until);
+        self.clipboard_notice = Some((until, kind));
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(d).await;
             let _ = this.update(cx, |v, cx| {
-                if v.clipboard_notice_until == Some(until) {
-                    v.clipboard_notice_until = None;
+                if v.clipboard_notice == Some((until, kind)) {
+                    v.clipboard_notice = None;
                     cx.notify();
                 }
             });
@@ -784,6 +808,25 @@ impl TerminalView {
                 y,
                 buttons: self.remote_buttons,
             });
+        }
+    }
+
+    /// Hide the local macOS cursor with a transparent `NSCursor` while the
+    /// pointer is over an active, interactive remote desktop picture so only
+    /// the remote cursor is visible.
+    fn sync_remote_cursor(&mut self, r: &Remote, pos: Point<Pixels>, active: bool, cx: &mut Context<Self>) {
+        let want = active
+            && self.remote_hovered
+            && !r.view_only.load(std::sync::atomic::Ordering::Relaxed)
+            && self.video_rect.is_some_and(|rect| rect.contains(&pos));
+        if want {
+            crate::remote::hide_local_cursor();
+        } else if self.remote_over_video {
+            crate::remote::restore_local_cursor();
+        }
+        if want != self.remote_over_video {
+            self.remote_over_video = want;
+            cx.notify();
         }
     }
 
@@ -1433,6 +1476,26 @@ impl TerminalView {
         }
     }
 
+    /// Copy the active selection to the clipboard and clear it; returns `true`
+    /// when non-empty text was copied.
+    fn copy_and_clear_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let text = {
+            let mut t = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
+            let text = t.selection_to_string().filter(|s| !s.is_empty());
+            if text.is_some() {
+                t.set_selection(None);
+            }
+            text
+        };
+        if let Some(text) = text {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
     // ---- mouse -------------------------------------------------------------
 
     /// Pixel position -> (viewport row, col).
@@ -1515,6 +1578,8 @@ impl TerminalView {
         }
         window.focus(&self.focus);
         if let Some(r) = self.active_remote() {
+            self.remote_hovered = true;
+            self.sync_remote_cursor(&r, ev.position, window.is_window_active(), cx);
             if (r.clipboard_sync.load(std::sync::atomic::Ordering::Relaxed)
                 || r.offer_clipboard.load(std::sync::atomic::Ordering::Relaxed))
                 && let Some(t) = cx.read_from_clipboard().and_then(|c| c.text())
@@ -1536,15 +1601,30 @@ impl TerminalView {
             cx.open_url(&link.uri);
             return;
         }
-        if ev.button == MouseButton::Right && !self.wants_mouse(&ev.modifiers) {
-            match crate::settings::get().right_click {
-                RightClick::Paste => self.paste(cx),
-                RightClick::Menu => {
-                    self.menu = Some(ev.position);
-                    cx.notify();
-                }
+        if ev.button == MouseButton::Right {
+            // Shift+right-click or Cmd+right-click always opens the context menu,
+            // even in Copy/Paste mode or when an app captures mouse events.
+            if ev.modifiers.shift || ev.modifiers.platform {
+                self.menu = Some(ev.position);
+                cx.notify();
+                return;
             }
-            return;
+            if !self.wants_mouse(&ev.modifiers) {
+                match crate::settings::get().right_click {
+                    RightClick::CopyPaste => {
+                        if self.copy_and_clear_selection(cx) {
+                            self.show_clipboard_notice(ClipboardNotice::Copied, cx);
+                        } else {
+                            self.paste(cx);
+                        }
+                    }
+                    RightClick::Menu => {
+                        self.menu = Some(ev.position);
+                        cx.notify();
+                    }
+                }
+                return;
+            }
         }
         if self.wants_mouse(&ev.modifiers) {
             if let Some(btn) = Self::ghostty_button(ev.button) {
@@ -1585,12 +1665,14 @@ impl TerminalView {
         cx.notify();
     }
 
-    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
+    fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.mouse_hidden {
             self.mouse_hidden = false;
             cx.notify();
         }
         if let Some(r) = self.active_remote() {
+            self.remote_hovered = true;
+            self.sync_remote_cursor(&r, ev.position, window.is_window_active(), cx);
             self.remote_mouse(&r, ev.position);
             if r.actual_size.load(std::sync::atomic::Ordering::Relaxed)
                 || r.cursor.lock().unwrap_or_else(|e| e.into_inner()).is_some()
@@ -2818,7 +2900,12 @@ fn paint_cached_rows(
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(r) = self.active_remote() {
-            return self.render_remote(r, cx).into_any_element();
+            return self.render_remote(r, window, cx).into_any_element();
+        }
+        if self.remote_over_video || self.remote_hovered {
+            self.remote_hovered = false;
+            self.remote_over_video = false;
+            crate::remote::restore_local_cursor();
         }
         let th = self.session.terminal.theme();
         let own_theme = !self.session.terminal.theme.is_empty();
@@ -2970,7 +3057,11 @@ impl Render for TerminalView {
         } else {
             px(14.)
         };
-        let clipboard_notice = self.clipboard_notice_until.is_some().then(|| {
+        let clipboard_notice = self.clipboard_notice.map(|(_, kind)| {
+            let text = match kind {
+                ClipboardNotice::Copied => tr!("Copied to clipboard"),
+                ClipboardNotice::ProgramCopied => tr!("Copied to clipboard by the program"),
+            };
             div()
                 .absolute()
                 .bottom(notice_bottom)
@@ -2996,7 +3087,7 @@ impl Render for TerminalView {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(to_hsla(th.foreground))
                         .child(crate::ui::icon("check", 12., to_hsla(th.ansi[2])))
-                        .child(tr!("Copied to clipboard by the program")),
+                        .child(text),
                 )
         });
         let paste_modal = self
@@ -3275,14 +3366,35 @@ fn rusty_shortcut(k: &Keystroke) -> bool {
 
 impl TerminalView {
     /// The remote desktop, fitted to the pane.
-    fn render_remote(&mut self, r: Arc<Remote>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_remote(&mut self, r: Arc<Remote>, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let entity = cx.entity();
         let focus = self.focus.clone();
         let rp = r.clone();
-        let has_cursor = r.cursor.lock().unwrap_or_else(|e| e.into_inner()).is_some();
+        let view_only = r.view_only.load(std::sync::atomic::Ordering::Relaxed);
+        let mouse = window.mouse_position();
+        let over_video = !view_only
+            && self.remote_hovered
+            && window.is_window_active()
+            && self.video_rect.is_some_and(|rect| rect.contains(&mouse));
+        self.remote_over_video = over_video;
+        if over_video {
+            crate::remote::hide_local_cursor();
+        } else {
+            crate::remote::restore_local_cursor();
+        }
         div()
             .id("remote")
             .track_focus(&self.focus)
+            .on_hover(cx.listener(|v, &hovered, window, cx| {
+                v.remote_hovered = hovered;
+                if let Some(r) = v.active_remote() {
+                    v.sync_remote_cursor(&r, window.mouse_position(), window.is_window_active(), cx);
+                } else if v.remote_over_video {
+                    v.remote_over_video = false;
+                    crate::remote::restore_local_cursor();
+                    cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(Self::on_key))
             .on_key_up(cx.listener(Self::on_key_up))
             .on_modifiers_changed(cx.listener(|v, ev: &ModifiersChangedEvent, _, _| {
@@ -3300,7 +3412,11 @@ impl TerminalView {
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .size_full()
             .bg(black())
-            .when(has_cursor, |d| d.cursor(CursorStyle::None))
+            .cursor(if over_video {
+                CursorStyle::None
+            } else {
+                CursorStyle::Arrow
+            })
             .child(
                 canvas(
                     {
@@ -3357,11 +3473,27 @@ impl TerminalView {
                         window.with_content_mask(Some(ContentMask { bounds }), |window| {
                             let _ = window.paint_image(dest, Corners::default(), img, 0, false);
                         });
-                        entity.update(cx, |v, _| v.video_rect = Some(dest));
+                        entity.update(cx, |v, cx| {
+                            v.video_rect = Some(dest);
+                            let want = v.remote_hovered
+                                && window.is_window_active()
+                                && !rp.view_only.load(std::sync::atomic::Ordering::Relaxed)
+                                && dest.contains(&mouse);
+                            if want != v.remote_over_video {
+                                v.remote_over_video = want;
+                                if want {
+                                    crate::remote::hide_local_cursor();
+                                } else {
+                                    crate::remote::restore_local_cursor();
+                                }
+                                cx.notify();
+                            }
+                        });
                         // The remote pointer, where the mouse is.
                         let cursor = rp.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        if let Some(c) = cursor
-                            && bounds.contains(&mouse)
+                        if !rp.view_only.load(std::sync::atomic::Ordering::Relaxed)
+                            && let Some(c) = cursor
+                            && dest.contains(&mouse)
                         {
                             let cached = entity.read(cx).cursor_img.clone();
                             let cimg = match cached {

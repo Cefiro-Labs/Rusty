@@ -119,6 +119,7 @@ pub fn connect_session(target: VncTarget) -> Session {
             .store(o.clipboard.to_remote() && !o.view_only, Relaxed);
         remote.cmd_as_ctrl.store(o.cmd_as_ctrl, Relaxed);
         remote.actual_size.store(o.actual_size, Relaxed);
+        remote.view_only.store(o.view_only, Relaxed);
     }
     session.remote = Some(remote.clone());
     session.link = remote.link.clone();

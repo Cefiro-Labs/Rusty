@@ -15,11 +15,20 @@ pub enum CursorKind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum RightClick {
+    /// Copies active selection or pastes when nothing is selected; ⇧/⌘ + right click opens the menu.
     #[default]
+    #[serde(alias = "paste", alias = "copypaste")]
+    CopyPaste,
+    /// Plain right-click opens the context menu.
     Menu,
-    Paste,
+}
+
+impl RightClick {
+    fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -122,6 +131,7 @@ pub struct Settings {
     /// Hide the mouse pointer over the terminal while typing until the mouse moves.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub mouse_hide_while_typing: bool,
+    #[serde(default, skip_serializing_if = "RightClick::is_default")]
     pub right_click: RightClick,
     pub restore_session: bool,
     pub scrollback: usize,
@@ -181,7 +191,7 @@ impl Default for Settings {
             opacity: 1.0,
             copy_on_select: false,
             mouse_hide_while_typing: false,
-            right_click: RightClick::Menu,
+            right_click: RightClick::CopyPaste,
             restore_session: true,
             scrollback: 10_000,
             default_shell: String::new(),
@@ -395,5 +405,26 @@ mod tests {
         assert_eq!(s.cursor, CursorKind::Beam);
         assert_eq!(s.font_family, Settings::default().font_family);
         assert!(s.restore_session);
+        assert_eq!(s.right_click, RightClick::CopyPaste);
+
+        // Legacy and current right_click values deserialize cleanly.
+        assert_eq!(
+            toml::from_str::<Settings>("right_click = \"paste\"")
+                .unwrap()
+                .right_click,
+            RightClick::CopyPaste
+        );
+        assert_eq!(
+            toml::from_str::<Settings>("right_click = \"copy_paste\"")
+                .unwrap()
+                .right_click,
+            RightClick::CopyPaste
+        );
+        assert_eq!(
+            toml::from_str::<Settings>("right_click = \"menu\"")
+                .unwrap()
+                .right_click,
+            RightClick::Menu
+        );
     }
 }

@@ -2400,6 +2400,7 @@ impl Workspace {
                         })),
                 )
                 .on_click(cx.listener(move |ws, ev: &ClickEvent, window, cx| {
+                    cx.stop_propagation();
                     if ev.click_count() >= 2 {
                         ws.rename_tab(i, window, cx);
                     } else {
@@ -2442,6 +2443,7 @@ impl Workspace {
             crate::ui::icon_btn("newtab", "plus", 26., false)
                 .tooltip(crate::ui::tooltip(tr!("New local tab (⌘T) · right click for more")))
                 .on_click(cx.listener(|ws, _, window, cx| {
+                    cx.stop_propagation();
                     let launch = ws.local_here(window, cx);
                     ws.open_tab(launch, window, cx)
                 }))
@@ -2467,6 +2469,7 @@ impl Workspace {
             crate::ui::icon_btn("sidebar-toggle", "sidebar", 26., false)
                 .tooltip(crate::ui::tooltip(tr!("Show or hide the sidebar (⌘B)")))
                 .on_click(cx.listener(|ws, _, _, cx| {
+                    cx.stop_propagation();
                     ws.show_sidebar = !ws.show_sidebar;
                     cx.notify();
                 }))
@@ -2545,13 +2548,19 @@ impl Workspace {
                         ))
                         .child("SFTP")
                         .tooltip(crate::ui::tooltip(tr!("Files of this connection over SFTP (⇧⌘F)")))
-                        .on_click(cx.listener(|ws, _, window, cx| ws.toggle_sftp(window, cx))),
+                        .on_click(cx.listener(|ws, _, window, cx| {
+                            cx.stop_propagation();
+                            ws.toggle_sftp(window, cx);
+                        })),
                 )
             })
             .child(
                 crate::ui::icon_btn("settings", "settings", 26., false)
                     .tooltip(crate::ui::tooltip(tr!("Settings (⌘,)")))
-                    .on_click(cx.listener(|ws, _, window, cx| ws.open_settings(window, cx))),
+                    .on_click(cx.listener(|ws, _, window, cx| {
+                        cx.stop_propagation();
+                        ws.open_settings(window, cx);
+                    })),
             );
 
         div()
@@ -2561,6 +2570,11 @@ impl Workspace {
             .flex()
             .items_center()
             .bg(crate::theme::chrome_bg(t))
+            .on_click(|ev: &ClickEvent, window, _| {
+                if ev.click_count() == 2 {
+                    window.zoom_window();
+                }
+            })
             .children(sidebar_header)
             .child(right_bar)
     }
