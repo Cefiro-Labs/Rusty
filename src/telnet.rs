@@ -628,20 +628,7 @@ mod tests {
             got
         });
         let s = connect_session("127.0.0.1".into(), port, Default::default(), None);
-        let screen = || {
-            use alacritty_terminal::grid::Dimensions;
-            use alacritty_terminal::index::{Column, Line, Point};
-            let t = s.term.lock();
-            let g = t.grid();
-            (0..g.screen_lines() as i32)
-                .map(|l| {
-                    (0..g.columns())
-                        .map(|c| g[Point::new(Line(l), Column(c))].c)
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        let screen = || s.screen_text();
         let start = std::time::Instant::now();
         while !screen().contains("login:") {
             assert!(start.elapsed() < Duration::from_secs(5), "{}", screen());
@@ -679,20 +666,7 @@ mod tests {
         let (sport, seen) = crate::gateway::testing::socks5_server("router-interno");
         let gw = crate::gateway::testing::socks5_gateway(sport);
         let s = connect_session("router-interno".into(), port, Default::default(), Some(gw));
-        let screen = || {
-            use alacritty_terminal::grid::Dimensions;
-            use alacritty_terminal::index::{Column, Line, Point};
-            let t = s.term.lock();
-            let g = t.grid();
-            (0..g.screen_lines() as i32)
-                .map(|l| {
-                    (0..g.columns())
-                        .map(|c| g[Point::new(Line(l), Column(c))].c)
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        let screen = || s.screen_text();
         let start = std::time::Instant::now();
         while !screen().contains("login:") {
             assert!(start.elapsed() < Duration::from_secs(5), "{}", screen());

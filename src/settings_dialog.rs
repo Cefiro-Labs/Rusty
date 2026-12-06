@@ -24,6 +24,12 @@ enum ThemeFilter {
     Gradient,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThemeSlot {
+    Dark,
+    Light,
+}
+
 /// Installed monospace fonts (cached once, with Apple's SF Mono surfaced first).
 pub fn monospace_fonts(window: &Window) -> Vec<String> {
     static CACHED: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
@@ -74,6 +80,7 @@ enum VmState {
 pub struct SettingsDialog {
     tab: Tab,
     theme_filter: ThemeFilter,
+    theme_slot: ThemeSlot,
     font: Entity<TextInput>,
     fonts: Vec<String>,
     shells: Vec<String>,
@@ -329,6 +336,11 @@ impl SettingsDialog {
         Self {
             tab,
             theme_filter: ThemeFilter::All,
+            theme_slot: if settings::is_system_dark() {
+                ThemeSlot::Dark
+            } else {
+                ThemeSlot::Light
+            },
             font,
             fonts,
             shells,
@@ -349,6 +361,64 @@ impl SettingsDialog {
         let total = THEMES.len();
         let grad_count = THEMES.iter().filter(|th| th.gradient.is_some()).count();
         let solid_count = total - grad_count;
+        let auto_theme = st.auto_theme;
+        let slot = self.theme_slot;
+        let selected_name: &str = if auto_theme {
+            match slot {
+                ThemeSlot::Dark => &st.dark_theme,
+                ThemeSlot::Light => &st.light_theme,
+            }
+        } else {
+            t.name
+        };
+
+        let auto_mode_card = div()
+            .w_full()
+            .min_w_0()
+            .child(ui::section_heading(tr!("APPEARANCE MODE")))
+            .child(
+                ui::card()
+                    .child(
+                        div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
+                            ui::switch_row(
+                                "auto-theme",
+                                st.auto_theme,
+                                tr!("Match macOS appearance"),
+                                Some(tr!(
+                                    "Automatically switches between a dark and a light theme with macOS"
+                                )),
+                            )
+                            .on_click(|_, _, cx| change(|s| s.auto_theme = !s.auto_theme, cx)),
+                        ),
+                    )
+                    .when(st.auto_theme, |card| {
+                        let dark_label = tr!("Dark: {}", st.dark_theme);
+                        let light_label = tr!("Light: {}", st.light_theme);
+                        let slot_chips =
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .gap(px(6.))
+                                .child(ui::chip("slot-dark", dark_label, slot == ThemeSlot::Dark).on_click(
+                                    cx.listener(|dlg, _, _, cx| {
+                                        dlg.theme_slot = ThemeSlot::Dark;
+                                        cx.notify();
+                                    }),
+                                ))
+                                .child(ui::chip("slot-light", light_label, slot == ThemeSlot::Light).on_click(
+                                    cx.listener(|dlg, _, _, cx| {
+                                        dlg.theme_slot = ThemeSlot::Light;
+                                        cx.notify();
+                                    }),
+                                ));
+                        card.child(ui::divider()).child(setting_row_stacked(
+                            tr!("Theme to edit"),
+                            Some(tr!("Choose a theme below for the selected macOS mode")),
+                            slot_chips,
+                        ))
+                    }),
+            );
 
         let filter_bar = [
             (ThemeFilter::All, tr!("All ({total})", total = total)),
@@ -489,7 +559,7 @@ impl SettingsDialog {
         let mut solid_light_grid = div().flex().flex_wrap().gap(px(10.));
 
         for (i, th) in THEMES.iter().enumerate() {
-            let on = th.name == t.name;
+            let on = th.name == selected_name;
             let name = th.name;
 
             if let Some(g) = th.gradient.and_then(crate::gradients::by_id) {
@@ -606,7 +676,21 @@ impl SettingsDialog {
                                     .child(crate::i18n::tr(g.effect_label)),
                             ),
                     )
-                    .on_click(move |_, _, cx| change(|s| s.theme = name.to_string(), cx));
+                    .on_click(move |_, _, cx| {
+                        change(
+                            |s| {
+                                if auto_theme {
+                                    match slot {
+                                        ThemeSlot::Dark => s.dark_theme = name.to_string(),
+                                        ThemeSlot::Light => s.light_theme = name.to_string(),
+                                    }
+                                } else {
+                                    s.theme = name.to_string();
+                                }
+                            },
+                            cx,
+                        )
+                    });
 
                 grad_grid = grad_grid.child(card);
             } else {
@@ -704,7 +788,21 @@ impl SettingsDialog {
                             )
                             .child(div().size(px(6.)).rounded_full().bg(to_hsla(th.accent))),
                     )
-                    .on_click(move |_, _, cx| change(|s| s.theme = name.to_string(), cx));
+                    .on_click(move |_, _, cx| {
+                        change(
+                            |s| {
+                                if auto_theme {
+                                    match slot {
+                                        ThemeSlot::Dark => s.dark_theme = name.to_string(),
+                                        ThemeSlot::Light => s.light_theme = name.to_string(),
+                                    }
+                                } else {
+                                    s.theme = name.to_string();
+                                }
+                            },
+                            cx,
+                        )
+                    });
 
                 if is_light(th) {
                     solid_light_grid = solid_light_grid.child(card);
@@ -729,6 +827,24 @@ impl SettingsDialog {
             },
         );
 
+        let min_contrast = [
+            (1.0f32, tr!("Off")),
+            (3.0, "3:1"),
+            (4.5, "4.5:1 (AA)"),
+            (7.0, "7:1 (AAA)"),
+        ]
+        .into_iter()
+        .fold(div().w_full().flex().flex_wrap().gap(px(6.)), |d, (v, label)| {
+            d.child(
+                ui::chip(
+                    SharedString::from(format!("mc-{label}")),
+                    label,
+                    (st.minimum_contrast - v).abs() < 0.05,
+                )
+                .on_click(move |_, _, cx| change(|s| s.minimum_contrast = v, cx)),
+            )
+        });
+
         div()
             .w_full()
             .min_w_0()
@@ -736,6 +852,7 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .gap(px(18.))
+            .child(auto_mode_card)
             .child(filter_bar)
             .when_some(grad_controls, |d, c| d.child(c))
             .when(self.theme_filter != ThemeFilter::Solid, |d| {
@@ -777,6 +894,12 @@ impl SettingsDialog {
                                 tr!("Opacity"),
                                 Some(tr!("Below 100% turns on the native macOS blur")),
                                 opacity,
+                            ))
+                            .child(ui::divider())
+                            .child(setting_row_stacked(
+                                tr!("Minimum text contrast"),
+                                Some(tr!("Raises low-contrast ANSI colors to meet WCAG readability")),
+                                min_contrast,
                             ))
                             .child(ui::divider())
                             .child(
@@ -1031,6 +1154,25 @@ impl SettingsDialog {
             }));
         }
 
+        let notify_secs = [
+            (0u64, tr!("Off")),
+            (5, "5 s"),
+            (10, "10 s"),
+            (30, "30 s"),
+            (60, "1 min"),
+        ]
+        .into_iter()
+        .fold(div().w_full().flex().flex_wrap().gap(px(6.)), |d, (secs, label)| {
+            d.child(
+                ui::chip(
+                    SharedString::from(format!("nfy-{secs}")),
+                    label,
+                    st.notify_command_secs == secs,
+                )
+                .on_click(move |_, _, cx| change(|s| s.notify_command_secs = secs, cx)),
+            )
+        });
+
         div()
             .w_full()
             .min_w_0()
@@ -1047,30 +1189,60 @@ impl SettingsDialog {
             )
             .child(
                 div().w_full().min_w_0().child(ui::section_heading(tr!("LOCAL TERMINAL"))).child(
-                    ui::card().p(px(14.)).gap(px(10.)).child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .w_full()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(to_hsla(t.foreground))
-                                    .child(tr!("Default shell")),
-                            )
-                            .child(
-                                div()
-                                    .w_full()
-                                    .text_size(px(11.5))
-                                    .text_color(to_hsla(t.muted))
-                                    .child(tr!("Used when opening new local tabs (⌘T, + or Local terminal)")),
+                    ui::card()
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .p(px(14.))
+                                .flex()
+                                .flex_col()
+                                .gap(px(10.))
+                                .child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(2.))
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(to_hsla(t.foreground))
+                                                .child(tr!("Default shell")),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .text_size(px(11.5))
+                                                .text_color(to_hsla(t.muted))
+                                                .child(tr!("Used when opening new local tabs (⌘T, + or Local terminal)")),
+                                        ),
+                                )
+                                .child(shell_chips),
+                        )
+                        .child(ui::divider())
+                        .child(
+                            div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
+                                ui::switch_row(
+                                    "shell-integration",
+                                    st.shell_integration,
+                                    tr!("Automatic shell integration"),
+                                    Some(tr!(
+                                        "Adds OSC 7 folder tracking and OSC 133 prompt marks to zsh, bash and fish"
+                                    )),
+                                )
+                                .on_click(|_, _, cx| change(|s| s.shell_integration = !s.shell_integration, cx)),
                             ),
-                    )
-                    .child(shell_chips),
+                        )
+                        .child(ui::divider())
+                        .child(setting_row_stacked(
+                            tr!("Notify after long commands"),
+                            Some(tr!("Sends a macOS notification when a command in an unfocused tab finishes")),
+                            notify_secs,
+                        )),
                 ),
             )
             .child(
@@ -1088,6 +1260,20 @@ impl SettingsDialog {
                             ),
                         )
                         .child(ui::divider())
+                        .child(
+                            div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
+                                ui::switch_row(
+                                    "hide-mouse",
+                                    st.mouse_hide_while_typing,
+                                    tr!("Hide pointer while typing"),
+                                    Some(tr!("Hides the mouse cursor over the terminal until you move it")),
+                                )
+                                .on_click(|_, _, cx| {
+                                    change(|s| s.mouse_hide_while_typing = !s.mouse_hide_while_typing, cx)
+                                }),
+                            ),
+                        )
+                        .child(ui::divider())
                         .child(setting_row(tr!("Right click"), None, right_click)),
                 ),
             )
@@ -1100,7 +1286,7 @@ impl SettingsDialog {
                                     "restore",
                                     st.restore_session,
                                     tr!("Restore previous session"),
-                                    Some(tr!("Reopens windows, tabs, splits and folders on launch")),
+                                    Some(tr!("Reopens windows, tabs, splits, folders and terminal history on launch")),
                                 )
                                 .on_click(|_, _, cx| change(|s| s.restore_session = !s.restore_session, cx)),
                             ),

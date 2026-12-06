@@ -1,11 +1,15 @@
 //! Open windows, tabs and splits, saved to ~/.config/rusty/session.toml so
 //! they come back on the next launch.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
 use crate::profiles::Launch;
+
+/// Maximum per-pane terminal snapshot size persisted to disk (16 MiB).
+pub const MAX_SNAPSHOT_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SavedState {
@@ -55,6 +59,9 @@ pub enum SavedPane {
         script: Vec<crate::script::Step>,
         #[serde(default, skip_serializing_if = "crate::term_options::TermOptions::is_default")]
         terminal: crate::term_options::TermOptions,
+        /// Optional snapshot id under `~/.config/rusty/snapshots/<id>.bin`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<String>,
     },
     Split {
         /// true = side by side.
@@ -67,6 +74,75 @@ pub enum SavedPane {
 
 pub fn path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".config/rusty/session.toml"))
+}
+
+pub fn snapshots_dir() -> Option<PathBuf> {
+    dirs::home_dir().map(|h| h.join(".config/rusty/snapshots"))
+}
+
+fn is_valid_snapshot_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 64 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn atomic_write_bytes_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+    if let Some(dir) = path.parent() {
+        let mut b = std::fs::DirBuilder::new();
+        b.recursive(true).mode(0o700);
+        b.create(dir)?;
+    }
+    let tmp = path.with_extension("bin.tmp");
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    f.write_all(bytes)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(&tmp, path)
+}
+
+/// Persist a binary terminal snapshot under `~/.config/rusty/snapshots/<id>.bin`.
+pub fn write_snapshot(id: &str, bytes: &[u8]) -> Option<String> {
+    if bytes.is_empty() || bytes.len() > MAX_SNAPSHOT_BYTES || !is_valid_snapshot_id(id) {
+        return None;
+    }
+    let dir = snapshots_dir()?;
+    let file = dir.join(format!("{id}.bin"));
+    atomic_write_bytes_private(&file, bytes).ok()?;
+    Some(id.to_string())
+}
+
+/// Read a previously saved terminal snapshot by id.
+pub fn read_snapshot(id: &str) -> Option<Vec<u8>> {
+    if !is_valid_snapshot_id(id) {
+        return None;
+    }
+    let file = snapshots_dir()?.join(format!("{id}.bin"));
+    let meta = std::fs::metadata(&file).ok()?;
+    if meta.len() == 0 || meta.len() as usize > MAX_SNAPSHOT_BYTES {
+        return None;
+    }
+    std::fs::read(&file).ok()
+}
+
+/// Remove any snapshot `.bin` files not referenced by `keep`.
+pub fn prune_snapshots(keep: &HashSet<String>) {
+    let Some(dir) = snapshots_dir() else { return };
+    let Ok(entries) = std::fs::read_dir(&dir) else { return };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) == Some("bin") {
+            let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+            if !keep.contains(stem) {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
 }
 
 pub fn load() -> Option<SavedState> {
@@ -127,6 +203,7 @@ mod tests {
                 bell: crate::term_options::Bell::Sound,
                 ..Default::default()
             },
+            snapshot: None,
         };
         let s = SavedState {
             windows: vec![SavedWindow {
@@ -177,5 +254,14 @@ mod tests {
         };
         let text = codec::to_string(&s).unwrap();
         assert_eq!(codec::from_str::<SavedState>(&text), Some(s), "{text}");
+    }
+
+    #[test]
+    fn snapshot_id_validation_rejects_traversal() {
+        assert!(is_valid_snapshot_id("snap-abc_123"));
+        assert!(!is_valid_snapshot_id(""));
+        assert!(!is_valid_snapshot_id("../etc/passwd"));
+        assert!(!is_valid_snapshot_id("a/b"));
+        assert!(!is_valid_snapshot_id("a.bin"));
     }
 }

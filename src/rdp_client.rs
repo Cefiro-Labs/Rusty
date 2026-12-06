@@ -398,6 +398,7 @@ pub fn connect_session(target: RdpTarget) -> Session {
     session.remote = Some(remote.clone());
     session.link = remote.link.clone();
     let tty = Tty::new(screen_tx, keys_rx);
+    session.secret_prompt = tty.secret_prompt.clone();
 
     runtime().spawn(async move {
         loop {
@@ -1343,24 +1344,12 @@ mod real {
     use std::io::BufRead;
     use std::time::{Duration, Instant};
 
-    use alacritty_terminal::grid::Dimensions;
-    use alacritty_terminal::index::{Column, Line, Point};
-
     use super::{RdpTarget, connect_session};
     use crate::remote::{Input, Mod};
     use crate::session::Session;
 
     fn screen(s: &Session) -> String {
-        let t = s.term.lock();
-        let g = t.grid();
-        (0..g.screen_lines() as i32)
-            .map(|l| {
-                (0..g.columns())
-                    .map(|c| g[Point::new(Line(l), Column(c))].c)
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        s.screen_text()
     }
 
     fn wait(s: &Session, needle: &str) {

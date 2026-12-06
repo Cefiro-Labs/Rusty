@@ -144,15 +144,6 @@ pub fn parse_words(text: &str) -> Vec<String> {
         .collect()
 }
 
-/// Swap DEL for ^H in what the Backspace key sends (Option+Backspace too).
-pub fn backspace_bytes(mut bytes: Vec<u8>, ctrl_h: bool) -> Vec<u8> {
-    if ctrl_h && matches!(bytes.as_slice(), [0x7f] | [0x1b, 0x7f]) {
-        let last = bytes.len() - 1;
-        bytes[last] = 0x08;
-    }
-    bytes
-}
-
 /// Removes escape sequences from terminal output, keeping plain text.
 /// Sequences can be cut between two chunks, so it keeps its state.
 #[derive(Default)]
@@ -290,6 +281,48 @@ pub fn beep() {
         .map(|mut c| std::thread::spawn(move || c.wait()));
 }
 
+/// Show a macOS desktop notification (OSC 9 / OSC 777), rate-limited and safe
+/// against AppleScript injection (title and body are passed via argv).
+pub fn desktop_notify(title: &str, body: &str) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static LAST: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    if now.saturating_sub(LAST.swap(now, Ordering::Relaxed)) < 500 {
+        return;
+    }
+    let clean = |s: &str, max: usize| -> String {
+        s.chars()
+            .filter(|&c| !c.is_control() || c == ' ')
+            .take(max)
+            .collect::<String>()
+            .trim()
+            .to_string()
+    };
+    let t = clean(title, 120);
+    let b = clean(body, 400);
+    let (t, b) = match (t.is_empty(), b.is_empty()) {
+        (true, true) => return,
+        (true, false) => ("Rusty".to_string(), b),
+        (false, true) => ("Rusty".to_string(), t),
+        (false, false) => (t, b),
+    };
+    let _ = std::process::Command::new("/usr/bin/osascript")
+        .args([
+            "-e",
+            "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run",
+            "--",
+            &t,
+            &b,
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map(|mut c| std::thread::spawn(move || c.wait()));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -303,14 +336,6 @@ mod tests {
         assert_eq!(a, b"hola ");
         assert_eq!(b, b"mundo\nfin");
         assert_eq!(c, b" ac");
-    }
-
-    #[test]
-    fn backspace_key() {
-        assert_eq!(backspace_bytes(vec![0x7f], false), vec![0x7f]);
-        assert_eq!(backspace_bytes(vec![0x7f], true), vec![0x08]);
-        assert_eq!(backspace_bytes(vec![0x1b, 0x7f], true), vec![0x1b, 0x08]);
-        assert_eq!(backspace_bytes(b"a".to_vec(), true), b"a".to_vec());
     }
 
     #[test]

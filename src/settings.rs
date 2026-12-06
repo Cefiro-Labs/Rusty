@@ -57,10 +57,60 @@ pub fn resolved_font_family(name: &str) -> String {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
+fn is_true(v: &bool) -> bool {
+    *v
+}
+
+fn default_light_theme() -> String {
+    "Paper".into()
+}
+
+fn is_default_light_theme(s: &String) -> bool {
+    s == "Paper"
+}
+
+fn default_dark_theme() -> String {
+    "Rusty".into()
+}
+
+fn is_default_dark_theme(s: &String) -> bool {
+    s == "Rusty"
+}
+
+fn default_min_contrast() -> f32 {
+    1.0
+}
+
+fn is_default_min_contrast(v: &f32) -> bool {
+    (*v - 1.0).abs() < 0.01
+}
+
+fn default_notify_secs() -> u64 {
+    10
+}
+
+fn is_default_notify_secs(v: &u64) -> bool {
+    *v == 10
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     pub theme: String,
+    /// Automatically switch between `dark_theme` and `light_theme` following macOS appearance.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_theme: bool,
+    #[serde(default = "default_light_theme", skip_serializing_if = "is_default_light_theme")]
+    pub light_theme: String,
+    #[serde(default = "default_dark_theme", skip_serializing_if = "is_default_dark_theme")]
+    pub dark_theme: String,
+    /// Minimum WCAG text contrast ratio (`1.0` = off, up to `21.0`).
+    #[serde(default = "default_min_contrast", skip_serializing_if = "is_default_min_contrast")]
+    pub minimum_contrast: f32,
     pub font_family: String,
     pub font_size: f32,
     pub line_height: f32,
@@ -69,11 +119,20 @@ pub struct Settings {
     /// Window opacity, 0.5..=1.0 (below 1 the window background is blurred).
     pub opacity: f32,
     pub copy_on_select: bool,
+    /// Hide the mouse pointer over the terminal while typing until the mouse moves.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mouse_hide_while_typing: bool,
     pub right_click: RightClick,
     pub restore_session: bool,
     pub scrollback: usize,
     /// Default local shell path (empty = system login shell from $SHELL).
     pub default_shell: String,
+    /// Automatically inject OSC 7 / OSC 133 hooks into local zsh, bash and fish shells.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub shell_integration: bool,
+    /// Notify when a command in an unfocused pane finishes after at least this many seconds (`0` = off).
+    #[serde(default = "default_notify_secs", skip_serializing_if = "is_default_notify_secs")]
+    pub notify_command_secs: u64,
     /// Blend intensity when a gradient theme is active behind terminal text (0.05..=1.0).
     pub gradient_intensity: f32,
     /// Whether to apply each gradient theme's procedural texture effect.
@@ -106,6 +165,10 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             theme: "Rusty".into(),
+            auto_theme: false,
+            light_theme: default_light_theme(),
+            dark_theme: default_dark_theme(),
+            minimum_contrast: default_min_contrast(),
             font_family: if has_sf_mono() {
                 "SF Mono".into()
             } else {
@@ -117,10 +180,13 @@ impl Default for Settings {
             cursor: CursorKind::Block,
             opacity: 1.0,
             copy_on_select: false,
+            mouse_hide_while_typing: false,
             right_click: RightClick::Menu,
             restore_session: true,
             scrollback: 10_000,
             default_shell: String::new(),
+            shell_integration: true,
+            notify_command_secs: default_notify_secs(),
             gradient_intensity: 0.30,
             gradient_effect: true,
             gradient_direction: crate::gradients::Direction::Vertical,
@@ -156,10 +222,45 @@ pub fn system_shell() -> String {
 }
 
 static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+static SYSTEM_DARK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
 /// Bumped on every change, so views can re-apply cheaply.
 pub fn generation() -> u64 {
     GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether macOS is currently in dark appearance.
+pub fn is_system_dark() -> bool {
+    SYSTEM_DARK.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+fn effective_theme_name(s: &Settings) -> &str {
+    if s.auto_theme {
+        if is_system_dark() {
+            &s.dark_theme
+        } else {
+            &s.light_theme
+        }
+    } else {
+        &s.theme
+    }
+}
+
+/// Update the cached macOS appearance; returns `true` if the active theme changed.
+pub fn set_system_dark(dark: bool) -> bool {
+    let prev = SYSTEM_DARK.swap(dark, std::sync::atomic::Ordering::Relaxed);
+    let s = get();
+    if !s.auto_theme {
+        return false;
+    }
+    let next = effective_theme_name(&s);
+    if prev != dark || crate::theme::theme().name != next {
+        crate::theme::set_theme(next);
+        GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
 }
 
 static SETTINGS: LazyLock<RwLock<Settings>> = LazyLock::new(|| RwLock::new(Settings::default()));
@@ -215,6 +316,12 @@ fn sanitize(mut s: Settings) -> Settings {
     } else {
         def.opacity
     };
+    s.minimum_contrast = if s.minimum_contrast.is_finite() {
+        s.minimum_contrast.clamp(1.0, 21.0)
+    } else {
+        def.minimum_contrast
+    };
+    s.notify_command_secs = s.notify_command_secs.min(3600);
     s.gradient_intensity = if s.gradient_intensity.is_finite() {
         s.gradient_intensity.clamp(0.05, 1.0)
     } else {
@@ -252,7 +359,7 @@ pub fn set_transient(f: impl FnOnce(&mut Settings)) {
 
 fn apply(s: Settings) {
     let s = sanitize(s);
-    crate::theme::set_theme(&s.theme);
+    crate::theme::set_theme(effective_theme_name(&s));
     crate::i18n::set(crate::i18n::Lang::from_code(&s.language));
     *SETTINGS.write().unwrap_or_else(|e| e.into_inner()) = s;
     GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -265,7 +372,7 @@ pub fn update(f: impl FnOnce(&mut Settings)) -> Settings {
         let mut next = guard.clone();
         f(&mut next);
         let next = sanitize(next);
-        crate::theme::set_theme(&next.theme);
+        crate::theme::set_theme(effective_theme_name(&next));
         crate::i18n::set(crate::i18n::Lang::from_code(&next.language));
         *guard = next.clone();
         GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

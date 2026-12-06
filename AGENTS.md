@@ -6,7 +6,7 @@ Guía para agentes de IA (Claude Code, Codex, etc.) que trabajan en este reposit
 
 Rusty es un terminal nativo **solo para macOS** escrito en Rust: pestañas, divisiones y
 ventanas con perfiles Local, SSH (con SFTP, redirecciones, ProxyJump, X11, agente), Telnet,
-Serie, RDP y VNC. La UI usa `gpui` (Metal), la emulación de terminal `alacritty_terminal`
+Serie, RDP y VNC. La UI usa `gpui` (Metal), la emulación de terminal `libghostty-vt`
 y SSH `russh`/`russh-sftp`. El README (en español) describe todas las funciones de cara al
 usuario; consúltalo antes de cambiar un comportamiento visible.
 
@@ -45,7 +45,7 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
    divididos, barra lateral, panel SFTP y modales. También guarda/restaura la sesión.
 3. Cada panel es un `TerminalView` (o una vista de escritorio remoto) que dibuja un
    `Session`.
-4. `session.rs` define `Session`: un `alacritty_terminal::Term` alimentado por un flujo de
+4. `session.rs` define `Session`: una instancia de `vt::Terminal` (`libghostty-vt`) alimentada por un flujo de
    bytes de algún backend. Hilos lector/escritor comunican con la UI mediante canales
    `flume` (`SessionEvent` hacia la UI, `BackendMsg` hacia el backend). El estado de
    conexión es un `Link` (`AtomicU8`: `LINK_CONNECTING`, `LINK_UP`, `LINK_DOWN`).
@@ -62,7 +62,10 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
 | `main.rs` | Arranque, menús de la app, fuentes del sistema |
 | `workspace.rs` | Ventana: pestañas, divisiones, paneles, modales, guardar/restaurar sesión |
 | `terminal_view.rs` | Dibuja un `Session`; teclado, ratón, scroll, búsqueda, enlaces |
+| `vt/` | Wrapper Rust seguro sobre `libghostty-vt` (C ABI 1.0, enlace estático vía `build.rs`): terminal, `RenderState`, búsqueda, selección, encoders de teclado/ratón y Kitty Graphics |
 | `session.rs` | `Session`, PTY local, eventos, reconexión, integración Zmodem/scripts/log |
+| `shell_integration.rs` | Integración automática de shell local (`zsh`, `bash`, `fish`) con OSC 7 y OSC 133 |
+| `secure_input.rs` | Entrada segura de macOS (`EnableSecureEventInput`/`DisableSecureEventInput`) balanceada |
 | `keys.rs` | Pulsaciones gpui → bytes de terminal (xterm, Option como Meta) |
 | `ssh.rs` | Cliente russh: autenticación, known_hosts, certificados, ProxyJump, runtime tokio |
 | `ssh_config.rs` | Lector mínimo de `~/.ssh/config` (Host, comodines, Include) |
@@ -96,9 +99,10 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
 ### Archivos del usuario
 
 Todo bajo `~/.config/rusty/`: `settings.toml`, `profiles.toml` (perfiles, carpetas y
-gateways), `session.toml`, `rdp_known_hosts`, `known_hosts.d/<gateway>` (y `config.toml`
-antiguo). SSH usa `~/.ssh/config` y `~/.ssh/known_hosts`. La VM de gateways guarda imagen,
-sockets y registros en `~/Library/Application Support/Rusty/vm/`.
+gateways), `session.toml`, `snapshots/` (snapshots binarios de `libghostty-vt`),
+`rdp_known_hosts`, `known_hosts.d/<gateway>` (y `config.toml` antiguo). SSH usa
+`~/.ssh/config` y `~/.ssh/known_hosts`. La VM de gateways y los scripts de integración de
+shell se guardan en `~/Library/Application Support/Rusty/`.
 
 ## Convenciones
 

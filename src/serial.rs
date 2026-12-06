@@ -604,9 +604,6 @@ mod tests {
     use std::os::fd::FromRawFd;
     use std::time::{Duration, Instant};
 
-    use alacritty_terminal::grid::Dimensions;
-    use alacritty_terminal::index::{Column, Line, Point};
-
     /// A pseudo-terminal pair stands in for a USB serial adapter.
     #[test]
     fn talks_to_a_pty() {
@@ -629,18 +626,7 @@ mod tests {
         };
         let mut master = unsafe { std::fs::File::from_raw_fd(master) };
         let s = super::connect_session(slave_path.clone(), 9600, Default::default());
-        let screen = || {
-            let t = s.term.lock();
-            let g = t.grid();
-            (0..g.screen_lines() as i32)
-                .map(|l| {
-                    (0..g.columns())
-                        .map(|c| g[Point::new(Line(l), Column(c))].c)
-                        .collect::<String>()
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
+        let screen = || s.screen_text();
         let start = Instant::now();
         while !screen().contains("Connected") {
             assert!(start.elapsed() < Duration::from_secs(5), "{}", screen());
@@ -666,11 +652,7 @@ mod tests {
         let s = super::connect_session("/dev/cu.no-existe".into(), 9600, Default::default());
         let start = Instant::now();
         loop {
-            let text: String = {
-                let t = s.term.lock();
-                let g = t.grid();
-                (0..g.columns()).map(|c| g[Point::new(Line(0), Column(c))].c).collect()
-            };
+            let text = s.screen_text();
             if text.contains("Couldn't open") {
                 break;
             }

@@ -58,6 +58,8 @@ fn icon_bytes(path: &str) -> Option<&'static [u8]> {
         "icons/type.svg" => svg_icon!(r#"<polyline points="3.2 5 3.2 3.2 12.8 3.2 12.8 5"/><line x1="8" y1="3.2" x2="8" y2="13"/><line x1="5.8" y1="13" x2="10.2" y2="13"/>"#),
         "icons/sliders.svg" => svg_icon!(r#"<line x1="2.5" y1="4.5" x2="13.5" y2="4.5"/><circle cx="5.5" cy="4.5" r="1.4" fill="black"/><line x1="2.5" y1="8" x2="13.5" y2="8"/><circle cx="10.5" cy="8" r="1.4" fill="black"/><line x1="2.5" y1="11.5" x2="13.5" y2="11.5"/><circle cx="6.5" cy="11.5" r="1.4" fill="black"/>"#),
         "icons/layers.svg" => svg_icon!(r#"<polygon points="8 2.2 13.8 5.4 8 8.6 2.2 5.4 8 2.2"/><polyline points="2.2 8.4 8 11.6 13.8 8.4"/><polyline points="2.2 11.2 8 14.2 13.8 11.2"/>"#),
+        "icons/lock.svg" => svg_icon!(r#"<rect x="3.2" y="7.2" width="9.6" height="6.3" rx="1.4"/><path d="M5.2 7.2V5.3a2.8 2.8 0 0 1 5.6 0v1.9"/>"#),
+        "icons/maximize.svg" => svg_icon!(r#"<polyline points="9.5 2.8 13.2 2.8 13.2 6.5"/><polyline points="6.5 13.2 2.8 13.2 2.8 9.5"/><line x1="13.2" y1="2.8" x2="9" y2="7"/><line x1="2.8" y1="13.2" x2="7" y2="9"/>"#),
         "icons/rusty-mark.svg" => br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><rect x="2.25" y="3.25" width="19.5" height="17.5" rx="3.5" stroke="black" stroke-width="1.75"/><path d="M7.2 8.7L11.4 12L7.2 15.3" stroke="black" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/><rect x="12.6" y="13.8" width="4.7" height="2.1" rx="0.4" fill="black"/></svg>"#,
         _ => return None,
     })

@@ -5,7 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 
-use alacritty_terminal::vte::ansi::Rgb;
+use crate::theme::Rgb;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
@@ -32,6 +32,8 @@ actions!(
         CloseActive,
         SplitRight,
         SplitDown,
+        ToggleSplitZoom,
+        EqualizeSplits,
         NextTab,
         PrevTab,
         NextPane,
@@ -72,6 +74,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-w", CloseActive, None),
         KeyBinding::new("cmd-d", SplitRight, None),
         KeyBinding::new("cmd-shift-d", SplitDown, None),
+        KeyBinding::new("cmd-shift-enter", ToggleSplitZoom, None),
+        KeyBinding::new("alt-cmd-=", EqualizeSplits, None),
         KeyBinding::new("cmd-shift-]", NextTab, None),
         KeyBinding::new("cmd-shift-[", PrevTab, None),
         KeyBinding::new("ctrl-tab", NextTab, None),
@@ -262,7 +266,7 @@ pub fn open_initial_windows(cx: &mut App) {
 fn forget_window(id: EntityId, cx: &mut App) {
     let last = workspaces(cx).len() <= 1;
     if last {
-        save_session(cx);
+        save_session_with_snapshots(cx);
     }
     if let Some(w) = cx.try_global::<Windows>() {
         let rest: Vec<_> = w.0.iter().filter(|x| x.entity_id() != id).cloned().collect();
@@ -294,7 +298,7 @@ fn busy_everywhere(cx: &App) -> Vec<String> {
 pub fn quit_confirmed(window: &mut Window, cx: &mut App) {
     let reasons = busy_everywhere(cx);
     if reasons.is_empty() || !crate::settings::get().confirm_close {
-        save_session(cx);
+        save_session_with_snapshots(cx);
         cx.quit();
         return;
     }
@@ -308,7 +312,7 @@ pub fn quit_confirmed(window: &mut Window, cx: &mut App) {
     cx.spawn(async move |cx| {
         if answer.await == Ok(0) {
             let _ = cx.update(|cx| {
-                save_session(cx);
+                save_session_with_snapshots(cx);
                 cx.quit();
             });
         }
@@ -321,13 +325,28 @@ pub fn save_session_later(cx: &mut App) {
 }
 
 pub fn save_session(cx: &mut App) {
-    let windows: Vec<SavedWindow> = workspaces(cx).iter().map(|ws| ws.read(cx).saved(cx)).collect();
+    save_session_inner(cx, false);
+}
+
+pub fn save_session_with_snapshots(cx: &mut App) {
+    save_session_inner(cx, true);
+}
+
+fn save_session_inner(cx: &mut App, include_snapshots: bool) {
+    let mut kept_snapshots = std::collections::HashSet::new();
+    let windows: Vec<SavedWindow> = workspaces(cx)
+        .iter()
+        .map(|ws| ws.read(cx).saved(include_snapshots, &mut kept_snapshots, cx))
+        .collect();
     // With no window left (last one closed, then Quit) there is nothing new to
     // record; writing would wipe the session saved when that window closed.
     if windows.is_empty() {
         return;
     }
     crate::state::save(&SavedState { windows });
+    if include_snapshots {
+        crate::state::prune_snapshots(&kept_snapshots);
+    }
 }
 
 // ---- panes ---------------------------------------------------------------------------
@@ -437,6 +456,30 @@ impl Pane {
         }
     }
 
+    fn count_along(&self, target_axis: Axis) -> usize {
+        match self {
+            Pane::Leaf(_) => 1,
+            Pane::Split { axis, a, b, .. } => {
+                if *axis == target_axis {
+                    a.count_along(target_axis) + b.count_along(target_axis)
+                } else {
+                    1
+                }
+            }
+        }
+    }
+
+    /// Recursively balance split ratios so sibling panes along each axis share space equally.
+    fn equalize(&mut self) {
+        if let Pane::Split { axis, ratio, a, b, .. } = self {
+            let na = a.count_along(*axis) as f32;
+            let nb = b.count_along(*axis) as f32;
+            *ratio = (na / (na + nb)).clamp(0.1, 0.9);
+            a.equalize();
+            b.equalize();
+        }
+    }
+
     fn render(
         &self,
         active: Option<EntityId>,
@@ -494,8 +537,12 @@ impl Pane {
                     .child(line)
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(move |ws, _, _, cx| {
-                            ws.dragging_split = Some(id);
+                        cx.listener(move |ws, ev: &MouseDownEvent, _, cx| {
+                            if ev.click_count >= 2 {
+                                ws.equalize_splits(cx);
+                            } else {
+                                ws.dragging_split = Some(id);
+                            }
                             cx.stop_propagation();
                         }),
                     );
@@ -552,6 +599,8 @@ pub struct Tab {
     pub root: Pane,
     /// Pane to refocus when coming back to this tab.
     pub last_focused: Option<Entity<TerminalView>>,
+    /// Temporarily maximized split pane (⇧⌘↵).
+    pub zoomed: Option<EntityId>,
     /// Name and color chosen by the user.
     pub title: Option<String>,
     pub color: Option<Rgb>,
@@ -656,6 +705,7 @@ pub struct Workspace {
     /// Last known window frame, saved with the session.
     bounds: WindowBounds,
     _bounds_sub: Option<Subscription>,
+    _appearance_sub: Option<Subscription>,
     /// Redraws the tab badges when a VPN tunnel changes state.
     _tunnels: Option<Task<()>>,
 }
@@ -683,6 +733,7 @@ impl Workspace {
             tab_scroll: ScrollHandle::new(),
             bounds: window.window_bounds(),
             _bounds_sub: None,
+            _appearance_sub: None,
             _tunnels: None,
         };
         ws._tunnels = Some(cx.spawn(async move |this, cx| {
@@ -701,6 +752,22 @@ impl Workspace {
         ws._bounds_sub = Some(cx.observe_window_bounds(window, |ws, window, _| {
             ws.bounds = window.window_bounds();
         }));
+        let dark_now = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        if crate::settings::set_system_dark(dark_now) {
+            cx.refresh_windows();
+        }
+        ws._appearance_sub = Some(cx.observe_window_appearance(window, |_, window, cx| {
+            let dark = matches!(
+                window.appearance(),
+                WindowAppearance::Dark | WindowAppearance::VibrantDark
+            );
+            if crate::settings::set_system_dark(dark) {
+                cx.refresh_windows();
+            }
+        }));
         let this = cx.entity();
         ws.sidebar = Some(cx.new(|cx| crate::sidebar::Sidebar::new(this.downgrade(), window, cx)));
         match initial {
@@ -717,6 +784,7 @@ impl Workspace {
                     ws.tabs.push(Tab {
                         root,
                         last_focused: first,
+                        zoomed: None,
                         title: tab.title,
                         color: tab.color.map(|[r, g, b]| Rgb { r, g, b }),
                     });
@@ -750,6 +818,7 @@ impl Workspace {
                 mut launch,
                 script,
                 terminal,
+                snapshot,
             } => {
                 // Refresh persisted gateway snapshots against the current Store so edits or
                 // deletions take effect on session restore (fail-closed if deleted).
@@ -760,11 +829,13 @@ impl Workspace {
                         .unwrap_or_else(|| crate::gateway::Gateway::missing(&old_gw.id));
                     launch.set_gateway(Some(current));
                 }
-                Pane::Leaf(self.make_terminal(
+                let snap_bytes = snapshot.as_deref().and_then(crate::state::read_snapshot);
+                Pane::Leaf(self.make_terminal_with_snapshot(
                     launch,
                     Some(title),
                     Some(Rgb { r, g, b }),
                     crate::session::TabSetup { script, terminal },
+                    snap_bytes.as_deref(),
                     window,
                     cx,
                 ))
@@ -780,8 +851,19 @@ impl Workspace {
     }
 
     /// This window as saved state.
-    fn saved(&self, cx: &App) -> SavedWindow {
-        fn pane(p: &Pane, colors: &HashMap<EntityId, Rgb>, cx: &App) -> Option<SavedPane> {
+    fn saved(
+        &self,
+        include_snapshots: bool,
+        kept_snapshots: &mut std::collections::HashSet<String>,
+        cx: &App,
+    ) -> SavedWindow {
+        fn pane(
+            p: &Pane,
+            colors: &HashMap<EntityId, Rgb>,
+            include_snapshots: bool,
+            kept_snapshots: &mut std::collections::HashSet<String>,
+            cx: &App,
+        ) -> Option<SavedPane> {
             match p {
                 Pane::Leaf(term) => {
                     let v = term.read(cx);
@@ -795,6 +877,16 @@ impl Workspace {
                     {
                         opts.cwd = Some(cwd);
                     }
+                    let snapshot = if include_snapshots && !matches!(launch, Launch::Vnc(_) | Launch::Rdp(_)) {
+                        v.session().encode_snapshot().and_then(|bytes| {
+                            let id = crate::profiles::new_id("snap");
+                            let saved_id = crate::state::write_snapshot(&id, &bytes)?;
+                            kept_snapshots.insert(saved_id.clone());
+                            Some(saved_id)
+                        })
+                    } else {
+                        None
+                    };
                     let c = colors.get(&term.entity_id()).copied().unwrap_or(theme().muted);
                     Some(SavedPane::Leaf {
                         title: v.title.to_string(),
@@ -802,9 +894,13 @@ impl Workspace {
                         launch,
                         script: v.session().script.clone(),
                         terminal: v.session().terminal.clone(),
+                        snapshot,
                     })
                 }
-                Pane::Split { axis, ratio, a, b, .. } => match (pane(a, colors, cx), pane(b, colors, cx)) {
+                Pane::Split { axis, ratio, a, b, .. } => match (
+                    pane(a, colors, include_snapshots, kept_snapshots, cx),
+                    pane(b, colors, include_snapshots, kept_snapshots, cx),
+                ) {
                     (Some(a), Some(b)) => Some(SavedPane::Split {
                         row: *axis == Axis::Row,
                         ratio: *ratio,
@@ -823,7 +919,7 @@ impl Workspace {
         let mut tabs = Vec::new();
         let mut active = 0;
         for (i, t) in self.tabs.iter().enumerate() {
-            if let Some(root) = pane(&t.root, &self.colors, cx) {
+            if let Some(root) = pane(&t.root, &self.colors, include_snapshots, kept_snapshots, cx) {
                 if i == self.active {
                     active = tabs.len();
                 }
@@ -857,13 +953,27 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<TerminalView> {
+        self.make_terminal_with_snapshot(launch, title, color, setup, None, window, cx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn make_terminal_with_snapshot(
+        &mut self,
+        launch: Launch,
+        title: Option<String>,
+        color: Option<Rgb>,
+        setup: crate::session::TabSetup,
+        snapshot: Option<&[u8]>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TerminalView> {
         let size = GridSize { cols: 80, rows: 24 };
         let title = title.unwrap_or_else(|| launch.default_title());
         let color = color.unwrap_or_else(|| kind_color(launch.tag()));
         let session = match &launch {
-            Launch::Local(opts) => Session::local_shell(size, opts).unwrap_or_else(|e| {
+            Launch::Local(opts) => Session::local_shell_with_snapshot(size, opts, snapshot).unwrap_or_else(|e| {
                 // Bad shell path etc.: fall back to the login shell, telling why.
-                match Session::local_shell(size, &Default::default()) {
+                match Session::local_shell_with_snapshot(size, &Default::default(), snapshot) {
                     Ok(s) => {
                         let msg = tr!("Couldn't start the connection's shell: {e}", e = e);
                         s.write_to_screen(format!("\x1b[31m{msg}\x1b[0m\r\n"));
@@ -882,15 +992,31 @@ impl Workspace {
                     ),
                 }
             }),
-            Launch::Ssh(target) => crate::ssh::connect_session(target.clone()),
+            Launch::Ssh(target) => {
+                let s = crate::ssh::connect_session(target.clone());
+                if let Some(snap) = snapshot {
+                    let _ = s.restore_snapshot(snap);
+                }
+                s
+            }
             Launch::Telnet {
                 host,
                 port,
                 options,
                 gateway,
-            } => crate::telnet::connect_session(host.clone(), *port, options.clone(), gateway.clone()),
+            } => {
+                let s = crate::telnet::connect_session(host.clone(), *port, options.clone(), gateway.clone());
+                if let Some(snap) = snapshot {
+                    let _ = s.restore_snapshot(snap);
+                }
+                s
+            }
             Launch::Serial { device, baud, options } => {
-                crate::serial::connect_session(device.clone(), *baud, options.clone())
+                let s = crate::serial::connect_session(device.clone(), *baud, options.clone());
+                if let Some(snap) = snapshot {
+                    let _ = s.restore_snapshot(snap);
+                }
+                s
             }
             Launch::Vnc(t) => crate::vnc_client::connect_session(t.clone()),
             Launch::Rdp(t) => crate::rdp_client::connect_session(t.clone()),
@@ -919,7 +1045,7 @@ impl Workspace {
 
     fn watch_terminal(&mut self, term: &Entity<TerminalView>, window: &mut Window, cx: &mut Context<Self>) {
         let sub = cx.subscribe_in(term, window, |ws, term, ev, window, cx| match ev {
-            TerminalEvent::TitleChanged => cx.notify(),
+            TerminalEvent::TitleChanged | TerminalEvent::ProgressChanged => cx.notify(),
             TerminalEvent::Exited => ws.close_pane(term.entity_id(), window, cx),
         });
         self.subs.insert(term.entity_id(), sub);
@@ -979,6 +1105,7 @@ impl Workspace {
             self.push_tab(new, window, cx);
             return;
         }
+        tab.zoomed = None;
         tab.last_focused = Some(new.clone());
         window.focus(&new.read(cx).focus_handle(cx).clone());
         self.changed(cx);
@@ -1009,6 +1136,7 @@ impl Workspace {
         self.tabs.push(Tab {
             root: Pane::Leaf(term.clone()),
             last_focused: Some(term),
+            zoomed: None,
             title: None,
             color: None,
         });
@@ -1341,6 +1469,7 @@ impl Workspace {
             self.push_tab(new, window, cx);
             return;
         }
+        tab.zoomed = None;
         tab.last_focused = Some(new.clone());
         window.focus(&new.read(cx).focus_handle(cx).clone());
         self.changed(cx);
@@ -1362,7 +1491,7 @@ impl Workspace {
         }
         let s = v.session();
         let name = v.title.to_string();
-        match &s.launch {
+        let reason = match &s.launch {
             Some(Launch::Local(_)) | None => s
                 .busy_program()
                 .map(|p| tr!("“{p}” is still running in “{name}”", p = p, name = name)),
@@ -1376,7 +1505,8 @@ impl Workspace {
                 LINK_UP | LINK_CONNECTING
             )
             .then(|| tr!("connection “{name}”", name = name)),
-        }
+        };
+        reason.or_else(|| v.is_read_only().then(|| tr!("read-only pane “{name}”", name = name)))
     }
 
     fn busy_reasons<'a>(terms: impl IntoIterator<Item = &'a Entity<TerminalView>>, cx: &App) -> Vec<String> {
@@ -1488,9 +1618,13 @@ impl Workspace {
                 let mut new = Tab {
                     root,
                     last_focused: last.filter(|l| l.entity_id() != id),
+                    zoomed: tab.zoomed.filter(|&z| z != id),
                     title: tab.title,
                     color: tab.color,
                 };
+                if new.leaves().len() <= 1 {
+                    new.zoomed = None;
+                }
                 if new.last_focused.is_none() {
                     new.last_focused = new.leaves().first().cloned();
                 }
@@ -1698,9 +1832,38 @@ impl Workspace {
         let idx = cur.and_then(|c| leaves.iter().position(|l| l == &c)).unwrap_or(0) as isize;
         let next = (idx + delta).rem_euclid(leaves.len() as isize) as usize;
         let t = leaves[next].clone();
+        self.tabs[self.active].zoomed = None;
         self.tabs[self.active].last_focused = Some(t.clone());
         window.focus(&t.read(cx).focus_handle(cx).clone());
         cx.notify();
+    }
+
+    fn toggle_split_zoom(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(current) = self.focused_terminal(window, cx) else {
+            return;
+        };
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        if tab.leaves().len() <= 1 {
+            tab.zoomed = None;
+            return;
+        }
+        if tab.zoomed.is_some() {
+            tab.zoomed = None;
+        } else {
+            tab.zoomed = Some(current.entity_id());
+        }
+        window.focus(&current.read(cx).focus_handle(cx).clone());
+        cx.notify();
+    }
+
+    fn equalize_splits(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get_mut(self.active) else {
+            return;
+        };
+        tab.root.equalize();
+        self.changed(cx);
     }
 
     fn drag_split(&mut self, pos: Point<Pixels>, cx: &mut Context<Self>) {
@@ -2019,6 +2182,10 @@ impl Workspace {
                     _ => None,
                 }
             });
+            let tab_progress = shown
+                .as_ref()
+                .and_then(|tv| tv.read(cx).progress())
+                .or_else(|| leaves.iter().find_map(|tv| tv.read(cx).progress()));
 
             let tab_el = div()
                 .id(("tab", i))
@@ -2144,13 +2311,69 @@ impl Workspace {
                     )
                 })
                 .when(pane_count > 1, |d| {
+                    let zoomed = tab.zoomed.is_some();
                     d.child(
                         div()
+                            .id(("tab-panes", i))
                             .flex_none()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .when(zoomed, |d| {
+                                d.px(px(5.))
+                                    .h(px(17.))
+                                    .rounded(px(4.))
+                                    .bg(to_hsla(t.accent).opacity(0.18))
+                                    .border_1()
+                                    .border_color(to_hsla(t.accent).opacity(0.55))
+                                    .text_color(to_hsla(t.accent))
+                                    .tooltip(crate::ui::tooltip(tr!("Zoomed pane (⇧⌘↵ to restore)")))
+                                    .child(crate::ui::icon("maximize", 10., to_hsla(t.accent)))
+                                    .on_click(cx.listener(move |ws, _, window, cx| {
+                                        cx.stop_propagation();
+                                        if ws.active == i {
+                                            ws.toggle_split_zoom(window, cx);
+                                        } else {
+                                            ws.switch_tab(i, window, cx);
+                                        }
+                                    }))
+                            })
+                            .when(!zoomed, |d| d.text_color(to_hsla(t.muted)))
                             .font_family(mono_font())
                             .text_size(px(11.))
-                            .text_color(to_hsla(t.muted))
                             .child(format!("{pane_count}×")),
+                    )
+                })
+                .when_some(tab_progress, |d, p| {
+                    let color = match p.state {
+                        crate::vt::ProgressState::Error => to_hsla(t.ansi[1]),
+                        crate::vt::ProgressState::Pause => to_hsla(t.ansi[3]),
+                        crate::vt::ProgressState::Set | crate::vt::ProgressState::Indeterminate => to_hsla(t.accent),
+                        crate::vt::ProgressState::Remove => return d,
+                    };
+                    let is_indet = p.state == crate::vt::ProgressState::Indeterminate;
+                    let frac = if is_indet {
+                        0.35
+                    } else {
+                        f32::from(p.progress.unwrap_or(100).min(100)) / 100.0
+                    };
+                    d.child(
+                        div()
+                            .absolute()
+                            .bottom_0()
+                            .left(px(6.))
+                            .right(px(6.))
+                            .h(px(2.))
+                            .rounded_full()
+                            .bg(color.opacity(0.20))
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(relative(frac))
+                                    .when(is_indet, |d| d.mx_auto())
+                                    .rounded_full()
+                                    .bg(if is_indet { color.opacity(0.85) } else { color }),
+                            ),
                     )
                 })
                 .child(
@@ -2742,7 +2965,25 @@ impl Render for Workspace {
         let body = self
             .tabs
             .get(self.active)
-            .map(|tab| tab.root.render(active_id, multi, &bounds, cx))
+            .map(|tab| {
+                if multi
+                    && let Some(zoom_id) = tab.zoomed
+                    && let Some(term) = tab.leaves().into_iter().find(|l| l.entity_id() == zoom_id)
+                {
+                    div()
+                        .relative()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .size_full()
+                        .border_t_1()
+                        .border_color(to_hsla(t.accent).opacity(0.85))
+                        .child(term)
+                        .into_any_element()
+                } else {
+                    tab.root.render(active_id, multi, &bounds, cx)
+                }
+            })
             .unwrap_or_else(|| self.render_welcome(cx));
         let gradient_layer = crate::theme::active_gradient().map(|preset| {
             let intensity = if is_welcome {
@@ -2837,6 +3078,16 @@ impl Render for Workspace {
             .on_action(cx.listener(|ws, _: &SplitDown, window, cx| {
                 if ws.modal.is_none() {
                     ws.split(Axis::Column, window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &ToggleSplitZoom, window, cx| {
+                if ws.modal.is_none() {
+                    ws.toggle_split_zoom(window, cx);
+                }
+            }))
+            .on_action(cx.listener(|ws, _: &EqualizeSplits, _, cx| {
+                if ws.modal.is_none() {
+                    ws.equalize_splits(cx);
                 }
             }))
             .on_action(cx.listener(|ws, _: &NextTab, window, cx| {

@@ -243,6 +243,7 @@ pub(crate) enum Screen {
 pub(crate) struct Tty {
     screen: Screen,
     pub(crate) keys: flume::Receiver<Vec<u8>>,
+    pub(crate) secret_prompt: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Tty {
@@ -250,6 +251,7 @@ impl Tty {
         Tty {
             screen: Screen::Strong(screen),
             keys,
+            secret_prompt: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -290,6 +292,7 @@ impl Tty {
         Tty {
             screen,
             keys: self.keys.clone(),
+            secret_prompt: self.secret_prompt.clone(),
         }
     }
 
@@ -312,6 +315,20 @@ impl Tty {
 
     /// Read a line typed by the user. Ctrl-C / Ctrl-D cancel.
     pub(crate) async fn read_line(&self, prompt: &str, echo: bool) -> Result<String> {
+        struct SecretGuard(Option<Arc<std::sync::atomic::AtomicBool>>);
+        impl Drop for SecretGuard {
+            fn drop(&mut self) {
+                if let Some(f) = &self.0 {
+                    f.store(false, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+        }
+        let guard = if !echo {
+            self.secret_prompt.store(true, std::sync::atomic::Ordering::Relaxed);
+            SecretGuard(Some(self.secret_prompt.clone()))
+        } else {
+            SecretGuard(None)
+        };
         self.print(prompt);
         let mut line = String::new();
         loop {
@@ -323,10 +340,12 @@ impl Tty {
             for c in String::from_utf8_lossy(&bytes).chars() {
                 match c {
                     '\r' | '\n' => {
+                        drop(guard);
                         self.print("\n");
                         return Ok(line);
                     }
                     '\x03' | '\x04' => {
+                        drop(guard);
                         self.print("^C\n");
                         bail!("cancelado");
                     }
@@ -1317,10 +1336,8 @@ pub fn connect_session(target: SshTarget) -> Session {
     session.forwards = Some(forwards.clone());
     let handle_slot = session.ssh_handle.clone();
     let link = session.link.clone();
-    let tty = Tty {
-        screen: Screen::Strong(screen_tx),
-        keys: keys_rx,
-    };
+    let tty = Tty::new(screen_tx, keys_rx);
+    session.secret_prompt = tty.secret_prompt.clone();
 
     runtime().spawn(async move {
         use crate::session::{LINK_CONNECTING, LINK_DOWN, set_link};

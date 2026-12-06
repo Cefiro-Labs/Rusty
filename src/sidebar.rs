@@ -9,7 +9,7 @@ use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, SystemTime};
 
-use alacritty_terminal::vte::ansi::Rgb;
+use crate::theme::Rgb;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 

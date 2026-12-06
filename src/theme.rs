@@ -1,8 +1,13 @@
 //! Colors and built-in themes (default: Obsidian — minimalist enterprise dark).
 
-use alacritty_terminal::term::color::Colors;
-use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 use gpui::{Hsla, Rgba};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct Rgb {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
 
 pub struct Theme {
     pub name: &'static str,
@@ -826,6 +831,93 @@ pub fn is_light(t: &Theme) -> bool {
     lum > 140.0
 }
 
+fn srgb_lut() -> &'static [f32; 256] {
+    static LUT: std::sync::OnceLock<[f32; 256]> = std::sync::OnceLock::new();
+    LUT.get_or_init(|| {
+        let mut t = [0.0f32; 256];
+        for (i, slot) in t.iter_mut().enumerate() {
+            let v = i as f32 / 255.0;
+            *slot = if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            };
+        }
+        t
+    })
+}
+
+#[inline]
+fn relative_luminance(c: Rgb) -> f32 {
+    let lut = srgb_lut();
+    0.2126 * lut[c.r as usize] + 0.7152 * lut[c.g as usize] + 0.0722 * lut[c.b as usize]
+}
+
+/// WCAG 2.1 contrast ratio between two RGB colors (`1.0..=21.0`).
+#[inline]
+pub fn contrast_ratio(a: Rgb, b: Rgb) -> f32 {
+    let (la, lb) = (relative_luminance(a), relative_luminance(b));
+    (la.max(lb) + 0.05) / (la.min(lb) + 0.05)
+}
+
+/// Shift `fg` minimally toward white or black until its WCAG contrast against
+/// `bg` reaches `min_contrast`. Skips identical `fg == bg` cells and values `<= 1.0`.
+pub fn ensure_min_contrast(fg: Rgb, bg: Rgb, min_contrast: f32) -> Rgb {
+    if min_contrast <= 1.01 || fg == bg || contrast_ratio(fg, bg) >= min_contrast {
+        return fg;
+    }
+    const WHITE: Rgb = Rgb { r: 255, g: 255, b: 255 };
+    const BLACK: Rgb = Rgb { r: 0, g: 0, b: 0 };
+    let c_white = contrast_ratio(WHITE, bg);
+    let c_black = contrast_ratio(BLACK, bg);
+    let prefer_light = relative_luminance(fg) >= relative_luminance(bg);
+    let target = if prefer_light {
+        if c_white >= min_contrast {
+            WHITE
+        } else if c_black >= min_contrast {
+            BLACK
+        } else if c_white >= c_black {
+            WHITE
+        } else {
+            BLACK
+        }
+    } else if c_black >= min_contrast {
+        BLACK
+    } else if c_white >= min_contrast {
+        WHITE
+    } else if c_black >= c_white {
+        BLACK
+    } else {
+        WHITE
+    };
+
+    if contrast_ratio(target, bg) < min_contrast {
+        return target;
+    }
+
+    let mix = |t: f32| -> Rgb {
+        let ch = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * t).round().clamp(0.0, 255.0) as u8;
+        Rgb {
+            r: ch(fg.r, target.r),
+            g: ch(fg.g, target.g),
+            b: ch(fg.b, target.b),
+        }
+    };
+    let (mut lo, mut hi) = (0.0f32, 1.0f32);
+    let mut best = target;
+    for _ in 0..8 {
+        let mid = 0.5 * (lo + hi);
+        let cand = mix(mid);
+        if contrast_ratio(cand, bg) >= min_contrast {
+            best = cand;
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    best
+}
+
 /// Crisp, subtle 1px hairline border tuned for both dark and light surfaces.
 pub fn hairline(t: &Theme) -> Hsla {
     if is_light(t) {
@@ -927,60 +1019,6 @@ pub fn on_accent(t: &Theme) -> Hsla {
     }
 }
 
-/// Blend `c` toward `bg` so dimmed text stays legible on both dark and light themes.
-fn dim_toward(c: Rgb, bg: Rgb) -> Rgb {
-    let mix = |a: u8, b: u8| -> u8 { ((a as f32) * 0.65 + (b as f32) * 0.35).round() as u8 };
-    Rgb {
-        r: mix(c.r, bg.r),
-        g: mix(c.g, bg.g),
-        b: mix(c.b, bg.b),
-    }
-}
-
-fn indexed(theme: &Theme, i: u8) -> Rgb {
-    match i {
-        0..=15 => theme.ansi[i as usize],
-        16..=231 => {
-            const LEVELS: [u8; 6] = [0, 95, 135, 175, 215, 255];
-            let i = i - 16;
-            Rgb {
-                r: LEVELS[(i / 36) as usize],
-                g: LEVELS[((i / 6) % 6) as usize],
-                b: LEVELS[(i % 6) as usize],
-            }
-        }
-        _ => {
-            let v = 8 + 10 * (i - 232);
-            Rgb { r: v, g: v, b: v }
-        }
-    }
-}
-
-/// Resolve a cell color, honoring palette overrides set by programs (OSC 4/10/11).
-pub fn resolve(theme: &Theme, overrides: &Colors, color: Color) -> Rgb {
-    match color {
-        Color::Spec(rgb) => rgb,
-        Color::Indexed(i) => overrides[i as usize].unwrap_or_else(|| indexed(theme, i)),
-        Color::Named(n) => {
-            if let Some(c) = overrides[n] {
-                return c;
-            }
-            match n {
-                NamedColor::Foreground | NamedColor::BrightForeground => theme.foreground,
-                NamedColor::Background => theme.background,
-                NamedColor::Cursor => theme.cursor,
-                NamedColor::DimForeground => dim_toward(theme.foreground, theme.background),
-                n if (n as usize) < 16 => theme.ansi[n as usize],
-                // Dim variants (DimBlack..DimWhite) follow the normal colors.
-                n => {
-                    let base = (n as usize).saturating_sub(NamedColor::DimBlack as usize);
-                    dim_toward(theme.ansi[base.min(7)], theme.background)
-                }
-            }
-        }
-    }
-}
-
 /// Profile color names -> theme colors.
 pub fn color_by_name(name: &str) -> Rgb {
     let a = &theme().ansi;
@@ -1060,5 +1098,34 @@ mod tests {
                 g.id
             );
         }
+    }
+
+    #[test]
+    fn minimum_contrast_matches_libghostty_and_enforces_wcag() {
+        let dark_bg = Rgb { r: 17, g: 18, b: 20 };
+        let dim_blue = Rgb { r: 40, g: 55, b: 100 };
+        // Cross-check our LUT contrast against libghostty-vt's C implementation.
+        let lib_cr = crate::vt::color_contrast(dim_blue, dark_bg) as f32;
+        assert!((contrast_ratio(dim_blue, dark_bg) - lib_cr).abs() < 0.05);
+
+        // Disabled (1.0) and identical fg == bg stay untouched.
+        assert_eq!(ensure_min_contrast(dim_blue, dark_bg, 1.0), dim_blue);
+        assert_eq!(ensure_min_contrast(dark_bg, dark_bg, 7.0), dark_bg);
+
+        // Enforcing 4.5 (WCAG AA) lifts dim blue on dark bg cleanly.
+        let lifted = ensure_min_contrast(dim_blue, dark_bg, 4.5);
+        assert!(
+            contrast_ratio(lifted, dark_bg) >= 4.5,
+            "got {}",
+            contrast_ratio(lifted, dark_bg)
+        );
+        // Preserves blue dominance (hue).
+        assert!(lifted.b >= lifted.g && lifted.g >= lifted.r);
+
+        // Enforcing 7.0 on light bg darkens light gray.
+        let light_bg = Rgb { r: 250, g: 249, b: 246 };
+        let pale_gray = Rgb { r: 200, g: 200, b: 200 };
+        let darkened = ensure_min_contrast(pale_gray, light_bg, 7.0);
+        assert!(contrast_ratio(darkened, light_bg) >= 7.0);
     }
 }

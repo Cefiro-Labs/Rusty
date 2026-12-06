@@ -123,6 +123,7 @@ pub fn connect_session(target: VncTarget) -> Session {
     session.remote = Some(remote.clone());
     session.link = remote.link.clone();
     let tty = Tty::new(screen_tx, keys_rx);
+    session.secret_prompt = tty.secret_prompt.clone();
 
     runtime().spawn(async move {
         loop {
@@ -509,8 +510,6 @@ fn handle_event(ev: VncEvent, remote: &Remote, allow_clipboard: bool, pf: Pixels
 mod tests {
     use std::time::{Duration, Instant};
 
-    use alacritty_terminal::grid::Dimensions;
-    use alacritty_terminal::index::{Column, Line, Point};
     use rustvncserver::VncServer;
     use rustvncserver::server::ServerEvent;
 
@@ -520,16 +519,7 @@ mod tests {
     use crate::ssh::runtime;
 
     fn screen(s: &Session) -> String {
-        let t = s.term.lock();
-        let g = t.grid();
-        (0..g.screen_lines() as i32)
-            .map(|l| {
-                (0..g.columns())
-                    .map(|c| g[Point::new(Line(l), Column(c))].c)
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
+        s.screen_text()
     }
 
     /// Against rustvncserver (an independent RFB server): VNC password asked in
