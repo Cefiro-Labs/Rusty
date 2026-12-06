@@ -46,6 +46,7 @@ Crea `dist/Rusty.app` (con icono). Arrástrala a Aplicaciones. Para desarrollo:
 ## Pestañas, paneles y ventanas
 
 - Arrastra una pestaña para reordenarla; doble clic para renombrarla; **×** para cerrarla.
+  Doble clic en la zona libre de la barra superior para maximizar o restaurar la ventana.
 - Clic derecho en una pestaña: renombrar, color, duplicar, mover a otra ventana o a una
   nueva, cerrar las demás / las de la derecha.
 - Si hay muchas pestañas, la barra se desplaza; la activa siempre queda a la vista. Un punto
@@ -62,8 +63,10 @@ Crea `dist/Rusty.app` (con icono). Arrástrala a Aplicaciones. Para desarrollo:
   pestaña, y las notificaciones OSC 9 / 777 se muestran como notificaciones nativas de macOS.
 - El historial en reposo se comprime automáticamente en segundo plano con LZ4.
 - La barra lateral y el panel SFTP se redimensionan arrastrando su borde.
-- Clic derecho en el terminal: copiar, pegar, buscar, dividir, SFTP, limpiar, cerrar
-  (o pegar directamente, según Ajustes).
+- Clic derecho en el terminal: si hay texto seleccionado lo copia (y limpia la selección); si
+  no, pega. **⇧ + clic derecho** o **⌘ + clic derecho** abre siempre el menú contextual (copiar,
+  pegar, buscar, dividir, SFTP, limpiar, cerrar); también puede ponerse el menú como acción por
+  defecto en Ajustes → Comportamiento.
 - **Integración automática de shell** (`zsh`, `bash` y `fish`, activada por defecto en
   Ajustes → Comportamiento): inyecta seguimiento de carpeta OSC 7 y marcas de prompt OSC 133
   sin modificar `~/.zshrc` ni `~/.bashrc`. Permite saltar entre prompts (**⌘↑** / **⌘↓**),

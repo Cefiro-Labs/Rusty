@@ -1097,8 +1097,8 @@ impl SettingsDialog {
 
     fn render_behavior(&self, st: &Settings) -> Div {
         let right_click = [
+            (RightClick::CopyPaste, tr!("Copy / Paste")),
             (RightClick::Menu, tr!("Context menu")),
-            (RightClick::Paste, tr!("Paste")),
         ]
         .into_iter()
         .fold(div().flex().gap(px(6.)), |d, (k, l)| {
@@ -1276,7 +1276,11 @@ impl SettingsDialog {
                             ),
                         )
                         .child(ui::divider())
-                        .child(setting_row(tr!("Right click"), None, right_click)),
+                        .child(setting_row(
+                            tr!("Right click"),
+                            Some(tr!("“Copy / Paste” copies selection or pastes; ⇧ or ⌘ + right click opens the menu")),
+                            right_click,
+                        )),
                 ),
             )
             .child(

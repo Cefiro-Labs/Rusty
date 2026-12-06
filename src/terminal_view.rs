@@ -88,6 +88,15 @@ enum SelectionKind {
     Block,
 }
 
+/// Short bottom pill shown after copying text to the clipboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardNotice {
+    /// Triggered by the user (e.g. right-click on a selection).
+    Copied,
+    /// Triggered by the program inside the terminal via OSC 52.
+    ProgramCopied,
+}
+
 pub struct TerminalView {
     session: Session,
     focus: FocusHandle,
@@ -128,8 +137,8 @@ pub struct TerminalView {
     words_visible: Vec<ViewportSpan>,
     /// Visual bell: flash the pane until then.
     flash_until: Option<std::time::Instant>,
-    /// A program set the clipboard (OSC 52): show a short notice until then.
-    clipboard_notice_until: Option<std::time::Instant>,
+    /// Short pill shown when copying via right-click or OSC 52.
+    clipboard_notice: Option<(std::time::Instant, ClipboardNotice)>,
     /// The shell ended and the tab stays open until Intro or Esc.
     exit_hold: bool,
     /// `libghostty-vt` incremental render state & input encoders.
@@ -324,7 +333,7 @@ impl TerminalView {
                             }
                             SessionEvent::SetClipboard(text) => {
                                 cx.write_to_clipboard(ClipboardItem::new_string(text));
-                                view.show_clipboard_notice(cx);
+                                view.show_clipboard_notice(ClipboardNotice::ProgramCopied, cx);
                             }
                             SessionEvent::Notify { title, body } => {
                                 let heading = if title.is_empty() {
@@ -504,7 +513,7 @@ impl TerminalView {
             words,
             words_visible: Vec::new(),
             flash_until: None,
-            clipboard_notice_until: None,
+            clipboard_notice: None,
             exit_hold: false,
             render_state: RenderState::new(),
             key_encoder: KeyEncoder::new(),
@@ -570,18 +579,20 @@ impl TerminalView {
         }
     }
 
-    /// Tells the user that the program in the pane replaced the clipboard,
-    /// which otherwise happens silently.
-    fn show_clipboard_notice(&mut self, cx: &mut Context<Self>) {
-        let d = std::time::Duration::from_millis(1800);
+    /// Shows a brief clipboard confirmation pill at the bottom of the pane.
+    fn show_clipboard_notice(&mut self, kind: ClipboardNotice, cx: &mut Context<Self>) {
+        let d = match kind {
+            ClipboardNotice::Copied => std::time::Duration::from_millis(1200),
+            ClipboardNotice::ProgramCopied => std::time::Duration::from_millis(1800),
+        };
         let until = std::time::Instant::now() + d;
-        self.clipboard_notice_until = Some(until);
+        self.clipboard_notice = Some((until, kind));
         cx.notify();
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(d).await;
             let _ = this.update(cx, |v, cx| {
-                if v.clipboard_notice_until == Some(until) {
-                    v.clipboard_notice_until = None;
+                if v.clipboard_notice == Some((until, kind)) {
+                    v.clipboard_notice = None;
                     cx.notify();
                 }
             });
@@ -1433,6 +1444,26 @@ impl TerminalView {
         }
     }
 
+    /// Copy the active selection to the clipboard and clear it; returns `true`
+    /// when non-empty text was copied.
+    fn copy_and_clear_selection(&mut self, cx: &mut Context<Self>) -> bool {
+        let text = {
+            let mut t = self.session.term.lock().unwrap_or_else(|e| e.into_inner());
+            let text = t.selection_to_string().filter(|s| !s.is_empty());
+            if text.is_some() {
+                t.set_selection(None);
+            }
+            text
+        };
+        if let Some(text) = text {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            cx.notify();
+            true
+        } else {
+            false
+        }
+    }
+
     // ---- mouse -------------------------------------------------------------
 
     /// Pixel position -> (viewport row, col).
@@ -1536,15 +1567,30 @@ impl TerminalView {
             cx.open_url(&link.uri);
             return;
         }
-        if ev.button == MouseButton::Right && !self.wants_mouse(&ev.modifiers) {
-            match crate::settings::get().right_click {
-                RightClick::Paste => self.paste(cx),
-                RightClick::Menu => {
-                    self.menu = Some(ev.position);
-                    cx.notify();
-                }
+        if ev.button == MouseButton::Right {
+            // Shift+right-click or Cmd+right-click always opens the context menu,
+            // even in Copy/Paste mode or when an app captures mouse events.
+            if ev.modifiers.shift || ev.modifiers.platform {
+                self.menu = Some(ev.position);
+                cx.notify();
+                return;
             }
-            return;
+            if !self.wants_mouse(&ev.modifiers) {
+                match crate::settings::get().right_click {
+                    RightClick::CopyPaste => {
+                        if self.copy_and_clear_selection(cx) {
+                            self.show_clipboard_notice(ClipboardNotice::Copied, cx);
+                        } else {
+                            self.paste(cx);
+                        }
+                    }
+                    RightClick::Menu => {
+                        self.menu = Some(ev.position);
+                        cx.notify();
+                    }
+                }
+                return;
+            }
         }
         if self.wants_mouse(&ev.modifiers) {
             if let Some(btn) = Self::ghostty_button(ev.button) {
@@ -2970,7 +3016,11 @@ impl Render for TerminalView {
         } else {
             px(14.)
         };
-        let clipboard_notice = self.clipboard_notice_until.is_some().then(|| {
+        let clipboard_notice = self.clipboard_notice.map(|(_, kind)| {
+            let text = match kind {
+                ClipboardNotice::Copied => tr!("Copied to clipboard"),
+                ClipboardNotice::ProgramCopied => tr!("Copied to clipboard by the program"),
+            };
             div()
                 .absolute()
                 .bottom(notice_bottom)
@@ -2996,7 +3046,7 @@ impl Render for TerminalView {
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(to_hsla(th.foreground))
                         .child(crate::ui::icon("check", 12., to_hsla(th.ansi[2])))
-                        .child(tr!("Copied to clipboard by the program")),
+                        .child(text),
                 )
         });
         let paste_modal = self
