@@ -26,10 +26,19 @@ fi
 
 cat <<EOF
 ## Rusty ${TAG}
+EOF
 
-### Instalación (macOS)
+CUSTOM_NOTES="docs/releases/${TAG}.md"
+if [ -f "$CUSTOM_NOTES" ]; then
+  echo ""
+  cat "$CUSTOM_NOTES"
+fi
 
-1. Descarga \`$(basename "$DMG_PATH")\` y ábrelo.
+cat <<EOF
+
+### Descarga e instalación (macOS)
+
+1. Descarga **\`$(basename "$DMG_PATH")\`** desde la sección **Assets** de esta release y ábrelo.
 2. Arrastra **Rusty.app** a **Aplicaciones**.
 
 > **Requisitos:** macOS 13 o posterior (Apple Silicon para los gateways VPN en micro-VM).
@@ -77,27 +86,29 @@ if [ -n "$VM_VERSION" ]; then
 EOF
 fi
 
-echo ""
-echo "### Cambios"
-echo ""
-
-if [ -n "$PREV_TAG" ]; then
-  CHANGES=$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:'- %s (%h)')
-  if [ -n "$CHANGES" ]; then
-    printf '%s\n' "$CHANGES"
-  else
-    echo "- Sin cambios de código desde \`${PREV_TAG}\`."
-  fi
-  if [ -n "$REPO" ]; then
-    echo ""
-    echo "**Comparación completa:** https://github.com/${REPO}/compare/${PREV_TAG}...${TAG}"
-  fi
-else
-  TOTAL=$(git rev-list --count --no-merges HEAD)
-  git log -n 40 --no-merges --pretty=format:'- %s (%h)'
+if [ ! -f "$CUSTOM_NOTES" ]; then
   echo ""
-  if [ "$TOTAL" -gt 40 ]; then
+  echo "### Cambios"
+  echo ""
+
+  if [ -n "$PREV_TAG" ]; then
+    CHANGES=$(git log "${PREV_TAG}..HEAD" --no-merges --pretty=format:'- %s (%h)')
+    if [ -n "$CHANGES" ]; then
+      printf '%s\n' "$CHANGES"
+    else
+      echo "- Sin cambios de código desde \`${PREV_TAG}\`."
+    fi
+    if [ -n "$REPO" ]; then
+      echo ""
+      echo "**Comparación completa:** https://github.com/${REPO}/compare/${PREV_TAG}...${TAG}"
+    fi
+  else
+    TOTAL=$(git rev-list --count --no-merges HEAD)
+    git log -n 40 --no-merges --pretty=format:'- %s (%h)'
     echo ""
-    echo "_Mostrando los últimos 40 commits de ${TOTAL} en esta primera release._"
+    if [ "$TOTAL" -gt 40 ]; then
+      echo ""
+      echo "_Mostrando los últimos 40 commits de ${TOTAL} en esta primera release._"
+    fi
   fi
 fi

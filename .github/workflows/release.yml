@@ -258,11 +258,18 @@ jobs:
         run: |
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$DMG_PATH" "${DMG_PATH}.sha256" --clobber
-            gh release edit "$TAG" --title "Rusty $TAG" --notes-file dist/RELEASE_NOTES.md
+            EDIT_FLAGS=""
+            if [ "$PRERELEASE" != "true" ] && [ "$DRAFT" != "true" ]; then
+              EDIT_FLAGS="--latest"
+            fi
+            # shellcheck disable=SC2086
+            gh release edit "$TAG" --title "Rusty $TAG" --notes-file dist/RELEASE_NOTES.md $EDIT_FLAGS
           else
             FLAGS=""
             if [ "$PRERELEASE" = "true" ]; then
               FLAGS="$FLAGS --prerelease"
+            elif [ "$DRAFT" != "true" ]; then
+              FLAGS="$FLAGS --latest"
             fi
             if [ "$DRAFT" = "true" ]; then
               FLAGS="$FLAGS --draft"
