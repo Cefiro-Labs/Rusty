@@ -37,7 +37,7 @@ use crate::ssh::{Tty, sanitize_server_text};
 /// The VM image this version of Rusty runs (a release of the repository,
 /// built by `.github/workflows/vm-image.yml`).
 pub const IMAGE: ImageSpec = ImageSpec {
-    repo: "Termibg22/rusty",
+    repo: "Cefiro-Labs/Rusty",
     tag: "vm-v0.6.0",
     kernel_sha256: "7d5389b85b2443f726ef9888dfc3c9a082395190550b4407aa13ed174bc5c5f0",
     rootfs_sha256: "112621692d6d3ac1e4c107154812997392a096b3851b7d640b99f16f9d4f7306",
