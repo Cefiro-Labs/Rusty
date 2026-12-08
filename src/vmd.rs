@@ -26,7 +26,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use rusty_vmm::image::ImageSpec;
 use rusty_vmm::{daemon, vpn};
 use serde_json::{Value, json};
 
@@ -34,17 +33,8 @@ use crate::gateway::{Gateway, GatewayKind};
 use crate::proxy::Stream;
 use crate::ssh::{Tty, sanitize_server_text};
 
-/// The VM image this version of Rusty runs (a release of the repository,
-/// built by `.github/workflows/vm-image.yml`).
-pub const IMAGE: ImageSpec = ImageSpec {
-    repo: "Cefiro-Labs/Rusty",
-    tag: "vm-v0.6.0",
-    kernel_sha256: "7d5389b85b2443f726ef9888dfc3c9a082395190550b4407aa13ed174bc5c5f0",
-    rootfs_sha256: "112621692d6d3ac1e4c107154812997392a096b3851b7d640b99f16f9d4f7306",
-};
-
-/// How long the first start may take (it may download the image).
-const START_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long the VM start may take.
+const START_TIMEOUT: Duration = Duration::from_secs(120);
 /// How long a tunnel gets to come up.
 const TUNNEL_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -92,7 +82,6 @@ pub fn run_daemon() -> ! {
     let s = crate::settings::get();
     let cfg = daemon::DaemonConfig {
         base: base(),
-        image: IMAGE,
         cpus: s.vm_cpus.clamp(1, 8),
         memory_mib: s.vm_memory_mib.clamp(256, 4096),
         idle_exit: Duration::from_secs(600),

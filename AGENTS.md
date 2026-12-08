@@ -167,8 +167,8 @@ vm/image/test-e2e.py                   # e2e en QEMU
 - `vm/agent` solo compila para Linux (corre dentro de la VM); `vm/vmm` ejecuta la VM solo en
   macOS, pero su puente, el daemon, la descarga de la imagen y la importación de `.conf`/`.ovpn`
   se prueban también en Linux.
-- Cambiar el agente o la imagen (incluido el protocolo que entiende el agente): sube la
-  versión de `vm/Cargo.toml` en el mismo PR → al fusionarlo, el primer CI de esa versión en
-  `main` publica la release `vm-vX.Y.Z` → abre un PR que fije la etiqueta y los SHA-256 en
-  `IMAGE` de `src/vmd.rs`. Hasta que se fusione, la app usa la imagen anterior.
+- La imagen de la VM (`Image` + `rootfs.erofs`) y `gvproxy` se compilan y empaquetan
+  directamente dentro de `Rusty.app` en `.github/workflows/release.yml` (no hay releases
+  `vm-v*` separadas). En desarrollo local (`cargo run`), define `RUSTY_VM_IMAGE_DIR` apuntando
+  a una carpeta con `Image` y `rootfs.erofs`.
 - Los mensajes al usuario del agente y del daemon aún van en español (la app los muestra tal cual).

@@ -5,7 +5,7 @@
 #   DMG_PATH   path to the .dmg (default: dist/Rusty-<version>-<arch>.dmg if present)
 #   NOTARIZED  "true" if notarized by Apple, otherwise ad-hoc note is shown
 #   PREV_TAG   override previous v* tag for the changelog range
-#   REPO       GitHub owner/repo for compare link (default: from src/vmd.rs)
+#   REPO       GitHub owner/repo for compare link (default: from git remote origin)
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -15,8 +15,10 @@ VERSION="${TAG#v}"
 ARCH="${APP_ARCH:-$(uname -m)}"
 DMG_PATH="${DMG_PATH:-dist/Rusty-${VERSION}-${ARCH}.dmg}"
 NOTARIZED="${NOTARIZED:-false}"
-REPO="${REPO:-$(sed -n 's/.*repo: "\([^"]*\)".*/\1/p' src/vmd.rs | head -1)}"
-VM_TAG=$(sed -n 's/.*tag: "\([^"]*\)".*/\1/p' src/vmd.rs | head -1)
+if [ -z "${REPO:-}" ]; then
+  REPO=$(git remote get-url origin 2>/dev/null | sed -E 's#^.*github\.com[:/]([^/]+/[^/.]+)(\.git)?$#\1#' || true)
+fi
+VM_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' vm/Cargo.toml | head -1)
 
 if [ -z "${PREV_TAG:-}" ]; then
   PREV_TAG=$(git tag --list 'v[0-9]*' --sort=-v:refname | grep -Fxv "$TAG" | head -1 || true)
@@ -68,10 +70,10 @@ ${SHA_LINE}
 EOF
 fi
 
-if [ -n "$VM_TAG" ]; then
+if [ -n "$VM_VERSION" ]; then
   cat <<EOF
 
-- **Imagen de micro-VM de gateways:** \`${VM_TAG}\`
+- **Micro-VM de gateways incluida en la app:** \`v${VM_VERSION}\` (con \`gvproxy\`, lista para usar sin descargas adicionales)
 EOF
 fi
 

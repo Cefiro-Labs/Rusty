@@ -27,9 +27,8 @@ use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
-    /// Directory for sockets, logs and downloaded images.
+    /// Directory for sockets and logs.
     pub base: PathBuf,
-    pub image: crate::image::ImageSpec,
     pub cpus: usize,
     pub memory_mib: u64,
     pub idle_exit: Duration,
@@ -342,10 +341,10 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
         return Ok(());
     };
     log(&format!(
-        "arrancando la VM de gateways ({}, {} CPU, {} MiB)",
-        cfg.image.tag, cfg.cpus, cfg.memory_mib
+        "arrancando la VM de gateways ({} CPU, {} MiB)",
+        cfg.cpus, cfg.memory_mib
     ));
-    let (kernel, rootfs) = crate::image::ensure_image(&cfg.base, &cfg.image, &|m| log(m))?;
+    let (kernel, rootfs) = crate::image::ensure_image(&|m| log(m))?;
     let gvproxy = crate::image::ensure_gvproxy(&cfg.base, &|m| log(m))?;
     let opts = crate::vm::Options {
         kernel,
@@ -401,7 +400,7 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
         Arc::new(move || {
             serde_json::json!({
                 "pid": std::process::id(),
-                "image": cfg.image.tag,
+                "image": "bundled",
                 "agent": agent_version,
                 "cpus": cfg.cpus,
                 "memory_mib": cfg.memory_mib,

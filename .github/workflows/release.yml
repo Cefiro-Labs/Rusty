@@ -40,7 +40,49 @@ permissions:
   contents: write
 
 jobs:
+  vm-image:
+    name: Compilar y probar micro-VM Linux
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        working-directory: vm
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Instalar dependencias de la VM
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq gcc-aarch64-linux-gnu make flex bison bc libssl-dev \
+            erofs-utils busybox-static qemu-system-arm linux-source-6.8.0
+          rustup target add aarch64-unknown-linux-musl
+
+      - name: Tests del agente y de rusty-vmm
+        run: cargo test
+
+      - name: Construir kernel y rootfs
+        run: image/build-all.sh
+
+      - name: Imagen de prueba (ocserv) y test e2e en QEMU
+        run: |
+          AGENT=target/aarch64-unknown-linux-musl/release/rusty-agent OUT=out NAME=rootfs-test.erofs \
+            EXTRA_PACKAGES=ocserv image/build-rootfs.sh
+          OUT=out image/test-e2e.py
+
+      - name: Subir imagen de la VM para empaquetar en macOS
+        uses: actions/upload-artifact@v5
+        with:
+          name: rusty-vm-image
+          retention-days: 1
+          path: |
+            vm/out/Image
+            vm/out/rootfs.erofs
+            vm/out/SHA256SUMS
+
   release:
+    name: Compilar Rusty.app y generar DMG
+    needs: [vm-image]
     runs-on: macos-15
     timeout-minutes: 45
     steps:
@@ -130,11 +172,26 @@ jobs:
             echo "Sin secrets de Developer ID: se usará firma ad-hoc."
           fi
 
+      - name: Descargar imagen de la VM y gvproxy
+        run: |
+          chmod +x vm/image/fetch-gvproxy.sh
+
+      - name: Descargar artefacto de la VM
+        uses: actions/download-artifact@v5
+        with:
+          name: rusty-vm-image
+          path: vm/out
+
+      - name: Descargar gvproxy verificado
+        run: OUT=vm/out vm/image/fetch-gvproxy.sh
+
       - name: Compilar Rusty.app y generar DMG
         env:
           APP_VERSION: ${{ steps.meta.outputs.version }}
           APP_ARCH: ${{ steps.meta.outputs.arch }}
           SIGN_IDENTITY: ${{ steps.signing.outputs.sign_identity }}
+          VM_IMAGE_DIR: vm/out
+          REQUIRE_VM_IMAGE: "1"
         run: |
           chmod +x scripts/bundle.sh scripts/dmg.sh scripts/release-notes.sh
           scripts/dmg.sh

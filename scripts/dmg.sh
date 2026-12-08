@@ -2,10 +2,12 @@
 # Build dist/Rusty-<version>-<arch>.dmg and its .sha256 checksum.
 # Usage: scripts/dmg.sh
 # Optional env vars:
-#   SIGN_IDENTITY  codesign identity (default: "-" for ad-hoc)
-#   APP_VERSION    override version (default: Cargo.toml)
-#   SKIP_BUNDLE=1  reuse existing dist/Rusty.app
-#   SKIP_BUILD=1   forwarded to scripts/bundle.sh
+#   SIGN_IDENTITY     codesign identity (default: "-" for ad-hoc)
+#   APP_VERSION       override version (default: Cargo.toml)
+#   SKIP_BUNDLE=1     reuse existing dist/Rusty.app
+#   SKIP_BUILD=1      forwarded to scripts/bundle.sh
+#   VM_IMAGE_DIR      forwarded to scripts/bundle.sh (default: vm/out if present)
+#   REQUIRE_VM_IMAGE=1 forwarded to scripts/bundle.sh
 set -eu
 cd "$(dirname "$0")/.."
 
