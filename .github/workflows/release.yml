@@ -1,0 +1,219 @@
+# Builds Rusty.app, packages a macOS .dmg (with optional Developer ID signing
+# and Apple notarization), generates release notes and publishes a GitHub Release.
+#
+# Triggered automatically when pushing a version tag `vX.Y.Z` (never `vm-v*`),
+# or manually via `workflow_dispatch`.
+#
+# Optional repository/organization secrets for signing & notarization:
+#   APPLE_CERTIFICATE_P12       Base64-encoded Developer ID Application .p12
+#   APPLE_CERTIFICATE_PASSWORD  Password for the .p12 file
+#   APPLE_SIGNING_IDENTITY      e.g. "Developer ID Application: Cefiro Labs (TEAMID)"
+#   APPLE_ID                    Apple ID email for notarytool
+#   APPLE_TEAM_ID               Apple Developer Team ID
+#   APPLE_APP_PASSWORD          App-specific password for notarytool
+#
+# If those secrets are not configured, the workflow falls back to ad-hoc signing.
+name: Release macOS
+
+on:
+  push:
+    tags:
+      - "v[0-9]*.[0-9]*.[0-9]*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag de la release (ej. v0.1.0; vacío usa Cargo.toml)"
+        required: false
+        type: string
+      prerelease:
+        description: "Marcar como pre-release"
+        required: false
+        default: false
+        type: boolean
+      draft:
+        description: "Crear como borrador (draft)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Resolver versión y tag
+        id: meta
+        run: |
+          CARGO_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          if [ "${{ github.event_name }}" = "push" ]; then
+            TAG="${GITHUB_REF_NAME}"
+            VERSION="${TAG#v}"
+            if [ "$VERSION" != "$CARGO_VERSION" ]; then
+              echo "::error::El tag $TAG no coincide con Cargo.toml ($CARGO_VERSION)."
+              exit 1
+            fi
+            if printf '%s' "$TAG" | grep -q '-'; then
+              PRERELEASE="true"
+            else
+              PRERELEASE="false"
+            fi
+            DRAFT="false"
+          else
+            TAG="${{ inputs.tag }}"
+            if [ -z "$TAG" ]; then
+              TAG="v${CARGO_VERSION}"
+            fi
+            VERSION="${TAG#v}"
+            PRERELEASE="${{ inputs.prerelease }}"
+            DRAFT="${{ inputs.draft }}"
+          fi
+
+          ARCH=$(uname -m)
+          DMG_PATH="dist/Rusty-${VERSION}-${ARCH}.dmg"
+          {
+            echo "tag=$TAG"
+            echo "version=$VERSION"
+            echo "arch=$ARCH"
+            echo "dmg_path=$DMG_PATH"
+            echo "prerelease=$PRERELEASE"
+            echo "draft=$DRAFT"
+          } >> "$GITHUB_OUTPUT"
+          echo "Release: $TAG (v$VERSION, $ARCH)"
+
+      - name: Instalar Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Caché de Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Caché de libghostty-vt
+        uses: actions/cache@v4
+        with:
+          path: ~/Library/Caches/Rusty
+          key: libghostty-vt-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.rs') }}
+
+      - name: Configurar certificado Apple Developer ID (opcional)
+        id: signing
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          if [ -n "$APPLE_CERTIFICATE_P12" ] && [ -n "$APPLE_CERTIFICATE_PASSWORD" ] && [ -n "$APPLE_SIGNING_IDENTITY" ]; then
+            KEYCHAIN_PATH="$RUNNER_TEMP/app-signing.keychain-db"
+            KEYCHAIN_PASS=$(openssl rand -base64 32)
+            CERT_PATH="$RUNNER_TEMP/certificate.p12"
+
+            printf '%s' "$APPLE_CERTIFICATE_P12" | base64 --decode > "$CERT_PATH"
+            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security import "$CERT_PATH" -P "$APPLE_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH"
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
+            security list-keychains -d user -s "$KEYCHAIN_PATH" $(security list-keychains -d user | tr -d '"')
+            rm -f "$CERT_PATH"
+
+            echo "sign_identity=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_OUTPUT"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Certificado Developer ID configurado."
+          else
+            echo "sign_identity=-" >> "$GITHUB_OUTPUT"
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "Sin secrets de Developer ID: se usará firma ad-hoc."
+          fi
+
+      - name: Compilar Rusty.app y generar DMG
+        env:
+          APP_VERSION: ${{ steps.meta.outputs.version }}
+          APP_ARCH: ${{ steps.meta.outputs.arch }}
+          SIGN_IDENTITY: ${{ steps.signing.outputs.sign_identity }}
+        run: |
+          chmod +x scripts/bundle.sh scripts/dmg.sh scripts/release-notes.sh
+          scripts/dmg.sh
+
+      - name: Notarizar DMG con Apple (opcional)
+        id: notarize
+        env:
+          SIGNED: ${{ steps.signing.outputs.signed }}
+          DMG_PATH: ${{ steps.meta.outputs.dmg_path }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+        run: |
+          if [ "$SIGNED" = "true" ] && [ -n "$APPLE_ID" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$APPLE_APP_PASSWORD" ]; then
+            xcrun notarytool submit "$DMG_PATH" \
+              --apple-id "$APPLE_ID" \
+              --team-id "$APPLE_TEAM_ID" \
+              --password "$APPLE_APP_PASSWORD" \
+              --wait
+            xcrun stapler staple "$DMG_PATH"
+            xcrun stapler validate "$DMG_PATH"
+            # Recompute SHA-256 after stapling modifies the DMG.
+            (cd dist && shasum -a 256 "$(basename "$DMG_PATH")" > "$(basename "$DMG_PATH").sha256")
+            echo "notarized=true" >> "$GITHUB_OUTPUT"
+            echo "DMG notarizado y grapado correctamente."
+          else
+            echo "notarized=false" >> "$GITHUB_OUTPUT"
+            echo "Notarización omitida (sin credenciales de Apple o firma ad-hoc)."
+          fi
+
+      - name: Limpiar llavero temporal
+        if: always()
+        run: |
+          rm -f "$RUNNER_TEMP/certificate.p12"
+          if [ -f "$RUNNER_TEMP/app-signing.keychain-db" ]; then
+            security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
+          fi
+
+      - name: Generar release notes
+        env:
+          DMG_PATH: ${{ steps.meta.outputs.dmg_path }}
+          NOTARIZED: ${{ steps.notarize.outputs.notarized }}
+          REPO: ${{ github.repository }}
+        run: |
+          scripts/release-notes.sh "${{ steps.meta.outputs.tag }}" > dist/RELEASE_NOTES.md
+          cat dist/RELEASE_NOTES.md
+
+      - name: Subir artefactos del workflow
+        uses: actions/upload-artifact@v5
+        with:
+          name: rusty-macos-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.arch }}
+          path: |
+            ${{ steps.meta.outputs.dmg_path }}
+            ${{ steps.meta.outputs.dmg_path }}.sha256
+            dist/RELEASE_NOTES.md
+
+      - name: Publicar GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.meta.outputs.tag }}
+          DMG_PATH: ${{ steps.meta.outputs.dmg_path }}
+          PRERELEASE: ${{ steps.meta.outputs.prerelease }}
+          DRAFT: ${{ steps.meta.outputs.draft }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$DMG_PATH" "${DMG_PATH}.sha256" --clobber
+            gh release edit "$TAG" --title "Rusty $TAG" --notes-file dist/RELEASE_NOTES.md
+          else
+            FLAGS=""
+            if [ "$PRERELEASE" = "true" ]; then
+              FLAGS="$FLAGS --prerelease"
+            fi
+            if [ "$DRAFT" = "true" ]; then
+              FLAGS="$FLAGS --draft"
+            fi
+            # shellcheck disable=SC2086
+            gh release create "$TAG" "$DMG_PATH" "${DMG_PATH}.sha256" \
+              --target "$GITHUB_SHA" \
+              --title "Rusty $TAG" \
+              --notes-file dist/RELEASE_NOTES.md \
+              $FLAGS
+          fi
