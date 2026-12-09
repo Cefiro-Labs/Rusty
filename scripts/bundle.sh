@@ -24,6 +24,12 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp target/release/rusty "$APP/Contents/MacOS/rusty"
 cp assets/Rusty.icns "$APP/Contents/Resources/Rusty.icns"
 
+# Licenses: Rusty's own and the notices of the crates linked into the binary.
+LICENSES="$APP/Contents/Resources/licenses"
+mkdir -p "$LICENSES"
+cp LICENSE "$LICENSES/LICENSE"
+python3 scripts/third-party-licenses.py > "$LICENSES/THIRD_PARTY_LICENSES.txt"
+
 VM_DIR="${VM_IMAGE_DIR:-vm/out}"
 BUNDLED_VM=0
 BUNDLED_GVPROXY=0
@@ -32,6 +38,18 @@ if [ -f "$VM_DIR/Image" ] && [ -f "$VM_DIR/rootfs.erofs" ]; then
   cp "$VM_DIR/Image" "$APP/Contents/Resources/vm/Image"
   cp "$VM_DIR/rootfs.erofs" "$APP/Contents/Resources/vm/rootfs.erofs"
   BUNDLED_VM=1
+  # The VM's license notices and the exact versions of its sources (written by
+  # vm/image/build-kernel.sh and build-rootfs.sh).
+  if [ -d "$VM_DIR/licenses/linux" ] && [ -d "$VM_DIR/licenses/rootfs" ]; then
+    mkdir -p "$LICENSES/vm"
+    cp -R "$VM_DIR/licenses/linux" "$VM_DIR/licenses/rootfs" "$LICENSES/vm/"
+    for f in kernel-source.txt rootfs-sources.txt rootfs-packages.txt; do
+      if [ -f "$VM_DIR/$f" ]; then cp "$VM_DIR/$f" "$LICENSES/vm/"; fi
+    done
+  elif [ "${REQUIRE_VM_IMAGE:-0}" = "1" ]; then
+    echo "Error: faltan las licencias de la VM en $VM_DIR/licenses (REQUIRE_VM_IMAGE=1)" >&2
+    exit 1
+  fi
 elif [ "${REQUIRE_VM_IMAGE:-0}" = "1" ]; then
   echo "Error: falta Image o rootfs.erofs en $VM_DIR (REQUIRE_VM_IMAGE=1)" >&2
   exit 1
@@ -42,6 +60,36 @@ if [ -f "$GVPROXY_SRC" ]; then
   cp "$GVPROXY_SRC" "$APP/Contents/MacOS/gvproxy"
   chmod +x "$APP/Contents/MacOS/gvproxy"
   BUNDLED_GVPROXY=1
+fi
+
+cat > "$LICENSES/README.txt" <<README
+Rusty $VERSION is licensed under the Apache License 2.0 (LICENSE).
+
+THIRD_PARTY_LICENSES.txt lists the open source crates linked into the rusty
+binary, with their licenses.
+README
+if [ "$BUNDLED_GVPROXY" = "1" ]; then
+  cat >> "$LICENSES/README.txt" <<README
+
+Contents/MacOS/gvproxy is gvproxy from gvisor-tap-vsock
+(https://github.com/containers/gvisor-tap-vsock), Apache License 2.0.
+README
+fi
+if [ "$BUNDLED_VM" = "1" ]; then
+  cat >> "$LICENSES/README.txt" <<README
+
+Resources/vm holds the gateway micro-VM: a Linux kernel (GPL-2.0, see
+vm/linux and vm/kernel-source.txt) and a root filesystem made of Ubuntu
+packages (see vm/rootfs-packages.txt), each under its own license
+(vm/rootfs/<package>), among them GPL and LGPL software such as OpenVPN,
+strongSwan, iproute2, nftables, wireguard-tools, BusyBox and glibc.
+
+Their complete corresponding source code (the kernel tarball and configuration
+and the Ubuntu source packages listed in vm/rootfs-sources.txt) is published
+next to this release as Rusty-$VERSION-vm-sources.tar at
+https://github.com/Cefiro-Labs/Rusty/releases/tag/v$VERSION
+and the scripts that build the image are in vm/image of the same repository.
+README
 fi
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

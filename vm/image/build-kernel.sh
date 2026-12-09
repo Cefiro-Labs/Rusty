@@ -10,6 +10,8 @@
 #                   /usr/src/linux-source-*/linux-source-*.tar.bz2)
 #   OUT             output directory (default: vm/out)
 #   CROSS_COMPILE   default aarch64-linux-gnu- (empty when building on arm64)
+#   SOURCES_DIR     if set, the kernel source tarball is copied there (GPL-2.0
+#                   corresponding source, published with each release)
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -46,4 +48,19 @@ done < "$here/kernel.config"
 mk -j"$(nproc)" Image
 cp "$work/arch/arm64/boot/Image" "$out/Image"
 cp "$work/.config" "$out/kernel.config.full"
+# What the GPL-2.0 asks to ship with the binary: its license and where its source is.
+rm -rf "$out/licenses/linux"
+mkdir -p "$out/licenses/linux"
+cp "$work/COPYING" "$work/LICENSES/preferred/GPL-2.0" "$work/LICENSES/exceptions/Linux-syscall-note" "$out/licenses/linux/"
+src_pkg=$(dpkg -S "$tarball" 2>/dev/null | cut -d: -f1 || true)
+{
+    echo "Linux $(mk -s kernelversion)"
+    echo "Source: $(basename "$tarball")"
+    [ -z "$src_pkg" ] || echo "Ubuntu package: $src_pkg $(dpkg-query -W -f='${Version}' "$src_pkg")"
+    echo "Configuration: kernel.config.full"
+} > "$out/kernel-source.txt"
+if [ -n "${SOURCES_DIR:-}" ]; then
+    mkdir -p "$SOURCES_DIR"
+    cp "$tarball" "$out/kernel.config.full" "$out/kernel-source.txt" "$SOURCES_DIR/"
+fi
 echo "Kernel: $out/Image ($(du -h "$out/Image" | cut -f1))"

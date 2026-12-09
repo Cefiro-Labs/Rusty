@@ -62,6 +62,10 @@ jobs:
         run: cargo test
 
       - name: Construir kernel y rootfs
+        # SOURCES_DIR: the corresponding source (kernel tarball and Ubuntu source
+        # packages) of everything in the image, published with the release.
+        env:
+          SOURCES_DIR: ${{ github.workspace }}/vm/out/sources
         run: image/build-all.sh
 
       - name: Imagen de prueba (ocserv) y test e2e en QEMU
@@ -79,6 +83,22 @@ jobs:
             vm/out/Image
             vm/out/rootfs.erofs
             vm/out/SHA256SUMS
+            vm/out/licenses/linux
+            vm/out/licenses/rootfs
+            vm/out/kernel-source.txt
+            vm/out/rootfs-packages.txt
+            vm/out/rootfs-sources.txt
+
+      - name: Empaquetar fuentes de la VM
+        run: tar -cf out/rusty-vm-sources.tar -C out sources
+
+      - name: Subir fuentes de la VM
+        uses: actions/upload-artifact@v5
+        with:
+          name: rusty-vm-sources
+          retention-days: 1
+          compression-level: 0
+          path: vm/out/rusty-vm-sources.tar
 
   release:
     name: Compilar Rusty.app y generar DMG
@@ -182,6 +202,12 @@ jobs:
           name: rusty-vm-image
           path: vm/out
 
+      - name: Descargar fuentes de la VM
+        uses: actions/download-artifact@v5
+        with:
+          name: rusty-vm-sources
+          path: dist
+
       - name: Descargar gvproxy verificado
         run: OUT=vm/out vm/image/fetch-gvproxy.sh
 
@@ -255,9 +281,13 @@ jobs:
           DMG_PATH: ${{ steps.meta.outputs.dmg_path }}
           PRERELEASE: ${{ steps.meta.outputs.prerelease }}
           DRAFT: ${{ steps.meta.outputs.draft }}
+          VERSION: ${{ steps.meta.outputs.version }}
         run: |
+          # Corresponding source of the GPL/LGPL software in the VM image.
+          SOURCES="dist/Rusty-${VERSION}-vm-sources.tar"
+          mv dist/rusty-vm-sources.tar "$SOURCES"
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" "$DMG_PATH" "${DMG_PATH}.sha256" --clobber
+            gh release upload "$TAG" "$DMG_PATH" "${DMG_PATH}.sha256" "$SOURCES" --clobber
             EDIT_FLAGS=""
             if [ "$PRERELEASE" != "true" ] && [ "$DRAFT" != "true" ]; then
               EDIT_FLAGS="--latest"
@@ -275,7 +305,7 @@ jobs:
               FLAGS="$FLAGS --draft"
             fi
             # shellcheck disable=SC2086
-            gh release create "$TAG" "$DMG_PATH" "${DMG_PATH}.sha256" \
+            gh release create "$TAG" "$DMG_PATH" "${DMG_PATH}.sha256" "$SOURCES" \
               --target "$GITHUB_SHA" \
               --title "Rusty $TAG" \
               --notes-file dist/RELEASE_NOTES.md \

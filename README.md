@@ -463,6 +463,10 @@ RUSTY_RDP_SERVER="ruta/al/servidor cert.pem key.pem" cargo test against_ironrdp_
 
 Rusty se distribuye bajo la [Licencia Apache 2.0](LICENSE).
 
-La micro-VM de los gateways que va dentro de `Rusty.app` incluye software de terceros con
-sus propias licencias (entre ellos el kernel Linux, bajo GPL-2.0); se compila desde
+`Rusty.app` incluye en `Contents/Resources/licenses/` los avisos de licencia de terceros:
+los crates enlazados en el binario (`THIRD_PARTY_LICENSES.txt`, generado por
+`scripts/third-party-licenses.py`) y los componentes de la micro-VM de los gateways. Esta
+lleva el kernel Linux (GPL-2.0) y paquetes de Ubuntu con sus propias licencias (OpenVPN,
+strongSwan, iproute2, BusyBox, glibc…); su código fuente completo se publica en cada
+release como `Rusty-<versión>-vm-sources.tar`, y la imagen se compila desde
 [`vm/image/`](vm/image/).

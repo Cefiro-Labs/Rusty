@@ -95,6 +95,17 @@ El kernel es el 6.8 de Ubuntu (`linux-source`) con una configuración mínima
 (`image/kernel.config`, todo integrado, sin módulos ni initramfs). Los paquetes
 del rootfs se descargan de `ports.ubuntu.com` (arm64) y solo se desempaquetan.
 
+## Licencias
+
+El kernel y el rootfs llevan software GPL/LGPL, así que cada release debe acompañarse de su
+código fuente. `build-kernel.sh` deja en `out/` la licencia del kernel (`licenses/linux/`) y
+su versión (`kernel-source.txt`); `build-rootfs.sh`, el `copyright` de cada paquete
+(`licenses/rootfs/`, también dentro de la imagen) y sus paquetes fuente
+(`rootfs-sources.txt`). Con `SOURCES_DIR` definido, ambos descargan además ese código fuente
+(tarball del kernel y paquetes fuente de Ubuntu); el workflow de release lo publica como
+`Rusty-<versión>-vm-sources.tar` y `scripts/bundle.sh` copia los avisos a
+`Rusty.app/Contents/Resources/licenses/vm/`.
+
 ## Probar en el Mac (Apple silicon)
 
 ```bash

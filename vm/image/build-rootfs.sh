@@ -15,6 +15,14 @@
 #   MIRROR   default http://ports.ubuntu.com/ubuntu-ports
 #   EXTRA_PACKAGES  more packages (the e2e test adds its VPN servers)
 #   NAME     output file name (default: rootfs.erofs)
+#   SOURCES_DIR  if set, the Ubuntu source packages of everything in the image
+#            are downloaded there (corresponding source for the GPL/LGPL parts,
+#            published with each release)
+#
+# Next to the image it writes <name>-packages.txt (the .deb files unpacked),
+# <name>-sources.txt (their source packages, `name=version`) and
+# licenses/<name>/ (each package's copyright file, also kept in the image
+# under /usr/share/doc/<package>/copyright).
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -42,6 +50,7 @@ mkdir -p "$apt_root"/etc/apt/{apt.conf.d,preferences.d,sources.list.d} "$apt_roo
 touch "$apt_root"/var/lib/dpkg/status
 for pocket in "$suite" "$suite-updates" "$suite-security"; do
     echo "deb [arch=arm64 signed-by=$keyring] $mirror $pocket main universe"
+    [ -z "${SOURCES_DIR:-}" ] || echo "deb-src [signed-by=$keyring] $mirror $pocket main universe"
 done > "$apt_root/etc/apt/sources.list"
 
 apt_opts=(-o "Dir=$apt_root" -o "Dir::State::status=$apt_root/var/lib/dpkg/status"
@@ -55,12 +64,25 @@ apt-get "${apt_opts[@]}" install -y -qq --download-only "${packages[@]}" >/dev/n
 # check below fails the build if a client still needs one of them.
 skip='^(systemd|systemd-dev|udev|tpm-udev|libsystemd-shared|adduser|passwd|libsemanage.*|libpam-modules|libpam-modules-bin|libpam-runtime|procps|libproc2-0|libcryptsetup12|libdevmapper.*|libfdisk1|libkmod2|libapparmor1|libargon2-1|debconf|init-system-helpers|mount)$'
 : > "$out/${name%.erofs}-packages.txt"
+sources=()
 for deb in "$apt_root"/var/cache/apt/archives/*.deb; do
     pkg=$(dpkg-deb -f "$deb" Package)
     if [[ $pkg =~ $skip ]]; then continue; fi
     dpkg-deb -x "$deb" "$rootfs"
     basename "$deb" >> "$out/${name%.erofs}-packages.txt"
+    # Source: is empty (same name and version), `name` or `name (version)`.
+    src=$(dpkg-deb -f "$deb" Source)
+    ver=$(dpkg-deb -f "$deb" Version)
+    if [[ $src =~ ^([^ ]+)\ \((.+)\)$ ]]; then
+        src=${BASH_REMATCH[1]} ver=${BASH_REMATCH[2]}
+    fi
+    sources+=("${src:-$pkg}=$ver")
 done
+printf '%s\n' "${sources[@]}" | sort -u > "$out/${name%.erofs}-sources.txt"
+if [ -n "${SOURCES_DIR:-}" ]; then
+    mkdir -p "$SOURCES_DIR"
+    (cd "$SOURCES_DIR" && apt-get "${apt_opts[@]}" source --download-only -qq $(cat "$out/${name%.erofs}-sources.txt"))
+fi
 
 cd "$rootfs"
 # Ubuntu is usr-merged: /bin, /sbin and /lib are links into /usr.
@@ -72,7 +94,18 @@ for d in bin sbin lib; do
     fi
     ln -sfn "usr/$d" "$d"
 done
+# Documentation goes, but each package's copyright file (its license) stays,
+# in the image and next to it.
+licenses=$out/licenses/${name%.erofs}
+rm -rf "$licenses"
+mkdir -p "$licenses"
+for f in usr/share/doc/*/copyright; do
+    [ -f "$f" ] && cp "$f" "$licenses/$(basename "$(dirname "$f")")"
+done
 rm -rf usr/share/{doc,man,info,locale,lintian,bug,bash-completion} etc/init.d etc/systemd usr/lib/systemd var
+for f in "$licenses"/*; do
+    install -D -m 0644 "$f" "usr/share/doc/$(basename "$f")/copyright"
+done
 # glibc's iconv modules (20 MB): UTF-8 and Latin-1 are built in, nothing here needs more
 rm -rf usr/lib/*/gconv
 # Deterministic set of busybox applets not provided by the unpacked packages

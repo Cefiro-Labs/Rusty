@@ -171,4 +171,8 @@ vm/image/test-e2e.py                   # e2e en QEMU
   directamente dentro de `Rusty.app` en `.github/workflows/release.yml` (no hay releases
   `vm-v*` separadas). En desarrollo local (`cargo run`), define `RUSTY_VM_IMAGE_DIR` apuntando
   a una carpeta con `Image` y `rootfs.erofs`.
+- Licencias: la app es Apache-2.0 (`LICENSE`). `scripts/bundle.sh` mete los avisos de terceros
+  en `Rusty.app/Contents/Resources/licenses/` y la release publica el código fuente de la
+  parte GPL de la VM (`Rusty-<versión>-vm-sources.tar`); ver «Licencias» en `vm/README.md`. Un
+  paquete nuevo en el rootfs o una dependencia con otra licencia deben seguir cubiertos.
 - Los mensajes al usuario del agente y del daemon aún van en español (la app los muestra tal cual).
