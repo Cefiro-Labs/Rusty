@@ -2,6 +2,7 @@
 name = "rusty-vmm"
 version = "0.2.0"
 edition = "2024"
+license = "Apache-2.0"
 description = "Runs the Rusty gateway micro-VM with Virtualization.framework (macOS, Apple silicon)"
 
 [dependencies]

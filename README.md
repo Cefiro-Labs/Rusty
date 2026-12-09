@@ -458,3 +458,11 @@ aparte (con NLA y un certificado autofirmado):
 ```bash
 RUSTY_RDP_SERVER="ruta/al/servidor cert.pem key.pem" cargo test against_ironrdp_server -- --ignored
 ```
+
+## Licencia
+
+Rusty se distribuye bajo la [Licencia Apache 2.0](LICENSE).
+
+La micro-VM de los gateways que va dentro de `Rusty.app` incluye software de terceros con
+sus propias licencias (entre ellos el kernel Linux, bajo GPL-2.0); se compila desde
+[`vm/image/`](vm/image/).
