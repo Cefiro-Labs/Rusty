@@ -7,6 +7,8 @@
 #   SKIP_BUILD=1      reuse existing target/release/rusty
 #   VM_IMAGE_DIR      directory containing Image, rootfs.erofs (and optionally gvproxy)
 #                     defaults to vm/out if present
+#   GVPROXY_BIN       gvproxy to bundle (default: $VM_IMAGE_DIR/gvproxy); its license
+#                     notices are generated from it (scripts/go-licenses.py)
 #   REQUIRE_VM_IMAGE=1 fail if Image or rootfs.erofs are not found in VM_IMAGE_DIR
 set -eu
 cd "$(dirname "$0")/.."
@@ -60,6 +62,16 @@ if [ -f "$GVPROXY_SRC" ]; then
   cp "$GVPROXY_SRC" "$APP/Contents/MacOS/gvproxy"
   chmod +x "$APP/Contents/MacOS/gvproxy"
   BUNDLED_GVPROXY=1
+  # gvproxy is a Go program: the notices of the Go modules and the Go runtime it
+  # links, read from the binary itself (fails if one has no license file).
+  # A release must cover all of it; a local build may use a gvproxy without a
+  # released version (Homebrew's podman), whose own module is then left out.
+  GO_LICENSES_FLAGS=--allow-unversioned-main
+  if [ "${REQUIRE_VM_IMAGE:-0}" = "1" ]; then GO_LICENSES_FLAGS=; fi
+  mkdir -p "$LICENSES/gvproxy"
+  # shellcheck disable=SC2086
+  python3 scripts/go-licenses.py $GO_LICENSES_FLAGS "$APP/Contents/MacOS/gvproxy" > "$LICENSES/gvproxy/notices.part"
+  mv "$LICENSES/gvproxy/notices.part" "$LICENSES/gvproxy/THIRD_PARTY_LICENSES.txt"
 fi
 
 cat > "$LICENSES/README.txt" <<README
@@ -73,6 +85,8 @@ if [ "$BUNDLED_GVPROXY" = "1" ]; then
 
 Contents/MacOS/gvproxy is gvproxy from gvisor-tap-vsock
 (https://github.com/containers/gvisor-tap-vsock), Apache License 2.0.
+gvproxy/THIRD_PARTY_LICENSES.txt lists the Go modules and the Go standard
+library it links, with their licenses and where to get their source.
 README
 fi
 if [ "$BUNDLED_VM" = "1" ]; then

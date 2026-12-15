@@ -653,7 +653,9 @@ Rusty se distribuye bajo la [Licencia Apache 2.0](LICENSE).
 
 `Rusty.app` incluye en `Contents/Resources/licenses/` los avisos de licencia de terceros:
 los crates enlazados en el binario (`THIRD_PARTY_LICENSES.txt`, generado por
-`scripts/third-party-licenses.py`) y los componentes de la micro-VM de los gateways. Esta
+`scripts/third-party-licenses.py`), los módulos Go de `gvproxy`
+(`gvproxy/THIRD_PARTY_LICENSES.txt`, generado por `scripts/go-licenses.py` a partir del
+propio binario) y los componentes de la micro-VM de los gateways. Esta
 lleva el kernel Linux (GPL-2.0) y paquetes de Ubuntu con sus propias licencias (OpenVPN,
 strongSwan, iproute2, BusyBox, glibc…); su código fuente completo se publica en cada
 release como `Rusty-<versión>-vm-sources.tar`, y la imagen se compila desde
