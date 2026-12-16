@@ -1,5 +1,11 @@
 //! SFTP side panel. Reuses the SSH tab's authenticated connection and
 //! follows it across reconnects.
+//!
+//! From top to bottom: the title ("name · SFTP", close), the path row (parent,
+//! editable path, home, the terminal's folder), the actions (Upload, New folder,
+//! hidden files, refresh), the file list, a pinned error bar, the selection
+//! footer (Download, Copy path, ⋯; dimmed while nothing is picked), the files
+//! being edited locally and the transfers, which name the host they go to.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -12,13 +18,19 @@ use russh_sftp::client::SftpSession;
 use russh_sftp::protocol::FileAttributes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::menu::{Entry as MenuEntry, context_menu, prompt_text};
+use crate::menu::{Entry as MenuEntry, context_menu_at, prompt_text};
+use crate::profiles::Launch;
 use crate::ssh::{HandleSlot, SshHandle, runtime};
 use crate::terminal_view::TerminalView;
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{theme, to_hsla};
+use crate::theme::{accent_text, hairline, mono_font, theme, to_hsla};
+use crate::ui::ButtonKind;
+use crate::workspace::Workspace;
 
 const CHUNK: usize = 256 * 1024;
+
+/// How long a confirmation ("Path copied") stays on screen.
+const NOTICE_TIME: Duration = Duration::from_millis(2400);
 
 /// The SSH tab this panel belongs to.
 pub struct Source {
@@ -151,6 +163,8 @@ struct Transfer {
     id: usize,
     cancel: Cancel,
     name: String,
+    /// The file or folder on the server.
+    remote: String,
     dir: Dir,
     done: u64,
     total: u64,
@@ -200,22 +214,34 @@ struct Editing {
 
 pub struct SftpPanel {
     label: String,
+    /// `user@host[:port]` of the SSH tab, so transfers name their host.
+    address: String,
     source: Option<Source>,
     sftp: Option<Arc<SftpSession>>,
     /// The connection the current SFTP session runs on.
     handle: Option<SshHandle>,
+    /// Shown in place of the list while no folder is listed: progress
+    /// ("Opening SFTP…") or why it failed.
     status: Option<String>,
+    /// SFTP couldn't open: `status` is the error and Retry is offered.
     failed: bool,
+    /// The last operation that failed once a folder is listed, pinned under the list.
+    error: Option<String>,
+    /// Brief confirmation and when it goes away.
+    notice: Option<(Instant, SharedString)>,
     home: String,
     cwd: String,
     path_input: Entity<TextInput>,
     entries: Vec<Entry>,
     show_hidden: bool,
     loading: bool,
+    /// The folder loading is another one, not a refresh of the listed one.
+    navigating: bool,
     transfers: Vec<Transfer>,
     next_transfer: usize,
     editing: Vec<Editing>,
-    menu: Option<(Entry, Point<Pixels>)>,
+    /// Actions menu of an entry: where it opens and which of its corners sits there.
+    menu: Option<(Entry, Point<Pixels>, Corner)>,
     /// Row picked with a single click (by name).
     selected: Option<String>,
     progress_tx: flume::Sender<Progress>,
@@ -236,6 +262,25 @@ pub fn human_size(n: u64) -> String {
     } else {
         format!("{v:.1} {}", U[i])
     }
+}
+
+/// "50% · 512.0 KB · 256.0 KB/s · 2 s left" for a transfer `secs` seconds in;
+/// the percentage and the time left only once the total is known.
+fn progress_text(done: u64, total: u64, secs: f32) -> String {
+    let secs = secs.max(0.001);
+    let rate = done as f32 / secs;
+    let pct = if total > 0 {
+        let frac = (done as f32 / total as f32).min(1.0);
+        format!("{} · ", tr!("{pct}%", pct = (frac * 100.0).floor() as u32))
+    } else {
+        String::new()
+    };
+    let eta = if total > done && rate > 1.0 && secs > 1.0 {
+        tr!(" · {} left", human_duration((total - done) as f32 / rate))
+    } else {
+        String::new()
+    };
+    format!("{pct}{} · {}/s{eta}", human_size(done), human_size(rate as u64))
 }
 
 /// "3 s", "2 min 5 s", "1 h 4 min".
@@ -839,17 +884,21 @@ impl SftpPanel {
 
         let mut panel = Self {
             label: String::new(),
+            address: String::new(),
             source: None,
             sftp: None,
             handle: None,
             status: None,
             failed: false,
+            error: None,
+            notice: None,
             home: String::new(),
             cwd: String::new(),
             path_input,
             entries: Vec::new(),
             show_hidden: false,
             loading: false,
+            navigating: false,
             transfers: Vec::new(),
             next_transfer: 0,
             editing: Vec::new(),
@@ -863,6 +912,11 @@ impl SftpPanel {
             None => panel.status = Some(tr!("This tab isn't SSH. Focus an SSH tab to see its files.").into()),
             Some(src) => {
                 panel.label = src.label.clone();
+                panel.address = src
+                    .terminal
+                    .upgrade()
+                    .and_then(|t| t.read(cx).session().launch.as_ref().map(Launch::address))
+                    .unwrap_or_default();
                 panel.show_hidden = src.options.show_hidden;
                 panel.source = Some(src);
                 panel.connect(cx);
@@ -985,15 +1039,19 @@ impl SftpPanel {
         if reconnected {
             self.sftp = None;
             self.connect(cx);
-        } else {
+        } else if self.cwd.is_empty() {
+            // Nothing listed yet (e.g. the start folder is missing): say why in its place.
             self.status = Some(e);
+            cx.notify();
+        } else {
+            self.error = Some(e);
             cx.notify();
         }
     }
 
     fn cd(&mut self, path: String, cx: &mut Context<Self>) {
         let Some(sftp) = self.sftp.clone() else { return };
-        self.selected = None;
+        self.navigating = path != self.cwd;
         self.loading = true;
         cx.notify();
         let task = cx.spawn(async move |this, cx| {
@@ -1025,11 +1083,19 @@ impl SftpPanel {
             .await;
             let _ = this.update(cx, |p, cx| {
                 p.loading = false;
+                p.navigating = false;
                 match res {
                     Ok((dir, entries)) => {
+                        // A refresh keeps the picked row while it is still there.
+                        let same = dir == p.cwd;
+                        p.selected = p
+                            .selected
+                            .take()
+                            .filter(|n| same && entries.iter().any(|e| &e.name == n));
                         p.cwd = dir.clone();
                         p.entries = entries;
                         p.status = None;
+                        p.error = None;
                         p.path_input.update(cx, |i, cx| {
                             i.set_text(dir);
                             cx.notify();
@@ -1051,7 +1117,14 @@ impl SftpPanel {
         }
     }
 
-    fn new_transfer(&mut self, name: String, dir: Dir, total: u64, local: Option<PathBuf>) -> (usize, Cancel) {
+    fn new_transfer(
+        &mut self,
+        name: String,
+        remote: String,
+        dir: Dir,
+        total: u64,
+        local: Option<PathBuf>,
+    ) -> (usize, Cancel) {
         // Drop the oldest finished rows so a long session doesn't pile them up.
         let finished = self.transfers.iter().filter(|t| t.status.is_some()).count();
         let mut excess = finished.saturating_sub(MAX_FINISHED_TRANSFERS);
@@ -1070,6 +1143,7 @@ impl SftpPanel {
             id,
             cancel: cancel.clone(),
             name,
+            remote,
             dir,
             done: 0,
             total,
@@ -1091,10 +1165,11 @@ impl SftpPanel {
     fn download(&mut self, entry: &Entry, cx: &mut Context<Self>) {
         let Some(sftp) = self.sftp.clone() else { return };
         let Ok(safe_name) = validate_remote_name(&entry.name) else {
-            self.status = Some(tr!("Invalid remote name: {}", entry.name));
+            self.error = Some(tr!("Invalid remote name: {}", entry.name));
             cx.notify();
             return;
         };
+        self.error = None;
         let o = self.options();
         let chosen = o.local_dir.trim();
         let downloads = if chosen.is_empty() {
@@ -1122,7 +1197,7 @@ impl SftpPanel {
         } else {
             entry.name.clone()
         };
-        let (idx, cancel) = self.new_transfer(label, Dir::Down, entry.size, Some(local.clone()));
+        let (idx, cancel) = self.new_transfer(label, remote.clone(), Dir::Down, entry.size, Some(local.clone()));
         let tx = self.progress_tx.clone();
         runtime().spawn(async move {
             let (t1, t2) = (tx.clone(), tx.clone());
@@ -1163,6 +1238,11 @@ impl SftpPanel {
 
     fn upload(&mut self, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let Some(sftp) = self.sftp.clone() else { return };
+        // No folder listed yet: there is nowhere to put them.
+        if self.cwd.is_empty() {
+            return;
+        }
+        self.error = None;
         let x = XferOpts::from(&self.options());
         for local in paths {
             let name = local
@@ -1181,6 +1261,7 @@ impl SftpPanel {
             let cwd = self.cwd.clone();
             let (idx, cancel) = self.new_transfer(
                 if is_dir { format!("{name}/") } else { name.clone() },
+                join_remote(&cwd, &name),
                 Dir::Up,
                 total,
                 None,
@@ -1257,10 +1338,11 @@ impl SftpPanel {
         task.detach();
     }
 
-    fn pick_upload(&mut self, folders: bool, window: &mut Window, cx: &mut Context<Self>) {
+    /// One picker for files and folders: `upload` handles each path by its kind.
+    fn pick_upload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: !folders,
-            directories: folders,
+            files: true,
+            directories: true,
             multiple: true,
             prompt: Some(tr!("Upload").into()),
         });
@@ -1280,6 +1362,8 @@ impl SftpPanel {
         Fut: std::future::Future<Output = Result<(), String>> + Send + 'static,
     {
         let Some(sftp) = self.sftp.clone() else { return };
+        self.error = None;
+        cx.notify();
         let task = cx.spawn(async move |this, cx| {
             let res = on_tokio(f(sftp)).await;
             let _ = this.update(cx, |p, cx| match res {
@@ -1420,10 +1504,11 @@ impl SftpPanel {
     fn edit(&mut self, entry: &Entry, cx: &mut Context<Self>) {
         let Some(sftp) = self.sftp.clone() else { return };
         let Ok(safe_name) = validate_remote_name(&entry.name) else {
-            self.status = Some(tr!("Invalid remote name: {}", entry.name));
+            self.error = Some(tr!("Invalid remote name: {}", entry.name));
             cx.notify();
             return;
         };
+        self.error = None;
         let remote = join_remote(&self.cwd, safe_name);
         if let Some(e) = self.editing.iter().find(|e| e.remote == remote) {
             open_in_editor(&e.local);
@@ -1442,6 +1527,7 @@ impl SftpPanel {
         let local = dir.join(safe_name);
         let (idx, cancel) = self.new_transfer(
             tr!("{safe_name} (edit)", safe_name = safe_name),
+            remote.clone(),
             Dir::Down,
             entry.size,
             None,
@@ -1504,7 +1590,8 @@ impl SftpPanel {
                 .map(|n| n.to_string_lossy().to_string())
                 .unwrap_or_default();
             let total = std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
-            let (idx, cancel) = self.new_transfer(tr!("{name} (saved)", name = name), Dir::Up, total, None);
+            let (idx, cancel) =
+                self.new_transfer(tr!("{name} (saved)", name = name), remote.clone(), Dir::Up, total, None);
             let tx = self.progress_tx.clone();
             let sftp = sftp.clone();
             runtime().spawn(async move {
@@ -1532,7 +1619,41 @@ impl SftpPanel {
         }
     }
 
-    fn render_menu(&self, entry: Entry, pos: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+    fn copy_path(&mut self, entry: &Entry, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(join_remote(&self.cwd, &entry.name)));
+        self.show_notice(tr!("Path copied"), cx);
+    }
+
+    /// A brief confirmation floating at the bottom of the panel.
+    fn show_notice(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let until = Instant::now() + NOTICE_TIME;
+        self.notice = Some((until, text.into()));
+        cx.notify();
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NOTICE_TIME).await;
+            let _ = this.update(cx, |p, cx| {
+                if p.notice.as_ref().is_some_and(|(u, _)| *u == until) {
+                    p.notice = None;
+                    cx.notify();
+                }
+            });
+        });
+        // One-shot: runs to completion on its own (it only holds a weak panel).
+        task.detach();
+    }
+
+    /// Listed, unless it is a dotfile and hidden files are off.
+    fn is_shown(&self, entry: &Entry) -> bool {
+        self.show_hidden || !entry.name.starts_with('.')
+    }
+
+    /// The row picked with a click, while it is still listed and shown.
+    fn selected_entry(&self) -> Option<&Entry> {
+        let name = self.selected.as_deref()?;
+        self.entries.iter().find(|e| e.name == name && self.is_shown(e))
+    }
+
+    fn render_menu(&self, entry: Entry, pos: Point<Pixels>, corner: Corner, cx: &mut Context<Self>) -> AnyElement {
         let weak = cx.entity().downgrade();
         let w = weak.clone();
         let on_close = Rc::new(move |_: &mut Window, cx: &mut App| {
@@ -1548,7 +1669,8 @@ impl SftpPanel {
                 let _ = w.update(cx, |p, cx| f(p, e, window, cx));
             }
         };
-        let mut items = Vec::new();
+        // Named at the top: from the selection footer it opens away from its row.
+        let mut items = vec![MenuEntry::label(entry.name.clone())];
         if entry.is_dir {
             items.push(MenuEntry::item(tr!("Open"), act(|p, e, _, cx| p.open_entry(&e, cx))));
             items.push(MenuEntry::item(
@@ -1559,14 +1681,11 @@ impl SftpPanel {
             items.push(MenuEntry::item(tr!("Edit locally"), act(|p, e, _, cx| p.edit(&e, cx))));
             items.push(MenuEntry::item(tr!("Download"), act(|p, e, _, cx| p.download(&e, cx))));
         }
-        let path = join_remote(&self.cwd, &entry.name);
         items.extend([
             MenuEntry::Separator,
             MenuEntry::item(tr!("Rename…"), act(|p, e, w, cx| p.rename(e, w, cx))),
             MenuEntry::item(tr!("Permissions…"), act(|p, e, w, cx| p.chmod(e, w, cx))),
-            MenuEntry::item(tr!("Copy path"), move |_, cx| {
-                cx.write_to_clipboard(ClipboardItem::new_string(path.clone()))
-            }),
+            MenuEntry::item(tr!("Copy path"), act(|p, e, _, cx| p.copy_path(&e, cx))),
             MenuEntry::Separator,
             MenuEntry::item(
                 if entry.is_dir {
@@ -1578,133 +1697,154 @@ impl SftpPanel {
             )
             .danger(),
         ]);
-        context_menu(pos, items, on_close).into_any_element()
+        context_menu_at(pos, corner, items, on_close).into_any_element()
     }
-}
 
-impl Render for SftpPanel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    /// "name · SFTP" and the close button, in every state so the panel can always be closed.
+    fn render_title(&self, cx: &mut Context<Self>) -> Div {
         let t = theme();
-        let connected = self.sftp.is_some();
-
-        let header = div()
+        let title = if self.label.is_empty() {
+            tr!("SFTP files").to_string()
+        } else {
+            format!("{} · SFTP", self.label)
+        };
+        div()
+            .flex_none()
+            .min_h(px(44.))
             .flex()
-            .flex_col()
+            .items_center()
             .gap(px(8.))
-            .p(px(12.))
+            .pl(px(14.))
+            .pr(px(9.))
             .border_b_1()
-            .border_color(crate::theme::hairline(t))
+            .border_color(hairline(t))
+            .child(crate::ui::icon("folder", 15., accent_text(t)))
             .child(
                 div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .min_w_0()
-                            .child(crate::ui::icon("folder", 15., to_hsla(t.accent)))
-                            .child(
-                                div()
-                                    .min_w_0()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_size(px(13.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child(if self.label.is_empty() {
-                                        tr!("SFTP files").to_string()
-                                    } else {
-                                        self.label.clone()
-                                    }),
-                            ),
-                    )
-                    .when(connected, |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_none()
-                                .items_center()
-                                .gap(px(2.))
-                                .child(
-                                    crate::ui::icon_btn("up", "upload", 26., false)
-                                        .tooltip(crate::ui::tooltip(tr!("Upload files…")))
-                                        .on_click(cx.listener(|p, _, window, cx| p.pick_upload(false, window, cx))),
-                                )
-                                .child(
-                                    crate::ui::icon_btn("up-folder", "folder-up", 26., false)
-                                        .tooltip(crate::ui::tooltip(tr!("Upload folder…")))
-                                        .on_click(cx.listener(|p, _, window, cx| p.pick_upload(true, window, cx))),
-                                )
-                                .child(
-                                    crate::ui::icon_btn("up-dir", "folder-plus", 26., false)
-                                        .tooltip(crate::ui::tooltip(tr!("New folder…")))
-                                        .on_click(cx.listener(|p, _, w, cx| p.mkdir(w, cx))),
-                                )
-                                .child(
-                                    crate::ui::icon_btn("refresh", "refresh", 26., false)
-                                        .tooltip(crate::ui::tooltip(tr!("Refresh")))
-                                        .on_click(cx.listener(|p, _, _, cx| p.refresh(cx))),
-                                ),
-                        )
+                    .id("sftp-title")
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(title)
+                    .when(!self.address.is_empty(), |d| {
+                        d.tooltip(crate::ui::tooltip(self.address.clone()))
                     }),
             )
-            .when(connected, |d| {
-                let hidden = self.show_hidden;
-                d.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .child(
-                            crate::ui::icon_btn("parent", "arrow-left", 26., false)
-                                .tooltip(crate::ui::tooltip(tr!("Parent folder")))
-                                .on_click(cx.listener(|p, _, _, cx| {
-                                    let parent = parent_remote(&p.cwd);
-                                    p.cd(parent, cx)
-                                })),
-                        )
-                        .child(div().flex_1().min_w_0().child(self.path_input.clone()))
-                        .child(
-                            crate::ui::icon_btn("home", "home", 26., false)
-                                .tooltip(crate::ui::tooltip(tr!("Home folder")))
-                                .on_click(cx.listener(|p, _, _, cx| {
-                                    let h = p.home.clone();
-                                    p.cd(h, cx)
-                                })),
-                        )
-                        .child(
-                            crate::ui::icon_btn("term-dir", "target", 26., false)
-                                .tooltip(crate::ui::tooltip(tr!("Go to the terminal's folder")))
-                                .on_click(cx.listener(|p, _, _, cx| match p.terminal_dir(cx) {
-                                    Some(d) => p.cd(d, cx),
-                                    None => {
-                                        p.status = Some(
-                                            tr!("The terminal's current folder is unknown (needs the title or OSC 7).")
-                                                .into(),
-                                        );
-                                        cx.notify();
-                                    }
-                                })),
-                        )
-                        .child(
-                            crate::ui::icon_btn("hidden", if hidden { "eye" } else { "eye-off" }, 26., hidden)
-                                .tooltip(crate::ui::tooltip(if hidden {
-                                    tr!("Hide hidden files")
-                                } else {
-                                    tr!("Show hidden files")
-                                }))
-                                .on_click(cx.listener(|p, _, _, cx| {
-                                    p.show_hidden = !p.show_hidden;
-                                    cx.notify();
-                                })),
-                        ),
-                )
-            });
+            .child(
+                crate::ui::icon_btn("sftp-close", "close", 26., false)
+                    .tooltip(crate::ui::tooltip(tr!("Close files (⇧⌘F)")))
+                    .on_click(cx.listener(|_, _, window, cx| {
+                        // The panel only shows while open, so toggling closes it.
+                        if let Some(Some(ws)) = window.root::<Workspace>() {
+                            ws.update(cx, |ws, cx| ws.toggle_sftp(window, cx));
+                        }
+                    })),
+            )
+    }
 
+    /// Parent folder, the editable path, home and the terminal's folder.
+    fn render_path_row(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .px(px(10.))
+            .pt(px(10.))
+            .pb(px(6.))
+            .child(
+                crate::ui::icon_btn("parent", "arrow-left", 28., false)
+                    .tooltip(crate::ui::tooltip(tr!("Parent folder")))
+                    .on_click(cx.listener(|p, _, _, cx| {
+                        let parent = parent_remote(&p.cwd);
+                        p.cd(parent, cx)
+                    })),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(mono_font())
+                    .child(self.path_input.clone()),
+            )
+            .child(
+                crate::ui::icon_btn("home", "home", 28., false)
+                    .tooltip(crate::ui::tooltip(tr!("Home folder")))
+                    .on_click(cx.listener(|p, _, _, cx| {
+                        let h = p.home.clone();
+                        p.cd(h, cx)
+                    })),
+            )
+            .child(
+                crate::ui::icon_btn("term-dir", "target", 28., false)
+                    .tooltip(crate::ui::tooltip(tr!("Go to the terminal's folder")))
+                    .on_click(cx.listener(|p, _, _, cx| match p.terminal_dir(cx) {
+                        Some(d) => p.cd(d, cx),
+                        None => {
+                            p.error = Some(
+                                tr!("The terminal's current folder is unknown (needs the title or OSC 7).").into(),
+                            );
+                            cx.notify();
+                        }
+                    })),
+            )
+    }
+
+    /// Upload and New folder, then the view controls: hidden files and refresh.
+    fn render_actions(&self, cx: &mut Context<Self>) -> Div {
+        let hidden = self.show_hidden;
+        div()
+            .flex_none()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .px(px(10.))
+            .pt(px(2.))
+            .pb(px(10.))
+            .border_b_1()
+            .border_color(hairline(theme()))
+            .child(
+                crate::ui::btn_icon("upload", "upload", tr!("Upload"), ButtonKind::Secondary)
+                    .tooltip(crate::ui::tooltip(tr!("Upload files or folders…")))
+                    .on_click(cx.listener(|p, _, window, cx| p.pick_upload(window, cx))),
+            )
+            .child(
+                crate::ui::btn_icon("new-folder", "folder-plus", tr!("New folder"), ButtonKind::Ghost)
+                    .on_click(cx.listener(|p, _, window, cx| p.mkdir(window, cx))),
+            )
+            .child(
+                div()
+                    .ml_auto()
+                    .flex()
+                    .items_center()
+                    .gap(px(2.))
+                    .child(
+                        crate::ui::toggle_btn("hidden", if hidden { "eye" } else { "eye-off" }, None, hidden)
+                            .tooltip(crate::ui::tooltip(if hidden {
+                                tr!("Hide hidden files")
+                            } else {
+                                tr!("Show hidden files")
+                            }))
+                            .on_click(cx.listener(|p, _, _, cx| {
+                                p.show_hidden = !p.show_hidden;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        crate::ui::icon_btn("refresh", "refresh", 26., false)
+                            .tooltip(crate::ui::tooltip(tr!("Refresh")))
+                            .on_click(cx.listener(|p, _, _, cx| p.refresh(cx))),
+                    ),
+            )
+    }
+
+    /// The folder's entries, or what stands in for them: progress, an error
+    /// or an empty folder.
+    fn render_list(&self, connected: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let t = theme();
         let mut list = div()
             .id("sftp-list")
             .flex()
@@ -1713,39 +1853,42 @@ impl Render for SftpPanel {
             .min_h_0()
             .overflow_y_scroll()
             .py(px(6.))
-            .gap(px(1.));
+            .gap(px(1.))
+            // The current folder stays dimmed while another one loads (not on
+            // a refresh, which runs after every upload and change).
+            .when(self.loading && self.navigating && !self.entries.is_empty(), |d| {
+                d.opacity(0.6)
+            })
+            // A click on the empty part of the list drops the selection (rows
+            // stop their clicks from getting here).
+            .on_click(cx.listener(|p, _, _, cx| {
+                if p.selected.take().is_some() {
+                    cx.notify();
+                }
+            }));
+        let shown = self.entries.iter().filter(|e| self.is_shown(e)).count();
         if let Some(s) = &self.status {
-            list = list.child(
-                div()
-                    .p(px(16.))
-                    .text_size(px(12.5))
-                    .text_color(to_hsla(t.muted))
-                    .child(s.clone()),
-            );
-            if self.failed {
-                list = list.child(
-                    div().px(px(16.)).child(
-                        crate::ui::btn("retry", tr!("Retry"), crate::ui::ButtonKind::Secondary)
+            // With SFTP open, a status means the first folder couldn't be listed.
+            if self.failed || connected {
+                list = list.child(list_error(s.clone()).when(self.failed, |d| {
+                    d.child(
+                        crate::ui::btn_icon("retry", "refresh", tr!("Retry"), ButtonKind::Secondary)
                             .on_click(cx.listener(|p, _, _, cx| p.connect(cx))),
-                    ),
-                );
+                    )
+                }));
+            } else {
+                list = list.child(list_progress(s.clone()));
             }
         } else if self.loading && self.entries.is_empty() {
-            list = list.child(
-                div()
-                    .p(px(16.))
-                    .text_size(px(12.5))
-                    .text_color(to_hsla(t.muted))
-                    .child(tr!("Loading…")),
-            );
-        } else if connected && self.entries.is_empty() {
+            list = list.child(list_progress(tr!("Loading…")));
+        } else if connected && shown == 0 {
             list = list.child(
                 div()
                     .m(px(14.))
                     .p(px(20.))
                     .rounded(px(10.))
                     .border_1()
-                    .border_color(crate::theme::hairline(t))
+                    .border_color(hairline(t))
                     .flex()
                     .flex_col()
                     .items_center()
@@ -1756,7 +1899,11 @@ impl Render for SftpPanel {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(to_hsla(t.muted))
-                            .child(tr!("Empty folder")),
+                            .child(if self.entries.is_empty() {
+                                tr!("Empty folder")
+                            } else {
+                                tr!("Only hidden files")
+                            }),
                     )
                     .child(
                         div()
@@ -1767,190 +1914,306 @@ impl Render for SftpPanel {
             );
         }
         for (i, e) in self.entries.iter().enumerate() {
-            if !self.show_hidden && e.name.starts_with('.') {
-                continue;
+            if self.is_shown(e) {
+                list = list.child(self.render_row(i, e, cx));
             }
-            let (entry, entry_menu, entry_ctx) = (e.clone(), e.clone(), e.clone());
-            let is_selected = self.selected.as_deref() == Some(e.name.as_str());
-            let (icon_name, icon_color) = if e.is_dir {
-                ("folder", to_hsla(t.accent))
-            } else if e.is_link {
-                ("link", to_hsla(t.ansi[6]))
-            } else {
-                ("file", to_hsla(t.muted))
-            };
-            list = list.child(
+        }
+        list
+    }
+
+    fn render_row(&self, i: usize, e: &Entry, cx: &mut Context<Self>) -> Stateful<Div> {
+        let t = theme();
+        let accent = accent_text(t);
+        let (entry, entry_menu, entry_ctx) = (e.clone(), e.clone(), e.clone());
+        let is_selected = self.selected.as_deref() == Some(e.name.as_str());
+        let (icon_name, icon_color) = if e.is_dir {
+            ("folder", accent)
+        } else if e.is_link {
+            ("link", to_hsla(t.ansi[6]))
+        } else {
+            ("file", to_hsla(t.muted))
+        };
+        let trailing = if e.is_dir {
+            crate::ui::icon("chevron-right", 12., to_hsla(t.muted)).into_any_element()
+        } else {
+            div()
+                .flex_none()
+                .text_size(px(11.))
+                .text_color(to_hsla(t.muted))
+                .child(human_size(e.size))
+                .into_any_element()
+        };
+        div()
+            .id(("entry", i))
+            .group("row")
+            .relative()
+            .flex_none()
+            .h(px(30.))
+            .mx(px(6.))
+            .px(px(9.))
+            .rounded(px(6.))
+            .cursor_pointer()
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .text_size(px(12.5))
+            // Selected: an accent tint and a stripe, so it isn't told by color alone.
+            .when(is_selected, |d| {
+                d.bg(to_hsla(t.accent).opacity(0.14)).text_color(accent).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(7.))
+                        .bottom(px(7.))
+                        .w(px(2.))
+                        .rounded(px(1.))
+                        .bg(to_hsla(t.accent)),
+                )
+            })
+            .when(!is_selected, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
+            .child(crate::ui::icon(
+                icon_name,
+                15.,
+                if is_selected { accent } else { icon_color },
+            ))
+            .child(
                 div()
-                    .id(("entry", i))
-                    .group("row")
-                    .mx(px(8.))
-                    .px(px(9.))
-                    .py(px(6.))
-                    .rounded(px(7.))
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .gap(px(9.))
-                    .text_size(px(12.5))
-                    .when(is_selected, |d| d.bg(to_hsla(t.accent).opacity(0.2)))
-                    .when(!is_selected, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
-                    .child(crate::ui::icon(icon_name, 15., icon_color))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .font_weight(if e.is_dir {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .child(e.name.clone()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(11.))
-                            .text_color(to_hsla(t.muted))
-                            .child(if e.is_dir { String::new() } else { human_size(e.size) }),
-                    )
-                    .child(
-                        crate::ui::icon_btn(("more", i), "more", 22., false)
-                            .invisible()
-                            .group_hover("row", |s| s.visible())
-                            .on_click(cx.listener(move |p, ev: &ClickEvent, _, cx| {
-                                cx.stop_propagation();
-                                p.menu = Some((entry_menu.clone(), ev.position()));
-                                cx.notify();
-                            })),
-                    )
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |p, ev: &MouseDownEvent, _, cx| {
-                            p.selected = Some(entry_ctx.name.clone());
-                            p.menu = Some((entry_ctx.clone(), ev.position));
-                            cx.notify();
-                        }),
-                    )
-                    // Click selects, double click opens (Finder style).
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(if e.is_dir || is_selected {
+                        FontWeight::MEDIUM
+                    } else {
+                        FontWeight::NORMAL
+                    })
+                    .child(e.name.clone()),
+            )
+            .child(trailing)
+            .child(
+                crate::ui::icon_btn(("more", i), "more", 22., false)
+                    .invisible()
+                    .group_hover("row", |s| s.visible())
                     .on_click(cx.listener(move |p, ev: &ClickEvent, _, cx| {
-                        p.selected = Some(entry.name.clone());
-                        if ev.click_count() >= 2 {
-                            if entry.is_dir || entry.is_link {
-                                p.open_entry(&entry, cx);
-                            } else {
-                                p.download(&entry, cx);
-                            }
-                        }
+                        cx.stop_propagation();
+                        p.menu = Some((entry_menu.clone(), ev.position(), Corner::TopLeft));
                         cx.notify();
                     })),
-            );
-        }
+            )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |p, ev: &MouseDownEvent, _, cx| {
+                    p.selected = Some(entry_ctx.name.clone());
+                    p.menu = Some((entry_ctx.clone(), ev.position, Corner::TopLeft));
+                    cx.notify();
+                }),
+            )
+            // Click selects, double click opens (Finder style).
+            .on_click(cx.listener(move |p, ev: &ClickEvent, _, cx| {
+                // Not for the list, whose click clears the selection.
+                cx.stop_propagation();
+                p.selected = Some(entry.name.clone());
+                if ev.click_count() >= 2 {
+                    if entry.is_dir || entry.is_link {
+                        p.open_entry(&entry, cx);
+                    } else {
+                        p.download(&entry, cx);
+                    }
+                }
+                cx.notify();
+            }))
+    }
 
-        let editing = (!self.editing.is_empty()).then(|| {
-            let mut col = div()
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .px(px(12.))
-                .py(px(8.))
-                .border_t_1()
-                .border_color(crate::theme::hairline(t))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(to_hsla(t.muted))
-                        .child(tr!("EDITING LOCALLY")),
-                );
-            for (i, e) in self.editing.iter().enumerate() {
-                let name = e
-                    .local
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_default();
-                let local = e.local.clone();
-                col = col.child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(px(12.))
-                        .child(
-                            div()
-                                .id(("edit-open", i))
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .cursor_pointer()
-                                .hover(|d| d.text_color(to_hsla(theme().accent)))
-                                .child(name)
-                                .on_click(move |_, _, _| open_in_editor(&local)),
-                        )
-                        .child(
-                            div()
-                                .id(("edit-stop", i))
-                                .px(px(7.))
-                                .py(px(2.))
-                                .rounded(px(5.))
-                                .cursor_pointer()
-                                .text_size(px(11.))
-                                .text_color(to_hsla(t.muted))
-                                .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
-                                .child(tr!("Stop"))
-                                .on_click(cx.listener(move |p, _, _, cx| {
-                                    if i < p.editing.len() {
-                                        let removed = p.editing.remove(i);
-                                        if let Some(dir) = removed.local.parent() {
-                                            let _ = std::fs::remove_dir_all(dir);
-                                        }
-                                    }
-                                    cx.notify();
-                                })),
-                        ),
-                );
+    /// The last operation that failed, pinned under the list until it is
+    /// dismissed or a folder loads.
+    fn render_error(&self, message: String, cx: &mut Context<Self>) -> Div {
+        // The bar keeps its block layout, so a long message wraps; the close
+        // button sits in the right padding, where the text can't push it out.
+        crate::ui::error_bar(message).relative().pl(px(12.)).pr(px(36.)).child(
+            crate::ui::icon_btn("dismiss-error", "close", 18., false)
+                .absolute()
+                .top(px(8.))
+                .right(px(10.))
+                .tooltip(crate::ui::tooltip(tr!("Close")))
+                .on_click(cx.listener(|p, _, _, cx| {
+                    p.error = None;
+                    cx.notify();
+                })),
+        )
+    }
+
+    /// Download, Copy path and ⋯ (every other action) for the picked row.
+    /// With nothing picked the row stays, dimmed and inert: were it to appear
+    /// on the first click, the list would shrink under the pointer and a double
+    /// click's second press would land on these buttons.
+    fn render_selection(&self, entry: Option<Entry>, cx: &mut Context<Self>) -> Div {
+        let label = match &entry {
+            Some(e) if e.is_dir => tr!("Download folder"),
+            _ => tr!("Download"),
+        };
+        let download = crate::ui::btn_icon("sel-download", "download", label, ButtonKind::Secondary)
+            .flex_1()
+            .min_w_0();
+        let copy = crate::ui::icon_btn("sel-copy", "clipboard", 29., false);
+        let more = crate::ui::icon_btn("sel-more", "more", 29., false);
+        let row = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(9.))
+            .border_t_1()
+            .border_color(hairline(theme()));
+        let Some(entry) = entry else {
+            // A cover on top takes the pointer, so the dimmed buttons don't
+            // light up on hover either.
+            return row
+                .relative()
+                .children([download, copy, more].map(|b| b.opacity(0.55).cursor_default()))
+                .child(div().absolute().inset_0().occlude());
+        };
+        let (download_entry, copy_entry, more_entry) = (entry.clone(), entry.clone(), entry);
+        // A second press (the end of a double click on a row) isn't meant for them.
+        row.child(download.on_click(cx.listener(move |p, ev: &ClickEvent, _, cx| {
+            if ev.click_count() > 1 {
+                return;
             }
-            col
-        });
+            p.download(&download_entry, cx);
+            p.selected = None;
+            cx.notify();
+        })))
+        .child(copy.tooltip(crate::ui::tooltip(tr!("Copy path"))).on_click(cx.listener(
+            move |p, ev: &ClickEvent, _, cx| {
+                if ev.click_count() > 1 {
+                    return;
+                }
+                p.copy_path(&copy_entry, cx);
+            },
+        )))
+        .child(
+            more.tooltip(crate::ui::tooltip(tr!("More actions")))
+                .on_click(cx.listener(move |p, ev: &ClickEvent, _, cx| {
+                    if ev.click_count() > 1 {
+                        return;
+                    }
+                    // Opens upward, over the list.
+                    p.menu = Some((more_entry.clone(), ev.position(), Corner::BottomRight));
+                    cx.notify();
+                })),
+        )
+    }
 
-        let transfers = (!self.transfers.is_empty()).then(|| {
-            let mut col = div()
-                .id("transfers")
-                .flex()
-                .flex_col()
-                .gap(px(7.))
-                .p(px(12.))
-                .max_h(px(180.))
-                .overflow_y_scroll()
-                .border_t_1()
-                .border_color(crate::theme::hairline(t));
-            let finished = self.transfers.iter().filter(|t| t.status.is_some()).count();
+    /// Files open in a local editor; their saves are uploaded.
+    fn render_editing(&self, cx: &mut Context<Self>) -> Div {
+        let t = theme();
+        let mut col = div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .px(px(12.))
+            .py(px(8.))
+            .border_t_1()
+            .border_color(hairline(t))
+            .child(caption(tr!("EDITING LOCALLY")));
+        for (i, e) in self.editing.iter().enumerate() {
+            let name = e
+                .local
+                .file_name()
+                .map(|n| n.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let local = e.local.clone();
             col = col.child(
                 div()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .gap(px(6.))
+                    .text_size(px(12.))
+                    .child(crate::ui::icon("edit", 12., to_hsla(t.muted)))
                     .child(
                         div()
+                            .id(("edit-open", i))
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .cursor_pointer()
+                            .hover(|d| d.text_color(accent_text(theme())))
+                            .child(name)
+                            .on_click(move |_, _, _| open_in_editor(&local)),
+                    )
+                    .child(
+                        div()
+                            .id(("edit-stop", i))
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(5.))
+                            .cursor_pointer()
                             .text_size(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(to_hsla(t.muted))
-                            .child(tr!("TRANSFERS")),
+                            .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
+                            .child(tr!("Stop"))
+                            .on_click(cx.listener(move |p, _, _, cx| {
+                                if i < p.editing.len() {
+                                    let removed = p.editing.remove(i);
+                                    if let Some(dir) = removed.local.parent() {
+                                        let _ = std::fs::remove_dir_all(dir);
+                                    }
+                                }
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+        col
+    }
+
+    /// Newest first: each with its progress, speed and time left, or how it
+    /// ended; the header names the host they go to or come from.
+    fn render_transfers(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let t = theme();
+        let finished = self.transfers.iter().filter(|t| t.status.is_some()).count();
+        let host = if self.address.is_empty() {
+            self.label.clone()
+        } else {
+            self.address.clone()
+        };
+        let mut col = div()
+            .id("transfers")
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .p(px(12.))
+            .max_h(px(200.))
+            .overflow_y_scroll()
+            .border_t_1()
+            .border_color(hairline(t))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(caption(tr!("TRANSFERS")))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_family(mono_font())
+                            .text_size(px(11.))
+                            .text_color(to_hsla(t.muted))
+                            .when(!host.is_empty(), |d| d.child(format!("· {host}"))),
                     )
                     .when(finished > 0, |d| {
                         d.child(
                             div()
                                 .id("clear-transfers")
+                                .flex_none()
                                 .px(px(6.))
                                 .py(px(1.))
                                 .rounded(px(4.))
                                 .cursor_pointer()
                                 .text_size(px(11.))
-                                .text_color(to_hsla(t.accent))
+                                .text_color(accent_text(t))
                                 .hover(|d| d.bg(to_hsla(t.surface_hover)))
                                 .child(tr!("Clear"))
                                 .on_click(cx.listener(|p, _, _, cx| {
@@ -1960,105 +2223,185 @@ impl Render for SftpPanel {
                         )
                     }),
             );
-            for tr in self.transfers.iter().rev().take(20) {
-                let i = tr.id;
-                let frac = if tr.total > 0 {
-                    (tr.done as f32 / tr.total as f32).min(1.0)
-                } else if tr.status.is_some() {
-                    1.0
-                } else {
-                    0.0
-                };
-                let secs = tr.started.elapsed().as_secs_f32().max(0.001);
-                let (label, color) = match &tr.status {
-                    None => {
-                        let rate = tr.done as f32 / secs;
-                        let eta = if tr.total > tr.done && rate > 1.0 && secs > 1.0 {
-                            tr!(" · {} left", human_duration((tr.total - tr.done) as f32 / rate))
-                        } else {
-                            String::new()
-                        };
-                        (
-                            format!("{} · {}/s{eta}", human_size(tr.done), human_size(rate as u64)),
-                            t.accent,
-                        )
+        for tr in self.transfers.iter().rev().take(20) {
+            let i = tr.id;
+            let running = tr.status.is_none();
+            let frac = if tr.total > 0 {
+                (tr.done as f32 / tr.total as f32).min(1.0)
+            } else if tr.status.is_some() {
+                1.0
+            } else {
+                0.0
+            };
+            let (label, color) = match &tr.status {
+                None => (
+                    progress_text(tr.done, tr.total, tr.started.elapsed().as_secs_f32()),
+                    t.accent,
+                ),
+                Some(Ok(())) => {
+                    let done = if tr.dir == Dir::Down && tr.local.is_some() {
+                        tr!("Show in Finder")
+                    } else {
+                        tr!("Done")
+                    };
+                    match &tr.note {
+                        Some(note) => (format!("{done} · {note}"), t.ansi[3]),
+                        None => (done.to_string(), t.ansi[2]),
                     }
-                    Some(Ok(())) => {
-                        let done = if tr.dir == Dir::Down && tr.local.is_some() {
-                            tr!("Show")
-                        } else {
-                            tr!("Done")
-                        };
-                        match &tr.note {
-                            Some(note) => (format!("{done} · {note}"), t.ansi[3]),
-                            None => (done.to_string(), t.ansi[2]),
-                        }
-                    }
-                    Some(Err(e)) if e == CANCELLED => (tr!("Cancelled").to_string(), t.muted),
-                    Some(Err(e)) => (tr!("Error: {e}", e = e), t.ansi[1]),
-                };
-                let reveal = tr
-                    .local
-                    .clone()
-                    .filter(|_| tr.dir == Dir::Down && matches!(tr.status, Some(Ok(()))));
-                let is_link = reveal.is_some();
-                col = col.child(
-                    div()
-                        .id(("transfer", i))
-                        .flex()
-                        .flex_col()
-                        .gap(px(4.))
-                        .text_size(px(11.5))
-                        .child(
-                            div()
-                                .flex()
-                                .justify_between()
-                                .gap(px(6.))
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .child(format!("{} {}", if tr.dir == Dir::Up { "↑" } else { "↓" }, tr.name)),
+                }
+                Some(Err(e)) if e == CANCELLED => (tr!("Cancelled").to_string(), t.muted),
+                Some(Err(e)) => (tr!("Error: {e}", e = e), t.ansi[1]),
+            };
+            let reveal = tr
+                .local
+                .clone()
+                .filter(|_| tr.dir == Dir::Down && matches!(tr.status, Some(Ok(()))));
+            let is_link = reveal.is_some();
+            let ink = if running { accent_text(t) } else { to_hsla(color) };
+            // Where it goes or comes from: the host, then the path there.
+            let location = if self.address.is_empty() {
+                tr.remote.clone()
+            } else {
+                format!("{}\n{}", self.address, tr.remote)
+            };
+            col = col.child(
+                div()
+                    .id(("transfer", i))
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(crate::ui::icon(
+                                if tr.dir == Dir::Up { "upload" } else { "download" },
+                                14.,
+                                ink,
+                            ))
+                            .child(
+                                div()
+                                    .id(("transfer-name", i))
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .tooltip(crate::ui::tooltip(location))
+                                    .child(tr.name.clone()),
+                            )
+                            .when(running, |d| {
+                                d.child(
+                                    crate::ui::icon_btn(("cancel-transfer", i), "close", 20., false)
+                                        .tooltip(crate::ui::tooltip(tr!("Cancel")))
+                                        .on_click(cx.listener(move |p, _, _, cx| p.cancel_transfer(i, cx))),
                                 )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(to_hsla(if is_link { t.accent } else { color }))
-                                        .when(is_link, |d| d.underline())
-                                        .child(label),
-                                )
-                                .when(tr.status.is_none(), |d| {
-                                    d.child(
-                                        crate::ui::icon_btn(("cancel-transfer", i), "close", 18., false)
-                                            .flex_none()
-                                            .tooltip(crate::ui::tooltip(tr!("Cancel")))
-                                            .on_click(cx.listener(move |p, _, _, cx| p.cancel_transfer(i, cx))),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .h(px(3.))
-                                .w_full()
-                                .rounded_full()
-                                .bg(to_hsla(t.surface_hover))
-                                .child(div().h_full().w(relative(frac)).rounded_full().bg(to_hsla(color))),
-                        )
-                        .when_some(reveal, |d, path| {
-                            d.cursor_pointer().on_click(move |_, _, cx| cx.reveal_path(&path))
-                        }),
-                );
-            }
-            col
-        });
+                            }),
+                    )
+                    .child(crate::ui::progress_bar(frac, to_hsla(color)))
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .when(running, |d| d.truncate().text_color(to_hsla(t.muted)))
+                            .when(!running, |d| {
+                                d.font_weight(FontWeight::MEDIUM)
+                                    .text_color(if is_link { accent_text(t) } else { ink })
+                            })
+                            .when(is_link, |d| d.underline())
+                            .child(label),
+                    )
+                    .when_some(reveal, |d, path| {
+                        d.cursor_pointer().on_click(move |_, _, cx| cx.reveal_path(&path))
+                    }),
+            );
+        }
+        col
+    }
+}
 
-        let menu = self.menu.clone().map(|(e, pos)| self.render_menu(e, pos, cx));
+/// Small muted caption over a section of the panel.
+fn caption(text: impl Into<SharedString>) -> Div {
+    div()
+        .flex_none()
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(to_hsla(theme().muted))
+        .child(text.into())
+}
+
+/// Progress shown in place of the file list ("Opening SFTP…").
+fn list_progress(text: impl Into<SharedString>) -> Div {
+    div()
+        .px(px(16.))
+        .py(px(14.))
+        .text_size(px(12.5))
+        .text_color(to_hsla(theme().muted))
+        .child(text.into())
+}
+
+/// Why nothing is listed, in place of the file list; the caller may add a
+/// button under the message.
+fn list_error(text: impl Into<SharedString>) -> Div {
+    let t = theme();
+    let red = to_hsla(t.ansi[1]);
+    div()
+        .mx(px(12.))
+        .my(px(8.))
+        .p(px(12.))
+        .rounded(px(8.))
+        .border_1()
+        .border_color(red.opacity(0.3))
+        .bg(red.opacity(0.08))
+        .flex()
+        .flex_col()
+        .items_start()
+        .gap(px(10.))
+        .child(
+            div()
+                .flex()
+                .items_start()
+                .gap(px(8.))
+                .child(crate::ui::icon("alert", 15., red))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.5))
+                        .text_color(to_hsla(t.foreground))
+                        .child(text.into()),
+                ),
+        )
+}
+
+impl Render for SftpPanel {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme();
+        let connected = self.sftp.is_some();
+        // A folder is listed, so there is somewhere to upload to.
+        let listed = connected && !self.cwd.is_empty();
+
+        let title = self.render_title(cx);
+        let path_row = connected.then(|| self.render_path_row(cx));
+        let actions = listed.then(|| self.render_actions(cx));
+        let list = self.render_list(connected, cx);
+        let error = self.error.clone().map(|e| self.render_error(e, cx));
+        // Always there once a folder is listed, so picking a row doesn't resize the list.
+        let footer = listed.then(|| self.render_selection(self.selected_entry().cloned(), cx));
+        let editing = (!self.editing.is_empty()).then(|| self.render_editing(cx));
+        let transfers = (!self.transfers.is_empty()).then(|| self.render_transfers(cx));
+        let menu = self
+            .menu
+            .clone()
+            .map(|(e, pos, corner)| self.render_menu(e, pos, corner, cx));
+        let notice = self
+            .notice
+            .as_ref()
+            .map(|(_, text)| crate::ui::notice_pill(text.clone()));
 
         div()
             .id("sftp-panel")
+            .relative()
             .w(px(crate::settings::get().sftp_width))
             .flex_none()
             .h_full()
@@ -2066,18 +2409,26 @@ impl Render for SftpPanel {
             .flex_col()
             .bg(crate::theme::chrome_bg(t))
             .border_l_1()
-            .border_color(crate::theme::hairline(t))
+            .border_color(hairline(t))
             .on_drop(
                 cx.listener(|p, paths: &ExternalPaths, window, cx| {
                     p.confirm_upload(paths.paths().to_vec(), window, cx)
                 }),
             )
-            .drag_over::<ExternalPaths>(|s, _, _, _| s.bg(to_hsla(theme().surface_hover)))
-            .child(header)
+            .drag_over::<ExternalPaths>(|s, _, _, _| {
+                let t = theme();
+                s.bg(to_hsla(t.surface_hover)).border_color(to_hsla(t.accent))
+            })
+            .child(title)
+            .children(path_row)
+            .children(actions)
             .child(list)
+            .children(error)
+            .children(footer)
             .children(editing)
             .children(transfers)
             .children(menu)
+            .children(notice)
     }
 }
 
@@ -2105,6 +2456,19 @@ mod tests {
     fn sizes() {
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(1536), "1.5 KB");
+    }
+
+    #[test]
+    fn transfer_progress() {
+        use super::progress_text;
+        assert_eq!(
+            progress_text(512 * 1024, 1024 * 1024, 2.0),
+            "50% · 512.0 KB · 256.0 KB/s · 2 s left"
+        );
+        // A folder before its size is known: no percentage nor time left.
+        assert_eq!(progress_text(1536, 0, 0.5), "1.5 KB · 3.0 KB/s");
+        // Done but not reported yet: no time left.
+        assert_eq!(progress_text(2048, 2048, 2.0), "100% · 2.0 KB · 1.0 KB/s");
     }
 
     #[test]

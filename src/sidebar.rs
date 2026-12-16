@@ -1,7 +1,11 @@
 //! Connection sidebar behaving like a native macOS file explorer:
 //! nested folders, left-click to select/expand, double-click to connect,
-//! right-click context menus, drag-and-drop organization, and fuzzy search.
-//! Gateways sit in the same tree as profiles (in folders or at the root).
+//! right-click context menus, drag-and-drop organization, and fuzzy search
+//! with quick connect. Gateways sit in the same tree as profiles (in folders
+//! or at the root). Rows are compact (one line) or detailed (with the
+//! address) per Settings, and mark the sessions open in their window: a dot
+//! per open connection and an accent stripe on the focused one. The footer
+//! creates connections, folders and gateways and opens Settings.
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashSet;
@@ -13,18 +17,25 @@ use crate::theme::Rgb;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
-use crate::menu::{Entry as MenuEntry, context_menu};
+use crate::menu::{Entry as MenuEntry, context_menu_at};
 use crate::profiles::{Group, KindTag, Launch, Profile, Store};
 use crate::ssh::SshTarget;
 use crate::ssh_config::SshConfig;
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{color_by_name, hairline, kind_color, mono_font, surface_elevated, theme, to_hsla};
-use crate::workspace::Workspace;
+use crate::theme::{
+    accent_text, color_by_name, ensure_min_contrast, hairline, hairline_strong, kind_color, mono_font,
+    surface_elevated, theme, to_hsla,
+};
+use crate::workspace::{OpenSessions, SessionLink, SessionOrigin, Workspace};
 
 const UNGROUPED: &str = "_none";
 const SSH_CONFIG: &str = "_ssh_config";
 /// Interval between background checks for changes to profiles.toml and ~/.ssh/config.
 const AUTO_RELOAD_INTERVAL: Duration = Duration::from_secs(5);
+/// Height of a one-line row (compact connections, folders, gateways).
+const ROW_H: f32 = 32.;
+/// Height of a connection with its address under the name.
+const ROW_H_DETAILED: f32 = 44.;
 
 type WatchStamp = Vec<(PathBuf, Option<(SystemTime, u64, u64)>)>;
 
@@ -50,11 +61,104 @@ struct Item {
     subtitle: String,
     group: String,
     folder_path: String,
-    color: Rgb,
     kind: KindTag,
-    /// Saved profile, or None for a ~/.ssh/config host.
+    /// Saved profile, or None for a ~/.ssh/config host (and the generic
+    /// "Local terminal" row).
     profile: Option<Profile>,
     launch: Launch,
+}
+
+/// The icon color of a row: the profile's color, else its protocol's; the
+/// generic "Local terminal" is muted. Resolved when drawn, so it follows
+/// theme changes.
+fn item_color(item: &Item) -> Rgb {
+    match &item.profile {
+        Some(p) => p
+            .color
+            .as_deref()
+            .map(color_by_name)
+            .unwrap_or_else(|| kind_color(item.kind)),
+        None if item.group == SSH_CONFIG => kind_color(item.kind),
+        None => theme().muted,
+    }
+}
+
+/// The sessions a profile's row stands for. `default_cover` is the root
+/// local profile shown instead of "Local terminal": it also stands for the
+/// local shells opened without a profile.
+fn profile_origins(id: &str, default_cover: Option<&str>) -> Vec<SessionOrigin> {
+    let mut origins = vec![SessionOrigin::Profile(id.to_string())];
+    if default_cover == Some(id) {
+        origins.push(SessionOrigin::LocalDefault);
+    }
+    origins
+}
+
+/// The sessions the row of `item` stands for (see [`profile_origins`]).
+fn item_origins(item: &Item, default_cover: Option<&str>) -> Vec<SessionOrigin> {
+    match &item.profile {
+        Some(p) => profile_origins(&p.id, default_cover),
+        None if item.group == SSH_CONFIG => vec![SessionOrigin::SshHost(item.name.clone())],
+        None => vec![SessionOrigin::LocalDefault],
+    }
+}
+
+/// What a window has open of a row.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+struct RowSession {
+    /// Panes open, and the worst of their links.
+    open: Option<(usize, SessionLink)>,
+    /// The focused pane is one of them.
+    active: bool,
+}
+
+impl RowSession {
+    /// The line it adds to the row's tooltip.
+    fn describe(&self) -> Option<String> {
+        let (n, link) = self.open?;
+        Some(match link {
+            SessionLink::Down => tr!("Session down").to_string(),
+            SessionLink::Connecting => tr!("Connecting…").to_string(),
+            SessionLink::Up if n > 1 => tr!("{n} sessions open", n = n),
+            SessionLink::Up => tr!("Session open").to_string(),
+        })
+    }
+}
+
+/// The sessions of `open` that a row standing for `origins` shows.
+fn session_of(open: &OpenSessions, origins: &[SessionOrigin]) -> RowSession {
+    let mut s = RowSession::default();
+    for o in origins {
+        if let Some(&(n, link)) = open.open.get(o) {
+            s.open = Some(match s.open {
+                Some((m, worst)) => (m + n, worst.max(link)),
+                None => (n, link),
+            });
+        }
+        s.active |= open.active.as_ref() == Some(o);
+    }
+    s
+}
+
+/// How a connection's row is drawn.
+#[derive(Clone, Copy)]
+struct RowState {
+    /// The click or keyboard cursor.
+    selected: bool,
+    /// Accent ring on the selection: where the keyboard acts.
+    ring: bool,
+    session: RowSession,
+}
+
+/// How the rows of one frame are drawn.
+#[derive(Clone, Copy)]
+struct Look {
+    /// One line per connection (Settings › Appearance); the address shows on hover.
+    compact: bool,
+    /// The list has the keyboard: its selected row gets a focus ring.
+    list_focused: bool,
+    /// The sidebar's width, in points.
+    width: f32,
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -63,6 +167,33 @@ enum SelectedNode {
     Profile(String),
     SshHost(String),
     Gateway(String),
+}
+
+/// The row that got the first click of the current multi-click. The list
+/// can change under the pointer before the second click of a double-click
+/// (the first opened a search hit, or folded a folder), and that click must
+/// not then fold or open whatever row is there now.
+#[derive(Default)]
+struct ClickArm(Option<SelectedNode>);
+
+impl ClickArm {
+    /// A mouse button went down on the list: a first click starts over.
+    fn press(&mut self, click_count: usize) {
+        if click_count <= 1 {
+            self.0 = None;
+        }
+    }
+
+    /// Whether a click on the row of `node` acts: a first click always does
+    /// (and arms the row), a later one only on the row the first landed on.
+    fn click(&mut self, node: &SelectedNode, click_count: usize) -> bool {
+        if click_count <= 1 {
+            self.0 = Some(node.clone());
+            true
+        } else {
+            self.0.as_ref() == Some(node)
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -75,6 +206,8 @@ enum ContextTarget {
     Profile(Box<Profile>),
     SshHost(Box<Item>),
     Gateway(Box<crate::gateway::Gateway>),
+    /// The footer's create menu, for things inside this folder or gateway.
+    Create(Option<String>),
 }
 
 #[derive(Clone)]
@@ -124,6 +257,8 @@ pub struct Sidebar {
     selected: usize,
     /// Selected node in file-explorer mode.
     selected_node: Option<SelectedNode>,
+    /// Where the current multi-click began (see [`ClickArm`]).
+    click_arm: ClickArm,
     collapsed: HashSet<String>,
     /// Profiles per folder, subfolders included (computed on reload).
     totals: std::collections::HashMap<String, usize>,
@@ -134,8 +269,18 @@ pub struct Sidebar {
     /// selectable node landed: for ↑ ↓ and scrolling it into view.
     child_count: Cell<usize>,
     rows: RefCell<Vec<(SelectedNode, usize)>>,
+    /// Where each search row ↑ ↓ reach landed (hits, then quick connect).
+    search_rows: RefCell<Vec<usize>>,
+    /// The footer's "New connection" button (window coordinates), where
+    /// its menu opens.
+    create_anchor: Rc<Cell<Bounds<Pixels>>>,
+    /// The create menu was open when the press on its chevron began (and
+    /// closed it): that click must not open it again.
+    create_menu_was_open: bool,
     watch_paths: Vec<PathBuf>,
     watch_sig: WatchStamp,
+    /// Sessions open in this window (pushed by the workspace).
+    pub(crate) open_sessions: OpenSessions,
     _sub: Subscription,
     _watch: Task<()>,
     _tunnels: Task<()>,
@@ -165,7 +310,12 @@ fn fuzzy(query: &str, text: &str) -> Option<usize> {
 
 impl Sidebar {
     pub fn new(workspace: WeakEntity<Workspace>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let search = cx.new(|cx| TextInput::new(tr!("Search or user@host…"), cx));
+        // The ⌘P hint and the clear button sit over the end of the field.
+        let search = cx.new(|cx| {
+            TextInput::new(tr!("Search or user@host…"), cx)
+                .with_icon("search")
+                .with_trailing_room(26.)
+        });
         let sub = cx.subscribe_in(&search, window, |sb, input, ev: &InputEvent, window, cx| {
             match ev {
                 InputEvent::Changed => {
@@ -175,13 +325,15 @@ impl Sidebar {
                 InputEvent::Up => {
                     if !sb.query.is_empty() {
                         sb.selected = sb.selected.saturating_sub(1);
-                        sb.scroll.scroll_to_item(sb.selected);
+                        sb.scroll_to_search_row();
                     }
                 }
                 InputEvent::Down => {
                     if !sb.query.is_empty() {
-                        sb.selected = (sb.selected + 1).min(sb.visible().len().saturating_sub(1));
-                        sb.scroll.scroll_to_item(sb.selected);
+                        let quick = usize::from(!sb.query.trim().is_empty());
+                        let last = (sb.visible().len() + quick).saturating_sub(1);
+                        sb.selected = (sb.selected + 1).min(last);
+                        sb.scroll_to_search_row();
                     }
                 }
                 InputEvent::Submit => sb.submit(window, cx),
@@ -241,6 +393,7 @@ impl Sidebar {
             query: String::new(),
             selected: 0,
             selected_node: None,
+            click_arm: ClickArm::default(),
             collapsed: crate::settings::get().collapsed_folders.into_iter().collect(),
             totals: Default::default(),
             menu: None,
@@ -248,8 +401,12 @@ impl Sidebar {
             scroll: ScrollHandle::new(),
             child_count: Cell::new(0),
             rows: RefCell::new(Vec::new()),
+            search_rows: RefCell::new(Vec::new()),
+            create_anchor: Rc::new(Cell::new(Bounds::default())),
+            create_menu_was_open: false,
             watch_paths: Vec::new(),
             watch_sig: Vec::new(),
+            open_sessions: Default::default(),
             _sub: sub,
             _watch: watch,
             _tunnels: tunnels,
@@ -258,9 +415,57 @@ impl Sidebar {
         s
     }
 
+    /// The workspace's open sessions of this window; repaints only on a change.
+    pub fn set_open_sessions(&mut self, s: OpenSessions, cx: &mut Context<Self>) {
+        if self.open_sessions != s {
+            self.open_sessions = s;
+            cx.notify();
+        }
+    }
+
     fn counted(&self, list: Stateful<Div>) -> Stateful<Div> {
         self.child_count.set(self.child_count.get() + 1);
         list
+    }
+
+    /// Scroll the highlighted search row into view.
+    fn scroll_to_search_row(&self) {
+        if let Some(ix) = self.search_rows.borrow().get(self.selected) {
+            self.scroll.scroll_to_item(*ix);
+        }
+    }
+
+    /// The root local profile shown instead of "Local terminal": the first
+    /// one that just opens the default shell.
+    fn default_cover(&self) -> Option<String> {
+        let shell = crate::settings::effective_default_shell();
+        self.items
+            .iter()
+            .filter(|i| i.group == UNGROUPED && i.kind == KindTag::Local)
+            .filter_map(|i| i.profile.as_ref())
+            .find(|p| p.is_plain_default_shell(&shell))
+            .map(|p| p.id.clone())
+    }
+
+    /// The name of the folder or gateway `id`, if it exists.
+    fn container_name(&self, id: &str) -> Option<String> {
+        self.groups
+            .iter()
+            .find(|g| g.id == id)
+            .map(|g| g.name.clone())
+            .or_else(|| self.gateways.iter().find(|g| g.id == id).map(|g| g.name.clone()))
+    }
+
+    /// Where the footer creates things: the selected folder or gateway, or
+    /// the one holding the selected connection (else the root).
+    fn create_target(&self) -> Option<String> {
+        match self.selected_node.as_ref()? {
+            SelectedNode::Folder(id) | SelectedNode::Gateway(id) => {
+                Some(id.clone()).filter(|id| self.container_name(id).is_some())
+            }
+            n @ SelectedNode::Profile(_) => self.item_for(n).map(|i| i.group).filter(|g| g != UNGROUPED),
+            SelectedNode::SshHost(_) => None,
+        }
     }
 
     fn toggle_folder(&mut self, id: &str) {
@@ -412,11 +617,6 @@ impl Sidebar {
                         subtitle,
                         group,
                         folder_path,
-                        color: p
-                            .color
-                            .as_deref()
-                            .map(color_by_name)
-                            .unwrap_or_else(|| kind_color(p.kind.tag())),
                         kind: p.kind.tag(),
                         launch,
                         profile: Some(p.clone()),
@@ -432,7 +632,6 @@ impl Sidebar {
                 name: alias,
                 group: SSH_CONFIG.into(),
                 folder_path: "~/.ssh/config".into(),
-                color: kind_color(KindTag::Ssh),
                 kind: KindTag::Ssh,
                 profile: None,
                 launch: Launch::Ssh(t),
@@ -442,7 +641,9 @@ impl Sidebar {
         self.totals = self
             .groups
             .iter()
-            .map(|g| (g.id.clone(), self.folder_total(&g.id, &mut HashSet::new())))
+            .map(|g| &g.id)
+            .chain(self.gateways.iter().map(|g| &g.id))
+            .map(|id| (id.clone(), self.folder_total(id, &mut HashSet::new())))
             .collect();
     }
 
@@ -502,16 +703,26 @@ impl Sidebar {
         v.into_iter().map(|(_, _, h)| h).collect()
     }
 
+    /// Return in the search field: the highlighted hit, else quick connect.
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let vis = self.visible();
         if let Some(item) = vis.get(self.selected).cloned() {
             self.open(&item, window, cx);
-        } else if !self.query.trim().is_empty() {
-            let t = SshTarget::resolve(self.query.trim(), &SshConfig::load_default());
-            self.clear_search(cx);
-            if let Some(ws) = self.workspace.upgrade() {
-                ws.update(cx, |ws, cx| ws.open_tab(Launch::Ssh(t), window, cx));
-            }
+        } else {
+            self.quick_connect(window, cx);
+        }
+    }
+
+    /// SSH to what was typed: an alias, user@host or user@host:port
+    /// (resolved against ~/.ssh/config).
+    fn quick_connect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.query.trim().is_empty() {
+            return;
+        }
+        let t = SshTarget::resolve(self.query.trim(), &SshConfig::load_default());
+        self.clear_search(cx);
+        if let Some(ws) = self.workspace.upgrade() {
+            ws.update(cx, |ws, cx| ws.open_tab(Launch::Ssh(t), window, cx));
         }
     }
 
@@ -603,6 +814,26 @@ impl Sidebar {
         direct + nested
     }
 
+    /// "Go to open session": shows a pane of `origins`, when this window has one.
+    fn go_to_session(&self, origins: Vec<SessionOrigin>) -> Option<MenuEntry> {
+        let mut origins: Vec<SessionOrigin> = origins
+            .into_iter()
+            .filter(|o| self.open_sessions.open.contains_key(o))
+            .collect();
+        if origins.is_empty() {
+            return None;
+        }
+        // The focused one first, so going there stays put.
+        origins.sort_by_key(|o| self.open_sessions.active.as_ref() != Some(o));
+        Some(MenuEntry::item(tr!("Go to open session"), move |window, cx| {
+            if let Some(Some(ws)) = window.root::<Workspace>() {
+                ws.update(cx, |ws, cx| {
+                    origins.iter().any(|o| ws.focus_origin(o, window, cx));
+                });
+            }
+        }))
+    }
+
     fn render_context_menu(&self, target: ContextTarget, pos: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
         let weak = cx.entity().downgrade();
         let w = weak.clone();
@@ -612,6 +843,13 @@ impl Sidebar {
                 cx.notify();
             });
         });
+        // The create menu opens upward from the footer; the rest at the pointer.
+        let corner = if matches!(target, ContextTarget::Create(_)) {
+            Corner::BottomLeft
+        } else {
+            Corner::TopLeft
+        };
+        let cover = self.default_cover();
 
         let entries: Vec<MenuEntry> = match target {
             ContextTarget::Folder(g) => {
@@ -650,83 +888,95 @@ impl Sidebar {
             }
             ContextTarget::Profile(p) => {
                 let p = *p;
+                let go_to = self.go_to_session(profile_origins(&p.id, cover.as_deref()));
                 let (w1, w2, w3, w4, w5) = (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak.clone());
                 let (p1, p2, p3, p4, p5) = (p.clone(), p.clone(), p.clone(), p.clone(), p);
-                vec![
-                    MenuEntry::item(tr!("Connect"), move |window, cx| {
-                        let _ = w1.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.open_profile(&p1, window, cx)));
-                    }),
-                    MenuEntry::item(tr!("Open in split pane"), move |window, cx| {
-                        let _ = w2.update(cx, |sb, cx| {
-                            sb.with_ws(cx, |ws, cx| ws.open_profile_in_split(&p2, window, cx))
-                        });
-                    }),
-                    MenuEntry::Separator,
-                    MenuEntry::item(tr!("Edit connection…"), move |window, cx| {
-                        let p = p3.clone();
-                        let _ = w3.update(cx, |sb, cx| {
-                            sb.with_ws(cx, |ws, cx| ws.edit_profile(p, true, window, cx))
-                        });
-                    }),
-                    MenuEntry::item(tr!("Duplicate"), move |_, cx| {
-                        let p = p4.clone();
-                        let _ = w4.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.duplicate_profile(p, cx)));
-                    }),
-                    MenuEntry::Separator,
-                    MenuEntry::item(tr!("Delete connection…"), move |window, cx| {
-                        let p = p5.clone();
-                        let _ = w5.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.delete_profile(p, window, cx)));
-                    })
-                    .danger(),
-                ]
+                go_to
+                    .into_iter()
+                    .chain([
+                        MenuEntry::item(tr!("Connect"), move |window, cx| {
+                            let _ = w1.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.open_profile(&p1, window, cx)));
+                        }),
+                        MenuEntry::item(tr!("Open in split pane"), move |window, cx| {
+                            let _ = w2.update(cx, |sb, cx| {
+                                sb.with_ws(cx, |ws, cx| ws.open_profile_in_split(&p2, window, cx))
+                            });
+                        }),
+                        MenuEntry::Separator,
+                        MenuEntry::item(tr!("Edit connection…"), move |window, cx| {
+                            let p = p3.clone();
+                            let _ = w3.update(cx, |sb, cx| {
+                                sb.with_ws(cx, |ws, cx| ws.edit_profile(p, true, window, cx))
+                            });
+                        }),
+                        MenuEntry::item(tr!("Duplicate"), move |_, cx| {
+                            let p = p4.clone();
+                            let _ = w4.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.duplicate_profile(p, cx)));
+                        }),
+                        MenuEntry::Separator,
+                        MenuEntry::item(tr!("Delete connection…"), move |window, cx| {
+                            let p = p5.clone();
+                            let _ = w5.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.delete_profile(p, window, cx)));
+                        })
+                        .danger(),
+                    ])
+                    .collect()
             }
             ContextTarget::SshHost(item) => {
                 let item = *item;
+                let go_to = self.go_to_session(item_origins(&item, None));
                 let (w1, w2, w3) = (weak.clone(), weak.clone(), weak.clone());
                 let (i1, i2, i3) = (item.clone(), item.clone(), item);
-                vec![
-                    MenuEntry::item(tr!("Connect"), move |window, cx| {
-                        let _ = w1.update(cx, |sb, cx| sb.open(&i1, window, cx));
-                    }),
-                    MenuEntry::item(tr!("Open in split pane"), move |window, cx| {
-                        let launch = i2.launch.clone();
-                        let title = Some(i2.name.clone());
-                        let _ = w2.update(cx, |sb, cx| {
-                            sb.with_ws(cx, |ws, cx| {
-                                ws.open_in_split(launch, title, None, Default::default(), window, cx)
-                            })
-                        });
-                    }),
-                    MenuEntry::Separator,
-                    MenuEntry::item(tr!("Save as connection…"), move |window, cx| {
-                        let _ = w3.update(cx, |sb, cx| sb.save_as_profile(&i3, window, cx));
-                    }),
-                ]
+                go_to
+                    .into_iter()
+                    .chain([
+                        MenuEntry::item(tr!("Connect"), move |window, cx| {
+                            let _ = w1.update(cx, |sb, cx| sb.open(&i1, window, cx));
+                        }),
+                        MenuEntry::item(tr!("Open in split pane"), move |window, cx| {
+                            let launch = i2.launch.clone();
+                            let title = Some(i2.name.clone());
+                            let _ = w2.update(cx, |sb, cx| {
+                                sb.with_ws(cx, |ws, cx| {
+                                    ws.open_in_split(launch, title, None, Default::default(), window, cx)
+                                })
+                            });
+                        }),
+                        MenuEntry::Separator,
+                        MenuEntry::item(tr!("Save as connection…"), move |window, cx| {
+                            let _ = w3.update(cx, |sb, cx| sb.save_as_profile(&i3, window, cx));
+                        }),
+                    ])
+                    .collect()
             }
             ContextTarget::Local => {
+                let go_to = self.go_to_session(vec![SessionOrigin::LocalDefault]);
                 let (w1, w2, w4) = (weak.clone(), weak.clone(), weak.clone());
-                vec![
-                    MenuEntry::item(tr!("Open new tab"), move |window, cx| {
-                        let _ = w1.update(cx, |sb, cx| {
-                            sb.with_ws(cx, |ws, cx| ws.open_tab(Launch::local(), window, cx))
-                        });
-                    }),
-                    MenuEntry::item(tr!("Open in split pane"), move |window, cx| {
-                        let _ = w2.update(cx, |sb, cx| {
-                            sb.with_ws(cx, |ws, cx| {
-                                ws.open_in_split(Launch::local(), None, None, Default::default(), window, cx)
-                            })
-                        });
-                    }),
-                    MenuEntry::Separator,
-                    MenuEntry::item(tr!("Change default shell…"), move |window, cx| {
-                        let _ = w4.update(cx, |sb, cx| {
-                            sb.with_ws(cx, |ws, cx| {
-                                ws.open_settings_tab(crate::settings_dialog::Tab::Behavior, window, cx)
-                            })
-                        });
-                    }),
-                ]
+                go_to
+                    .into_iter()
+                    .chain([
+                        MenuEntry::item(tr!("Open new tab"), move |window, cx| {
+                            let _ = w1.update(cx, |sb, cx| {
+                                sb.with_ws(cx, |ws, cx| ws.open_tab(Launch::local(), window, cx))
+                            });
+                        }),
+                        MenuEntry::item(tr!("Open in split pane"), move |window, cx| {
+                            let _ = w2.update(cx, |sb, cx| {
+                                sb.with_ws(cx, |ws, cx| {
+                                    ws.open_in_split(Launch::local(), None, None, Default::default(), window, cx)
+                                })
+                            });
+                        }),
+                        MenuEntry::Separator,
+                        MenuEntry::item(tr!("Change default shell…"), move |window, cx| {
+                            let _ = w4.update(cx, |sb, cx| {
+                                sb.with_ws(cx, |ws, cx| {
+                                    ws.open_settings_tab(crate::settings_dialog::Tab::Behavior, window, cx)
+                                })
+                            });
+                        }),
+                    ])
+                    .collect()
             }
             ContextTarget::LocalSection => {
                 let w2 = weak.clone();
@@ -740,35 +990,39 @@ impl Sidebar {
             }
             ContextTarget::LocalProfile(p) => {
                 let p = *p;
+                let go_to = self.go_to_session(profile_origins(&p.id, cover.as_deref()));
                 let (w1, w2, w3, w4, w6) = (weak.clone(), weak.clone(), weak.clone(), weak.clone(), weak.clone());
                 let (p1, p2, p3, p4, p5) = (p.clone(), p.clone(), p.clone(), p.clone(), p);
-                vec![
-                    MenuEntry::item(tr!("Open new tab"), move |window, cx| {
-                        let _ = w1.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.open_profile(&p1, window, cx)));
-                    }),
-                    MenuEntry::item(tr!("Open in split pane"), move |window, cx| {
-                        let _ = w2.update(cx, |sb, cx| {
-                            sb.with_ws(cx, |ws, cx| ws.open_profile_in_split(&p2, window, cx))
-                        });
-                    }),
-                    MenuEntry::Separator,
-                    MenuEntry::item(tr!("Edit…"), move |window, cx| {
-                        let p = p3.clone();
-                        let _ = w3.update(cx, |sb, cx| {
-                            sb.with_ws(cx, |ws, cx| ws.edit_profile(p, true, window, cx))
-                        });
-                    }),
-                    MenuEntry::item(tr!("Duplicate"), move |_, cx| {
-                        let p = p4.clone();
-                        let _ = w4.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.duplicate_profile(p, cx)));
-                    }),
-                    MenuEntry::Separator,
-                    MenuEntry::item(tr!("Delete…"), move |window, cx| {
-                        let p = p5.clone();
-                        let _ = w6.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.delete_profile(p, window, cx)));
-                    })
-                    .danger(),
-                ]
+                go_to
+                    .into_iter()
+                    .chain([
+                        MenuEntry::item(tr!("Open new tab"), move |window, cx| {
+                            let _ = w1.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.open_profile(&p1, window, cx)));
+                        }),
+                        MenuEntry::item(tr!("Open in split pane"), move |window, cx| {
+                            let _ = w2.update(cx, |sb, cx| {
+                                sb.with_ws(cx, |ws, cx| ws.open_profile_in_split(&p2, window, cx))
+                            });
+                        }),
+                        MenuEntry::Separator,
+                        MenuEntry::item(tr!("Edit…"), move |window, cx| {
+                            let p = p3.clone();
+                            let _ = w3.update(cx, |sb, cx| {
+                                sb.with_ws(cx, |ws, cx| ws.edit_profile(p, true, window, cx))
+                            });
+                        }),
+                        MenuEntry::item(tr!("Duplicate"), move |_, cx| {
+                            let p = p4.clone();
+                            let _ = w4.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.duplicate_profile(p, cx)));
+                        }),
+                        MenuEntry::Separator,
+                        MenuEntry::item(tr!("Delete…"), move |window, cx| {
+                            let p = p5.clone();
+                            let _ = w6.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.delete_profile(p, window, cx)));
+                        })
+                        .danger(),
+                    ])
+                    .collect()
             }
             ContextTarget::Gateway(g) => {
                 let g = *g;
@@ -872,17 +1126,58 @@ impl Sidebar {
                     }),
                 ]
             }
+            ContextTarget::Create(parent) => {
+                let (w1, w2, w3, w4) = (weak.clone(), weak.clone(), weak.clone(), weak.clone());
+                let (in_prof, in_dir, in_gw) = (parent.clone(), parent.clone(), parent.clone());
+                // Names where the first three go; local terminals live under "ON THIS MAC".
+                let caption = parent
+                    .as_deref()
+                    .and_then(|id| self.container_name(id))
+                    .map(|name| MenuEntry::label(tr!("In “{}”", name)));
+                caption
+                    .into_iter()
+                    .chain([
+                        MenuEntry::item(tr!("New connection…"), move |window, cx| {
+                            let _ = w1.update(cx, |sb, cx| sb.new_profile(in_prof.clone(), window, cx));
+                        })
+                        .icon("server"),
+                        MenuEntry::item(tr!("New folder…"), move |window, cx| {
+                            let p = in_dir.clone();
+                            let _ = w2.update(cx, |sb, cx| {
+                                sb.with_ws(cx, |ws, cx| ws.group_dialog(None, p, window, cx))
+                            });
+                        })
+                        .icon("folder-plus"),
+                        MenuEntry::item(tr!("New gateway…"), move |window, cx| {
+                            let f = in_gw.clone();
+                            let _ = w3.update(cx, |sb, cx| {
+                                sb.with_ws(cx, |ws, cx| ws.gateway_dialog(None, f, window, cx))
+                            });
+                        })
+                        .icon("gateway"),
+                        MenuEntry::Separator,
+                        MenuEntry::item(tr!("New local terminal…"), move |window, cx| {
+                            let _ = w4.update(cx, |sb, cx| sb.with_ws(cx, |ws, cx| ws.new_local_profile(window, cx)));
+                        })
+                        .icon("terminal"),
+                    ])
+                    .collect()
+            }
         };
 
-        context_menu(pos, entries, on_close).into_any_element()
+        context_menu_at(pos, corner, entries, on_close).into_any_element()
     }
 
+    /// A connection's row: kind icon, name (with the address under it when
+    /// `detailed`, after the folder path with `show_path`) and, with
+    /// sessions open in this window, their mark.
     fn row(
         &self,
         id: impl Into<ElementId>,
         item: &Item,
-        selected: bool,
+        st: RowState,
         indent_px: f32,
+        detailed: bool,
         show_path: bool,
     ) -> Stateful<Div> {
         let t = theme();
@@ -891,37 +1186,34 @@ impl Sidebar {
         } else {
             item.subtitle.clone()
         };
-        // Long names and addresses get cut with "…": show them whole on hover.
-        let long = subtitle.chars().count() > 28 || item.name.chars().count() > 24;
-        let full = format!("{}\n{}", item.name, subtitle);
-        div()
+        // Long names and addresses get cut with "…": show them whole on
+        // hover, and always when the address is not shown at all.
+        let long = !detailed || subtitle.chars().count() > 28 || item.name.chars().count() > 24;
+        let session = st.session.describe();
+        let tip = (long || session.is_some()).then(|| {
+            let mut tip = format!("{}\n{}", item.name, subtitle);
+            if let Some(line) = &session {
+                tip.push('\n');
+                tip.push_str(line);
+            }
+            tip
+        });
+        let active = st.session.active;
+        let row = div()
             .id(id)
-            .when(long, |d| d.tooltip(crate::ui::tooltip(full)))
-            .relative()
+            .when_some(tip, |d, tip| d.tooltip(crate::ui::tooltip(tip)))
             .flex_none()
             .mx(px(8.))
             .pl(px(10. + indent_px))
             .pr(px(8.))
-            .py(px(5.))
+            .h(px(if detailed { ROW_H_DETAILED } else { ROW_H }))
             .rounded(px(6.))
             .flex()
             .items_center()
             .gap(px(9.))
-            .cursor_pointer()
-            .when(selected, |d| {
-                d.bg(to_hsla(t.surface_hover)).child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top(px(5.))
-                        .bottom(px(5.))
-                        .w(px(2.))
-                        .rounded_full()
-                        .bg(to_hsla(t.accent)),
-                )
-            })
-            .when(!selected, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.75))))
-            .child(kind_icon(item.kind, item.color))
+            .cursor_pointer();
+        row_state(row, st.selected, st.ring, active)
+            .child(kind_icon(item.kind, item_color(item)))
             .child(
                 div()
                     .flex()
@@ -932,40 +1224,91 @@ impl Sidebar {
                     .child(
                         div()
                             .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(to_hsla(t.foreground))
+                            .font_weight(if active {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if active { accent_text(t) } else { to_hsla(t.foreground) })
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
                             .child(item.name.clone()),
                     )
-                    .child(
-                        div()
-                            .font_family(mono_font())
-                            .text_size(px(11.))
-                            .text_color(to_hsla(t.muted))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(subtitle),
-                    ),
+                    .when(detailed, |d| {
+                        d.child(
+                            div()
+                                .font_family(mono_font())
+                                .text_size(px(11.))
+                                .text_color(to_hsla(t.muted))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(subtitle),
+                        )
+                    }),
             )
+            .when_some(st.session.open, |d, (_, link)| d.child(session_mark(link)))
+    }
+
+    /// "SSH · query" at the end of the search results: connects to what was
+    /// typed, like Return does when nothing matches.
+    fn quick_row(&self, query: &str, highlighted: bool, cx: &mut Context<Self>) -> Stateful<Div> {
+        let accent = accent_text(theme());
+        let row = div()
+            .id("quick-connect")
+            .tooltip(crate::ui::tooltip(tr!("Connect over SSH to “{}”", query)))
+            .flex_none()
+            .mx(px(8.))
+            .pl(px(10.))
+            .pr(px(8.))
+            .h(px(ROW_H))
+            .rounded(px(6.))
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .cursor_pointer();
+        row_state(row, highlighted, highlighted, false)
+            .child(crate::ui::icon("terminal", 14.5, accent))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(accent)
+                    .child(format!("SSH · {query}")),
+            )
+            .when(highlighted, |d| d.child(crate::ui::kbd("↩")))
+            .on_click(cx.listener(|sb, _, window, cx| {
+                cx.stop_propagation();
+                sb.quick_connect(window, cx);
+            }))
     }
 
     /// A gateway in the tree (or in the search results). In the tree it is a
     /// container like a folder: a click folds it, what hangs from it goes out
     /// through it, and things can be dropped on it. Double-click edits it.
+    /// VPN gateways show their tunnel's state: a dot, plus the word when it
+    /// is connecting or down (in the address line of detailed rows; in a
+    /// compact row only when it leaves room for the name).
     fn gateway_row(
         &self,
         i: usize,
         g: crate::gateway::Gateway,
         indent_px: f32,
         tree: bool,
+        look: Look,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let t = theme();
+        let detailed = !tree || !look.compact;
         let collapsed = self.collapsed.contains(&g.id);
         let has_children = self.container_has_children(&g.id);
+        let total = self.totals.get(&g.id).copied().unwrap_or(0);
         let (gid_toggle, gid_drop) = (g.id.clone(), g.id.clone());
         let node_id = SelectedNode::Gateway(g.id.clone());
         let is_selected = self.selected_node.as_ref() == Some(&node_id);
@@ -982,71 +1325,59 @@ impl Sidebar {
         // VPN gateways: the tunnel's state, with a high-contrast dot (or hollow ring when off).
         let tunnel = g.kind.in_vm().then(|| crate::vmd::state(&g.id));
         let mut tip = format!("{}\n{}", g.name, raw_subtitle);
-        let dot = tunnel.as_ref().map(|st| {
-            let (label, indicator) = match st {
-                crate::vmd::TunnelState::Up => (
-                    tr!("connected"),
-                    div().flex_none().size(px(7.)).rounded_full().bg(to_hsla(t.ansi[2])),
-                ),
-                crate::vmd::TunnelState::Connecting => (
-                    tr!("connecting"),
-                    div().flex_none().size(px(7.)).rounded_full().bg(to_hsla(t.ansi[3])),
-                ),
+        let badge = tunnel.as_ref().map(|st| {
+            let (label, state_color) = match st {
+                crate::vmd::TunnelState::Up => (tr!("connected"), Some(t.ansi[2])),
+                crate::vmd::TunnelState::Connecting => (tr!("connecting"), Some(t.ansi[3])),
                 crate::vmd::TunnelState::Down(reason) => {
                     tip = tr!("{}\n{}\nStatus: {}", g.name, raw_subtitle, reason);
-                    (
-                        tr!("down"),
-                        div().flex_none().size(px(7.)).rounded_full().bg(to_hsla(t.ansi[1])),
-                    )
+                    (tr!("down"), Some(t.ansi[1]))
                 }
-                crate::vmd::TunnelState::Off => (
-                    tr!("disconnected"),
-                    div()
-                        .flex_none()
-                        .size(px(7.))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(to_hsla(t.muted).opacity(0.8)),
-                ),
+                crate::vmd::TunnelState::Off => (tr!("disconnected"), None),
             };
             subtitle = tr!("{} · {label}", g.kind.label(), label = label);
             if !matches!(st, crate::vmd::TunnelState::Down(_)) {
                 tip = tr!("{}\n{}\nStatus: {label}", g.name, raw_subtitle, label = label);
             }
-            indicator
+            // Problems read without color too (detailed rows say it below the
+            // name), when that leaves room for the name.
+            let say = !detailed
+                && matches!(
+                    st,
+                    crate::vmd::TunnelState::Connecting | crate::vmd::TunnelState::Down(_)
+                )
+                && fits_state_word(look.width - indent_px, label, total);
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .when_some(state_color.filter(|_| say), |d, c| {
+                    d.child(
+                        div()
+                            .font_family(mono_font())
+                            .text_size(px(10.5))
+                            .text_color(status_text(c))
+                            .child(label),
+                    )
+                })
+                .child(crate::ui::status_dot(state_color.map(to_hsla), 7.))
         });
-        div()
+        let row = div()
             .id((if tree { "gateway" } else { "gateway-hit" }, i))
             .tooltip(crate::ui::tooltip(tip))
-            .relative()
             .flex_none()
             .mx(px(8.))
             // In the tree the chevron starts where a folder's does.
             .pl(px(if tree { 8. } else { 10. } + indent_px))
-            .pr(px(8.))
-            .py(px(5.))
+            .pr(px(9.))
+            .h(px(if detailed { ROW_H_DETAILED } else { ROW_H }))
             .rounded(px(6.))
             .flex()
             .items_center()
             .gap(px(9.))
-            .cursor_pointer()
-            .when(is_selected, |d| {
-                d.bg(to_hsla(t.surface_hover)).child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top(px(6.))
-                        .bottom(px(6.))
-                        .w(px(2.))
-                        .rounded_full()
-                        .bg(to_hsla(t.accent)),
-                )
-            })
-            .when(!is_selected, |d| {
-                d.hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.75)))
-            })
-            .border_1()
-            .border_color(gpui::transparent_black())
+            .cursor_pointer();
+        row_state(row, is_selected, is_selected && look.list_focused, false)
             .when(tree, |d| {
                 d.drag_over::<DraggedNode>(move |s, _, _, _| {
                     s.bg(to_hsla(t.accent).opacity(0.14))
@@ -1077,20 +1408,26 @@ impl Sidebar {
                             .text_ellipsis()
                             .child(g.name.clone()),
                     )
-                    .child(
-                        div()
-                            .font_family(mono_font())
-                            .text_size(px(11.))
-                            .text_color(to_hsla(t.muted))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(subtitle),
-                    ),
+                    .when(detailed, |d| {
+                        d.child(
+                            div()
+                                .font_family(mono_font())
+                                .text_size(px(11.))
+                                .text_color(to_hsla(t.muted))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(subtitle),
+                        )
+                    }),
             )
-            .when_some(dot, |d, dot| d.child(dot))
+            .when_some(badge, |d, badge| d.child(badge))
+            .when(tree, |d| d.child(count_label(total)))
             .on_click(cx.listener(move |sb, ev: &ClickEvent, window, cx| {
                 cx.stop_propagation();
+                if !sb.click_arm.click(&sel_click, ev.click_count()) {
+                    return;
+                }
                 sb.selected_node = Some(sel_click.clone());
                 sb.menu = None;
                 // A click folds it like a folder; the second click of a
@@ -1118,12 +1455,20 @@ impl Sidebar {
             .into_any_element()
     }
 
-    fn profile_row(&self, i: usize, item: &Item, indent_px: f32, cx: &mut Context<Self>) -> AnyElement {
+    /// A connection of the tree or a ~/.ssh/config host: a click selects
+    /// it, a double-click opens it in a new tab.
+    fn profile_row(&self, i: usize, item: &Item, indent_px: f32, look: Look, cx: &mut Context<Self>) -> AnyElement {
         let node_id = match &item.profile {
             Some(p) => SelectedNode::Profile(p.id.clone()),
             None => SelectedNode::SshHost(item.name.clone()),
         };
         let is_selected = self.selected_node.as_ref() == Some(&node_id);
+        let st = RowState {
+            selected: is_selected,
+            ring: is_selected && look.list_focused,
+            // Only root local profiles stand in for "Local terminal".
+            session: session_of(&self.open_sessions, &item_origins(item, None)),
+        };
         self.rows.borrow_mut().push((node_id.clone(), self.child_count.get()));
         let open_item = item.clone();
         let ctx_target = match &item.profile {
@@ -1134,9 +1479,12 @@ impl Sidebar {
         let sel_right = node_id;
 
         let base = self
-            .row(("item", i), item, is_selected, indent_px, false)
+            .row(("item", i), item, st, indent_px, !look.compact, false)
             .on_click(cx.listener(move |sb, ev: &ClickEvent, window, cx| {
                 cx.stop_propagation();
+                if !sb.click_arm.click(&sel_click, ev.click_count()) {
+                    return;
+                }
                 sb.selected_node = Some(sel_click.clone());
                 sb.menu = None;
                 if ev.click_count() >= 2 {
@@ -1168,7 +1516,7 @@ impl Sidebar {
     }
 
     /// The row of folder `g` at `depth` in the tree.
-    fn folder_row(&self, g: Group, depth: usize, cx: &mut Context<Self>) -> AnyElement {
+    fn folder_row(&self, g: Group, depth: usize, look: Look, cx: &mut Context<Self>) -> AnyElement {
         let t = theme();
         let collapsed = self.collapsed.contains(&g.id);
         let has_children = self.container_has_children(&g.id);
@@ -1185,34 +1533,17 @@ impl Sidebar {
 
         let folder_row = div()
             .id(SharedString::from(format!("folder-{}", g.id)))
-            .relative()
             .flex_none()
             .mx(px(8.))
             .pl(px(8. + indent))
             .pr(px(9.))
-            .h(px(28.))
+            .h(px(ROW_H))
             .rounded(px(6.))
-            .border_1()
-            .border_color(gpui::transparent_black())
             .flex()
             .items_center()
             .gap(px(6.))
-            .cursor_pointer()
-            .when(is_selected, |d| {
-                d.bg(to_hsla(t.surface_hover)).child(
-                    div()
-                        .absolute()
-                        .left_0()
-                        .top(px(5.))
-                        .bottom(px(5.))
-                        .w(px(2.))
-                        .rounded_full()
-                        .bg(to_hsla(t.accent)),
-                )
-            })
-            .when(!is_selected, |d| {
-                d.hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.75)))
-            })
+            .cursor_pointer();
+        let folder_row = row_state(folder_row, is_selected, is_selected && look.list_focused, false)
             .drag_over::<DraggedNode>(move |s, _, _, _| {
                 s.bg(to_hsla(t.accent).opacity(0.14))
                     .border_color(to_hsla(t.accent).opacity(0.55))
@@ -1239,17 +1570,14 @@ impl Sidebar {
                     .text_color(to_hsla(t.foreground))
                     .child(g.name.clone()),
             )
-            .child(
-                div()
-                    .flex_none()
-                    .font_family(mono_font())
-                    .text_size(px(11.))
-                    .text_color(to_hsla(t.muted))
-                    .child(total.to_string()),
-            )
-            .on_click(cx.listener(move |sb, _, _, cx| {
+            .child(count_label(total))
+            .on_click(cx.listener(move |sb, ev: &ClickEvent, _, cx| {
                 cx.stop_propagation();
-                sb.selected_node = Some(SelectedNode::Folder(gid_toggle.clone()));
+                let node = SelectedNode::Folder(gid_toggle.clone());
+                if !sb.click_arm.click(&node, ev.click_count()) {
+                    return;
+                }
+                sb.selected_node = Some(node);
                 sb.menu = None;
                 sb.toggle_folder(&gid_toggle);
                 cx.notify();
@@ -1270,7 +1598,7 @@ impl Sidebar {
     }
 
     /// The connections tree (see [`tree_rows`]).
-    fn render_tree(&self, list: &mut Stateful<Div>, cx: &mut Context<Self>) {
+    fn render_tree(&self, list: &mut Stateful<Div>, look: Look, cx: &mut Context<Self>) {
         let parents: Vec<&str> = self
             .items
             .iter()
@@ -1294,9 +1622,9 @@ impl Sidebar {
         for (node, depth) in rows {
             let indent = depth as f32 * 14.0;
             let row = match node {
-                TreeNode::Folder(i) => self.folder_row(self.groups[i].clone(), depth, cx),
-                TreeNode::Gateway(i) => self.gateway_row(i, self.gateways[i].clone(), indent, true, cx),
-                TreeNode::Item(i) => self.profile_row(i, &self.items[i].clone(), indent + shift, cx),
+                TreeNode::Folder(i) => self.folder_row(self.groups[i].clone(), depth, look, cx),
+                TreeNode::Gateway(i) => self.gateway_row(i, self.gateways[i].clone(), indent, true, look, cx),
+                TreeNode::Item(i) => self.profile_row(i, &self.items[i].clone(), indent + shift, look, cx),
             };
             *list = self.counted(std::mem::replace(list, div().id("tmp"))).child(row);
         }
@@ -1307,6 +1635,123 @@ impl Sidebar {
         self.groups.iter().any(|c| c.parent.as_deref() == Some(id))
             || self.gateways.iter().any(|g| g.group.as_deref() == Some(id))
             || self.items.iter().any(|i| i.group == id)
+    }
+
+    /// "New connection" with a menu for the rest of what can be created
+    /// (opening upward), and Settings. New things go where
+    /// [`Self::create_target`] says.
+    fn render_footer(&self, cx: &mut Context<Self>) -> Div {
+        let t = theme();
+        let target = self.create_target();
+        let tip = match target.as_deref().and_then(|id| self.container_name(id)) {
+            Some(name) => tr!("New connection in “{}”", name),
+            None => tr!("New connection").to_string(),
+        };
+        let menu_open = matches!(self.menu, Some((ContextTarget::Create(_), _)));
+        let anchor = self.create_anchor.clone();
+        let (in_new, in_menu) = (target.clone(), target);
+        let new_btn = div()
+            .id("new-profile")
+            .flex_1()
+            .min_w_0()
+            .h(px(29.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(6.))
+            .rounded_l(px(6.))
+            .bg(surface_elevated(t))
+            .border_1()
+            .border_color(hairline_strong(t))
+            .text_size(px(12.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(to_hsla(t.foreground))
+            .cursor_pointer()
+            .hover(|d| d.bg(to_hsla(t.surface_hover)))
+            .tooltip(crate::ui::tooltip(tip))
+            .child(crate::ui::icon("plus", 13., to_hsla(t.foreground)))
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .child(tr!("New connection")),
+            )
+            .on_click(cx.listener(move |sb, _, window, cx| sb.new_profile(in_new.clone(), window, cx)));
+        let menu_btn = div()
+            .id("new-menu")
+            .flex_none()
+            .w(px(26.))
+            .h(px(29.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded_r(px(6.))
+            .bg(if menu_open {
+                to_hsla(t.surface_hover)
+            } else {
+                surface_elevated(t)
+            })
+            .border_t_1()
+            .border_r_1()
+            .border_b_1()
+            .border_color(hairline_strong(t))
+            .cursor_pointer()
+            .hover(|d| d.bg(to_hsla(t.surface_hover)))
+            .tooltip(crate::ui::tooltip(tr!("New folder, gateway or local terminal")))
+            .child(crate::ui::icon("chevron-down", 12., to_hsla(t.muted)))
+            // Runs before the open menu closes itself on this same press
+            // (it is drawn later, so its capture handler comes after).
+            .capture_any_mouse_down(cx.listener(|sb, _, _, _| {
+                sb.create_menu_was_open = matches!(sb.menu, Some((ContextTarget::Create(_), _)));
+            }))
+            .on_click(cx.listener(move |sb, _, _, cx| {
+                // A click on the chevron of the open menu just closes it.
+                if std::mem::take(&mut sb.create_menu_was_open) {
+                    cx.notify();
+                    return;
+                }
+                // Above the split button, its left edges lined up.
+                let b = sb.create_anchor.get();
+                let at = point(b.left(), b.top() - px(4.));
+                sb.menu = Some((ContextTarget::Create(in_menu.clone()), at));
+                cx.notify();
+            }));
+        div()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .px(px(10.))
+            .py(px(9.))
+            .border_t_1()
+            .border_color(hairline(t))
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .child(
+                        canvas(move |bounds, _, _| anchor.set(bounds), |_, _, _, _| {})
+                            .absolute()
+                            .size_full(),
+                    )
+                    .child(new_btn)
+                    .child(menu_btn),
+            )
+            .child(
+                crate::ui::icon_btn("sidebar-settings", "settings", 29., false)
+                    .tooltip(crate::ui::tooltip(tr!("Settings (⌘,)")))
+                    .on_click(cx.listener(|sb, _, window, cx| {
+                        sb.with_ws(cx, |ws, cx| ws.open_settings(window, cx));
+                    })),
+            )
     }
 }
 
@@ -1425,18 +1870,143 @@ fn kind_icon(kind: KindTag, color: Rgb) -> Svg {
     crate::ui::icon(kind.icon(), 14.5, to_hsla(color))
 }
 
+/// The states every row of the list shows alike: the selection (hover
+/// fill, with an accent ring where the keyboard acts), the active session
+/// (accent stripe and tint, kept on hover) and hover.
+fn row_state(row: Stateful<Div>, selected: bool, ring: bool, active: bool) -> Stateful<Div> {
+    let t = theme();
+    row.relative()
+        .border_1()
+        .border_color(if selected && ring {
+            to_hsla(t.accent).opacity(0.5)
+        } else {
+            gpui::transparent_black()
+        })
+        .when(selected, |d| d.bg(to_hsla(t.surface_hover)))
+        .when(!selected && active, |d| d.bg(to_hsla(t.accent).opacity(0.14)))
+        .when(!selected && !active, |d| {
+            d.hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.75)))
+        })
+        .when(active, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .left_0()
+                    .top(px(7.))
+                    .bottom(px(7.))
+                    .w(px(2.))
+                    .rounded_full()
+                    .bg(to_hsla(t.accent)),
+            )
+        })
+}
+
+/// A status color made readable as small text on the sidebar.
+fn status_text(color: Rgb) -> Hsla {
+    to_hsla(ensure_min_contrast(color, theme().surface, 4.5))
+}
+
+/// The mark of a row with sessions open: a dot in the color of their worst
+/// link, after the word "down" when they dropped.
+fn session_mark(link: SessionLink) -> Div {
+    let t = theme();
+    let color = match link {
+        SessionLink::Up => t.ansi[2],
+        SessionLink::Connecting => t.ansi[3],
+        SessionLink::Down => t.ansi[1],
+    };
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .when(link == SessionLink::Down, |d| {
+            d.child(
+                div()
+                    .font_family(mono_font())
+                    .text_size(px(10.5))
+                    .text_color(status_text(color))
+                    .child(tr!("down")),
+            )
+        })
+        .child(crate::ui::status_dot(Some(to_hsla(color)), 6.))
+}
+
+/// How many connections and gateways a folder or gateway holds.
+fn count_label(total: usize) -> Div {
+    let t = theme();
+    div()
+        .flex_none()
+        .font_family(mono_font())
+        .text_size(px(11.))
+        .text_color(to_hsla(t.muted))
+        .child(total.to_string())
+}
+
+/// Whether a compact gateway row `room` points wide (the sidebar's width
+/// less the row's indent) fits the word of its tunnel's state and still
+/// about seven characters of its name, next to the count `total`. When it
+/// does not, the colored dot and the tooltip tell the state alone.
+fn fits_state_word(room: f32, word: &str, total: usize) -> bool {
+    // Margins, borders and paddings (36), chevron and icon (23), gaps (41) and dot (7).
+    const CHROME: f32 = 107.;
+    const MIN_NAME: f32 = 48.;
+    // Mono digits of the count (11 pt) and letters of the word (10.5 pt).
+    let count = total.to_string().len() as f32 * 6.6;
+    let word = word.chars().count() as f32 * 6.3;
+    room - CHROME - count - word >= MIN_NAME
+}
+
+/// A caption over a part of the list ("ON THIS MAC", "CONNECTIONS"…),
+/// `top` points below what comes before it.
+fn section_label(id: impl Into<ElementId>, top: f32) -> Stateful<Div> {
+    let t = theme();
+    div()
+        .id(id)
+        .flex_none()
+        .mx(px(8.))
+        .mt(px(top))
+        .px(px(8.))
+        .h(px(26.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(gpui::transparent_black())
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .font_family(mono_font())
+        .text_size(px(11.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(to_hsla(t.muted))
+}
+
 impl Render for Sidebar {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
+        let settings = crate::settings::get();
         let filtering = !self.query.is_empty();
+        let look = Look {
+            compact: settings.sidebar_compact,
+            list_focused: self.focus.is_focused(window),
+            width: settings.sidebar_width,
+        };
+        let cover = self.default_cover();
         self.child_count.set(0);
         self.rows.borrow_mut().clear();
+        self.search_rows.borrow_mut().clear();
         let mut list = div()
             .id("hostlist")
             .track_focus(&self.focus)
             .track_scroll(&self.scroll)
             .on_key_down(cx.listener(Self::on_tree_key))
-            .capture_any_mouse_down(cx.listener(|sb, _, window, _| window.focus(&sb.focus)))
+            // The later clicks of a multi-click keep the focus where the
+            // first left it: that one may have opened a tab.
+            .capture_any_mouse_down(cx.listener(|sb, ev: &MouseDownEvent, window, _| {
+                if ev.click_count <= 1 {
+                    window.focus(&sb.focus);
+                }
+                sb.click_arm.press(ev.click_count);
+            }))
             .flex()
             .flex_col()
             .flex_1()
@@ -1458,18 +2028,31 @@ impl Render for Sidebar {
             );
 
         if filtering {
+            list = self
+                .counted(list)
+                .child(section_label("results-label", 2.).child(tr!("RESULTS")));
             let vis = self.visible();
             for (i, item) in vis.iter().enumerate() {
                 let it = item.clone();
+                let highlighted = i == self.selected;
+                let st = RowState {
+                    selected: highlighted,
+                    ring: highlighted,
+                    session: session_of(&self.open_sessions, &item_origins(item, cover.as_deref())),
+                };
+                self.search_rows.borrow_mut().push(self.child_count.get());
                 list = self
                     .counted(list)
-                    .child(
-                        self.row(("hit", i), item, i == self.selected, 0.0, true)
-                            .on_click(cx.listener(move |sb, _, window, cx| {
-                                cx.stop_propagation();
-                                sb.open(&it, window, cx);
-                            })),
-                    );
+                    .child(self.row(("hit", i), item, st, 0.0, true, true).on_click(cx.listener(
+                        move |sb, ev: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            // It opens on the first click of a double-click.
+                            if ev.click_count() > 1 {
+                                return;
+                            }
+                            sb.open(&it, window, cx);
+                        },
+                    )));
             }
             let q = self.query.to_lowercase();
             let matching_gws: Vec<crate::gateway::Gateway> = self
@@ -1482,36 +2065,32 @@ impl Render for Sidebar {
                 })
                 .cloned()
                 .collect();
-            let no_gateways = matching_gws.is_empty();
-            if !no_gateways {
+            if vis.is_empty() && matching_gws.is_empty() {
                 list = self.counted(list).child(
                     div()
                         .px(px(16.))
-                        .pt(px(8.))
-                        .pb(px(2.))
-                        .font_family(mono_font())
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
+                        .py(px(6.))
+                        .text_size(px(12.))
                         .text_color(to_hsla(t.muted))
-                        .child(tr!("GATEWAYS")),
+                        .child(tr!("No matches")),
                 );
+            }
+            let typed = self.query.trim().to_string();
+            if !typed.is_empty() {
+                self.search_rows.borrow_mut().push(self.child_count.get());
+                let quick = self.quick_row(&typed, self.selected == vis.len(), cx);
+                list = self.counted(list).child(quick);
+            }
+            if !matching_gws.is_empty() {
+                list = self
+                    .counted(list)
+                    .child(section_label("gateways-label", 10.).child(tr!("GATEWAYS")));
                 for (i, g) in matching_gws.into_iter().enumerate() {
-                    let row = self.gateway_row(10_000 + i, g, 0.0, false, cx);
+                    let row = self.gateway_row(10_000 + i, g, 0.0, false, look, cx);
                     list = self.counted(list).child(row);
                 }
             }
-            if vis.is_empty() && no_gateways {
-                list = self.counted(list).child(
-                    div()
-                        .px(px(14.))
-                        .py(px(10.))
-                        .text_size(px(12.))
-                        .text_color(to_hsla(t.muted))
-                        .child(tr!("Press Return to connect over SSH to “{}”", self.query)),
-                );
-            }
         } else {
-            let default_shell = crate::settings::effective_default_shell();
             let root_locals: Vec<(usize, Item)> = self
                 .items
                 .iter()
@@ -1519,88 +2098,79 @@ impl Render for Sidebar {
                 .filter(|(_, i)| i.group == UNGROUPED && i.kind == KindTag::Local)
                 .map(|(i, x)| (i, x.clone()))
                 .collect();
-            let covers_default = root_locals.iter().any(|(_, item)| {
-                item.profile
-                    .as_ref()
-                    .is_some_and(|p| p.is_plain_default_shell(&default_shell))
-            });
 
-            if !root_locals.is_empty() {
-                list = self.counted(list).child(
-                    div()
-                        .id("local-section-header")
-                        .flex_none()
-                        .mx(px(8.))
-                        .mt(px(2.))
-                        .px(px(8.))
-                        .h(px(24.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .on_mouse_down(
-                            MouseButton::Right,
-                            cx.listener(|sb, ev: &MouseDownEvent, _, cx| {
-                                cx.stop_propagation();
-                                sb.menu = Some((ContextTarget::LocalSection, ev.position));
-                                cx.notify();
-                            }),
-                        )
-                        .child(
-                            div()
-                                .font_family(mono_font())
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(to_hsla(t.muted))
-                                .child(tr!("LOCAL")),
-                        ),
-                );
-            }
-
-            if root_locals.is_empty() || !covers_default {
-                list = self.counted(list).child(
-                    self.row(
-                        "local",
-                        &Item {
-                            name: tr!("Local terminal").into(),
-                            subtitle: default_shell,
-                            group: String::new(),
-                            folder_path: String::new(),
-                            color: t.muted,
-                            kind: KindTag::Local,
-                            profile: None,
-                            launch: Launch::local(),
-                        },
-                        false,
-                        0.0,
-                        false,
-                    )
-                    .active(|d| d.bg(to_hsla(t.accent).opacity(0.16)))
-                    .on_click(cx.listener(|sb, _, window, cx| {
-                        cx.stop_propagation();
-                        sb.selected_node = None;
-                        sb.menu = None;
-                        sb.with_ws(cx, |ws, cx| ws.open_tab(Launch::local(), window, cx));
-                        cx.notify();
-                    }))
+            // Local shells: there is always at least the generic one.
+            list = self.counted(list).child(
+                section_label("local-section-header", 2.)
+                    .child(tr!("ON THIS MAC"))
                     .on_mouse_down(
                         MouseButton::Right,
                         cx.listener(|sb, ev: &MouseDownEvent, _, cx| {
                             cx.stop_propagation();
-                            sb.selected_node = None;
-                            sb.menu = Some((ContextTarget::Local, ev.position));
+                            sb.menu = Some((ContextTarget::LocalSection, ev.position));
                             cx.notify();
                         }),
                     ),
+            );
+
+            // A root profile that just opens the default shell replaces it.
+            if cover.is_none() {
+                let item = Item {
+                    name: tr!("Local terminal").into(),
+                    subtitle: crate::settings::effective_default_shell(),
+                    group: String::new(),
+                    folder_path: String::new(),
+                    kind: KindTag::Local,
+                    profile: None,
+                    launch: Launch::local(),
+                };
+                let st = RowState {
+                    selected: false,
+                    ring: false,
+                    session: session_of(&self.open_sessions, &item_origins(&item, None)),
+                };
+                list = self.counted(list).child(
+                    self.row("local", &item, st, 0.0, !look.compact, false)
+                        .active(|d| d.bg(to_hsla(t.accent).opacity(0.16)))
+                        .on_click(cx.listener(|sb, ev: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            // It opens on the first click of a double-click.
+                            if ev.click_count() > 1 {
+                                return;
+                            }
+                            sb.selected_node = None;
+                            sb.menu = None;
+                            sb.with_ws(cx, |ws, cx| ws.open_tab(Launch::local(), window, cx));
+                            cx.notify();
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|sb, ev: &MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                sb.selected_node = None;
+                                sb.menu = Some((ContextTarget::Local, ev.position));
+                                cx.notify();
+                            }),
+                        ),
                 );
             }
 
             for (i, item) in root_locals {
                 let open_item = item.clone();
+                let st = RowState {
+                    selected: false,
+                    ring: false,
+                    session: session_of(&self.open_sessions, &item_origins(&item, cover.as_deref())),
+                };
                 let mut row = self
-                    .row(("local-prof", i), &item, false, 0.0, false)
+                    .row(("local-prof", i), &item, st, 0.0, !look.compact, false)
                     .active(|d| d.bg(to_hsla(t.accent).opacity(0.16)))
-                    .on_click(cx.listener(move |sb, _, window, cx| {
+                    .on_click(cx.listener(move |sb, ev: &ClickEvent, window, cx| {
                         cx.stop_propagation();
+                        // It opens on the first click of a double-click.
+                        if ev.click_count() > 1 {
+                            return;
+                        }
                         sb.selected_node = None;
                         sb.menu = None;
                         sb.open(&open_item, window, cx);
@@ -1627,28 +2197,14 @@ impl Render for Sidebar {
             }
 
             // Root "CONNECTIONS" header — drop zone for moving folders/profiles back to root.
-            let root_profiles: Vec<(usize, Item)> = self
+            let has_root_remote = self
                 .items
                 .iter()
-                .enumerate()
-                .filter(|(_, i)| i.group == UNGROUPED && i.kind != KindTag::Local)
-                .map(|(i, x)| (i, x.clone()))
-                .collect();
-
-            if !self.groups.is_empty() || !root_profiles.is_empty() || !self.gateways.is_empty() {
+                .any(|i| i.group == UNGROUPED && i.kind != KindTag::Local);
+            if !self.groups.is_empty() || has_root_remote || !self.gateways.is_empty() {
                 list = self.counted(list).child(
-                    div()
-                        .id("connections-root-header")
-                        .flex_none()
-                        .mx(px(8.))
-                        .mt(px(10.))
-                        .px(px(8.))
-                        .h(px(26.))
-                        .rounded(px(6.))
-                        .border_1()
-                        .border_color(gpui::transparent_black())
-                        .flex()
-                        .items_center()
+                    section_label("connections-root-header", 10.)
+                        .child(tr!("CONNECTIONS"))
                         .drag_over::<DraggedNode>(move |s, _, _, _| {
                             s.bg(to_hsla(t.accent).opacity(0.18))
                                 .border_color(to_hsla(t.accent).opacity(0.55))
@@ -1663,20 +2219,12 @@ impl Render for Sidebar {
                                 sb.menu = Some((ContextTarget::Root, ev.position));
                                 cx.notify();
                             }),
-                        )
-                        .child(
-                            div()
-                                .font_family(mono_font())
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(to_hsla(t.muted))
-                                .child(tr!("CONNECTIONS")),
                         ),
                 );
             }
 
             // The tree: folders and gateways (containers), then connections.
-            self.render_tree(&mut list, cx);
+            self.render_tree(&mut list, look, cx);
 
             // ~/.ssh/config section
             let ssh_items: Vec<(usize, Item)> = self
@@ -1688,18 +2236,11 @@ impl Render for Sidebar {
                 .collect();
             if !ssh_items.is_empty() {
                 let collapsed = self.collapsed.contains(SSH_CONFIG);
+                list = self
+                    .counted(list)
+                    .child(div().flex_none().mx(px(16.)).mt(px(8.)).h(px(1.)).bg(hairline(t)));
                 list = self.counted(list).child(
-                    div()
-                        .id("ssh-config-header")
-                        .flex_none()
-                        .mx(px(8.))
-                        .mt(px(12.))
-                        .px(px(8.))
-                        .h(px(26.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
+                    section_label("ssh-config-header", 4.)
                         .cursor_pointer()
                         .hover(|d| d.bg(to_hsla(t.surface_hover)))
                         .child(crate::ui::icon(
@@ -1707,128 +2248,48 @@ impl Render for Sidebar {
                             12.,
                             to_hsla(t.muted),
                         ))
-                        .child(
-                            div()
-                                .flex_1()
-                                .font_family(mono_font())
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(to_hsla(t.muted))
-                                .child("~/.SSH/CONFIG"),
-                        )
-                        .child(
-                            div()
-                                .flex_none()
-                                .font_family(mono_font())
-                                .text_size(px(11.))
-                                .text_color(to_hsla(t.muted))
-                                .child(ssh_items.len().to_string()),
-                        )
-                        .on_click(cx.listener(|sb, _, _, cx| {
+                        .child(div().flex_1().child("~/.SSH/CONFIG"))
+                        .child(count_label(ssh_items.len()))
+                        .on_click(cx.listener(|sb, ev: &ClickEvent, _, cx| {
                             cx.stop_propagation();
+                            if !sb
+                                .click_arm
+                                .click(&SelectedNode::Folder(SSH_CONFIG.into()), ev.click_count())
+                            {
+                                return;
+                            }
                             sb.toggle_folder(SSH_CONFIG);
                             cx.notify();
                         })),
                 );
                 if !collapsed {
                     for (i, item) in ssh_items {
-                        let row = self.profile_row(i, &item, 0.0, cx);
+                        let row = self.profile_row(i, &item, 0.0, look, cx);
                         list = self.counted(list).child(row);
                     }
                 }
             }
         }
 
-        let footer_btn = |id: &'static str, icon_name: &'static str, label: &'static str| {
-            div()
-                .id(id)
-                // As wide as its label needs, so the longest ("Connection")
-                // isn't cut while the shortest has room to spare.
-                .flex_auto()
-                .min_w_0()
-                .overflow_hidden()
-                .px(px(3.))
-                .h(px(26.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .gap(px(4.))
-                .rounded(px(5.))
-                .cursor_pointer()
-                .text_size(px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(to_hsla(t.muted))
-                .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(to_hsla(t.foreground)))
-                .child(crate::ui::icon(icon_name, 12.5, to_hsla(t.muted)))
-                .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .child(label),
-                )
-        };
-        // New things go into the selected folder or gateway.
-        let selected_container = || match &self.selected_node {
-            Some(SelectedNode::Folder(id) | SelectedNode::Gateway(id)) => Some(id.clone()),
-            _ => None,
-        };
-        let (sel_f1, sel_f2, sel_f3) = (selected_container(), selected_container(), selected_container());
-        let sep = || div().flex_none().w(px(1.)).h(px(14.)).bg(hairline(t));
-        let footer = div()
-            .flex_none()
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .flex()
-            .items_center()
-            .gap(px(2.))
-            .px(px(4.))
-            .py(px(7.))
-            .border_t_1()
-            .border_color(hairline(t))
-            .child(
-                footer_btn("new-folder", "folder-plus", tr!("Folder"))
-                    .tooltip(crate::ui::tooltip(tr!("New folder")))
-                    .on_click(cx.listener(move |sb, _, window, cx| {
-                        let parent = sel_f2.clone();
-                        sb.with_ws(cx, |ws, cx| ws.group_dialog(None, parent, window, cx));
-                    })),
-            )
-            .child(sep())
-            .child(
-                footer_btn("new-gateway", "gateway", "Gateway")
-                    .tooltip(crate::ui::tooltip(tr!("New gateway: VPN, proxy or SSH jump")))
-                    .on_click(cx.listener(move |sb, _, window, cx| {
-                        let folder = sel_f3.clone();
-                        sb.with_ws(cx, |ws, cx| ws.gateway_dialog(None, folder, window, cx));
-                    })),
-            )
-            .child(sep())
-            .child(
-                footer_btn("new-profile", "server", tr!("Connection"))
-                    .tooltip(crate::ui::tooltip(tr!("New connection")))
-                    .on_click(cx.listener(move |sb, _, window, cx| sb.new_profile(sel_f1.clone(), window, cx))),
-            );
+        let footer = self.render_footer(cx);
 
         let search_bar = div()
             .relative()
             .flex()
             .items_center()
-            .px(px(9.))
-            .pt(px(9.))
+            .px(px(10.))
+            .pt(px(10.))
             .pb(px(6.))
             .child(div().flex_1().min_w_0().child(self.search.clone()))
             .when(self.query.is_empty(), |d| {
-                d.child(div().absolute().right(px(15.)).child(crate::ui::kbd("⌘P")))
+                d.child(div().absolute().right(px(16.)).child(crate::ui::kbd("⌘P")))
             })
             .when(!self.query.is_empty(), |d| {
                 d.child(
                     div()
                         .id("clear-search")
                         .absolute()
-                        .right(px(15.))
+                        .right(px(16.))
                         .size(px(20.))
                         .flex()
                         .items_center()
@@ -1850,7 +2311,7 @@ impl Render for Sidebar {
             .map(|(target, pos)| self.render_context_menu(target, pos, cx));
 
         div()
-            .w(px(crate::settings::get().sidebar_width))
+            .w(px(settings.sidebar_width))
             .flex_none()
             .h_full()
             .overflow_hidden()
@@ -1884,9 +2345,13 @@ impl Render for Sidebar {
 
 #[cfg(test)]
 mod tests {
-    use super::{TreeNode, UNGROUPED, fuzzy, tree_rows, watch_signature};
+    use super::{
+        ClickArm, Item, RowSession, SSH_CONFIG, SelectedNode, TreeNode, UNGROUPED, fits_state_word, fuzzy,
+        item_origins, session_of, tree_rows, watch_signature,
+    };
     use crate::gateway::Gateway;
-    use crate::profiles::Group;
+    use crate::profiles::{Group, KindTag, Launch, Profile};
+    use crate::workspace::{OpenSessions, SessionLink, SessionOrigin};
     use std::collections::HashSet;
 
     fn folder(id: &str, parent: Option<&str>) -> Group {
@@ -1998,5 +2463,97 @@ mod tests {
         let same = watch_signature(std::slice::from_ref(&p));
         assert_eq!(edited, same);
         let _ = std::fs::remove_file(&p);
+    }
+
+    fn item(profile: Option<Profile>, name: &str, group: &str) -> Item {
+        Item {
+            name: name.into(),
+            subtitle: String::new(),
+            group: group.into(),
+            folder_path: String::new(),
+            kind: KindTag::Local,
+            profile,
+            launch: Launch::local(),
+        }
+    }
+
+    #[test]
+    fn rows_stand_for_their_sessions() {
+        let p = Profile::new_local(None);
+        let of_p = SessionOrigin::Profile(p.id.clone());
+        let saved = item(Some(p.clone()), "zsh", UNGROUPED);
+        assert_eq!(item_origins(&saved, None), vec![of_p.clone()]);
+        assert_eq!(item_origins(&saved, Some("other")), vec![of_p.clone()]);
+        // The profile shown instead of "Local terminal" also has its shells.
+        assert_eq!(
+            item_origins(&saved, Some(&p.id)),
+            vec![of_p, SessionOrigin::LocalDefault]
+        );
+        let host = item(None, "web", SSH_CONFIG);
+        assert_eq!(item_origins(&host, None), vec![SessionOrigin::SshHost("web".into())]);
+        let generic = item(None, "Local terminal", "");
+        assert_eq!(item_origins(&generic, None), vec![SessionOrigin::LocalDefault]);
+    }
+
+    #[test]
+    fn a_row_adds_its_panes_and_shows_the_worst_link() {
+        use SessionOrigin::*;
+        let mut open = OpenSessions::default();
+        open.open.insert(Profile("p".into()), (2, SessionLink::Up));
+        open.open.insert(LocalDefault, (1, SessionLink::Down));
+        open.active = Some(LocalDefault);
+        assert_eq!(session_of(&open, &[SshHost("web".into())]), RowSession::default());
+        assert_eq!(
+            session_of(&open, &[Profile("p".into())]),
+            RowSession {
+                open: Some((2, SessionLink::Up)),
+                active: false
+            }
+        );
+        assert_eq!(
+            session_of(&open, &[Profile("p".into()), LocalDefault]),
+            RowSession {
+                open: Some((3, SessionLink::Down)),
+                active: true
+            }
+        );
+    }
+
+    #[test]
+    fn later_clicks_act_only_on_the_row_of_the_first() {
+        let (a, b) = (SelectedNode::Profile("a".into()), SelectedNode::Folder("b".into()));
+        let mut arm = ClickArm::default();
+        // A double-click on a row.
+        arm.press(1);
+        assert!(arm.click(&a, 1));
+        arm.press(2);
+        assert!(arm.click(&a, 2));
+        // Its first click changed the list and another row came under the pointer.
+        arm.press(1);
+        assert!(arm.click(&a, 1));
+        arm.press(2);
+        assert!(!arm.click(&b, 2));
+        // The first click landed on a row that opens on a single click.
+        arm.press(1);
+        arm.press(2);
+        assert!(!arm.click(&a, 2));
+        // A new first click on the other row counts again.
+        arm.press(1);
+        assert!(arm.click(&b, 1));
+        arm.press(2);
+        assert!(arm.click(&b, 2));
+    }
+
+    #[test]
+    fn the_state_word_leaves_room_for_the_name() {
+        // Default width: at the root and one level down.
+        assert!(fits_state_word(248., "connecting", 3));
+        assert!(fits_state_word(248. - 14., "connecting", 3));
+        // Narrowest sidebar: the name would vanish.
+        assert!(!fits_state_word(180., "connecting", 3));
+        assert!(!fits_state_word(180., "down", 3));
+        // Short words fit sooner than long ones.
+        assert!(fits_state_word(200., "down", 3));
+        assert!(!fits_state_word(200., "connecting", 3));
     }
 }

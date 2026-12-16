@@ -1,6 +1,6 @@
 //! Single-line text field with full macOS text input (dead keys, accents
-//! popup, IME), clipboard, selection (keyboard and mouse), undo and
-//! password masking.
+//! popup, IME), clipboard, selection (keyboard and mouse), undo, password
+//! masking, an optional leading icon and room for controls drawn over its end.
 
 use std::ops::Range;
 
@@ -38,6 +38,10 @@ pub struct TextInput {
     masked: bool,
     revealable: bool,
     revealed: bool,
+    /// Muted icon before the text (e.g. "search").
+    icon: Option<&'static str>,
+    /// Points kept free after the text, for controls drawn over the field.
+    trailing_room: f32,
     scroll_x: Pixels,
     /// Last painted layout, for mouse hit-testing.
     layout: Option<(ShapedLine, Point<Pixels>)>,
@@ -78,6 +82,8 @@ impl TextInput {
             masked: false,
             revealable: false,
             revealed: false,
+            icon: None,
+            trailing_room: 0.,
             scroll_x: px(0.),
             layout: None,
         }
@@ -97,6 +103,20 @@ impl TextInput {
     /// Adds a subtle eye button on masked fields to toggle visibility.
     pub fn revealable(mut self) -> Self {
         self.revealable = true;
+        self
+    }
+
+    /// Shows a muted icon (by its `src/icons.rs` name) before the text.
+    pub fn with_icon(mut self, name: &'static str) -> Self {
+        self.icon = Some(name);
+        self
+    }
+
+    /// Keeps `room` points free at the end of the field for something the
+    /// owner draws over it (a shortcut hint, a clear button): the text and
+    /// placeholder are cut before it.
+    pub fn with_trailing_room(mut self, room: f32) -> Self {
+        self.trailing_room = room;
         self
     }
 
@@ -570,6 +590,15 @@ impl Render for TextInput {
             tr!("Show password")
         };
 
+        // The text's own area: short of the room kept for controls drawn
+        // over the end of the field, and cut there.
+        let room = self.trailing_room;
+        let text_area = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .when(room > 0., |d| d.mr(px(room)).overflow_hidden());
+
         div()
             .id("text-input")
             .key_context("TextInput")
@@ -596,8 +625,11 @@ impl Render for TextInput {
             .text_size(px(13.))
             .cursor(CursorStyle::IBeam)
             .overflow_hidden()
+            .when_some(self.icon, |d, name| {
+                d.child(crate::ui::icon(name, 13., to_hsla(t.muted)).mr(px(2.)))
+            })
             .child(
-                div().flex_1().min_w_0().h_full().child(
+                text_area.child(
                     canvas(
                         |_, _, _| (),
                         move |bounds, _, window, cx| {

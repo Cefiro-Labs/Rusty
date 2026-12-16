@@ -1,5 +1,6 @@
 //! SSH port forwarding: local (-L), remote (-R) and dynamic SOCKS (-D).
-//! Forwards belong to a tab and are (re)started on every (re)connection.
+//! Forwards belong to a tab and are (re)started on every (re)connection; each
+//! one knows whether it came with the connection or was added in the tab.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -131,6 +132,9 @@ pub struct Entry {
     pub id: u64,
     pub forward: Forward,
     pub status: Status,
+    /// Came with the connection (its profile or `~/.ssh/config`), so every
+    /// tab of it has it; `false` when it was added in this tab only.
+    pub saved: bool,
 }
 
 /// The forwards of one SSH tab.
@@ -149,17 +153,18 @@ impl Forwards {
     pub fn new(list: &[Forward]) -> Arc<Self> {
         let f = Arc::new(Forwards::default());
         for fw in list {
-            f.push(fw.clone());
+            f.push(fw.clone(), true);
         }
         f
     }
 
-    fn push(&self, forward: Forward) -> u64 {
+    fn push(&self, forward: Forward, saved: bool) -> u64 {
         let id = self.next.fetch_add(1, Ordering::Relaxed);
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push(Entry {
             id,
             forward,
             status: Status::Pending,
+            saved,
         });
         id
     }
@@ -224,10 +229,10 @@ impl Forwards {
         }
     }
 
-    /// Add a forward while connected (or for the next connection).
+    /// Add a forward to this tab while connected (or for its next connection).
     pub fn add(self: &Arc<Self>, forward: Forward, handle: Option<SshHandle>) -> Result<(), String> {
         forward.parse()?;
-        let id = self.push(forward.clone());
+        let id = self.push(forward.clone(), false);
         if let Some(h) = handle {
             self.start(id, forward, h);
         }
@@ -497,6 +502,16 @@ mod tests {
         assert_eq!(fw(ForwardKind::Dynamic, "1080").parse().unwrap().bind_port, 1080);
         assert!(fw(ForwardKind::Local, "8080").parse().is_err());
         assert!(fw(ForwardKind::Dynamic, "x").parse().is_err());
+    }
+
+    #[test]
+    fn forwards_know_where_they_came_from() {
+        let f = Forwards::new(&[fw(ForwardKind::Local, "8080:db:5432")]);
+        f.add(fw(ForwardKind::Dynamic, "1080"), None).unwrap();
+        assert!(f.add(fw(ForwardKind::Local, "8080"), None).is_err());
+        let list = f.list();
+        assert_eq!(list.iter().map(|e| e.saved).collect::<Vec<_>>(), [true, false]);
+        assert!(list.iter().all(|e| e.status == Status::Pending));
     }
 
     #[test]

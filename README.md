@@ -27,12 +27,13 @@ Crea `dist/Rusty.app` (con icono). Arrástrala a Aplicaciones. Para desarrollo:
 | ⌘1…⌘9 | Ir a la pestaña N (⌘9 = última) |
 | ⌘P | Buscar host / conectar a `user@host[:puerto]` |
 | ⌘B | Mostrar / ocultar barra lateral |
+| ⌘I | Detalles de la sesión del panel activo (en un escritorio remoto que envía ⌘ como Ctrl, llega al remoto como Ctrl+I) |
 | ⇧⌘F | Panel SFTP de la pestaña SSH activa |
 | ⌘F | Buscar en el terminal (↑/Intro = más antiguo, ↓ = más reciente, Esc cierra) |
 | ⌘↑ / ⌘↓ | Saltar al prompt anterior / siguiente (OSC 133) |
 | ⇧⌘O | Seleccionar la salida del último comando (o clic derecho sobre una salida) |
 | ⌘+ / ⌘- / ⌘0 | Aumentar / reducir / restablecer el tamaño de letra del panel |
-| ⇧⌘L | Activar / desactivar el modo solo lectura del panel |
+| ⇧⌘L | Activar / desactivar el modo solo lectura del panel; en un escritorio remoto, alternar Control remoto / Solo ver |
 | ⌘, | Ajustes |
 | ⌘M / ⌘H / ⌥⌘H | Minimizar / ocultar Rusty / ocultar las demás apps |
 | ⌘C / ⌘V / ⌘A / ⌘K | Copiar / pegar / seleccionar todo / limpiar |
@@ -49,24 +50,60 @@ Crea `dist/Rusty.app` (con icono). Arrástrala a Aplicaciones. Para desarrollo:
   Doble clic en la zona libre de la barra superior para maximizar o restaurar la ventana.
 - Clic derecho en una pestaña: renombrar, color, duplicar, mover a otra ventana o a una
   nueva, cerrar las demás / las de la derecha.
-- Si hay muchas pestañas, la barra se desplaza; la activa siempre queda a la vista. Un punto
-  ámbar en el icono indica que la conexión se está estableciendo y uno rojo que se ha caído.
+- Si hay muchas pestañas, primero se estrechan las demás y después la barra se desplaza; la
+  activa no se estrecha (hasta 200 pt, o lo que quepa si la ventana es muy estrecha) y siempre
+  queda a la vista, también al estrechar la ventana. Un punto ámbar en el icono indica que la
+  conexión se está estableciendo, y una **!** roja que se ha caído o que falla su gateway (en
+  cualquier panel de la pestaña, también en segundo plano). El tooltip de la pestaña muestra
+  el destino, la ruta de gateways y el número de paneles.
+- **Barra superior**: la zona de los semáforos mide lo mismo que la barra lateral y lleva el
+  botón que la muestra u oculta (⌘B). A la derecha: **SFTP** (solo en pestañas SSH, ⇧⌘F), el
+  botón de **dividir** (dividir a la derecha o abajo, maximizar, igualar, panel anterior o
+  siguiente, cerrar panel) y **⋯** con las acciones del panel activo: **Detalles de la
+  sesión…**, modo solo lectura (o **Solo ver** / **Control remoto** en un escritorio remoto),
+  **Editar conexión…** (si el perfil del panel sigue guardado), **Redirecciones de
+  puertos…** (SSH), **Pegado seguro…** y **Ajustes…**. El engranaje de Ajustes solo aparece
+  aquí con la barra lateral oculta.
+- **Barra de estado** bajo los paneles (**Ver › Barra de estado** o Ajustes › Apariencia la
+  muestran u ocultan en todas las ventanas). Sigue al panel con foco: el estado (Local,
+  Conectado, Conectando…, Sin conexión o Finalizada; clic abre los detalles de la sesión), el
+  tipo y la dirección, la ruta de gateways (roja si uno falla o ya no existe, ámbar mientras
+  su VPN conecta; clic abre un menú para editar el gateway, conectar, reconectar o desconectar
+  la VPN y ver sus registros), la carpeta actual y el candado de solo lectura (clic lo
+  alterna).
 - Arrastra el separador entre paneles para cambiar su tamaño, o haz doble clic (o **⌥⌘=**)
   para igualar las divisiones. **⇧⌘↵** maximiza temporalmente el panel activo. Los paneles sin
   foco se atenúan un poco (se desactiva en Ajustes → Apariencia).
-- **Modo solo lectura** (**⇧⌘L** o menú contextual): bloquea teclado, pegado y clics al PTY
-  mientras sigues pudiendo seleccionar, copiar, buscar y hacer scroll.
+- En una pestaña dividida, cada panel tiene una fila de título con su icono, nombre, carpeta
+  (shell local) o dirección, un punto si conecta o se ha caído, un candado si está en solo
+  lectura y **×** para cerrarlo; el panel con foco lleva una franja de color. Clic en la fila
+  enfoca el panel y doble clic lo maximiza.
+- **Detalles de la sesión** (**⌘I** —salvo en un escritorio remoto con «⌘ como Ctrl», donde
+  llega al remoto como Ctrl+I—, Ver › Detalles de la sesión…, **⋯** o clic en el estado de la
+  barra de estado): nombre, tipo y dirección (con **Copiar dirección**), la ruta «Este
+  Mac → gateways → destino», el estado de la conexión, la entrada (escritura, solo lectura o
+  solo ver), el directorio y el perfil, con botones para editar la conexión o el gateway.
+- Sin pestañas, la ventana muestra la bienvenida: **Nueva terminal local** (⌘T), **Buscar o
+  conectar…** (⌘P), **Nueva conexión…** y **Ajustes…** (⌘,); debajo, más discretos, hasta 4
+  conexiones guardadas, los terminales locales (o los shells detectados), **Nueva carpeta…** y
+  el tema actual.
+- **Modo solo lectura** (**⇧⌘L**, menú **⋯**, menú contextual o el candado de la barra de
+  estado): bloquea teclado, pegado y clics al PTY mientras sigues pudiendo seleccionar, copiar,
+  buscar y hacer scroll. Si intentas pegar, un aviso breve lo explica («Solo lectura: pegado
+  bloqueado»). Con la barra de estado oculta, el panel muestra una píldora «Solo lectura».
 - **Pegado seguro**: antes de pegar varias líneas, comandos con salto de línea sin *bracketed
   paste* o texto con secuencias de escape peligrosas (`\e[201~`), Rusty muestra una vista previa
-  para confirmar (**Intro**) o cancelar (**Esc**).
+  con el destino (el panel y su dirección, con la ruta de gateways, o «Este Mac» y el shell) y
+  el número de líneas, para confirmar (**Intro**) o cancelar (**Esc**). **⋯ › Pegado seguro…**
+  pega pasando siempre por esa vista previa.
 - **Progreso y notificaciones**: las barras de progreso OSC 9;4 aparecen en el panel y en su
   pestaña, y las notificaciones OSC 9 / 777 se muestran como notificaciones nativas de macOS.
 - El historial en reposo se comprime automáticamente en segundo plano con LZ4.
 - La barra lateral y el panel SFTP se redimensionan arrastrando su borde.
 - Clic derecho en el terminal: si hay texto seleccionado lo copia (y limpia la selección); si
   no, pega. **⇧ + clic derecho** o **⌘ + clic derecho** abre siempre el menú contextual (copiar,
-  pegar, buscar, dividir, SFTP, limpiar, cerrar); también puede ponerse el menú como acción por
-  defecto en Ajustes → Comportamiento.
+  pegar, buscar, dividir, SFTP, editar la conexión, limpiar, cerrar); también puede ponerse el
+  menú como acción por defecto en Ajustes → Comportamiento.
 - **Integración automática de shell** (`zsh`, `bash` y `fish`, activada por defecto en
   Ajustes → Comportamiento): inyecta seguimiento de carpeta OSC 7 y marcas de prompt OSC 133
   sin modificar `~/.zshrc` ni `~/.bashrc`. Permite saltar entre prompts (**⌘↑** / **⌘↓**),
@@ -75,12 +112,19 @@ Crea `dist/Rusty.app` (con icono). Arrástrala a Aplicaciones. Para desarrollo:
 - **Entrada segura automática**: al escribir contraseñas en un PTY local (`sudo`, `ssh`,
   `passwd`…) o en los prompts de Rusty (SSH, VNC, RDP, VPN), se activa automáticamente el
   *Secure Keyboard Input* de macOS (`EnableSecureEventInput`) y se libera al salir o perder foco.
+  Mientras está activa, el panel muestra la píldora «Entrada segura».
 - Al reabrir Rusty vuelven las ventanas (con su posición y tamaño), pestañas, divisiones y
   **el contenido de la pantalla e historial** (snapshots binarios de `libghostty-vt` en
   `~/.config/rusty/snapshots/`, los shells locales en su carpeta y las SSH reconectadas). Se
   desactiva en Ajustes.
-- Si una conexión SSH, Telnet o serie se cae, la pestaña no se cierra: **R** o **Intro**
-  reconecta y **Esc** cierra la pestaña. Las demás teclas se ignoran.
+- Si una conexión SSH, Telnet, serie, RDP, VNC o Proxmox se cae (o no llega a conectar), el
+  panel no se cierra: una banda al pie explica el motivo y la ruta de gateways, y avisa si la
+  causa es que su VPN está caída o que el gateway ya no existe. **Reconectar** y **Cerrar**
+  funcionan también en modo solo lectura; con el teclado, **R** o **Intro** reconecta y **Esc**
+  cierra el panel (las demás teclas se ignoran). Durante la reconexión automática la banda
+  ofrece **Cancelar**, y en un puerto serie que espera a que vuelva el dispositivo, **Dejar de
+  esperar**. Mientras está caída no se pega nada («Sin conexión: pegado bloqueado») y el menú
+  contextual ofrece **Reconectar**.
 - Antes de cerrar un panel, pestaña o ventana, o de salir, Rusty pregunta si hay un programa
   en marcha en un shell local o una conexión abierta. Se desactiva en Ajustes → Comportamiento.
 
@@ -96,6 +140,15 @@ avisos tras comandos largos, confirmar antes de cerrar y **Option como tecla Met
 ⌥F… envían Esc + tecla, útil en bash, zsh y emacs). Se aplican al momento y se guardan en
 `~/.config/rusty/settings.toml`.
 
+Apariencia y Tipografía comparten una vista previa del terminal, siempre visible sobre la
+página: el tema que eliges (con su gradiente; en modo automático, el del modo Claro u Oscuro
+que estás editando), la fuente, el tamaño, el interlineado, el grosor, el cursor y el
+contraste mínimo. El contraste mínimo está en **Apariencia › Salida del terminal**, junto a un
+recordatorio de que cada conexión puede usar su propio tema, fuente y tamaño en su sección
+Terminal (y cuántas tienen tema propio). En **Apariencia › Ventana** están también **Mostrar la
+barra de estado** y **Usar filas compactas en la barra lateral** (solo el nombre de cada
+conexión; la búsqueda sigue mostrando la dirección).
+
 **Idioma**: la interfaz está en inglés por defecto; en Ajustes › Behavior › Language se cambia
 a español (los menús de la barra se actualizan en un par de segundos).
 
@@ -104,24 +157,43 @@ a español (los menús de la barra se actualizan en un par de segundos).
 La barra lateral muestra tus perfiles en carpetas (que pueden anidarse) y, aparte, los
 `Host` de `~/.ssh/config`.
 
-- **+ Carpeta**, **+ Gateway** y **+ Conexión** abajo (en la carpeta o el gateway
-  seleccionado). Arrastra conexiones, carpetas y gateways para moverlos. Lo plegado se
-  recuerda.
-- Clic derecho en un perfil: conectar, editar, duplicar, color, borrar. En una carpeta:
+- Arriba, el buscador (⌘P) filtra por nombre, dirección o carpeta. Los resultados muestran
+  siempre la dirección y, tras ellos, **SSH · lo escrito** conecta directamente (Intro lo usa
+  si no hay coincidencias; también se llega con ↓ o con un clic).
+- La lista tiene dos secciones: **En este Mac** (terminales locales; clic abre una pestaña) y
+  **Conexiones** (carpetas, gateways y perfiles). Arrastra conexiones, carpetas y gateways
+  para moverlos. Lo plegado se recuerda.
+- Abajo, **Nueva conexión** crea un perfil en la carpeta o el gateway seleccionado (o en el que
+  contiene la conexión seleccionada). Su flecha abre un menú con **Nueva conexión…**, **Nueva
+  carpeta…** y **Nuevo gateway…** (en ese mismo sitio) y **Nueva terminal local…**. El
+  engranaje abre Ajustes.
+- Un punto marca los perfiles con sesión abierta en la ventana: verde si está conectada,
+  ámbar mientras conecta y rojo, con la palabra «caída», si se ha caído. Una franja de color
+  señala la del panel con foco. Clic derecho › **Ir a la sesión abierta** la muestra.
+- Las filas son compactas (una línea; la dirección se ve al pasar el puntero). Desactívalo en
+  Ajustes › Apariencia para ver la dirección bajo el nombre.
+- Clic derecho en un perfil: conectar, editar, duplicar, borrar. En una carpeta:
   nueva conexión, gateway o subcarpeta, renombrar, borrar (su contenido pasa a la carpeta
   superior).
   En un host de `~/.ssh/config`: **Guardar como conexión…**.
-- El editor avisa si cierras con cambios sin guardar.
 - Clic selecciona, doble clic (o Intro) abre una pestaña. ⌘P busca entre todos.
+- En el editor de conexiones, el protocolo se elige junto al nombre, en **General**. A la
+  izquierda solo aparecen las secciones que usa ese protocolo, cada una con un contador de los
+  ajustes que no están por defecto. Bajo **Ubicación** se ve por dónde sale la conexión:
+  directa desde este Mac, por su propio ProxyJump o proxy (SSH, en **Red**), o por la ruta de
+  gateways que hereda de su carpeta (o del servidor Proxmox vinculado).
+- Si algo falla al guardar, el editor salta a su sección y al campo. El puerto va de 1 a
+  65535. **Guardar y conectar** (**Guardar y abrir** en Local) guarda y abre la conexión.
+- El editor avisa si cierras con cambios sin guardar (Cancelar, ×, Esc o ⌘W).
 
 | Tipo | Campos |
 |---|---|
-| Local | shell, argumentos, carpeta inicial, variables de entorno; arranque en su pestaña |
+| Local | shell, argumentos, carpeta inicial, variables de entorno; arranque en su sección |
 | SSH | host (o alias de `~/.ssh/config`), puerto, usuario, autenticación, clave, ProxyJump, guardar contraseña |
 | Telnet | host, puerto |
-| Serie | dispositivo (`/dev/cu.*`, detectados automáticamente), baudios; puerto y texto en sus pestañas |
-| VNC / RDP | host, puerto, usuario, dominio (RDP), guardar contraseña; pantalla y control en sus pestañas |
-| Proxmox VE | host, puerto (`8006`), token API o usuario+contraseña (2FA), nodo, recurso (QEMU/LXC/Nodo), VMID, consola (`noVNC` o `Terminal`) y selector **Cargar VMs…** |
+| Serie | dispositivo (`/dev/cu.*`, detectados automáticamente), baudios; puerto y texto en sus secciones |
+| VNC / RDP | host, puerto, usuario, dominio (RDP), guardar contraseña; pantalla y control en sus secciones |
+| Proxmox VE | host, puerto (`8006`), token API o usuario+contraseña (2FA), nodo, recurso (QEMU/LXC/Nodo), VMID, consola (`noVNC` o `Terminal`) y botón **Detectar VMs compatibles…** |
 
 Se guardan en `~/.config/rusty/profiles.toml`; los hosts del antiguo `config.toml` se
 importan la primera vez.
@@ -139,15 +211,21 @@ para SFTP), Telnet, VNC, RDP y Proxmox VE.
   elegir nada en el editor de la conexión. Clic derecho en un gateway › **Nueva conexión
   aquí…**, **Nuevo gateway aquí…** o **Nueva carpeta aquí…**, o arrastra cosas encima.
   Las carpetas que hay dentro de un gateway también salen por él.
-- **+ Gateway** abajo, o clic derecho › **Nuevo gateway…**. El editor empieza por el tipo:
-  **VPN** o **Salto** (proxy, comando o salto SSH), y debajo los clientes de ese tipo.
+- **Nuevo gateway…** en el menú del botón **Nueva conexión** (abajo en la barra lateral), o
+  clic derecho › **Nuevo gateway…**. El editor tiene, como el de perfiles, sus páginas a la
+  izquierda. En **General** se elige el tipo, **VPN** o **Salto** (proxy, comando o salto
+  SSH), y su cliente. Su apartado **Ruta** muestra dónde cuelga, la cadena completa por la que
+  sale (Este Mac → gateways de fuera → este gateway), cuántas conexiones salen por él (con sus
+  nombres) y, si no puede colgar ahí, por qué.
 - **Gateways anidados**: un gateway dentro de otro sale por él. Por ejemplo, un salto SSH
   dentro de una VPN, o un proxy al que solo se llega desde una máquina de salto. Un gateway
   de tipo comando no puede ir dentro de otro (corre en el Mac), y una VPN tampoco, de
   momento: la VPN arranca en la micro-VM y aún no sabe salir por otro gateway.
 - Dentro de un gateway solo hay conexiones remotas: la terminal local y el puerto serie no
   aparecen al crear una conexión ahí, ni se pueden arrastrar dentro.
-- La pestaña lleva una etiqueta con el nombre del gateway.
+- La barra de estado muestra la ruta de gateways del panel activo (p. ej. `VPN oficina →
+  Bastión`), y el tooltip de la pestaña también. Si un gateway ha desaparecido o su VPN se
+  cae, la pestaña muestra una **!** roja.
 - El nombre del servidor se resuelve en el gateway, nunca con el DNS del Mac.
 - Una conexión cuyo gateway se ha borrado a mano en `profiles.toml` no conecta en directo:
   da error hasta que la mueves. Borrar un gateway desde la barra lateral sube un nivel lo
@@ -172,8 +250,10 @@ de una pequeña máquina virtual Linux propia (Virtualization.framework, solo Ma
 silicon). Así puedes tener a la vez las VPN de varios clientes, aunque usen las mismas
 subredes, y ninguna toca la red del Mac: ni rutas, ni DNS, ni interfaces nuevas.
 
-El editor de cada VPN tiene pestañas, como el de perfiles: **General** (nombre, ubicación,
-color y desconexión por inactividad) y las de cada tipo, con lo que permite el cliente oficial:
+El editor de cada VPN tiene sus páginas a la izquierda, como el de perfiles, y su barra de
+título muestra el cliente y el estado del túnel. **General** tiene el nombre, el tipo y el
+cliente, la desconexión por inactividad, el color y la ubicación con su ruta; el resto son las
+páginas de cada tipo, con lo que permite el cliente oficial:
 
 - *WireGuard* (como la app oficial): **Interfaz** con clave privada (**Generar** crea un
   par nuevo y se muestra la clave pública para copiarla), direcciones, DNS, MTU y puerto;
@@ -181,8 +261,10 @@ color y desconexión por inactividad) y las de cada tipo, con lo que permite el 
   para añadir o quitar. **Importar archivo…** (un `.conf`) o **Pegar** rellena los campos;
   se guarda lo que ves.
 - *OpenVPN* (como OpenVPN Connect): **Perfil** con el `.ovpn` importado o pegado (los
-  archivos que menciona, `ca`, `cert`, `key`, `tls-auth`…, se incorporan), usuario,
-  contraseña y la contraseña de la clave privada si está cifrada. **Conexión** sustituye
+  archivos que menciona, `ca`, `cert`, `key`, `tls-auth`…, se incorporan; **Descartar la
+  importación** deja el que ya estaba guardado, y el usuario y la contraseña de antes si el
+  `.ovpn` traía los suyos), usuario, contraseña y la contraseña de la
+  clave privada si está cifrada. **Conexión** sustituye
   el servidor y el protocolo (UDP/TCP) del perfil, el tiempo de espera, el MTU o ignora el
   IPv6 del servidor. **Seguridad**: TLS mínimo, cifrados antiguos (BF-CBC) y compresión.
 - *Cisco · GlobalProtect · Ivanti…* (openconnect): **Servidor** con el protocolo (Cisco
@@ -211,6 +293,9 @@ color y desconexión por inactividad) y las de cada tipo, con lo que permite el 
   del grupo, usuario y contraseña XAuth, para ASA, Meraki y muchos firewalls). Identidad
   del servidor y local, CA propia o las del sistema y, en **Avanzado**, propuestas IKE y
   ESP, intervalo DPD, MOBIKE y las redes que van por el túnel (vacío: todo).
+- **Registros** (en una VPN ya guardada): el estado del túnel, con el motivo si se ha caído, y
+  lo que registra su cliente en la VM, actualizado cada dos segundos, con **Copiar** y
+  **Todos los registros de la VM…** (disponible cuando no hay cambios sin guardar).
 - **Certificado electrónico**: en *Cisco · GlobalProtect · Ivanti…* (todos sus
   protocolos), *FortiGate*, *IPsec* y *OpenVPN*, **Elegir del Llavero…** lista los
   certificados con clave privada instalados en el Mac (FNMT, el de la empresa…) y usa el
@@ -226,9 +311,11 @@ color y desconexión por inactividad) y las de cada tipo, con lo que permite el 
 - La configuración, las contraseñas, las semillas de token, las claves y los certificados
   se guardan en el **Llavero** (`gateway:<id>`), nunca en `profiles.toml`.
 - La VPN se conecta sola la primera vez que abres un perfil que sale por ella; la pestaña
-  muestra el progreso. La barra lateral indica si está *conectando*, *conectada* o
-  *caída*, y la etiqueta de la pestaña se pone roja si el túnel cae. Clic derecho ›
-  **Desconectar la VPN**.
+  muestra el progreso. La barra lateral lo indica con un punto (verde *conectada*, ámbar
+  *conectando*, rojo *caída*). Si el túnel cae, la ruta de la barra de estado se pone roja y
+  la pestaña muestra una **!**. Clic derecho en la barra lateral, o clic en la ruta de la
+  barra de estado: **Conectar la VPN** / **Reconectar la VPN**, **Desconectar la VPN** y
+  **Registros…**.
 - El menú **Gateways** lista las VPN con su estado para conectarlas (en una pestaña que
   pide el OTP si hace falta y se cierra sola al conectar) o desconectarlas.
 - **Desconectar si no se usa**: en el gateway, el tiempo (15 min, 1 h, 4 h, 8 h o nunca)
@@ -243,7 +330,9 @@ color y desconexión por inactividad) y las de cada tipo, con lo que permite el 
 - La VM arranca en menos de un segundo, usa unos 60 MB de memoria con varias VPN y sigue
   en marcha al cerrar Rusty mientras haya VPN conectadas; sin ellas se apaga sola a los
   diez minutos. **Ajustes › Gateways VPN** muestra su estado, permite apagarla, ver los
-  registros y cambiar procesadores y memoria.
+  registros (uno por cada túnel de la VM, con su estado, además de los de la VM, la consola y
+  la red) y cambiar procesadores y memoria. Los de una VPN concreta se abren también desde su
+  menú contextual o en la página Registros de su editor.
 - La primera vez Rusty descarga la imagen de la VM (unos 39 MB) de las *releases* del
   repositorio y comprueba su SHA-256. Mientras el repositorio sea privado necesita un
   token: el de `gh auth login` o la variable `GITHUB_TOKEN`. También necesita `gvproxy`,
@@ -260,7 +349,7 @@ color y desconexión por inactividad) y las de cada tipo, con lo que permite el 
   terminar la shell: cerrar, cerrar solo si no hubo error o dejarla abierta para leer el
   último mensaje (Intro o Esc la cierra).
 
-### Pestaña Terminal (Local, SSH, Telnet y serie)
+### Sección Terminal (Local, SSH, Telnet y serie)
 
 - **Tema** propio del perfil (por ejemplo, uno rojizo para producción), **fuente** y
   **tamaño de letra**.
@@ -282,14 +371,17 @@ contra `~/.ssh/known_hosts`.
 - **Certificados de host**: si `known_hosts` tiene una línea `@cert-authority` que cubre el
   host, Rusty pide el certificado y lo acepta sin preguntar cuando lo firma esa CA, está en
   vigor y es para ese nombre. Si no, vuelve a la clave normal (y pregunta como siempre).
-- **Redirecciones de puertos** en el perfil o en vivo (clic derecho en el terminal →
+- **Redirecciones de puertos** en el perfil o en vivo (clic derecho en el terminal o **⋯** →
   «Redirecciones de puertos…»):
   - Local `8080:db.interna:5432` (como `ssh -L`)
   - Remota `9000:localhost:3000` (como `ssh -R`)
   - SOCKS `1080` (como `ssh -D`; SOCKS4/4a/5)
 
   Se rearrancan al reconectar. También se leen `LocalForward`, `RemoteForward` y
-  `DynamicForward` de `~/.ssh/config`.
+  `DynamicForward` de `~/.ssh/config`. En el diálogo en vivo cada redirección indica si está
+  **Guardada** (viene del perfil o de `~/.ssh/config` y la arrancan todas sus pestañas) o es
+  **Solo esta pestaña** (añadida en vivo; desaparece al cerrarla), su estado (activa,
+  arrancando, al conectar) y, si falla, el error justo debajo.
 - **Reenviar el agente** (`ForwardAgent`) y **X11** (`ForwardX11`; necesita XQuartz).
 - **Proxy**: SOCKS5 o HTTP CONNECT (`[usuario:clave@]host:puerto`) o un comando
   (`ProxyCommand`, con `%h %p %r`), también desde `~/.ssh/config`.
@@ -332,32 +424,41 @@ solo ver), el puntero local de macOS se oculta para ver únicamente el del escri
 Las pestañas, divisiones y la restauración de sesión funcionan igual que con un terminal.
 
 - **RDP**: TLS + NLA (CredSSP/NTLM). La primera vez muestra la huella SHA-256 de la clave
-  del servidor y la recuerda en `~/.config/rusty/rdp_known_hosts`. En la pestaña
-  **Opciones** del perfil:
+  del servidor y la recuerda en `~/.config/rusty/rdp_known_hosts`. En sus secciones del
+  perfil (cada una con **Restablecer esta sección**):
   - **Pantalla**: resolución ajustada a la ventana (y que la sigue al redimensionar) o fija
     (1280×720 … 3840×2160, o personalizada), optimizar para Retina, escala de Windows
     (automática o 100–300 %) y calidad del color (32, 24, 16 o 15 bits).
-  - **Dispositivos y sonido**: portapapeles de texto bidireccional, solo de ida, solo de
+  - **Dispositivos**: portapapeles de texto bidireccional, solo de ida, solo de
     vuelta o desactivado; sonido en este Mac o sin sonido; micrófono del Mac; una carpeta
     del Mac como unidad en Windows; imprimir en la impresora predeterminada del Mac.
   - **Experiencia**: velocidad de la conexión (ajusta las casillas), fondo de escritorio,
     suavizado de fuentes, composición, arrastre con contenido, animaciones, estilos
     visuales, sombra del puntero y compresión.
-  - **Teclado y ratón**: distribución del teclado de Windows e intercambiar botones.
-  - **Sesión**: reconectar solo si se corta (Esc lo cancela).
+  - **Teclado**: distribución del teclado de Windows, intercambiar botones del ratón
+    y reconectar solo si se corta (Esc lo cancela).
 - **VNC**: contraseña VNC, o usuario y contraseña de macOS para la «Compartición de pantalla»
   de otro Mac (autenticación ARD). Codificaciones Tight (JPEG), ZRLE, TRLE, CopyRect y Raw.
   - **Pantalla**: ajustar a la ventana o tamaño real (la imagen se desplaza con el puntero),
     millones o miles de colores (16 bits, más rápido) y dibujar el puntero aquí, sin retraso.
-  - **Control**: solo ver, portapapeles (en los dos sentidos, solo hacia el remoto, solo
-    hacia el Mac o ninguno; lo copiado en el Mac pasa al hacer clic), enviar ⌘ como Ctrl
-    para PC o Linux, compartir la sesión con otros visores y reconectar sola.
+  - **Control**: solo ver (cómo empieza; ⇧⌘L lo cambia en caliente), portapapeles (en los
+    dos sentidos, solo hacia el remoto, solo hacia el Mac o ninguno; lo copiado en el Mac
+    pasa al hacer clic), enviar ⌘ como Ctrl para PC o Linux, compartir la sesión con otros
+    visores y reconectar sola.
 - Teclado: el texto (con tildes, ñ y teclas muertas) va como texto; las teclas especiales y
   ⌃+tecla como teclas. ⌘V pega el portapapeles en el remoto; **⇧⌘V** teclea siempre el
   portapapeles carácter a carácter (cancelable con **Esc**); **⌥ + arrastrar** o **⇧⌘C**
   copia texto de la pantalla mediante **OCR nativo (Apple Vision)**; el resto de atajos con ⌘
-  siguen siendo de Rusty. Una barra flotante discreta en la esquina superior derecha ofrece
-  acceso rápido a **Pegar**, **Copiar texto** y **Ctrl+Alt+Del**.
+  siguen siendo de Rusty. Una barra sobre la imagen (sin taparla) ofrece **Copiar texto**
+  (OCR, ⇧⌘C), **Pegar** (⇧⌘V; mientras teclea pasa a **Detener pegado** y un aviso indica en
+  qué escritorio está tecleando), **Ctrl+Alt+Supr** y, si el panel se abrió desde un perfil,
+  un botón para editar la conexión (mientras el perfil siga guardado).
+- **Control remoto / Solo ver**: **⇧⌘L**, el menú **⋯** o el candado de la barra de estado
+  cambian en caliente entre controlar el escritorio y solo mirarlo, sin guardarlo en el
+  perfil (la opción «Solo ver» del perfil VNC solo fija cómo empieza). En solo ver no llega al
+  remoto nada del teclado, el ratón ni el portapapeles; Pegar y Ctrl+Alt+Supr se ocultan y el
+  OCR sigue funcionando. Con la barra de estado oculta, el conmutador está en la barra del
+  escritorio.
 - La contraseña se puede guardar en el Llavero.
 
 ### Proxmox VE (`Servidor / Clúster`, `Máquina`, `noVNC` y `termproxy`)
@@ -369,11 +470,19 @@ compatibles con gateways (VPN, salto SSH, proxy), en **dos modos**:
   - Detecta automáticamente si el destino es un **servidor único** o un **clúster multinodo**
     (mostrando nombre del clúster, quórum, estado por nodo y guardando los demás nodos como
     respaldo automático en caso de caída).
-  - Abre una **pestaña Dashboard interactiva** que separa las máquinas **encendidas** (listas
-    para conectar en 1 clic, con soporte para abrir en panel dividido con `⌥+clic`) de las
-    **apagadas**, permitiendo **Encender**, **Encender y conectar** (espera al arranque y abre
-    la consola sola), **Reiniciar**, **Apagar (ACPI)**, abrir el **Shell del nodo** o guardar
-    cualquier máquina como perfil vinculado (**+ Perfil**).
+  - Abre una **pestaña Dashboard interactiva**. La cabecera resume el servidor o el clúster
+    (nodos en línea, quórum y dirección) y ofrece **Shell del nodo** (`⌥+clic` lo abre en un
+    panel dividido). Los filtros quedan fijos sobre la lista: **Todas / Encendidas /
+    Apagadas** con contadores, nodos del clúster, **Incompatibles** y búsqueda por nombre,
+    VMID, nodo o vídeo.
+  - Cada máquina ocupa una fila con nombre, tipo · VMID, uso de CPU y memoria, nodo y estado,
+    y muestra una sola acción: **Conectar · noVNC/Terminal** si está encendida (`⌥+clic` la
+    abre en un panel dividido) o **Encender** / **Reanudar** si no. El botón **⋯** o el clic
+    derecho abren el resto: **Encender y conectar** (espera al arranque y abre la consola
+    sola), **Abrir en una división**, el otro modo de consola de las VMs híbridas, **Guardar
+    como perfil** (perfil vinculado) y **Reiniciar…** / **Apagar…**, que piden confirmación
+    indicando la máquina, su VMID y su nodo. Mientras una acción está en curso, la fila lo
+    indica (Arrancando…, Apagando…, Reiniciando…).
 - **Modo Máquina específica**:
   - Puedes vincularla a un perfil **Servidor / Clúster** ya guardado (heredando host, puerto,
     token del Llavero, nodos de respaldo y gateway sin duplicar credenciales) o introducir
@@ -389,7 +498,8 @@ compatibles con gateways (VPN, salto SSH, proxy), en **dos modos**:
   - Inspecciona `vga`, `serial0` y `cmode` de cada máquina y elige automáticamente **noVNC**
     (gráfico, incluyendo `std`/`virtio`/`vmware`/`qxl`) o **Terminal nativo (`termproxy`)**
     (para `vga: serial0`, `vga: none + serial0`, contenedores LXC y shell de nodo). En VMs
-    híbridas (`vga` + `serial0`) ofrece ambos modos con cambio rápido.
+    híbridas (`vga` + `serial0`) ofrece ambos modos (en el Dashboard, el otro está en el menú
+    **⋯**).
   - En **noVNC**, resuelve el problema clásico de copiar y pegar mediante **pegado tecleado
     con cadencia** (**⌘V** / **⇧⌘V**, que funciona en BIOS, GRUB, TTY de Linux y pantallas de
     login sin agentes instalados, cancelable con **Esc**), portapapeles RFB cuando hay agente,
@@ -406,20 +516,30 @@ archivos y los envía. El progreso sale en el propio terminal; ⌃C cancela.
 
 ## SFTP
 
-⇧⌘F o el botón «SFTP». El panel sigue a la pestaña activa y reutiliza su conexión SSH ya
-autenticada (también tras reconectar); si la pestaña aún está conectando, espera.
+⇧⌘F o el botón «SFTP» de la barra superior lo abren y lo cierran; la **×** de su cabecera
+(«nombre · SFTP») también lo cierra. El panel sigue a la pestaña activa y reutiliza su
+conexión SSH ya autenticada (también tras reconectar); si la pestaña aún está conectando,
+espera.
 
-- Abre en la carpeta del terminal si se conoce; **⌖** vuelve a ella, **⌂** a la de inicio.
-  La ruta se puede escribir. **.\*** muestra ocultos.
-- Clic selecciona; doble clic entra en la carpeta o descarga el archivo a Descargas
-  («Mostrar» lo enseña en Finder). Clic derecho o **⋯**: editar en local, descargar
-  (también carpetas), renombrar/mover, permisos, copiar ruta, borrar (carpetas incluidas).
+- Abre en la carpeta del terminal si se conoce. Junto a la ruta, que se puede escribir:
+  **←** carpeta superior, **⌂** carpeta de inicio y **⌖** la carpeta del terminal.
+- **Subir** abre un selector que admite archivos y carpetas a la vez; también puedes
+  arrastrarlos desde Finder. **Nueva carpeta** crea una. A la derecha, el **ojo** muestra u
+  oculta los archivos ocultos y **↻** actualiza.
+- Clic selecciona (un clic en el hueco de la lista quita la selección); doble clic entra en la
+  carpeta o descarga el archivo a Descargas. Abajo, una barra actúa sobre lo seleccionado y
+  queda atenuada si no hay nada: **Descargar** (o **Descargar carpeta**; descargar quita la
+  selección), copiar la ruta (avisa con «Ruta copiada») y **⋯**, el mismo menú que el clic
+  derecho: editar en local, descargar (también carpetas), renombrar/mover, permisos, copiar
+  ruta y borrar (carpetas incluidas).
 - **Editar en local** abre el archivo con tu editor y lo sube cada vez que guardas.
-- Botones de la cabecera: subir archivos, subir una carpeta, nueva carpeta y actualizar
-  (pasa el ratón por encima para ver qué hace cada uno). También puedes arrastrar desde
-  Finder.
-- Las transferencias muestran velocidad y tiempo restante; **Limpiar** quita las terminadas.
-- En la pestaña **Archivos** del perfil SSH: carpeta remota al abrir, carpeta para las
+- Las transferencias quedan fijas al pie, con el host en su cabecera (al pasar el puntero por
+  un nombre se ven el host y la ruta remota): porcentaje, velocidad, tiempo restante y **×**
+  para cancelar. **Mostrar en el Finder** enseña una descarga terminada; **Borrar** quita las
+  terminadas.
+- Si una operación falla, el error queda en una barra bajo la lista hasta que la cierras o se
+  vuelve a cargar la lista.
+- En la sección **Archivos** del perfil SSH: carpeta remota al abrir, carpeta para las
   descargas, mostrar ocultos, qué hacer si el archivo ya existe (preguntar, sobrescribir,
   saltar o solo si es más nuevo), conservar fecha y permisos, y cuántos archivos copiar a
   la vez dentro de una carpeta.

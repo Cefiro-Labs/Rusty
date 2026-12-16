@@ -1,14 +1,17 @@
-//! Logs of the gateway micro-VM shown inside the app: what a VPN client
-//! logged for one gateway, the daemon that runs the VM, the VM's console and
-//! its network helper. Refreshed every two seconds while open.
+//! Logs of the gateway micro-VM shown inside the app: what the VPN client of
+//! each tunnel in the VM logged (one source per tunnel, with its live state),
+//! the daemon that runs the VM, the VM's console and its network helper.
+//! Refreshed every two seconds while open.
 
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
-use crate::theme::{theme, to_hsla};
+use crate::theme::{Theme, accent_text, theme, to_hsla};
 use crate::ui::ButtonKind;
+use crate::vmd::TunnelState;
 use crate::workspace::Workspace;
 
 /// Lines kept from each log file.
@@ -52,7 +55,49 @@ impl Source {
     }
 }
 
+/// The tunnels in the VM now, `(gateway id, name)` sorted by name; a gateway
+/// that is gone from the profiles shows its id. Blocking: the VM answers over
+/// a socket, so call it off the UI thread.
+fn vm_tunnels() -> Vec<(String, String)> {
+    let tunnels = crate::vmd::active_tunnels();
+    if tunnels.is_empty() {
+        return Vec::new();
+    }
+    let names: HashMap<String, String> = crate::profiles::Store::load()
+        .map(|s| s.gateways.into_iter().map(|g| (g.id, g.name)).collect())
+        .unwrap_or_default();
+    let mut seen = HashSet::new();
+    let mut out: Vec<(String, String)> = tunnels
+        .into_iter()
+        .filter(|(id, _)| seen.insert(id.clone()))
+        .map(|(id, _)| {
+            let name = names
+                .get(&id)
+                .filter(|n| !n.trim().is_empty())
+                .cloned()
+                .unwrap_or_else(|| id.clone());
+            (id, name)
+        })
+        .collect();
+    out.sort_by_key(|(_, name)| name.to_lowercase());
+    out
+}
+
+/// Dot and tooltip of a tunnel's source, as the sidebar shows its gateway.
+fn tunnel_dot(state: &TunnelState, t: &Theme) -> (Option<Hsla>, String) {
+    match state {
+        TunnelState::Up => (Some(to_hsla(t.ansi[2])), tr!("connected").into()),
+        TunnelState::Connecting => (Some(to_hsla(t.ansi[3])), tr!("connecting").into()),
+        TunnelState::Down(reason) if !reason.is_empty() => {
+            (Some(to_hsla(t.ansi[1])), format!("{}: {reason}", tr!("down")))
+        }
+        TunnelState::Down(_) => (Some(to_hsla(t.ansi[1])), tr!("down").into()),
+        TunnelState::Off => (None, tr!("disconnected").into()),
+    }
+}
+
 pub struct LogsDialog {
+    title: SharedString,
     sources: Vec<Source>,
     current: usize,
     /// `None` until the first read, then `Some(None)` when there is no log.
@@ -62,6 +107,9 @@ pub struct LogsDialog {
     follow: bool,
     /// The log was just copied: the button says so for a moment.
     copied: bool,
+    /// Tunnel states last drawn ([`crate::vmd::generation`]), so the dots of
+    /// the sources follow them.
+    generation: u64,
     /// Holds the keyboard while the logs are open, so Esc closes them and
     /// nothing typed reaches the terminal behind.
     focus: FocusHandle,
@@ -69,12 +117,16 @@ pub struct LogsDialog {
 }
 
 /// Open the logs over this window's workspace, on the log of gateway
-/// `(id, name)` when one is given.
+/// `(id, name)` when one is given. The other tunnels in the VM are listed too.
 pub fn open(gateway: Option<(String, String)>, window: &mut Window, cx: &mut App) {
     let Some(Some(ws)) = window.root::<Workspace>() else {
         return;
     };
     let dialog = cx.new(|cx| {
+        let title: SharedString = match &gateway {
+            Some((_, name)) => tr!("Logs · {}", name).into(),
+            None => tr!("Logs").into(),
+        };
         let mut sources: Vec<Source> = gateway.map(|(id, name)| Source::Tunnel(id, name)).into_iter().collect();
         sources.extend([Source::Daemon, Source::Console, Source::Network]);
         let poll = cx.spawn(async move |this, cx| {
@@ -82,22 +134,37 @@ pub fn open(gateway: Option<(String, String)>, window: &mut Window, cx: &mut App
                 let Ok(source) = this.update(cx, |d: &mut LogsDialog, _| d.sources[d.current].clone()) else {
                     break;
                 };
-                let lines = cx.background_executor().spawn(async move { source.read() }).await;
-                if this.update(cx, |d: &mut LogsDialog, cx| d.show(lines, cx)).is_err() {
+                let read = source.clone();
+                let lines = cx.background_executor().spawn(async move { read.read() }).await;
+                let shown = this.update(cx, |d: &mut LogsDialog, cx| {
+                    // Another source may have been picked meanwhile.
+                    if d.sources[d.current] == source {
+                        d.show(lines, cx);
+                    }
+                    d.sync_states(cx);
+                });
+                if shown.is_err() {
                     break;
                 }
                 cx.background_executor().timer(Duration::from_secs(2)).await;
             }
         });
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_executor().spawn(async { vm_tunnels() }).await;
+            let _ = this.update(cx, |d: &mut LogsDialog, cx| d.add_tunnels(found, cx));
+        })
+        .detach();
         let focus = cx.focus_handle();
         window.focus(&focus);
         LogsDialog {
+            title,
             sources,
             current: 0,
             lines: None,
             scroll: ScrollHandle::new(),
             follow: true,
             copied: false,
+            generation: crate::vmd::generation(),
             focus,
             _poll: poll,
         }
@@ -120,6 +187,43 @@ impl LogsDialog {
         }
     }
 
+    /// Redraw when a tunnel changed state.
+    fn sync_states(&mut self, cx: &mut Context<Self>) {
+        let generation = crate::vmd::generation();
+        if generation != self.generation {
+            self.generation = generation;
+            cx.notify();
+        }
+    }
+
+    /// One source per tunnel `found` in the VM, after those already listed;
+    /// the selected source stays selected.
+    fn add_tunnels(&mut self, found: Vec<(String, String)>, cx: &mut Context<Self>) {
+        let new: Vec<Source> = found
+            .into_iter()
+            .filter(|(id, _)| {
+                !self
+                    .sources
+                    .iter()
+                    .any(|s| matches!(s, Source::Tunnel(known, _) if known == id))
+            })
+            .map(|(id, name)| Source::Tunnel(id, name))
+            .collect();
+        if new.is_empty() {
+            return;
+        }
+        let at = self
+            .sources
+            .iter()
+            .take_while(|s| matches!(s, Source::Tunnel(..)))
+            .count();
+        if self.current >= at {
+            self.current += new.len();
+        }
+        self.sources.splice(at..at, new);
+        cx.notify();
+    }
+
     fn select(&mut self, i: usize, cx: &mut Context<Self>) {
         if i == self.current {
             return;
@@ -129,9 +233,10 @@ impl LogsDialog {
         self.copied = false;
         let source = self.sources[i].clone();
         cx.spawn(async move |this, cx| {
-            let lines = cx.background_executor().spawn(async move { source.read() }).await;
+            let read = source.clone();
+            let lines = cx.background_executor().spawn(async move { read.read() }).await;
             let _ = this.update(cx, |d, cx| {
-                if d.current == i {
+                if d.sources[d.current] == source {
                     d.show(lines, cx);
                 }
             });
@@ -164,16 +269,35 @@ impl Focusable for LogsDialog {
 impl Render for LogsDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
-        let tabs = self
+        // Tunnels first, each with the state of its VPN; then the VM's own logs.
+        let tunnels = self
             .sources
             .iter()
-            .enumerate()
-            .fold(div().flex().flex_wrap().gap(px(6.)), |d, (i, s)| {
-                d.child(
-                    crate::ui::chip(("log-src", i), s.label(), i == self.current)
-                        .on_click(cx.listener(move |d, _, _, cx| d.select(i, cx))),
-                )
-            });
+            .take_while(|s| matches!(s, Source::Tunnel(..)))
+            .count();
+        let mut chips = div()
+            .flex_none()
+            .px(px(16.))
+            .pt(px(12.))
+            .pb(px(10.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.));
+        for (i, s) in self.sources.iter().enumerate() {
+            if i == tunnels && tunnels > 0 {
+                chips = chips.child(crate::ui::vsep());
+            }
+            let mut chip = crate::ui::chip(("log-src", i), s.label(), i == self.current);
+            if let Source::Tunnel(id, _) = s {
+                let (dot, tip) = tunnel_dot(&crate::vmd::state(id), t);
+                chip = chip
+                    .gap(px(6.))
+                    .child(crate::ui::status_dot(dot, 7.))
+                    .tooltip(crate::ui::tooltip(tip));
+            }
+            chips = chips.child(chip.on_click(cx.listener(move |d, _, _, cx| d.select(i, cx))));
+        }
 
         let body = match &self.lines {
             None => div().text_color(to_hsla(t.muted)).child(tr!("Loading…")),
@@ -202,24 +326,12 @@ impl Render for LogsDialog {
                     cx.stop_propagation();
                 }
             })
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(16.))
-                    .pt(px(14.))
-                    .pb(px(10.))
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .child(
-                        div()
-                            .flex_none()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(tr!("Logs")),
-                    )
-                    .child(tabs),
-            )
+            .child(crate::ui::sheet_title_bar(
+                "gateway",
+                self.title.clone(),
+                crate::ui::sheet_close_btn("log-x").on_click(|_, window, cx| crate::ui::close_active_modal(window, cx)),
+            ))
+            .child(chips)
             .child(
                 div()
                     .id("log-lines")
@@ -243,15 +355,31 @@ impl Render for LogsDialog {
             .child(
                 crate::ui::sheet_footer()
                     .when_some(text, |d, text| {
-                        d.child(
-                            crate::ui::btn(
-                                "log-copy",
-                                if copied { tr!("Copied!") } else { tr!("Copy") },
-                                ButtonKind::Ghost,
-                            )
-                            .when(copied, |b| b.text_color(to_hsla(t.accent)))
-                            .on_click(cx.listener(move |d, _, _, cx| d.copy(text.clone(), cx))),
-                        )
+                        let button = if copied {
+                            // Built by hand so the check takes the accent too, and
+                            // no hover recolour hides it under the pointer.
+                            div()
+                                .id("log-copy")
+                                .flex_none()
+                                .px(px(12.))
+                                .h(px(29.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(6.))
+                                .whitespace_nowrap()
+                                .rounded(px(6.))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .text_color(accent_text(t))
+                                .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                                .child(crate::ui::icon("check", 14., accent_text(t)))
+                                .child(tr!("Copied!"))
+                        } else {
+                            crate::ui::btn_icon("log-copy", "clipboard", tr!("Copy"), ButtonKind::Ghost)
+                        };
+                        d.child(button.on_click(cx.listener(move |d, _, _, cx| d.copy(text.clone(), cx))))
                     })
                     .child(div().flex_1())
                     .child(

@@ -997,26 +997,30 @@ pub fn chrome_bg(t: &Theme) -> Hsla {
     }
 }
 
-/// High-contrast foreground color on top of `t.accent`.
-pub fn on_accent(t: &Theme) -> Hsla {
-    let lum = 0.2126 * (t.accent.r as f32) + 0.7152 * (t.accent.g as f32) + 0.0722 * (t.accent.b as f32);
-    if lum > 155.0 {
-        Rgba {
-            r: 0.07,
-            g: 0.08,
-            b: 0.11,
-            a: 1.0,
-        }
-        .into()
+/// Dark text drawn on light accents (primary buttons, highlighted menu items).
+const ON_ACCENT_DARK: Rgb = Rgb { r: 18, g: 20, b: 28 };
+const ON_ACCENT_LIGHT: Rgb = Rgb { r: 255, g: 255, b: 255 };
+
+/// Text color on top of `t.accent`: the dark text or white, whichever has
+/// the higher WCAG contrast ratio against the accent.
+pub fn on_accent_rgb(t: &Theme) -> Rgb {
+    if contrast_ratio(ON_ACCENT_DARK, t.accent) >= contrast_ratio(ON_ACCENT_LIGHT, t.accent) {
+        ON_ACCENT_DARK
     } else {
-        Rgba {
-            r: 1.0,
-            g: 1.0,
-            b: 1.0,
-            a: 1.0,
-        }
-        .into()
+        ON_ACCENT_LIGHT
     }
+}
+
+/// High-contrast foreground color on top of `t.accent` (see [`on_accent_rgb`]).
+pub fn on_accent(t: &Theme) -> Hsla {
+    to_hsla(on_accent_rgb(t))
+}
+
+/// The accent for small text and icons drawn on chrome (`t.surface`): lifted
+/// just enough to reach WCAG AA (4.5:1) in themes whose accent is too dim or
+/// too pale for text.
+pub fn accent_text(t: &Theme) -> Hsla {
+    to_hsla(ensure_min_contrast(t.accent, t.surface, 4.5))
 }
 
 /// Profile color names -> theme colors.
@@ -1085,6 +1089,43 @@ mod tests {
                 let c = contrast(t.muted, bg);
                 assert!(c >= 4.5, "{}: muted on {what} is {c:.2}", t.name);
             }
+        }
+    }
+
+    /// Text on the accent (primary buttons…) takes whichever of the dark
+    /// text or white reads better on it.
+    #[test]
+    fn on_accent_picks_the_higher_contrast() {
+        for t in THEMES {
+            let chosen = on_accent_rgb(t);
+            let other = if chosen == ON_ACCENT_DARK {
+                ON_ACCENT_LIGHT
+            } else {
+                ON_ACCENT_DARK
+            };
+            assert!(
+                contrast_ratio(chosen, t.accent) >= contrast_ratio(other, t.accent),
+                "{}: on_accent {:?} reads worse than {:?}",
+                t.name,
+                chosen,
+                other
+            );
+        }
+        // Rusty's orange takes dark text (white was only 3.2:1).
+        let rusty = THEMES.iter().find(|t| t.name == "Rusty").unwrap();
+        assert_eq!(on_accent_rgb(rusty), ON_ACCENT_DARK);
+    }
+
+    #[test]
+    fn accent_text_reaches_aa_on_chrome() {
+        for t in THEMES {
+            let c = ensure_min_contrast(t.accent, t.surface, 4.5);
+            assert!(
+                contrast_ratio(c, t.surface) >= 4.5,
+                "{}: {:.2}",
+                t.name,
+                contrast_ratio(c, t.surface)
+            );
         }
     }
 

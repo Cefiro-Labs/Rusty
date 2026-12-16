@@ -1,13 +1,23 @@
-//! Settings sheet (⌘,) with macOS-native left navigation rail, grouped cards,
-//! live ANSI typography preview, and instant apply.
+//! Settings sheet (⌘,): a title bar, the left navigation rail, grouped cards
+//! and instant apply (no Save button). Appearance and Typography share a
+//! terminal preview, kept in view above the scrolling page (in a short window,
+//! at the top of the page), drawn the way the terminal draws: the theme being
+//! chosen (with its gradient), the font, size, line height, weight, cursor
+//! and minimum contrast.
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
 use crate::settings::{self, CursorKind, FontWeightChoice, RightClick, Settings};
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{THEMES, hairline, hairline_strong, is_light, surface_elevated, theme, to_hsla};
+use crate::theme::{
+    Rgb, THEMES, Theme, ensure_min_contrast, hairline, hairline_strong, is_light, surface_elevated, theme, to_hsla,
+};
 use crate::ui::{self, ButtonKind};
+
+/// Window height (points) from which the preview stays pinned above the page;
+/// below it the sheet is too short and the preview scrolls with the page.
+const PINNED_PREVIEW_MIN_H: f32 = 560.;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -89,6 +99,8 @@ pub struct SettingsDialog {
     vm: VmState,
     vm_busy: bool,
     vm_error: Option<String>,
+    /// Saved connections with a theme of their own (read when the sheet opens).
+    profile_themes: usize,
     focus: FocusHandle,
     _sub: Subscription,
     _vm_poll: Task<()>,
@@ -219,6 +231,119 @@ fn stepper(
         .child(step_btn(format!("{id}-plus").into(), "plus").on_click(move |_, _, cx| plus(cx)))
 }
 
+/// The theme the Appearance page is choosing: with automatic light/dark,
+/// the one of the macOS mode being edited; otherwise the app's.
+fn edited_theme(st: &Settings, slot: ThemeSlot) -> &'static Theme {
+    let name = match (st.auto_theme, slot) {
+        (false, _) => return theme(),
+        (true, ThemeSlot::Dark) => &st.dark_theme,
+        (true, ThemeSlot::Light) => &st.light_theme,
+    };
+    THEMES.iter().find(|th| th.name == *name).unwrap_or_else(theme)
+}
+
+/// A few lines of terminal output drawn like the terminal draws them with
+/// `th` and the settings `st`: the theme's gradient behind, the font, size,
+/// line height and weight, the cursor shape, and every text color raised to
+/// the minimum contrast.
+fn terminal_preview(th: &'static Theme, st: &Settings) -> Div {
+    let size = st.font_size;
+    let ink = |c: Rgb| to_hsla(ensure_min_contrast(c, th.background, st.minimum_contrast));
+    let span = |text: &'static str, c: Rgb| div().flex_none().text_color(ink(c)).child(text);
+    // Roughly one cell of a monospaced font between the words.
+    let line = || {
+        div()
+            .flex()
+            .items_center()
+            .gap(px((size * 0.6).round()))
+            .whitespace_nowrap()
+    };
+    let cursor = match st.cursor {
+        CursorKind::Block => div().w(px((size * 0.6).round())).h(px(size)).bg(to_hsla(th.cursor)),
+        CursorKind::Beam => div().w(px(2.)).h(px(size)).bg(to_hsla(th.cursor)),
+        CursorKind::Underline => div()
+            .w(px((size * 0.6).round()))
+            .h(px(size))
+            .flex()
+            .items_end()
+            .child(div().w_full().h(px(2.)).bg(to_hsla(th.cursor))),
+    };
+    let gradient = th.gradient.and_then(crate::gradients::by_id).map(|preset| {
+        let paint = crate::gradients::GradientPaint {
+            preset,
+            dir: st.gradient_direction,
+            with_effect: st.gradient_effect,
+            base_bg: th.background,
+            intensity: st.gradient_intensity,
+            scale: 0.55,
+        };
+        div().absolute().inset_0().child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, _, window, cx| crate::gradients::paint_gradient(bounds, paint, window, cx),
+            )
+            .size_full(),
+        )
+    });
+    div()
+        .relative()
+        .w_full()
+        .max_h(px(160.))
+        .overflow_hidden()
+        .rounded(px(10.))
+        .border_1()
+        .border_color(hairline_strong(theme()))
+        .bg(to_hsla(th.background))
+        .children(gradient)
+        .child(
+            div()
+                .relative()
+                .px(px(16.))
+                .py(px(12.))
+                .flex()
+                .flex_col()
+                .font_family(SharedString::from(settings::resolved_font_family(&st.font_family)))
+                .font_weight(st.font_weight.to_gpui())
+                .text_size(px(size))
+                .line_height(px((size * st.line_height).round()))
+                .child(
+                    line()
+                        .child(span("deploy@web-01", th.ansi[2]))
+                        .child(span("~/srv/app", th.ansi[4]))
+                        .child(span("(main)", th.ansi[5]))
+                        .child(span("$ git status -sb", th.foreground)),
+                )
+                .child(
+                    line()
+                        .child(span("M", th.ansi[3]))
+                        .child(span("src/main.rs", th.foreground))
+                        .child(span("A", th.ansi[2]))
+                        .child(span("docs/notes.md", th.foreground))
+                        .child(span("??", th.ansi[1]))
+                        .child(span("tmp/", th.ansi[8])),
+                )
+                .child(
+                    line()
+                        .child(span("error:", th.ansi[1]))
+                        .child(span("connection refused", th.foreground))
+                        .child(span("# retry in 5 s", th.ansi[8])),
+                )
+                .child(
+                    line()
+                        .child(span("0O 1lI {} [] () → ñ áéíóú", th.foreground))
+                        .child(span("selected", th.foreground).bg(to_hsla(th.selection)))
+                        .child(cursor),
+                )
+                .child(
+                    div().pt(px(6.)).flex().gap(px(3.)).children(
+                        th.ansi
+                            .iter()
+                            .map(|c| div().w(px(14.)).h(px(6.)).rounded(px(2.)).bg(to_hsla(*c))),
+                    ),
+                ),
+        )
+}
+
 fn query_vm_state() -> VmState {
     let Some(st) = crate::vmd::status() else {
         return VmState::Off;
@@ -333,6 +458,21 @@ impl SettingsDialog {
                 cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
             }
         });
+        cx.spawn(async move |this, cx| {
+            let n = cx
+                .background_executor()
+                .spawn(async {
+                    crate::profiles::Store::load()
+                        .map(|s| s.profiles.iter().filter(|p| !p.terminal.theme.is_empty()).count())
+                        .unwrap_or(0)
+                })
+                .await;
+            let _ = this.update(cx, |d, cx| {
+                d.profile_themes = n;
+                cx.notify();
+            });
+        })
+        .detach();
         Self {
             tab,
             theme_filter: ThemeFilter::All,
@@ -348,6 +488,7 @@ impl SettingsDialog {
             vm: VmState::Loading,
             vm_busy: false,
             vm_error: None,
+            profile_themes: 0,
             focus,
             _sub: sub,
             _vm_poll: vm_poll,
@@ -845,6 +986,13 @@ impl SettingsDialog {
             )
         });
 
+        let hint = tr!("Each connection can use its own theme, font and size in its Terminal page.");
+        let profile_overrides = match self.profile_themes {
+            0 => hint.to_string(),
+            1 => format!("{hint} {}", tr!("1 connection uses its own theme.")),
+            n => format!("{hint} {}", tr!("{n} connections use their own theme.", n = n)),
+        };
+
         div()
             .w_full()
             .min_w_0()
@@ -887,6 +1035,40 @@ impl SettingsDialog {
                 div()
                     .w_full()
                     .min_w_0()
+                    .child(ui::section_heading(tr!("TERMINAL OUTPUT")))
+                    .child(
+                        ui::card()
+                            .child(setting_row_stacked(
+                                tr!("Minimum text contrast"),
+                                Some(tr!("Raises low-contrast ANSI colors to meet WCAG readability")),
+                                min_contrast,
+                            ))
+                            .child(ui::divider())
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .px(px(14.))
+                                    .py(px(10.))
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(8.))
+                                    .child(div().pt(px(1.)).child(ui::icon("palette", 13., to_hsla(t.muted))))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .text_size(px(11.5))
+                                            .text_color(to_hsla(t.muted))
+                                            .child(profile_overrides),
+                                    ),
+                            ),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
                     .child(ui::section_heading(tr!("WINDOW")))
                     .child(
                         ui::card()
@@ -894,12 +1076,6 @@ impl SettingsDialog {
                                 tr!("Opacity"),
                                 Some(tr!("Below 100% turns on the native macOS blur")),
                                 opacity,
-                            ))
-                            .child(ui::divider())
-                            .child(setting_row_stacked(
-                                tr!("Minimum text contrast"),
-                                Some(tr!("Raises low-contrast ANSI colors to meet WCAG readability")),
-                                min_contrast,
                             ))
                             .child(ui::divider())
                             .child(
@@ -912,6 +1088,34 @@ impl SettingsDialog {
                                     )
                                     .on_click(|_, _, cx| change(|s| s.dim_inactive_panes = !s.dim_inactive_panes, cx)),
                                 ),
+                            )
+                            .child(ui::divider())
+                            .child(
+                                div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
+                                    ui::switch_row(
+                                        "status-bar",
+                                        st.show_status_bar,
+                                        tr!("Show status bar"),
+                                        Some(tr!(
+                                            "Connection, route and read-only lock of the focused pane, at the bottom of the window"
+                                        )),
+                                    )
+                                    .on_click(|_, _, cx| change(|s| s.show_status_bar = !s.show_status_bar, cx)),
+                                ),
+                            )
+                            .child(ui::divider())
+                            .child(
+                                div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
+                                    ui::switch_row(
+                                        "sidebar-compact",
+                                        st.sidebar_compact,
+                                        tr!("Use compact rows in the sidebar"),
+                                        Some(tr!(
+                                            "Hides the address under each connection; search results still show it"
+                                        )),
+                                    )
+                                    .on_click(|_, _, cx| change(|s| s.sidebar_compact = !s.sidebar_compact, cx)),
+                                ),
                             ),
                     ),
             )
@@ -919,56 +1123,6 @@ impl SettingsDialog {
 
     fn render_typography(&self, st: &Settings, cx: &mut Context<Self>) -> Div {
         let t = theme();
-        let resolved_family = settings::resolved_font_family(&st.font_family);
-        let cursor_el = match st.cursor {
-            CursorKind::Block => div().w(px(8.)).h(px(st.font_size)).bg(to_hsla(t.cursor)),
-            CursorKind::Beam => div().w(px(2.)).h(px(st.font_size)).bg(to_hsla(t.cursor)),
-            CursorKind::Underline => div()
-                .w(px(8.))
-                .h(px(st.font_size))
-                .flex()
-                .items_end()
-                .child(div().w_full().h(px(2.)).bg(to_hsla(t.cursor))),
-        };
-
-        let preview = div()
-            .w_full()
-            .px(px(16.))
-            .py(px(14.))
-            .rounded(px(10.))
-            .bg(to_hsla(t.background))
-            .border_1()
-            .border_color(hairline_strong(t))
-            .font_family(SharedString::from(resolved_family))
-            .font_weight(st.font_weight.to_gpui())
-            .text_size(px(st.font_size))
-            .line_height(px((st.font_size * st.line_height).round()))
-            .flex()
-            .flex_col()
-            .gap(px(4.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(div().text_color(to_hsla(t.ansi[2])).child("ruben@prod-eu"))
-                    .child(div().text_color(to_hsla(t.ansi[4])).child("~/rusty"))
-                    .child(div().text_color(to_hsla(t.ansi[5])).child("main"))
-                    .child(div().text_color(to_hsla(t.foreground)).child("git status")),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(
-                        div()
-                            .text_color(to_hsla(t.foreground))
-                            .child("0O 1lI {} [] () → ñ áéíóú  42 passed"),
-                    )
-                    .child(cursor_el),
-            );
-
         // While a name is being typed the chips narrow down to the fonts that
         // contain it; a full name (or nothing) shows them all.
         let typed = self.font.read(cx).text().trim().to_lowercase();
@@ -1032,13 +1186,6 @@ impl SettingsDialog {
             .flex()
             .flex_col()
             .gap(px(16.))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .child(ui::section_heading(tr!("PREVIEW")))
-                    .child(preview),
-            )
             .child(
                 div().w_full().min_w_0().child(ui::section_heading(tr!("FONT"))).child(
                     ui::card()
@@ -1437,7 +1584,7 @@ impl SettingsDialog {
         let (status, dot, running, active_tunnels, resources_changed) = match &self.vm {
             VmState::Loading => (
                 tr!("Checking the micro-VM status…").to_string(),
-                div().flex_none().size(px(8.)).rounded_full().bg(to_hsla(t.ansi[3])),
+                ui::status_dot(Some(to_hsla(t.ansi[3])), 8.),
                 false,
                 Vec::new(),
                 false,
@@ -1445,12 +1592,7 @@ impl SettingsDialog {
             VmState::Off => (
                 tr!("Off. It starts by itself when you connect through a VPN gateway (WireGuard, OpenVPN, openconnect, FortiGate or IPsec).")
                     .to_string(),
-                div()
-                    .flex_none()
-                    .size(px(8.))
-                    .rounded_full()
-                    .border_1()
-                    .border_color(to_hsla(t.muted).opacity(0.8)),
+                ui::status_dot(None, 8.),
                 false,
                 Vec::new(),
                 false,
@@ -1466,11 +1608,7 @@ impl SettingsDialog {
                 } else {
                     tr!("Running for {up} · {n} tunnels · image {image} · {cur_cpus} CPU · {cur_mem} MiB", up = up, n = n, image = image, cur_cpus = cur_cpus, cur_mem = cur_mem)
                 };
-                let dot = div()
-                    .flex_none()
-                    .size(px(8.))
-                    .rounded_full()
-                    .bg(to_hsla(if self.vm_busy { t.ansi[3] } else { t.ansi[2] }));
+                let dot = ui::status_dot(Some(to_hsla(if self.vm_busy { t.ansi[3] } else { t.ansi[2] })), 8.);
                 let changed = cur_cpus != st.vm_cpus || cur_mem != st.vm_memory_mib;
                 (text, dot, true, tunnels.clone(), changed)
             }
@@ -1576,7 +1714,7 @@ impl SettingsDialog {
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(div().flex_none().size(px(7.)).rounded_full().bg(to_hsla(dot_color)))
+                        .child(ui::status_dot(Some(to_hsla(dot_color)), 7.))
                         .child(
                             div()
                                 .flex_1()
@@ -1680,7 +1818,7 @@ impl Focusable for SettingsDialog {
 }
 
 impl Render for SettingsDialog {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
         let st = settings::get();
 
@@ -1690,62 +1828,41 @@ impl Render for SettingsDialog {
             Tab::Behavior => self.render_behavior(&st),
             Tab::Gateways => self.render_gateways(&st, cx),
         };
+        // The sample stays in view above the page while themes and fonts are
+        // tried; in a short window it scrolls with the page instead, so it
+        // doesn't leave the page without room.
+        let pinned = window.viewport_size().height >= px(PINNED_PREVIEW_MIN_H);
+        let preview = match self.tab {
+            Tab::Appearance => Some(edited_theme(&st, self.theme_slot)),
+            Tab::Typography => Some(theme()),
+            Tab::Behavior | Tab::Gateways => None,
+        }
+        .map(|th| {
+            div()
+                .flex_none()
+                .px(px(22.))
+                .pt(px(16.))
+                .pb(px(14.))
+                .border_b_1()
+                .border_color(hairline(t))
+                .child(ui::section_heading(format!("{} · {}", tr!("PREVIEW"), th.name)))
+                .child(terminal_preview(th, &st))
+        });
+        let (band, inline) = if pinned { (preview, None) } else { (None, preview) };
 
         let nav_item = |id: &'static str, tab: Tab, icon_name: &'static str, label: &'static str| {
-            let on = self.tab == tab;
-            div()
-                .id(id)
-                .relative()
-                .w_full()
-                .px(px(10.))
-                .h(px(32.))
-                .flex()
-                .items_center()
-                .gap(px(9.))
-                .rounded(px(6.))
-                .cursor_pointer()
-                .text_size(px(12.5))
-                .when(on, |d| {
-                    d.bg(to_hsla(t.surface_hover))
-                        .text_color(to_hsla(t.foreground))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .top(px(6.))
-                                .bottom(px(6.))
-                                .w(px(2.))
-                                .rounded_full()
-                                .bg(to_hsla(t.accent)),
-                        )
-                })
-                .when(!on, |d| {
-                    d.text_color(to_hsla(t.muted))
-                        .font_weight(FontWeight::MEDIUM)
-                        .hover(|d| {
-                            d.bg(to_hsla(t.surface_hover).opacity(0.65))
-                                .text_color(to_hsla(t.foreground))
-                        })
-                })
-                .child(ui::icon(
-                    icon_name,
-                    14.5,
-                    if on { to_hsla(t.accent) } else { to_hsla(t.muted) },
-                ))
-                .child(label)
-                .on_click(cx.listener(move |d, _, _, cx| {
-                    d.tab = tab;
-                    if tab == Tab::Gateways {
-                        d.refresh_vm(cx);
-                    }
-                    cx.notify();
-                }))
+            ui::nav_item(id, icon_name, label, self.tab == tab, None).on_click(cx.listener(move |d, _, _, cx| {
+                d.tab = tab;
+                if tab == Tab::Gateways {
+                    d.refresh_vm(cx);
+                }
+                cx.notify();
+            }))
         };
 
         ui::sheet_frame(740.)
             .id("settings-dialog")
-            .h(px(550.))
+            .h(px(600.))
             .track_focus(&self.focus)
             .on_key_down(|ev: &KeyDownEvent, window, cx| {
                 if ev.keystroke.key == "escape" {
@@ -1753,6 +1870,11 @@ impl Render for SettingsDialog {
                     cx.stop_propagation();
                 }
             })
+            .child(ui::sheet_title_bar(
+                "settings",
+                tr!("Settings"),
+                ui::sheet_close_btn("settings-close").on_click(|_, window, cx| ui::close_active_modal(window, cx)),
+            ))
             .child(
                 div()
                     .flex_1()
@@ -1761,27 +1883,7 @@ impl Render for SettingsDialog {
                     .flex_row()
                     // Left navigation rail
                     .child(
-                        div()
-                            .w(px(192.))
-                            .flex_none()
-                            .h_full()
-                            .flex()
-                            .flex_col()
-                            .p(px(12.))
-                            .gap(px(4.))
-                            .bg(to_hsla(t.background).opacity(0.35))
-                            .border_r_1()
-                            .border_color(hairline(t))
-                            .child(
-                                div()
-                                    .px(px(10.))
-                                    .pt(px(4.))
-                                    .pb(px(12.))
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(to_hsla(t.foreground))
-                                    .child(tr!("Settings")),
-                            )
+                        ui::nav_rail("settings-nav")
                             .child(nav_item("nav-app", Tab::Appearance, "palette", tr!("Appearance")))
                             .child(nav_item("nav-typ", Tab::Typography, "type", tr!("Typography")))
                             .child(nav_item("nav-beh", Tab::Behavior, "sliders", tr!("Behavior")))
@@ -1804,36 +1906,75 @@ impl Render for SettingsDialog {
                                     ),
                             ),
                     )
-                    // Right content pane
+                    // Right content pane: the preview band, then the page.
                     .child(
                         div()
-                            // Keyed by page, so a change of page starts at the top.
-                            .id(("settings-body", self.tab as usize))
                             .flex_1()
                             .min_w_0()
                             .min_h_0()
-                            .overflow_y_scroll()
-                            .child(body),
+                            .flex()
+                            .flex_col()
+                            .children(band)
+                            .child(
+                                div()
+                                    // Keyed by page, so a change of page starts at the top.
+                                    .id(("settings-body", self.tab as usize))
+                                    .flex_1()
+                                    .w_full()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .overflow_y_scroll()
+                                    // A column, so the page takes the pane's width
+                                    // (as a block child it shrank to its content).
+                                    .flex()
+                                    .flex_col()
+                                    .children(inline)
+                                    .child(body),
+                            ),
                     ),
             )
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(18.))
-                    .py(px(12.))
-                    .border_t_1()
-                    .border_color(hairline(t))
+                ui::sheet_footer()
                     .child(
                         ui::btn("reset", tr!("Reset to defaults…"), ButtonKind::Ghost)
                             .on_click(cx.listener(|d, _, window, cx| d.reset(window, cx))),
                     )
                     .child(div().flex_1())
                     .child(
+                        div()
+                            .text_size(px(11.5))
+                            .text_color(to_hsla(t.muted))
+                            .child(tr!("Changes apply instantly")),
+                    )
+                    .child(
                         ui::btn("close", tr!("Done"), ButtonKind::Primary)
                             .on_click(|_, window, cx| ui::close_active_modal(window, cx)),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ThemeSlot, edited_theme};
+    use crate::settings::Settings;
+    use crate::theme::theme;
+
+    #[test]
+    fn the_preview_follows_the_theme_being_edited() {
+        let mut st = Settings {
+            auto_theme: false,
+            dark_theme: "Nord".into(),
+            light_theme: "Alabaster".into(),
+            ..Settings::default()
+        };
+        // Without automatic switching, the app's theme whatever the slot.
+        assert_eq!(edited_theme(&st, ThemeSlot::Light).name, theme().name);
+        st.auto_theme = true;
+        assert_eq!(edited_theme(&st, ThemeSlot::Dark).name, "Nord");
+        assert_eq!(edited_theme(&st, ThemeSlot::Light).name, "Alabaster");
+        // A name that is no longer a theme falls back to the app's.
+        st.dark_theme = "Gone".into();
+        assert_eq!(edited_theme(&st, ThemeSlot::Dark).name, theme().name);
     }
 }

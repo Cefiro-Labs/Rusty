@@ -26,6 +26,7 @@ mod script;
 mod secure_input;
 mod serial;
 mod session;
+mod session_details;
 mod settings;
 mod settings_dialog;
 mod sftp_panel;
@@ -56,8 +57,8 @@ use terminal_view::{
 };
 use workspace::{
     About, CloseActive, ConnectGateway, DisconnectGateway, EqualizeSplits, Hide, HideOthers, Minimize, NewTab,
-    NewWindow, NextTab, OpenSettings, OpenVmSettings, PrevTab, QuickConnect, Quit, ShowAll, SplitDown, SplitRight,
-    ToggleSftp, ToggleSidebar, ToggleSplitZoom, Zoom,
+    NewWindow, NextTab, OpenSettings, OpenVmSettings, PrevTab, QuickConnect, Quit, ShowAll, ShowSessionDetails,
+    SplitDown, SplitRight, ToggleSftp, ToggleSidebar, ToggleSplitZoom, ToggleStatusBar, Zoom,
 };
 
 fn load_system_mono_fonts(cx: &App) {
@@ -126,7 +127,9 @@ fn install_menus(gateways: &[gateway::Gateway], cx: &mut App) {
             name: tr!("View").into(),
             items: vec![
                 MenuItem::action(tr!("Sidebar"), ToggleSidebar),
+                MenuItem::action(tr!("Status Bar"), ToggleStatusBar),
                 MenuItem::action(tr!("Files (SFTP)"), ToggleSftp),
+                MenuItem::action(tr!("Session Details…"), ShowSessionDetails),
                 MenuItem::separator(),
                 MenuItem::action(tr!("Zoom In"), ZoomIn),
                 MenuItem::action(tr!("Zoom Out"), ZoomOut),
@@ -277,6 +280,11 @@ fn main() {
                     vmd::disconnect(&g);
                 }
             });
+        });
+        // The status bar is a global setting: every window follows it.
+        cx.on_action(|_: &ToggleStatusBar, cx| {
+            settings::update(|s| s.show_status_bar = !s.show_status_bar);
+            cx.refresh_windows();
         });
         cx.on_action(|_: &Hide, cx| cx.hide());
         cx.on_action(|_: &HideOthers, cx| cx.hide_other_apps());

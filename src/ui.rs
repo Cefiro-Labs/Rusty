@@ -3,7 +3,9 @@
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
-use crate::theme::{hairline, hairline_strong, mono_font, on_accent, surface_elevated, theme, to_hsla};
+use crate::theme::{
+    Theme, accent_text, hairline, hairline_strong, mono_font, on_accent, surface_elevated, theme, to_hsla,
+};
 use crate::workspace::Workspace;
 
 /// Monochrome vector icon from `src/icons.rs`.
@@ -66,8 +68,52 @@ pub enum ButtonKind {
     Danger,
 }
 
+/// Push button in the active theme.
 pub fn btn(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: ButtonKind) -> Stateful<Div> {
+    btn_with(theme(), id, label, kind)
+}
+
+/// Push button drawn with `t`, so buttons inside a pane can follow the
+/// pane's own (per-profile) theme instead of the global one.
+pub fn btn_with(
+    t: &Theme,
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    kind: ButtonKind,
+) -> Stateful<Div> {
+    btn_base(t, id.into(), kind).child(label.into())
+}
+
+/// Push button with a leading 14 px icon tinted like its label (Primary:
+/// on-accent; Secondary: foreground; Ghost: muted, foreground on hover;
+/// Danger: red).
+pub fn btn_icon(
+    id: impl Into<ElementId>,
+    icon_name: &'static str,
+    label: impl Into<SharedString>,
+    kind: ButtonKind,
+) -> Stateful<Div> {
     let t = theme();
+    let id = id.into();
+    let group = SharedString::from(format!("btn-icon-{id}"));
+    let tint = match kind {
+        ButtonKind::Primary => on_accent(t),
+        ButtonKind::Secondary => to_hsla(t.foreground),
+        ButtonKind::Ghost => to_hsla(t.muted),
+        ButtonKind::Danger => to_hsla(t.ansi[1]),
+    };
+    let fg = to_hsla(t.foreground);
+    btn_base(t, id, kind)
+        .group(group.clone())
+        .gap(px(6.))
+        .child(icon(icon_name, 14., tint).when(kind == ButtonKind::Ghost, |i| {
+            i.group_hover(group, move |s| s.text_color(fg))
+        }))
+        .child(label.into())
+}
+
+/// Everything of a push button but its content.
+fn btn_base(t: &Theme, id: ElementId, kind: ButtonKind) -> Stateful<Div> {
     div()
         .id(id)
         .flex_none()
@@ -106,7 +152,278 @@ pub fn btn(id: impl Into<ElementId>, label: impl Into<SharedString>, kind: Butto
                 .font_weight(FontWeight::MEDIUM)
                 .hover(|d| d.bg(to_hsla(t.ansi[1]).opacity(0.12)))
         })
-        .child(label.into())
+}
+
+/// Toolbar toggle (status bar, header, panel tools): 26 high, square when it
+/// has no label. Idle it is muted, with the hover background; `on` it takes
+/// the accent on a faint accent background.
+pub fn toggle_btn(
+    id: impl Into<ElementId>,
+    icon_name: &'static str,
+    label: Option<SharedString>,
+    on: bool,
+) -> Stateful<Div> {
+    let t = theme();
+    let id = id.into();
+    let group = SharedString::from(format!("toggle-btn-{id}"));
+    let fg = to_hsla(t.foreground);
+    let accent = accent_text(t);
+    let square = label.is_none();
+    div()
+        .id(id)
+        .group(group.clone())
+        .flex_none()
+        .h(px(26.))
+        .when(square, |d| d.w(px(26.)).justify_center())
+        .when(!square, |d| d.px(px(7.)))
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .rounded(px(6.))
+        .whitespace_nowrap()
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
+        .cursor_pointer()
+        .when(on, |d| d.bg(to_hsla(t.accent).opacity(0.14)).text_color(accent))
+        .when(!on, |d| {
+            d.text_color(to_hsla(t.muted))
+                .hover(|d| d.bg(to_hsla(t.surface_hover)).text_color(fg))
+        })
+        .child(
+            icon(icon_name, 14., if on { accent } else { to_hsla(t.muted) })
+                .when(!on, |i| i.group_hover(group, move |s| s.text_color(fg))),
+        )
+        .when_some(label, |d, l| d.child(l))
+}
+
+/// Short vertical separator between toolbar controls.
+pub fn vsep() -> Div {
+    div().flex_none().w(px(1.)).h(px(14.)).mx(px(3.)).bg(hairline(theme()))
+}
+
+/// Round status dot of `size` points: filled with `color`, or a hollow muted
+/// ring when `None` (off / not connected).
+pub fn status_dot(color: Option<Hsla>, size: f32) -> Div {
+    let d = div().flex_none().size(px(size)).rounded_full();
+    match color {
+        Some(c) => d.bg(c),
+        None => d.border_1().border_color(to_hsla(theme().muted).opacity(0.8)),
+    }
+}
+
+/// Thin determinate progress bar (4 high, full width): `frac` of it in `color`.
+pub fn progress_bar(frac: f32, color: Hsla) -> Div {
+    let frac = if frac.is_finite() { frac.clamp(0., 1.) } else { 0. };
+    div()
+        .flex_none()
+        .w_full()
+        .h(px(4.))
+        .rounded_full()
+        .overflow_hidden()
+        .bg(hairline_strong(theme()))
+        .child(div().h_full().w(relative(frac)).rounded_full().bg(color))
+}
+
+/// Brief confirmation pill ("Copied", "Path copied"…) floating at the bottom
+/// center of its (relatively positioned) parent.
+pub fn notice_pill(text: impl Into<SharedString>) -> Div {
+    let t = theme();
+    div()
+        .absolute()
+        .bottom(px(14.))
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .child(
+            div()
+                .px(px(12.))
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .rounded_full()
+                .bg(surface_elevated(t))
+                .border_1()
+                .border_color(hairline_strong(t))
+                .shadow_md()
+                .text_size(px(12.))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(to_hsla(t.foreground))
+                .child(icon("check", 12., to_hsla(t.ansi[2])))
+                .child(text.into()),
+        )
+}
+
+/// Width of the left navigation rail of Settings and the editors.
+pub const NAV_W: f32 = 192.;
+
+/// Left navigation rail of a sheet (Settings, profile and gateway editors):
+/// a scrollable column for [`nav_item`]s.
+pub fn nav_rail(id: impl Into<ElementId>) -> Stateful<Div> {
+    let t = theme();
+    div()
+        .id(id)
+        .w(px(NAV_W))
+        .flex_none()
+        .h_full()
+        .flex()
+        .flex_col()
+        .p(px(12.))
+        .gap(px(4.))
+        .overflow_y_scroll()
+        .bg(to_hsla(t.background).opacity(0.35))
+        .border_r_1()
+        .border_color(hairline(t))
+}
+
+/// One page of a [`nav_rail`]: icon and (ellipsized) label, the selected one
+/// with an accent marker; `count` shows a small badge at the end (`None`
+/// shows none). The caller attaches `.on_click`.
+pub fn nav_item(
+    id: impl Into<ElementId>,
+    icon_name: &'static str,
+    label: impl Into<SharedString>,
+    on: bool,
+    count: Option<usize>,
+) -> Stateful<Div> {
+    let t = theme();
+    div()
+        .id(id)
+        .relative()
+        .w_full()
+        .px(px(10.))
+        .h(px(32.))
+        .flex()
+        .items_center()
+        .gap(px(9.))
+        .rounded(px(6.))
+        .cursor_pointer()
+        .text_size(px(12.5))
+        .when(on, |d| {
+            d.bg(to_hsla(t.surface_hover))
+                .text_color(to_hsla(t.foreground))
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(6.))
+                        .bottom(px(6.))
+                        .w(px(2.))
+                        .rounded_full()
+                        .bg(to_hsla(t.accent)),
+                )
+        })
+        .when(!on, |d| {
+            d.text_color(to_hsla(t.muted))
+                .font_weight(FontWeight::MEDIUM)
+                .hover(|d| {
+                    d.bg(to_hsla(t.surface_hover).opacity(0.65))
+                        .text_color(to_hsla(t.foreground))
+                })
+        })
+        .child(icon(
+            icon_name,
+            14.5,
+            if on { to_hsla(t.accent) } else { to_hsla(t.muted) },
+        ))
+        .child(div().flex_1().min_w_0().truncate().child(label.into()))
+        .when_some(count, |d, n| {
+            d.child(
+                div()
+                    .flex_none()
+                    .min_w(px(18.))
+                    .h(px(17.))
+                    .px(px(5.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .border_1()
+                    .border_color(hairline(t))
+                    .text_size(px(10.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(on, |d| d.bg(to_hsla(t.accent).opacity(0.18)).text_color(accent_text(t)))
+                    .when(!on, |d| d.bg(surface_elevated(t)).text_color(to_hsla(t.muted)))
+                    .child(n.to_string()),
+            )
+        })
+}
+
+/// Title bar of a sheet: a 16 px accent icon, the (ellipsized) title and a
+/// trailing control, usually [`sheet_close_btn`].
+pub fn sheet_title_bar(icon_name: &'static str, title: impl Into<SharedString>, trailing: impl IntoElement) -> Div {
+    let t = theme();
+    div()
+        .flex_none()
+        .h(px(44.))
+        .px(px(16.))
+        .flex()
+        .items_center()
+        .gap(px(10.))
+        .border_b_1()
+        .border_color(hairline(t))
+        .child(icon(icon_name, 16., accent_text(t)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(px(14.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(to_hsla(t.foreground))
+                .child(title.into()),
+        )
+        .child(trailing)
+}
+
+/// Close button for a [`sheet_title_bar`] (26 px, "Close" tooltip). The
+/// caller attaches `.on_click`.
+pub fn sheet_close_btn(id: impl Into<ElementId>) -> Stateful<Div> {
+    icon_btn(id, "close", 26., false).tooltip(tooltip(tr!("Close")))
+}
+
+/// Explanatory card: an icon in `icon_color`, a bold title and a muted
+/// detail line (omitted when empty).
+pub fn info_box(
+    icon_name: &'static str,
+    icon_color: Hsla,
+    title: impl Into<SharedString>,
+    detail: impl Into<SharedString>,
+) -> Div {
+    let t = theme();
+    let detail = detail.into();
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .items_start()
+        .gap(px(10.))
+        .p(px(12.))
+        .rounded(px(8.))
+        .bg(surface_elevated(t))
+        .border_1()
+        .border_color(hairline(t))
+        .child(div().pt(px(1.)).child(icon(icon_name, 16., icon_color)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(3.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(to_hsla(t.foreground))
+                        .child(title.into()),
+                )
+                .when(!detail.is_empty(), |d| {
+                    d.child(div().text_size(px(12.)).text_color(to_hsla(t.muted)).child(detail))
+                }),
+        )
 }
 
 /// Crisp selectable pill/chip.

@@ -397,12 +397,15 @@ pub fn connect_session(target: RdpTarget) -> Session {
     let (remote, input) = Remote::new(session.waker());
     session.remote = Some(remote.clone());
     session.link = remote.link.clone();
+    let down = session.down.clone();
     let tty = Tty::new(screen_tx, keys_rx);
     session.secret_prompt = tty.secret_prompt.clone();
 
     runtime().spawn(async move {
+        use crate::session::{DownInfo, DownWait, set_down, set_down_wait};
         loop {
             crate::session::set_link(&remote.link, crate::session::LINK_CONNECTING);
+            set_down(&down, None);
             // A panic in the connection must not leave the tab stuck.
             let (t, y, rm, i) = (target.clone(), tty.clone(), remote.clone(), input.clone());
             let r = match runtime().spawn(async move { run(&t, &y, &rm, &i).await }).await {
@@ -419,14 +422,18 @@ pub fn connect_session(target: RdpTarget) -> Session {
                 Err(e) => format!("{e:#}"),
             };
             crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
+            let auto = was_up && target.options.auto_reconnect;
+            let wait = if auto { DownWait::AutoRetry } else { DownWait::Choice };
+            set_down(&down, Some(DownInfo::new(&why, was_up, wait)));
             tty.error(&format!("\n{why}"));
             // A session that was working and dropped comes back on its own,
             // unless the user says no.
-            if was_up && target.options.auto_reconnect {
+            if auto {
                 tty.info(crate::i18n::tr(crate::session::AUTO_RECONNECT_HINT));
                 if crate::session::auto_reconnect_countdown(&tty.keys).await {
                     continue;
                 }
+                set_down_wait(&down, DownWait::Choice);
             }
             tty.info(crate::i18n::tr(crate::session::RECONNECT_HINT));
             if !crate::session::wait_reconnect_choice_async(&tty.keys).await {

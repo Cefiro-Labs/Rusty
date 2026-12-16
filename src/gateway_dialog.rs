@@ -1,9 +1,13 @@
-//! Gateway editor sheet and the chip row that profiles and folders use to
-//! choose their gateway.
+//! Gateway editor sheet.
 //!
-//! Like the profile editor, the sheet has a type selector and pages (tabs):
-//! General (name, color, idle disconnect) plus, for the VPNs of the
-//! micro-VM, what each vendor's own client lets you set:
+//! Like the profile editor and Settings, the sheet has a title bar (with the
+//! client and, for a saved VPN, its tunnel state), a left rail of pages with
+//! counters, a pinned error bar and a footer. General holds the name, the
+//! type (VPN or jump) and its client, the address or idle disconnect, the
+//! color, and the route: where it hangs in the sidebar, the gateways it goes
+//! out through and the connections that go out through it. The VPNs of the
+//! micro-VM add what each vendor's own client lets you set, and a saved VPN
+//! a Logs page with what its client logged in the VM:
 //!
 //! - WireGuard: the interface and its peers, field by field like the
 //!   official app (import a `.conf` to fill them, generate keys).
@@ -24,6 +28,7 @@
 //! never to `profiles.toml`.
 
 use std::collections::BTreeMap;
+use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -34,7 +39,10 @@ use crate::profile_editor::{FolderPicker, folder_selector_control, render_folder
 use crate::profiles::{COLORS, Group, Store};
 use crate::proxy::{Proxy, ProxyKind};
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{color_by_name, theme, to_hsla};
+use crate::theme::{
+    accent_text, color_by_name, hairline, hairline_strong, surface_elevated, surface_input, theme, to_hsla,
+};
+use crate::vmd::TunnelState;
 use crate::workspace::Workspace;
 
 /// The types offered in the editor.
@@ -63,6 +71,8 @@ enum Page {
     Advanced,
     /// WireGuard peers.
     Peers,
+    /// What the VPN client of a saved VPN logged in the micro-VM.
+    Logs,
 }
 
 impl Kind {
@@ -125,7 +135,40 @@ impl Kind {
             (_, Page::Security) => tr!("Security"),
             (_, Page::Advanced) => tr!("Advanced"),
             (_, Page::Peers) => tr!("Peers"),
+            (_, Page::Logs) => tr!("Logs"),
         }
+    }
+
+    /// Icon of page `p` in the rail.
+    fn page_icon(self, p: Page) -> &'static str {
+        match (self, p) {
+            (_, Page::General) => "sliders",
+            (Kind::Wireguard, Page::Server) => "key",
+            (Kind::Openvpn, Page::Server) => "file",
+            (_, Page::Server) => "server",
+            (_, Page::Auth) => "key",
+            (_, Page::Security) => "shield",
+            (_, Page::Advanced) => "settings",
+            (_, Page::Peers) => "link",
+            (_, Page::Logs) => "terminal",
+        }
+    }
+
+    /// Why a gateway of this kind can't hang below `outer` (the gateway
+    /// above its place in the sidebar): the check Save makes, without the
+    /// fields, since only the kind matters.
+    fn nesting_problem(self, outer: Option<&Gateway>) -> Option<String> {
+        let probe = match self {
+            Kind::Command => GatewayKind::Proxy {
+                proxy: Proxy {
+                    kind: ProxyKind::Command,
+                    value: String::new(),
+                },
+            },
+            k if k.is_vpn() => GatewayKind::Wireguard {},
+            _ => return None,
+        };
+        crate::profiles::nesting_problem(&probe, outer)
     }
 
     fn label(self) -> &'static str {
@@ -404,6 +447,10 @@ pub struct GatewayDialog {
     group: Option<String>,
     groups: Vec<Group>,
     folder_picker: Option<FolderPicker>,
+    /// Folders and gateways as saved (no profiles), to show the route from `group`.
+    route_store: Store,
+    /// Names of the connections that hang from it, and so go out through it.
+    inherits: Vec<String>,
     name: Entity<TextInput>,
     value: Entity<TextInput>,
     /// VPN password (the certificate's for IPsec with a certificate); empty
@@ -434,6 +481,9 @@ pub struct GatewayDialog {
     ipsec_files: crate::vmd::IpsecFiles,
     /// An OpenVPN configuration imported in this session (saved on Guardar).
     imported: Option<(Kind, String)>,
+    /// User, password and `clear_password` as they were before an import
+    /// filled them in from its `auth-user-pass`, for "Discard import".
+    pre_import: Option<(String, String, bool)>,
     /// Summary of the configuration already in the Keychain, tagged by its Kind.
     saved_config: Option<(Kind, String)>,
     /// WireGuard peers and the `[Interface]` lines without a field.
@@ -458,9 +508,19 @@ pub struct GatewayDialog {
     saving: bool,
     initial_fp: String,
     error: Option<String>,
+    /// The tunnel's log on the Logs page: `None` until the first read, then
+    /// `Some(None)` when the VPN isn't running in the VM.
+    log: Option<Option<Vec<String>>>,
+    log_scroll: ScrollHandle,
+    /// Follow new lines while the log is scrolled to the bottom.
+    log_follow: bool,
+    /// The log was just copied: the button says so for a moment.
+    log_copied: bool,
     focus: FocusHandle,
     _subs: Vec<Subscription>,
     _peer_subs: Vec<Subscription>,
+    /// Reads the log every two seconds while the Logs page is shown.
+    _log_poll: Task<()>,
 }
 
 /// The initial text of an `INPUTS` field for gateway `gw`.
@@ -496,6 +556,58 @@ fn number(what: &str, text: &str) -> Result<u32, String> {
         .map_err(|_| tr!("{what} must be a whole number.", what = what))
 }
 
+/// Names of the connections that go out through gateway `id`: the remote
+/// profiles that hang from it in the sidebar, at any depth.
+fn inherited_by(store: &Store, id: &str) -> Vec<String> {
+    store
+        .profiles
+        .iter()
+        .filter(|p| p.kind.tag().uses_gateway() && p.group.as_deref().is_some_and(|g| store.is_descendant(g, id)))
+        .map(|p| p.name.clone())
+        .collect()
+}
+
+/// The way out of a connection through gateway `name`: the Mac, the
+/// gateways above it (`outer`, as `Store::gateway_chain` resolves it) and
+/// the gateway itself.
+fn route_line(outer: Option<&Gateway>, name: &str) -> String {
+    let mut hops = vec![tr!("This Mac").to_string()];
+    hops.extend(outer.map(Gateway::route_label));
+    hops.push(name.to_string());
+    hops.join(" → ")
+}
+
+/// Dot color (`None`: a hollow ring) and label of a VM gateway's tunnel state.
+fn state_badge(state: &TunnelState) -> (Option<Hsla>, &'static str) {
+    let t = theme();
+    match state {
+        TunnelState::Up => (Some(to_hsla(t.ansi[2])), tr!("connected")),
+        TunnelState::Connecting => (Some(to_hsla(t.ansi[3])), tr!("connecting")),
+        TunnelState::Down(_) => (Some(to_hsla(t.ansi[1])), tr!("down")),
+        TunnelState::Off => (None, tr!("disconnected")),
+    }
+}
+
+/// A small read-only pill of the title bar.
+fn title_pill() -> Div {
+    let t = theme();
+    div()
+        .flex_none()
+        .h(px(22.))
+        .px(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .rounded_full()
+        .bg(surface_elevated(t))
+        .border_1()
+        .border_color(hairline_strong(t))
+        .whitespace_nowrap()
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(to_hsla(t.muted))
+}
+
 impl GatewayDialog {
     pub fn new(
         workspace: WeakEntity<Workspace>,
@@ -511,15 +623,22 @@ impl GatewayDialog {
             group: folder,
             ..Gateway::new_socks5()
         });
+        let store = Store::load().unwrap_or_default();
         // Folders and gateways it can hang from (not itself or what hangs from it).
-        let groups: Vec<Group> = Store::load()
-            .map(|s| {
-                s.containers()
-                    .into_iter()
-                    .filter(|c| !is_existing || !s.is_descendant(&c.id, &gw.id))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let groups: Vec<Group> = store
+            .containers()
+            .into_iter()
+            .filter(|c| !is_existing || !store.is_descendant(&c.id, &gw.id))
+            .collect();
+        let inherits = if is_existing {
+            inherited_by(&store, &gw.id)
+        } else {
+            Vec::new()
+        };
+        let route_store = Store {
+            profiles: Vec::new(),
+            ..store
+        };
         let initial_was_vpn = is_existing && gw.kind.in_vm();
         let (kind, value) = Kind::of(&gw.kind);
         let name = cx.new(|cx| TextInput::new(tr!("Client A, Office, Lab…"), cx).with_text(gw.name.clone()));
@@ -687,6 +806,25 @@ impl GatewayDialog {
             .detach();
         }
 
+        let log_poll = cx.spawn(async move |this, cx| {
+            loop {
+                match this.read_with(cx, |d: &GatewayDialog, _| (d.page == Page::Logs).then(|| d.id.clone())) {
+                    Err(_) => break,
+                    Ok(Some(id)) => {
+                        let lines = cx
+                            .background_executor()
+                            .spawn(async move { crate::vmd::tunnel_log(&id) })
+                            .await;
+                        if this.update(cx, |d, cx| d.show_log(lines, cx)).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(None) => {}
+                }
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+            }
+        });
+
         let mut this = Self {
             workspace,
             id: gw.id,
@@ -701,6 +839,8 @@ impl GatewayDialog {
             group: gw.group.filter(|id| groups.iter().any(|g| &g.id == id)),
             groups,
             folder_picker: None,
+            route_store,
+            inherits,
             name,
             value,
             password,
@@ -718,6 +858,7 @@ impl GatewayDialog {
             idle_minutes: gw.idle_minutes,
             ipsec_files: Default::default(),
             imported: None,
+            pre_import: None,
             saved_config: None,
             peers: Vec::new(),
             wg_extra: Vec::new(),
@@ -733,9 +874,14 @@ impl GatewayDialog {
             saving: false,
             initial_fp: String::new(),
             error: None,
+            log: None,
+            log_scroll: ScrollHandle::new(),
+            log_follow: true,
+            log_copied: false,
             focus: cx.focus_handle(),
             _subs: subs,
             _peer_subs: Vec::new(),
+            _log_poll: log_poll,
         };
         this.initial_fp = this.fingerprint(cx);
         this
@@ -1044,6 +1190,56 @@ impl GatewayDialog {
         }
         self.error = Some(e);
         cx.notify();
+    }
+
+    /// The pages in the rail: the kind's, plus the tunnel's log for a saved VPN.
+    fn nav_pages(&self) -> Vec<Page> {
+        let mut pages = self.kind.pages().to_vec();
+        if self.existing && self.kind.is_vpn() {
+            pages.push(Page::Logs);
+        }
+        pages
+    }
+
+    /// Reads the tunnel's log now (the poll reads it every two seconds).
+    fn refresh_log(&mut self, cx: &mut Context<Self>) {
+        let id = self.id.clone();
+        cx.spawn(async move |this, cx| {
+            let lines = cx
+                .background_executor()
+                .spawn(async move { crate::vmd::tunnel_log(&id) })
+                .await;
+            let _ = this.update(cx, |d, cx| d.show_log(lines, cx));
+        })
+        .detach();
+    }
+
+    fn show_log(&mut self, lines: Option<Vec<String>>, cx: &mut Context<Self>) {
+        // Still at the bottom (or never scrolled): keep following.
+        let offset = self.log_scroll.offset().y;
+        let max = self.log_scroll.max_offset().height;
+        self.log_follow = self.log.is_none() || -offset >= max - px(4.);
+        if self.log.as_ref() != Some(&lines) {
+            self.log = Some(lines);
+            if self.log_follow {
+                self.log_scroll.scroll_to_bottom();
+            }
+            cx.notify();
+        }
+    }
+
+    fn copy_log(&mut self, text: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        self.log_copied = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(1500)).await;
+            let _ = this.update(cx, |d, cx| {
+                d.log_copied = false;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1581,6 +1777,13 @@ impl GatewayDialog {
         match result {
             Ok((config, creds)) => {
                 if let Some((user, pass)) = creds {
+                    if self.pre_import.is_none() {
+                        self.pre_import = Some((
+                            self.value.read(cx).text().to_string(),
+                            self.password.read(cx).text().to_string(),
+                            self.clear_password,
+                        ));
+                    }
                     self.value.update(cx, |i, cx| {
                         i.set_text(user);
                         cx.notify();
@@ -2170,59 +2373,303 @@ impl GatewayDialog {
             },
             cx,
         );
-        let body = div()
+        let (families, kinds) = self.type_picker(cx);
+        let is_vpn = self.kind.is_vpn();
+        let general = div()
             .child(field(tr!("Name"), self.name.clone()))
-            .child(field(tr!("Location"), folder))
-            .when(!self.kind.is_vpn(), |d| match self.kind.hint() {
+            .child(field(tr!("Type"), families))
+            .child(field(if is_vpn { tr!("VPN client") } else { tr!("Jump type") }, kinds))
+            .when(!is_vpn, |d| match self.kind.hint() {
                 Some(hint) => d.child(field_hint(self.kind.field(), self.value.clone(), hint)),
                 None => d.child(field(self.kind.field(), self.value.clone())),
             })
-            .when(self.kind.is_vpn(), |d| d.child(self.idle_field(cx)))
+            .when(is_vpn, |d| d.child(self.idle_field(cx)))
             .child(field(tr!("Color"), colors));
+        let route = div().child(field(tr!("Location"), folder)).child(self.route_card(cx));
         div()
             .flex()
             .flex_col()
-            .gap(px(12.))
-            .child(section(tr!("GENERAL"), body))
+            .gap(px(16.))
+            .child(section(tr!("GENERAL"), general))
+            .child(section(tr!("ROUTE"), route))
     }
 
-    /// Import buttons and what was imported.
-    fn config_import(&self, cx: &mut Context<Self>) -> Div {
+    /// The family (VPN or jump) and the types of that family.
+    fn type_picker(&self, cx: &mut Context<Self>) -> (Div, Div) {
         let t = theme();
-        let summary = match &self.imported {
-            Some((k, c)) if *k == self.kind => Some(tr!("Imported: {}", rusty_vmm::vpn::summary(c))),
-            _ => match &self.saved_config {
-                Some((k, s)) if *k == self.kind => Some(tr!("Saved: {s}", s = s)),
-                _ => None,
-            },
+        let is_vpn = self.kind.is_vpn();
+        let family = |id: &'static str, icon: &'static str, title: &'static str, sub: &'static str, on: bool| {
+            div()
+                .id(id)
+                .flex_1()
+                .min_w_0()
+                .px(px(12.))
+                .py(px(9.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .rounded(px(8.))
+                .border_1()
+                .cursor_pointer()
+                .when(on, |d| {
+                    d.border_color(to_hsla(t.accent).opacity(0.75))
+                        .bg(to_hsla(t.accent).opacity(0.12))
+                })
+                .when(!on, |d| {
+                    d.border_color(hairline(t))
+                        .bg(surface_elevated(t))
+                        .hover(|d| d.bg(to_hsla(t.surface_hover)))
+                })
+                .child(crate::ui::icon(
+                    icon,
+                    16.,
+                    if on { to_hsla(t.accent) } else { to_hsla(t.muted) },
+                ))
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .min_w_0()
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(if on { to_hsla(t.foreground) } else { to_hsla(t.muted) })
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.))
+                                .text_color(to_hsla(t.muted))
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .child(sub),
+                        ),
+                )
         };
-        let status = if self.loading_secrets {
-            Some(tr!("Checking Keychain…").to_string())
-        } else if self.kind == Kind::Wireguard {
-            self.notice.clone()
+        let families = div()
+            .flex()
+            .gap(px(8.))
+            .child(
+                family("gw-family-vpn", "key", "VPN", tr!("Isolated in the micro-VM"), is_vpn).on_click(cx.listener(
+                    |d, _, window, cx| {
+                        let k = d.last_vpn;
+                        d.switch_kind(k, window, cx)
+                    },
+                )),
+            )
+            .child(
+                family(
+                    "gw-family-jump",
+                    "link",
+                    tr!("Jump"),
+                    tr!("Proxy or SSH server"),
+                    !is_vpn,
+                )
+                .on_click(cx.listener(|d, _, window, cx| {
+                    let k = d.last_jump;
+                    d.switch_kind(k, window, cx)
+                })),
+            );
+        let items: &[Kind] = if is_vpn { &Kind::VPN_KINDS } else { &Kind::PROXY_KINDS };
+        let kinds = items
+            .iter()
+            .copied()
+            .fold(div().flex().flex_wrap().gap(px(6.)), |d, k| {
+                d.child(
+                    crate::ui::chip(
+                        SharedString::from(format!("gwk-{}", k.label())),
+                        k.label(),
+                        self.kind == k,
+                    )
+                    .when_some(k.tooltip(), |c, tip| c.tooltip(crate::ui::tooltip(tip)))
+                    .on_click(cx.listener(move |d, _, window, cx| d.switch_kind(k, window, cx))),
+                )
+            });
+        (families, kinds)
+    }
+
+    /// Which connections go out through this gateway, the whole way out from
+    /// the chosen location, and why it can't hang there if it can't.
+    fn route_card(&self, cx: &App) -> Div {
+        let t = theme();
+        let n = self.inherits.len();
+        let title = match n {
+            0 => tr!("No connections go out through it yet").to_string(),
+            1 => tr!("1 connection goes out through it").to_string(),
+            n => tr!("{n} connections go out through it", n = n),
+        };
+        let names = (n > 0).then(|| {
+            let shown = self.inherits.iter().take(4).cloned().collect::<Vec<_>>().join(", ");
+            if n > 4 {
+                tr!("{names} and {n} more", names = shown, n = n - 4)
+            } else {
+                shown
+            }
+        });
+        let typed = self.name.read(cx).text().trim();
+        let name = if typed.is_empty() { self.kind.label() } else { typed };
+        let outer = self.route_store.gateway_chain(self.group.as_deref());
+        let problem = self.kind.nesting_problem(outer.as_ref());
+        let explanation = if self.kind.is_vpn() {
+            tr!(
+                "The tunnel runs isolated in the micro-VM. Everything that hangs from it in the sidebar goes out through it; the rest keeps its route."
+            )
         } else {
-            Some(summary.unwrap_or_else(|| tr!("No configuration yet.").into()))
+            tr!("Everything that hangs from it in the sidebar goes out through it; the rest keeps its route.")
         };
         div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_start()
+            .gap(px(10.))
+            .p(px(12.))
+            .rounded(px(8.))
+            .bg(surface_input(t))
+            .border_1()
+            .border_color(hairline(t))
+            .child(div().pt(px(1.)).child(crate::ui::icon("shield", 16., accent_text(t))))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(to_hsla(t.foreground))
+                            .child(title),
+                    )
+                    .when_some(names, |d, s| {
+                        d.child(div().text_size(px(12.)).text_color(to_hsla(t.foreground)).child(s))
+                    })
+                    .child(
+                        div()
+                            .font_family(crate::theme::mono_font())
+                            .text_size(px(11.5))
+                            .text_color(to_hsla(t.muted))
+                            .child(route_line(outer.as_ref(), name)),
+                    )
+                    .child(note(explanation))
+                    .when_some(problem, |d, p| {
+                        d.child(div().text_size(px(11.5)).text_color(to_hsla(t.ansi[1])).child(p))
+                    }),
+            )
+    }
+
+    /// The configuration file: what was imported or is saved, and the
+    /// buttons to import a file or paste one (inert while the Keychain is read).
+    fn config_import(&self, cx: &mut Context<Self>) -> Div {
+        let t = theme();
+        let wg = self.kind == Kind::Wireguard;
+        let imported = self.imported.as_ref().filter(|(k, _)| *k == self.kind);
+        let saved = self.saved_config.as_ref().filter(|(k, _)| *k == self.kind);
+        let (status, present) = if self.loading_secrets {
+            (tr!("Checking Keychain…").to_string(), false)
+        } else if wg {
+            match &self.notice {
+                Some(n) => (n.clone(), true),
+                None => (tr!("Import a file or fill in the fields below.").to_string(), false),
+            }
+        } else if let Some((_, c)) = imported {
+            (tr!("Imported: {}", rusty_vmm::vpn::summary(c)), true)
+        } else if let Some((_, s)) = saved {
+            (tr!("Saved: {s}", s = s), true)
+        } else {
+            (tr!("No configuration yet.").to_string(), false)
+        };
+        let busy = self.loading_secrets;
+        let buttons = div()
+            .flex()
+            .flex_wrap()
+            .gap(px(8.))
+            .child(
+                crate::ui::btn("gw-import", tr!("Import file…"), crate::ui::ButtonKind::Secondary)
+                    .when(busy, |b| b.opacity(0.55).cursor_default())
+                    .on_click(cx.listener(|d, _, window, cx| {
+                        if !d.loading_secrets {
+                            d.import_config_file(window, cx)
+                        }
+                    })),
+            )
+            .child(
+                crate::ui::btn("gw-paste", tr!("Paste"), crate::ui::ButtonKind::Ghost)
+                    .when(busy, |b| b.opacity(0.55).cursor_default())
+                    .on_click(cx.listener(|d, _, window, cx| {
+                        if !d.loading_secrets {
+                            d.paste_config(window, cx)
+                        }
+                    })),
+            )
+            // An imported .ovpn can be dropped to keep the saved one (or none).
+            .when(!wg && imported.is_some(), |d| {
+                d.child(
+                    crate::ui::btn("gw-import-discard", tr!("Discard import"), crate::ui::ButtonKind::Ghost).on_click(
+                        cx.listener(|d, _, _, cx| {
+                            d.imported = None;
+                            // With the credentials it brought, if it brought any.
+                            if let Some((user, pass, clear)) = d.pre_import.take() {
+                                d.value.update(cx, |i, cx| {
+                                    i.set_text(user);
+                                    cx.notify();
+                                });
+                                d.password.update(cx, |i, cx| {
+                                    i.set_text(pass);
+                                    cx.notify();
+                                });
+                                // A Clear clicked after the import still holds.
+                                d.clear_password |= clear;
+                            }
+                            d.error = None;
+                            cx.notify();
+                        }),
+                    ),
+                )
+            });
+        div()
+            .w_full()
+            .min_w_0()
             .flex()
             .flex_col()
-            .gap(px(6.))
+            .gap(px(10.))
+            .p(px(12.))
+            .rounded(px(8.))
+            .bg(surface_input(t))
+            .border_1()
+            .border_color(hairline(t))
             .child(
                 div()
                     .flex()
-                    .gap(px(8.))
+                    .items_start()
+                    .gap(px(10.))
+                    .child(div().pt(px(1.)).child(crate::ui::icon(
+                        "file",
+                        16.,
+                        if present { accent_text(t) } else { to_hsla(t.muted) },
+                    )))
                     .child(
-                        crate::ui::btn("gw-import", tr!("Import file…"), crate::ui::ButtonKind::Secondary)
-                            .on_click(cx.listener(|d, _, window, cx| d.import_config_file(window, cx))),
-                    )
-                    .child(
-                        crate::ui::btn("gw-paste", tr!("Paste"), crate::ui::ButtonKind::Secondary)
-                            .on_click(cx.listener(|d, _, window, cx| d.paste_config(window, cx))),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(to_hsla(if present { t.foreground } else { t.muted }))
+                                    .child(status),
+                            )
+                            .child(note(if wg { tr!(".conf file") } else { tr!(".ovpn file") })),
                     ),
             )
-            .when_some(status, |d, s| {
-                d.child(div().text_size(px(12.)).text_color(to_hsla(t.foreground)).child(s))
-            })
+            .child(buttons)
     }
 
     // -- WireGuard
@@ -2299,10 +2746,7 @@ impl GatewayDialog {
             .flex()
             .flex_col()
             .gap(px(16.))
-            .child(section(
-                tr!("CONFIGURATION"),
-                div().child(field(tr!(".conf file"), self.config_import(cx))),
-            ))
+            .child(section(tr!("CONFIGURATION"), div().child(self.config_import(cx))))
             .child(section(
                 tr!("INTERFACE"),
                 div()
@@ -2402,10 +2846,7 @@ impl GatewayDialog {
             .flex()
             .flex_col()
             .gap(px(16.))
-            .child(section(
-                tr!("PROFILE"),
-                div().child(field(tr!(".ovpn file"), self.config_import(cx))),
-            ))
+            .child(section(tr!("PROFILE"), div().child(self.config_import(cx))))
             .child(section(
                 tr!("CREDENTIALS"),
                 div()
@@ -3074,6 +3515,130 @@ impl GatewayDialog {
             .child(section(tr!("TUNNEL"), tunnel))
     }
 
+    // -- Logs
+
+    /// The tunnel's state and what its VPN client logged in the VM. The log
+    /// scrolls by itself (the page doesn't), so there's no scroll in a scroll.
+    fn page_logs(&mut self, cx: &mut Context<Self>) -> Div {
+        let t = theme();
+        let state = crate::vmd::state(&self.id);
+        let (dot, label) = state_badge(&state);
+        let name = self
+            .original_gateway
+            .as_ref()
+            .map_or_else(|| self.id.clone(), |g| g.name.clone());
+        let reason = match &state {
+            TunnelState::Down(r) if !r.is_empty() => Some(r.clone()),
+            _ => None,
+        };
+        let status = div()
+            .flex_none()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(crate::ui::status_dot(dot, 8.))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(to_hsla(t.foreground))
+                    .child(format!("{name} · {label}")),
+            )
+            .when_some(reason, |d, r| {
+                d.child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(to_hsla(t.ansi[1]))
+                        .child(r),
+                )
+            });
+        let lines = match &self.log {
+            None => div().text_color(to_hsla(t.muted)).child(tr!("Loading…")),
+            Some(None) => div()
+                .text_color(to_hsla(t.muted))
+                .child(tr!("This VPN isn't running in the VM, so it has no log now.")),
+            Some(Some(lines)) if lines.is_empty() => {
+                div().text_color(to_hsla(t.muted)).child(tr!("Nothing logged yet."))
+            }
+            Some(Some(lines)) => lines.iter().fold(div().flex().flex_col(), |d, l| {
+                d.child(div().whitespace_nowrap().child(SharedString::from(l.clone())))
+            }),
+        };
+        let text = match &self.log {
+            Some(Some(lines)) if !lines.is_empty() => Some(lines.join("\n")),
+            _ => None,
+        };
+        let copied = self.log_copied;
+        // The full logs replace this sheet, so only once nothing is left unsaved.
+        let clean = !self.saving && self.fingerprint(cx) == self.initial_fp;
+        let actions = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .when_some(text, |d, text| {
+                d.child(
+                    crate::ui::btn(
+                        "gw-log-copy",
+                        if copied { tr!("Copied!") } else { tr!("Copy") },
+                        crate::ui::ButtonKind::Ghost,
+                    )
+                    .when(copied, |b| b.text_color(accent_text(t)))
+                    .on_click(cx.listener(move |d, _, _, cx| d.copy_log(text.clone(), cx))),
+                )
+            })
+            .child(div().flex_1())
+            .child(
+                crate::ui::btn("gw-log-all", tr!("All VM logs…"), crate::ui::ButtonKind::Secondary)
+                    .when(!clean, |b| {
+                        b.opacity(0.55)
+                            .cursor_default()
+                            .tooltip(crate::ui::tooltip(tr!("Save or discard your changes first")))
+                    })
+                    .on_click(cx.listener(move |d, _, window, cx| {
+                        if d.saving || d.fingerprint(cx) != d.initial_fp {
+                            return;
+                        }
+                        let gateway = (d.id.clone(), name.clone());
+                        window.defer(cx, move |window, cx| {
+                            crate::logs_dialog::open(Some(gateway), window, cx)
+                        });
+                    })),
+            );
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap(px(10.))
+            .child(status)
+            .child(
+                div()
+                    .id("gw-log")
+                    .track_scroll(&self.log_scroll)
+                    .overflow_scroll()
+                    .flex_1()
+                    // Small enough for the status and the buttons to fit a short window.
+                    .min_h(px(48.))
+                    .p(px(10.))
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(hairline(t))
+                    .bg(to_hsla(t.background))
+                    .font_family(crate::theme::mono_font())
+                    .text_size(px(11.5))
+                    .line_height(px(17.))
+                    .child(lines),
+            )
+            .child(actions)
+    }
+
     /// How many non-default options (or peers) are configured on `page`, for its tab label.
     fn page_count(&self, page: Page, cx: &App) -> usize {
         let non_empty = |k: &str| usize::from(!self.text(k, cx).is_empty());
@@ -3121,6 +3686,7 @@ impl GatewayDialog {
     fn render_page(&mut self, page: Page, cx: &mut Context<Self>) -> Div {
         match (self.kind, page) {
             (_, Page::General) => self.page_general(cx),
+            (_, Page::Logs) => self.page_logs(cx),
             (Kind::Wireguard, Page::Server) => self.page_wg_interface(cx),
             (Kind::Wireguard, Page::Peers) => self.page_wg_peers(cx),
             (Kind::Openvpn, Page::Server) => self.page_ovpn_profile(cx),
@@ -3144,138 +3710,77 @@ impl GatewayDialog {
 impl Render for GatewayDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
-        let is_vpn = self.kind.is_vpn();
-        // First the family (VPN or jump), then the types of that family.
-        let family = |id: &'static str, icon: &'static str, title: &'static str, sub: &'static str, on: bool| {
-            div()
-                .id(id)
-                .flex_1()
-                .min_w_0()
-                .px(px(12.))
-                .py(px(9.))
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .rounded(px(8.))
-                .border_1()
-                .cursor_pointer()
-                .when(on, |d| {
-                    d.border_color(to_hsla(t.accent).opacity(0.75))
-                        .bg(to_hsla(t.accent).opacity(0.12))
-                })
-                .when(!on, |d| {
-                    d.border_color(crate::theme::hairline(t))
-                        .bg(crate::theme::surface_elevated(t))
-                        .hover(|d| d.bg(to_hsla(t.surface_hover)))
-                })
-                .child(crate::ui::icon(
-                    icon,
-                    16.,
-                    if on { to_hsla(t.accent) } else { to_hsla(t.muted) },
-                ))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if on { to_hsla(t.foreground) } else { to_hsla(t.muted) })
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(to_hsla(t.muted))
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(sub),
-                        ),
-                )
-        };
-        let families = div()
-            .flex()
-            .gap(px(8.))
-            .child(
-                family("gw-family-vpn", "key", "VPN", tr!("Isolated in the micro-VM"), is_vpn).on_click(cx.listener(
-                    |d, _, window, cx| {
-                        let k = d.last_vpn;
-                        d.switch_kind(k, window, cx)
-                    },
-                )),
-            )
-            .child(
-                family(
-                    "gw-family-jump",
-                    "link",
-                    tr!("Jump"),
-                    tr!("Proxy or SSH server"),
-                    !is_vpn,
-                )
-                .on_click(cx.listener(|d, _, window, cx| {
-                    let k = d.last_jump;
-                    d.switch_kind(k, window, cx)
-                })),
-            );
-        let items: &[Kind] = if is_vpn { &Kind::VPN_KINDS } else { &Kind::PROXY_KINDS };
-        let kinds = items
-            .iter()
-            .copied()
-            .fold(div().flex().flex_wrap().gap(px(6.)), |d, k| {
-                d.child(
-                    crate::ui::chip(
-                        SharedString::from(format!("gwk-{}", k.label())),
-                        k.label(),
-                        self.kind == k,
-                    )
-                    .when_some(k.tooltip(), |c, tip| c.tooltip(crate::ui::tooltip(tip)))
-                    .on_click(cx.listener(move |d, _, window, cx| d.switch_kind(k, window, cx))),
-                )
-            });
-
-        let pages = self.kind.pages();
+        let pages = self.nav_pages();
         let page = if pages.contains(&self.page) {
             self.page
         } else {
             Page::General
         };
         let kind = self.kind;
-        let tab_bar = (pages.len() > 1).then(|| {
-            pages.iter().copied().fold(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(4.))
-                    .p(px(3.))
-                    .rounded(px(8.))
-                    .bg(to_hsla(t.background))
-                    .border_1()
-                    .border_color(crate::theme::hairline(t)),
-                |d, p| {
-                    let count = self.page_count(p, cx);
-                    let label = if count > 0 {
-                        tr!("{} ({count})", kind.page_label(p), count = count)
-                    } else {
-                        kind.page_label(p).to_string()
-                    };
-                    d.child(
-                        crate::ui::chip(("gw-page", p as usize), label, p == page)
-                            .h(px(24.))
-                            .on_click(cx.listener(move |d, _, window, cx| {
-                                d.page = p;
-                                // The error belongs to the page it pointed at.
-                                d.error = None;
-                                d.keychain = None;
-                                window.focus(&d.focus);
-                                cx.notify();
-                            })),
-                    )
-                },
+        let nav = pages.iter().copied().fold(crate::ui::nav_rail("gw-nav"), |d, p| {
+            let count = self.page_count(p, cx);
+            d.child(
+                crate::ui::nav_item(
+                    ("gw-page", p as usize),
+                    kind.page_icon(p),
+                    kind.page_label(p),
+                    p == page,
+                    (count > 0).then_some(count),
+                )
+                .on_click(cx.listener(move |d, _, window, cx| {
+                    d.page = p;
+                    // The error belongs to the page it pointed at.
+                    d.error = None;
+                    d.keychain = None;
+                    if p == Page::Logs {
+                        d.refresh_log(cx);
+                    }
+                    window.focus(&d.focus);
+                    cx.notify();
+                })),
             )
         });
+
+        let title = match &self.original_gateway {
+            Some(g) if !g.name.trim().is_empty() => format!("{} · {}", tr!("Edit gateway"), g.name),
+            Some(_) => tr!("Edit gateway").to_string(),
+            None => tr!("New gateway").to_string(),
+        };
+        // The client stays in sight on every page, and a saved VPN shows its tunnel.
+        let kind_pill = title_pill()
+            .child(crate::ui::icon(
+                if kind.is_vpn() { "key" } else { "link" },
+                12.,
+                to_hsla(t.muted),
+            ))
+            .child(kind.label());
+        let state_pill = self.initial_was_vpn.then(|| {
+            let state = crate::vmd::state(&self.id);
+            let (dot, label) = state_badge(&state);
+            let pill = title_pill()
+                .id("gw-state")
+                .child(crate::ui::status_dot(dot, 7.))
+                .child(label);
+            match state {
+                TunnelState::Down(reason) if !reason.is_empty() => pill.tooltip(crate::ui::tooltip(reason)),
+                _ => pill,
+            }
+        });
+        let title_bar = crate::ui::sheet_title_bar(
+            "gateway",
+            title,
+            div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .child(kind_pill)
+                .children(state_pill)
+                .child(
+                    crate::ui::sheet_close_btn("gw-close")
+                        .on_click(cx.listener(|d, _, window, cx| d.request_close(window, cx))),
+                ),
+        );
 
         let delete_gw = self.original_gateway.clone();
         let body = self.render_page(page, cx);
@@ -3303,10 +3808,10 @@ impl Render for GatewayDialog {
             )
         });
 
-        // As tall on every page, so the tabs don't move when changing page.
-        let main_dialog = crate::ui::sheet_frame(560.)
+        // As tall on every page, so the rail doesn't move when changing page.
+        let main_dialog = crate::ui::sheet_frame(740.)
             .id("gateway-dialog")
-            .h(px(620.))
+            .h(px(600.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|d, ev: &KeyDownEvent, window, cx| {
                 if d.folder_picker.is_some() {
@@ -3336,56 +3841,29 @@ impl Render for GatewayDialog {
                     cx.stop_propagation();
                 }
             }))
+            .child(title_bar)
             .child(
-                div()
-                    .flex_none()
-                    .px(px(18.))
-                    .pt(px(16.))
-                    .pb(px(12.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(10.))
-                    .border_b_1()
-                    .border_color(crate::theme::hairline(t))
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(if self.existing {
-                                tr!("Edit gateway")
-                            } else {
-                                tr!("New gateway")
-                            }),
-                    )
-                    .child(field(tr!("Type"), families))
-                    .child(crate::ui::divider())
-                    .child(field(if is_vpn { tr!("VPN client") } else { tr!("Jump type") }, kinds)),
-            )
-            // The pages of the chosen type, under the header's separator.
-            .when_some(tab_bar, |d, bar| {
-                d.child(
+                div().flex_1().min_h_0().flex().flex_row().child(nav).child(
                     div()
-                        .flex_none()
-                        .px(px(18.))
-                        .py(px(8.))
-                        .border_b_1()
-                        .border_color(crate::theme::hairline(t))
-                        .bg(to_hsla(t.background).opacity(0.35))
-                        .child(bar),
-                )
-            })
-            .child(
-                div()
-                    .id(("gw-dialog-body", (self.kind as usize) * 16 + page as usize))
-                    .flex_1()
-                    .min_w_0()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .p(px(18.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .child(body),
+                        // Keyed by type and page, so a change of either starts at the top.
+                        .id(("gw-dialog-body", (self.kind as usize) * 16 + page as usize))
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        // The log scrolls on its own; nothing may spill onto the footer.
+                        .map(|d| {
+                            if page == Page::Logs {
+                                d.overflow_hidden()
+                            } else {
+                                d.overflow_y_scroll()
+                            }
+                        })
+                        .p(px(18.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(14.))
+                        .child(body),
+                ),
             )
             .when(show_main_error, |d| {
                 d.when_some(self.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
@@ -3429,5 +3907,136 @@ impl Render for GatewayDialog {
             .child(main_dialog)
             .children(picker_overlay)
             .children(folder_overlay)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, inherited_by, route_line};
+    use crate::profiles::Store;
+
+    /// Office VPN at the root, a bastion and a folder inside it, and
+    /// connections at every level (plus a local shell and a serial port,
+    /// which never use a gateway).
+    fn store() -> Store {
+        toml::from_str(
+            r#"
+[[groups]]
+id = "g1"
+name = "Production"
+parent = "gwvpn"
+
+[[groups]]
+id = "g2"
+name = "Lab"
+
+[[gateways]]
+id = "gwvpn"
+name = "Office VPN"
+type = "wireguard"
+
+[[gateways]]
+id = "gwjump"
+name = "Bastion"
+group = "g1"
+type = "ssh"
+jump = "bastion"
+
+[[profiles]]
+id = "p1"
+name = "web-01"
+group = "g1"
+type = "ssh"
+host = "web"
+
+[[profiles]]
+id = "p2"
+name = "db"
+group = "gwjump"
+type = "telnet"
+host = "db"
+
+[[profiles]]
+id = "p3"
+name = "shell"
+group = "g1"
+type = "local"
+
+[[profiles]]
+id = "p4"
+name = "console"
+group = "gwvpn"
+type = "serial"
+device = "/dev/cu.usbserial"
+
+[[profiles]]
+id = "p5"
+name = "router"
+group = "g2"
+type = "ssh"
+host = "router"
+
+[[profiles]]
+id = "p6"
+name = "printer"
+group = "gwvpn"
+type = "vnc"
+host = "printer"
+"#,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn connections_below_a_gateway_go_out_through_it() {
+        let s = store();
+        assert_eq!(inherited_by(&s, "gwvpn"), ["web-01", "db", "printer"]);
+        assert_eq!(inherited_by(&s, "gwjump"), ["db"]);
+        assert!(inherited_by(&s, "gwnew").is_empty());
+    }
+
+    #[test]
+    fn the_route_starts_at_the_mac() {
+        let s = store();
+        assert_eq!(route_line(None, "Office VPN"), "This Mac → Office VPN");
+        let outer = s.gateway_chain(Some("g1"));
+        assert_eq!(route_line(outer.as_ref(), "Bastion"), "This Mac → Office VPN → Bastion");
+        let outer = s.gateway_chain(Some("gwjump"));
+        assert_eq!(
+            route_line(outer.as_ref(), "Jump 2"),
+            "This Mac → Office VPN → Bastion → Jump 2"
+        );
+        assert_eq!(
+            route_line(s.gateway_chain(Some("g2")).as_ref(), "Lab proxy"),
+            "This Mac → Lab proxy"
+        );
+    }
+
+    #[test]
+    fn only_commands_and_vpns_cant_nest() {
+        let s = store();
+        let outer = s.gateway_chain(Some("g1"));
+        assert!(Kind::Command.nesting_problem(outer.as_ref()).is_some());
+        assert!(Kind::Openvpn.nesting_problem(outer.as_ref()).is_some());
+        assert!(Kind::Wireguard.nesting_problem(outer.as_ref()).is_some());
+        assert!(Kind::Ssh.nesting_problem(outer.as_ref()).is_none());
+        assert!(Kind::Socks5.nesting_problem(outer.as_ref()).is_none());
+        // At the root, or in a folder outside every gateway, anything goes.
+        assert!(Kind::Command.nesting_problem(None).is_none());
+        assert!(
+            Kind::Ipsec
+                .nesting_problem(s.gateway_chain(Some("g2")).as_ref())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn every_kind_has_an_icon_for_its_pages() {
+        for k in Kind::VPN_KINDS.into_iter().chain(Kind::PROXY_KINDS) {
+            assert_eq!(k.pages()[0], super::Page::General);
+            for &p in k.pages() {
+                assert!(!k.page_icon(p).is_empty());
+            }
+        }
     }
 }

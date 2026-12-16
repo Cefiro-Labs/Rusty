@@ -1,6 +1,11 @@
 //! Draws a `Session` (`libghostty-vt` via `GhosttyRenderState`) with incremental
 //! dirty-row shaping cache, Kitty Graphics rendering, and forwards keyboard,
-//! text input, mouse, focus and scroll events to it.
+//! text input, mouse, focus and scroll events to it. When a remote link drops
+//! it shows why in a band at the foot of the pane, with Reconnect / Close
+//! buttons that send the same keys as the keyboard. A remote desktop (VNC,
+//! RDP, Proxmox noVNC) is drawn under a toolbar band, and can be switched to
+//! view-only while connected. Reports what the status bar shows about the
+//! pane (`PaneStatus`).
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -14,7 +19,7 @@ use crate::keys::{self, KeyAction};
 use crate::menu::{Entry, context_menu};
 use crate::profiles::Launch;
 use crate::remote::{Input as RemoteInput, Mod, Remote};
-use crate::session::{GridSize, Session, SessionEvent};
+use crate::session::{DownInfo, DownWait, GridSize, Session, SessionEvent};
 use crate::settings::RightClick;
 use crate::term_options::{Bell, TermOptions};
 use crate::text_input::{InputEvent, TextInput};
@@ -51,9 +56,16 @@ actions!(
     ]
 );
 
-/// Shortcuts that only apply while a terminal (not a remote desktop) has focus.
+/// Shortcuts that only apply while a terminal (not a remote desktop) has
+/// focus, and ⇧⌘L on a remote desktop (view-only). Bound after the
+/// workspace's, so they win ties with its global shortcuts.
 pub fn bind_keys(cx: &mut App) {
-    cx.bind_keys([
+    cx.bind_keys(key_bindings());
+}
+
+/// What [`bind_keys`] binds.
+pub(crate) fn key_bindings() -> Vec<KeyBinding> {
+    vec![
         KeyBinding::new("cmd-c", Copy, Some("Terminal")),
         KeyBinding::new("cmd-v", Paste, Some("Terminal")),
         KeyBinding::new("cmd-a", SelectAll, Some("Terminal")),
@@ -69,7 +81,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-up", JumpToPrevPrompt, Some("Terminal")),
         KeyBinding::new("cmd-down", JumpToNextPrompt, Some("Terminal")),
         KeyBinding::new("cmd-shift-o", SelectLastOutput, Some("Terminal")),
-    ]);
+        KeyBinding::new("cmd-shift-l", ToggleReadOnly, Some("RemoteDesktop")),
+        // ⌘I is Session Details, but with ⌘ sent as Ctrl a remote desktop
+        // gets it as Ctrl+I (`remote_key`). Unbound here, the key reaches the
+        // pane; when the pane leaves it, the menu's ⌘I still opens the sheet.
+        KeyBinding::new("cmd-i", gpui::NoAction, Some("RemoteDesktop")),
+    ]
 }
 
 pub enum TerminalEvent {
@@ -82,9 +99,80 @@ pub enum TerminalEvent {
         in_split: bool,
     },
     ProfilesChanged,
+    /// Something [`TerminalView::status`] reports changed without new output
+    /// (link, read-only, view-only, secure input, why the link is down).
+    StatusChanged,
+    /// The user asked to edit the profile this pane was opened from
+    /// (`Session::profile_id`).
+    EditProfile,
 }
 
 impl EventEmitter<TerminalEvent> for TerminalView {}
+
+/// Connection state of a pane, for the status bar and the tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaneLink {
+    /// A local shell (or a backend that does not report its state).
+    Local,
+    Connecting,
+    Connected,
+    /// The connection failed or dropped; waiting to reconnect or close.
+    Down,
+    /// The shell or program ended and the pane is kept open to read it.
+    Ended,
+}
+
+/// What the status bar shows about a pane; see [`TerminalView::status`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct PaneStatus {
+    /// Kind of connection (`Local` when the session has no launch).
+    pub kind: crate::profiles::KindTag,
+    pub title: SharedString,
+    pub link: PaneLink,
+    /// `Launch::address` (empty when the session has no launch).
+    pub address: String,
+    /// Current directory: the one the shell reported (OSC 7), else the local
+    /// shell's own; `~`-abbreviated for local shells.
+    pub cwd: Option<String>,
+    /// Gateway the connection goes out through, with its `via` chain.
+    pub gateway: Option<crate::gateway::Gateway>,
+    /// Hops the connection adds itself, after the gateway's (SSH ProxyJump
+    /// hosts or proxy): `SshTarget::own_hops`.
+    pub own_hops: Vec<String>,
+    /// Keyboard, paste and mouse input to the terminal are blocked (⇧⌘L).
+    pub read_only: bool,
+    /// `Some` only while a remote desktop (VNC, RDP, Proxmox noVNC) is shown
+    /// instead of the text grid: whether input to the desktop is blocked.
+    pub view_only: Option<bool>,
+    /// macOS Secure Keyboard Input is held by this pane (password prompt).
+    pub secure_input: bool,
+    /// A remote desktop is shown (its connect console, before, is text).
+    pub is_remote_desktop: bool,
+    /// A Proxmox launch (server dashboard or machine console).
+    pub is_proxmox: bool,
+    /// The pane shows the Proxmox server/cluster dashboard instead of a
+    /// terminal (no read-only toggle there).
+    pub is_dashboard: bool,
+    /// An SSH session, which the SFTP panel can browse.
+    pub can_sftp: bool,
+    /// Saved profile the pane was opened from.
+    pub profile_id: Option<String>,
+}
+
+/// `path` with the home directory `home` shown as `~`.
+fn abbreviate_home(path: &str, home: Option<&std::path::Path>) -> String {
+    let Some(home) = home.and_then(|h| h.to_str()).map(|h| h.trim_end_matches('/')) else {
+        return path.to_string();
+    };
+    if home.is_empty() {
+        return path.to_string();
+    }
+    match path.strip_prefix(home) {
+        Some("") | Some("/") => "~".into(),
+        Some(rest) if rest.starts_with('/') => format!("~{rest}"),
+        _ => path.to_string(),
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SelectionKind {
@@ -94,7 +182,7 @@ enum SelectionKind {
     Block,
 }
 
-/// Short bottom pill shown after copying text to the clipboard.
+/// Short bottom pill about the clipboard: a copy, or a paste that did not go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ClipboardNotice {
     /// Triggered by the user (e.g. right-click on a selection or OCR copy).
@@ -103,6 +191,21 @@ enum ClipboardNotice {
     ProgramCopied,
     /// OCR capture finished without detecting readable text.
     OcrNoText,
+    /// Paste refused: the pane is read-only.
+    PasteReadOnly,
+    /// Paste refused: the connection is down (keys go to the reconnect prompt).
+    PasteOffline,
+}
+
+/// The part of [`PaneStatus`] that can change without new output, to emit
+/// [`TerminalEvent::StatusChanged`] once per change.
+#[derive(Clone, Debug, PartialEq)]
+struct StatusSig {
+    link: PaneLink,
+    read_only: bool,
+    view_only: Option<bool>,
+    secure_input: bool,
+    down: Option<DownInfo>,
 }
 
 pub struct TerminalView {
@@ -110,6 +213,9 @@ pub struct TerminalView {
     focus: FocusHandle,
     scroll_accum: f32,
     pub title: SharedString,
+    /// The name the pane was opened with (profile or connection), which,
+    /// unlike `title`, the program inside cannot change.
+    origin: SharedString,
     pub exited: bool,
     /// In-progress IME / dead-key composition (e.g. "´" before "a").
     marked: Option<String>,
@@ -198,8 +304,13 @@ pub struct TerminalView {
     secure_id: u64,
     /// True while Carbon Secure Keyboard Input is actively held by this pane.
     secure_input_on: bool,
+    /// The profile this pane was opened from (`Session::profile_id`) is no
+    /// longer saved: there is nothing to edit.
+    profile_missing: bool,
     /// Proxmox Server/Cluster interactive dashboard (mounted when `Launch::Proxmox` has `ProxmoxMode::Server`).
     proxmox_browser: Option<Entity<crate::proxmox_view::ProxmoxView>>,
+    /// Last status sent with [`TerminalEvent::StatusChanged`].
+    last_status: Option<StatusSig>,
     _focus_subs: Vec<Subscription>,
     _events: Task<()>,
     _compress: Task<()>,
@@ -219,6 +330,28 @@ struct PendingPaste {
     bracketed: bool,
     has_escape: bool,
     line_count: usize,
+    /// Who receives it: the pane's name and address, taken when the card
+    /// opens so they cannot change under it.
+    dest_name: SharedString,
+    dest_address: String,
+}
+
+impl PendingPaste {
+    fn new(text: String, bracketed: bool, (dest_name, dest_address): (SharedString, String)) -> Self {
+        PendingPaste {
+            has_escape: text.contains("\x1b[201~"),
+            line_count: text.lines().count().max(1),
+            text,
+            bracketed,
+            dest_name,
+            dest_address,
+        }
+    }
+
+    /// One line with no line break: only shown when asked for a preview.
+    fn is_plain_line(&self) -> bool {
+        self.line_count <= 1 && !self.text.ends_with(['\n', '\r'])
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -423,6 +556,7 @@ impl TerminalView {
                             }
                         }
                     }
+                    view.sync_status(cx);
                     cx.notify();
                     !view.exited
                 });
@@ -485,6 +619,7 @@ impl TerminalView {
                 view.is_pane_focused = active;
                 view.send_focus(true);
                 view.sync_secure_input(active);
+                view.sync_status(cx);
                 cx.notify();
             }),
             cx.on_blur(&focus, window, |view, _, cx| {
@@ -494,6 +629,7 @@ impl TerminalView {
                 view.release_remote_input();
                 view.send_focus(false);
                 view.sync_secure_input(false);
+                view.sync_status(cx);
                 cx.notify();
             }),
             cx.observe_window_activation(window, |view, window, cx| {
@@ -513,6 +649,7 @@ impl TerminalView {
                     view.send_focus(active);
                 }
                 view.sync_secure_input(focused_here);
+                view.sync_status(cx);
                 cx.notify();
             }),
         ];
@@ -540,13 +677,16 @@ impl TerminalView {
             _ => None,
         };
         let th = session.terminal.theme();
+        let title = title.into();
         Self {
             session,
             focus,
             proxmox_browser,
+            last_status: None,
             _focus_subs: focus_subs,
             scroll_accum: 0.0,
-            title: title.into(),
+            origin: title.clone(),
+            title,
             exited: false,
             marked: None,
             grid_origin: Point::default(),
@@ -600,6 +740,7 @@ impl TerminalView {
             is_pane_focused: false,
             secure_id,
             secure_input_on: false,
+            profile_missing: false,
             _events: task,
             _compress: compress,
         }
@@ -645,7 +786,10 @@ impl TerminalView {
     fn show_clipboard_notice(&mut self, kind: ClipboardNotice, cx: &mut Context<Self>) {
         let d = match kind {
             ClipboardNotice::Copied => std::time::Duration::from_millis(1200),
-            ClipboardNotice::ProgramCopied | ClipboardNotice::OcrNoText => std::time::Duration::from_millis(1800),
+            ClipboardNotice::ProgramCopied
+            | ClipboardNotice::OcrNoText
+            | ClipboardNotice::PasteReadOnly
+            | ClipboardNotice::PasteOffline => std::time::Duration::from_millis(1800),
         };
         let until = std::time::Instant::now() + d;
         self.clipboard_notice = Some((until, kind));
@@ -722,7 +866,222 @@ impl TerminalView {
             self.pending_paste = None;
             self.marked = None;
         }
+        self.sync_status(cx);
         cx.notify();
+    }
+
+    fn status_sig(&self) -> StatusSig {
+        StatusSig {
+            link: self.pane_link(),
+            read_only: self.read_only,
+            view_only: self
+                .active_remote()
+                .map(|r| r.view_only.load(std::sync::atomic::Ordering::Relaxed)),
+            secure_input: self.secure_input_on,
+            down: self.down_info(),
+        }
+    }
+
+    /// Emit [`TerminalEvent::StatusChanged`] if the status changed since it
+    /// was last sent (call it where it can change without new output).
+    fn sync_status(&mut self, cx: &mut Context<Self>) {
+        let sig = self.status_sig();
+        if self.last_status.as_ref() != Some(&sig) {
+            self.last_status = Some(sig);
+            cx.emit(TerminalEvent::StatusChanged);
+        }
+    }
+
+    /// Why the remote link is down and what its backend waits for, while it
+    /// is (what the incident band shows).
+    pub fn down_info(&self) -> Option<DownInfo> {
+        (self.pane_link() == PaneLink::Down)
+            .then(|| self.session.down_info())
+            .flatten()
+    }
+
+    /// The link is down and its backend waits for R (reconnect) or Esc.
+    pub fn can_reconnect(&self) -> bool {
+        self.down_info().is_some_and(|d| d.wait == DownWait::Choice)
+    }
+
+    /// Reconnect a dropped link: the same key as pressing R, also in
+    /// read-only mode (a click is deliberate).
+    pub fn reconnect(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_reconnect() {
+            return;
+        }
+        // Answered: the band goes away, and a second click sends nothing.
+        crate::session::set_down(&self.session.down, None);
+        self.input(b"r".to_vec());
+        window.focus(&self.focus);
+        self.sync_status(cx);
+        cx.notify();
+    }
+
+    /// Esc to a dropped link: closes the pane when it waits for a choice,
+    /// cancels the countdown of an automatic reconnect, or stops waiting for
+    /// a serial device.
+    pub fn dismiss_drop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.down_info().is_none() {
+            return;
+        }
+        self.input(vec![0x1b]);
+        window.focus(&self.focus);
+        cx.notify();
+    }
+
+    /// Connection state of the pane (cheap: an atomic load).
+    pub fn pane_link(&self) -> PaneLink {
+        if self.exited || self.exit_hold {
+            return PaneLink::Ended;
+        }
+        match self.session.link.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::session::LINK_CONNECTING => PaneLink::Connecting,
+            crate::session::LINK_UP => PaneLink::Connected,
+            crate::session::LINK_DOWN => PaneLink::Down,
+            _ => PaneLink::Local,
+        }
+    }
+
+    /// Everything the status bar shows about this pane. Cheap enough to call
+    /// on every frame: atomics, small clones and, for a local shell that has
+    /// not reported its directory (OSC 7), one `proc_pidinfo` call.
+    pub fn status(&self) -> PaneStatus {
+        let launch = self.session.launch.as_ref();
+        let kind = launch.map_or(crate::profiles::KindTag::Local, Launch::tag);
+        let local = kind == crate::profiles::KindTag::Local;
+        let desktop = self.active_remote();
+        let reported = self
+            .session
+            .reported_cwd
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .filter(|c| !c.is_empty());
+        let cwd = reported
+            .or_else(|| {
+                local
+                    .then(|| self.local_cwd())
+                    .flatten()
+                    .map(|p| p.to_string_lossy().into_owned())
+            })
+            .map(|c| {
+                if local {
+                    abbreviate_home(&c, dirs::home_dir().as_deref())
+                } else {
+                    c
+                }
+            });
+        PaneStatus {
+            kind,
+            title: self.title.clone(),
+            link: self.pane_link(),
+            address: launch.map(Launch::address).unwrap_or_default(),
+            cwd,
+            gateway: launch.and_then(|l| l.gateway().cloned()),
+            own_hops: match launch {
+                Some(Launch::Ssh(t)) => t.own_hops(),
+                _ => Vec::new(),
+            },
+            read_only: self.read_only,
+            view_only: desktop
+                .as_ref()
+                .map(|r| r.view_only.load(std::sync::atomic::Ordering::Relaxed)),
+            secure_input: self.secure_input_on,
+            is_remote_desktop: desktop.is_some(),
+            is_proxmox: kind == crate::profiles::KindTag::Proxmox,
+            is_dashboard: self.proxmox_browser.is_some(),
+            can_sftp: self.is_ssh(),
+            profile_id: self.session.profile_id.clone(),
+        }
+    }
+
+    /// The lock of the status bar and of ⇧⌘L: read-only for a terminal;
+    /// while a remote desktop is shown, view-only (input to the desktop
+    /// blocked or not; not saved to the profile).
+    pub fn toggle_input_lock(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.active_remote() {
+            Some(r) => {
+                let on = !r.view_only.load(std::sync::atomic::Ordering::Relaxed);
+                self.set_view_only(&r, on, window, cx);
+            }
+            None => self.toggle_read_only(cx),
+        }
+    }
+
+    /// Only watch the remote desktop (no keyboard, mouse or clipboard goes
+    /// to it; OCR still works) or control it again. For this connection
+    /// only: the profile's setting is just how it starts.
+    fn set_view_only(&mut self, r: &Remote, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        r.view_only.store(on, std::sync::atomic::Ordering::Relaxed);
+        if on {
+            // Leave nothing typing or held down on the desktop.
+            if r.typing_paste.load(std::sync::atomic::Ordering::Relaxed) {
+                Self::send_remote(r, RemoteInput::CancelType);
+            }
+            self.release_remote_input();
+            if self.remote_buttons != 0 {
+                self.remote_buttons = 0;
+                if let Some((x, y)) = self.remote_point_opt(r, window.mouse_position(), true) {
+                    Self::send_remote(r, RemoteInput::Mouse { x, y, buttons: 0 });
+                }
+            }
+        }
+        self.sync_remote_cursor(r, window.mouse_position(), window.is_window_active(), cx);
+        self.sync_status(cx);
+        cx.notify();
+    }
+
+    /// Paste the clipboard through the confirmation card, whatever it holds
+    /// (a plain ⌘V only asks for multi-line or unsafe text). Does nothing on
+    /// a remote desktop, nor (saying why) in read-only mode or while the
+    /// link is down.
+    pub fn paste_with_preview(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.active_remote().is_some() || self.paste_blocked(cx) {
+            return;
+        }
+        let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
+            return;
+        };
+        if text.is_empty() {
+            return;
+        }
+        let bracketed = self.bracketed_paste();
+        self.pending_paste = Some(PendingPaste::new(text, bracketed, self.paste_destination()));
+        cx.notify();
+    }
+
+    /// Whether this pane was opened from a saved profile that can be edited.
+    pub fn can_edit_profile(&self) -> bool {
+        self.session.profile_id.is_some() && !self.profile_missing
+    }
+
+    /// Whether the profile this pane was opened from was deleted.
+    /// The name the pane was opened with (profile or connection), which the
+    /// program inside can't change, unlike its title.
+    pub fn origin(&self) -> &SharedString {
+        &self.origin
+    }
+
+    pub fn profile_missing(&self) -> bool {
+        self.profile_missing
+    }
+
+    /// Mark the profile this pane was opened from as deleted (or back), which
+    /// hides "Edit connection…". Returns whether it changed.
+    pub fn set_profile_missing(&mut self, missing: bool) -> bool {
+        let changed = self.profile_missing != missing;
+        self.profile_missing = missing;
+        changed
+    }
+
+    /// Ask the workspace to open this pane's profile in the editor
+    /// ([`TerminalEvent::EditProfile`]); nothing without a profile.
+    pub fn request_edit_profile(&mut self, cx: &mut Context<Self>) {
+        if self.can_edit_profile() {
+            cx.emit(TerminalEvent::EditProfile);
+        }
     }
 
     fn effective_font(&self, st: &crate::settings::Settings) -> (String, f32) {
@@ -758,15 +1117,19 @@ impl TerminalView {
         &mut self.session
     }
 
-    fn sync_secure_input(&mut self, focused_and_active: bool) {
+    /// Hold macOS Secure Keyboard Input while this pane, focused in the
+    /// active window, is at a password prompt. `true` if that changed.
+    fn sync_secure_input(&mut self, focused_and_active: bool) -> bool {
         let password = !self.exited
             && self.active_remote().is_none()
             && (self.session.is_password_prompt() || self.cached_cursor.is_some_and(|c| c.password_input));
         let want = focused_and_active && password;
-        if want != self.secure_input_on {
-            crate::secure_input::set_active(self.secure_id, want);
-            self.secure_input_on = want;
+        if want == self.secure_input_on {
+            return false;
         }
+        crate::secure_input::set_active(self.secure_id, want);
+        self.secure_input_on = want;
+        true
     }
 
     fn hide_mouse_while_typing(&mut self, cx: &mut Context<Self>) {
@@ -826,6 +1189,15 @@ impl TerminalView {
         self.session.remote.clone().filter(|r| r.is_active())
     }
 
+    /// Input for the remote desktop; while it is view-only, only what lets
+    /// go of keys and buttons (or closes) goes out.
+    fn send_remote(r: &Remote, input: RemoteInput) {
+        if r.view_only.load(std::sync::atomic::Ordering::Relaxed) && !input.passes_view_only() {
+            return;
+        }
+        let _ = r.input.send(input);
+    }
+
     /// Window position -> remote pixel, if over the picture (or clamped when `clamp` is true).
     fn remote_point_opt(&self, r: &Remote, pos: Point<Pixels>, clamp: bool) -> Option<(u16, u16)> {
         let rect = self.video_rect?;
@@ -852,11 +1224,14 @@ impl TerminalView {
 
     fn remote_mouse(&mut self, r: &Remote, pos: Point<Pixels>) {
         if let Some((x, y)) = self.remote_point(r, pos) {
-            let _ = r.input.send(RemoteInput::Mouse {
-                x,
-                y,
-                buttons: self.remote_buttons,
-            });
+            Self::send_remote(
+                r,
+                RemoteInput::Mouse {
+                    x,
+                    y,
+                    buttons: self.remote_buttons,
+                },
+            );
         }
     }
 
@@ -900,7 +1275,7 @@ impl TerminalView {
             return;
         }
         let t: String = t.chars().take(10_000).collect();
-        let _ = r.input.send(RemoteInput::TypeText(t));
+        Self::send_remote(r, RemoteInput::TypeText(t));
         cx.notify();
     }
 
@@ -968,6 +1343,8 @@ impl TerminalView {
             ClipboardNotice::Copied => ("check", to_hsla(th.ansi[2]), tr!("Copied to clipboard")),
             ClipboardNotice::ProgramCopied => ("check", to_hsla(th.ansi[2]), tr!("Copied to clipboard by the program")),
             ClipboardNotice::OcrNoText => ("scan-text", to_hsla(th.muted), tr!("No text found")),
+            ClipboardNotice::PasteReadOnly => ("lock", to_hsla(th.ansi[3]), tr!("Read-only: paste blocked")),
+            ClipboardNotice::PasteOffline => ("alert", to_hsla(th.ansi[1]), tr!("Disconnected: paste blocked")),
         };
         Some(
             div()
@@ -1025,47 +1402,59 @@ impl TerminalView {
                 return;
             }
             if r.typing_paste.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = r.input.send(RemoteInput::CancelType);
+                Self::send_remote(r, RemoteInput::CancelType);
                 cx.stop_propagation();
                 return;
             }
         }
-        if m.platform && m.shift && !m.alt && !m.control {
-            if k.key.eq_ignore_ascii_case("v") {
-                self.type_clipboard_to_remote(r, cx);
-                cx.stop_propagation();
-                return;
-            }
-            if k.key.eq_ignore_ascii_case("c") {
-                self.ocr_mode = !self.ocr_mode;
-                self.ocr_drag = None;
-                self.sync_remote_cursor(r, window.mouse_position(), window.is_window_active(), cx);
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
+        if m.platform && m.shift && !m.alt && !m.control && k.key.eq_ignore_ascii_case("c") {
+            self.ocr_mode = !self.ocr_mode;
+            self.ocr_drag = None;
+            self.sync_remote_cursor(r, window.mouse_position(), window.is_window_active(), cx);
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        // Only watching: nothing else goes to the desktop, and ⌘ shortcuts
+        // stay Rusty's.
+        if r.view_only.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        if m.platform && m.shift && !m.alt && !m.control && k.key.eq_ignore_ascii_case("v") {
+            self.type_clipboard_to_remote(r, cx);
+            cx.stop_propagation();
+            return;
         }
         if m.platform && r.cmd_as_ctrl.load(std::sync::atomic::Ordering::Relaxed) && !rusty_shortcut(k) {
             if k.key == "v"
                 && r.offer_clipboard.load(std::sync::atomic::Ordering::Relaxed)
                 && let Some(t) = cx.read_from_clipboard().and_then(|c| c.text())
             {
-                let _ = r.input.send(RemoteInput::Clipboard(t.to_string()));
+                Self::send_remote(r, RemoteInput::Clipboard(t.to_string()));
             }
-            let _ = r.input.send(RemoteInput::Modifier {
-                which: Mod::Control,
-                down: true,
-            });
+            Self::send_remote(
+                r,
+                RemoteInput::Modifier {
+                    which: Mod::Control,
+                    down: true,
+                },
+            );
             for down in [true, false] {
-                let _ = r.input.send(RemoteInput::Key {
-                    key: k.key.clone(),
-                    down,
-                });
+                Self::send_remote(
+                    r,
+                    RemoteInput::Key {
+                        key: k.key.clone(),
+                        down,
+                    },
+                );
             }
-            let _ = r.input.send(RemoteInput::Modifier {
-                which: Mod::Control,
-                down: false,
-            });
+            Self::send_remote(
+                r,
+                RemoteInput::Modifier {
+                    which: Mod::Control,
+                    down: false,
+                },
+            );
             cx.stop_propagation();
             return;
         }
@@ -1073,18 +1462,24 @@ impl TerminalView {
             if k.key == "v" {
                 if let Some(t) = cx.read_from_clipboard().and_then(|c| c.text()) {
                     if r.clipboard_sync.load(std::sync::atomic::Ordering::Relaxed) {
-                        let _ = r.input.send(RemoteInput::Clipboard(t.to_string()));
-                        let _ = r.input.send(RemoteInput::Modifier {
-                            which: Mod::Control,
-                            down: true,
-                        });
+                        Self::send_remote(r, RemoteInput::Clipboard(t.to_string()));
+                        Self::send_remote(
+                            r,
+                            RemoteInput::Modifier {
+                                which: Mod::Control,
+                                down: true,
+                            },
+                        );
                         for down in [true, false] {
-                            let _ = r.input.send(RemoteInput::Key { key: "v".into(), down });
+                            Self::send_remote(r, RemoteInput::Key { key: "v".into(), down });
                         }
-                        let _ = r.input.send(RemoteInput::Modifier {
-                            which: Mod::Control,
-                            down: false,
-                        });
+                        Self::send_remote(
+                            r,
+                            RemoteInput::Modifier {
+                                which: Mod::Control,
+                                down: false,
+                            },
+                        );
                     } else {
                         self.type_clipboard_to_remote(r, cx);
                     }
@@ -1098,27 +1493,39 @@ impl TerminalView {
             return;
         }
         if m.alt {
-            let _ = r.input.send(RemoteInput::Modifier {
-                which: Mod::Alt,
-                down: true,
-            });
+            Self::send_remote(
+                r,
+                RemoteInput::Modifier {
+                    which: Mod::Alt,
+                    down: true,
+                },
+            );
         }
-        let _ = r.input.send(RemoteInput::Key {
-            key: k.key.clone(),
-            down: true,
-        });
+        Self::send_remote(
+            r,
+            RemoteInput::Key {
+                key: k.key.clone(),
+                down: true,
+            },
+        );
         if !ev.is_held {
             self.remote_keys.insert(k.key.clone());
         }
         if m.alt {
-            let _ = r.input.send(RemoteInput::Key {
-                key: k.key.clone(),
-                down: false,
-            });
-            let _ = r.input.send(RemoteInput::Modifier {
-                which: Mod::Alt,
-                down: false,
-            });
+            Self::send_remote(
+                r,
+                RemoteInput::Key {
+                    key: k.key.clone(),
+                    down: false,
+                },
+            );
+            Self::send_remote(
+                r,
+                RemoteInput::Modifier {
+                    which: Mod::Alt,
+                    down: false,
+                },
+            );
             self.remote_keys.remove(&k.key);
         }
         cx.stop_propagation();
@@ -1128,14 +1535,14 @@ impl TerminalView {
     fn release_remote_input(&mut self) {
         let Some(r) = self.session.remote.clone() else { return };
         for key in self.remote_keys.drain() {
-            let _ = r.input.send(RemoteInput::Key { key, down: false });
+            Self::send_remote(&r, RemoteInput::Key { key, down: false });
         }
         for (held, which) in [
             (self.remote_mods.shift, Mod::Shift),
             (self.remote_mods.control, Mod::Control),
         ] {
             if held {
-                let _ = r.input.send(RemoteInput::Modifier { which, down: false });
+                Self::send_remote(&r, RemoteInput::Modifier { which, down: false });
             }
         }
         self.remote_mods = Modifiers::default();
@@ -1144,10 +1551,13 @@ impl TerminalView {
     fn on_key_up(&mut self, ev: &KeyUpEvent, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(r) = self.active_remote() {
             if self.remote_keys.remove(&ev.keystroke.key) {
-                let _ = r.input.send(RemoteInput::Key {
-                    key: ev.keystroke.key.clone(),
-                    down: false,
-                });
+                Self::send_remote(
+                    &r,
+                    RemoteInput::Key {
+                        key: ev.keystroke.key.clone(),
+                        down: false,
+                    },
+                );
                 cx.stop_propagation();
             }
             return;
@@ -1173,14 +1583,17 @@ impl TerminalView {
     }
 
     /// Shift and Ctrl follow the local keys (Alt only around special keys,
-    /// so ⌥-typed symbols like @ arrive as text).
+    /// so ⌥-typed symbols like @ arrive as text); not while only watching.
     fn remote_modifiers(&mut self, m: Modifiers, r: &Remote) {
+        if r.view_only.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
         for (old, new, which) in [
             (self.remote_mods.shift, m.shift, Mod::Shift),
             (self.remote_mods.control, m.control, Mod::Control),
         ] {
             if old != new {
-                let _ = r.input.send(RemoteInput::Modifier { which, down: new });
+                Self::send_remote(r, RemoteInput::Modifier { which, down: new });
             }
         }
         self.remote_mods = m;
@@ -1315,6 +1728,10 @@ impl TerminalView {
             }
         };
         let mut entries = Vec::new();
+        if self.can_reconnect() {
+            entries.push(Entry::item(tr!("Reconnect"), act(|v, w, cx| v.reconnect(w, cx))).shortcut("R"));
+            entries.push(Entry::Separator);
+        }
         if let Some(link) = self.hover_link.clone().or_else(|| {
             let (row, col) = self.cell_at(pos)?;
             self.link_at(row, col)
@@ -1372,6 +1789,12 @@ impl TerminalView {
                 Entry::item(tr!("Files (SFTP)"), |w, cx| w.dispatch_action(Box::new(ToggleSftp), cx)).shortcut("⇧⌘F"),
             );
         }
+        if self.can_edit_profile() {
+            entries.push(Entry::item(
+                tr!("Edit connection…"),
+                act(|v, _, cx| v.request_edit_profile(cx)),
+            ));
+        }
         entries.extend([
             Entry::Separator,
             Entry::item(
@@ -1380,7 +1803,7 @@ impl TerminalView {
                 } else {
                     tr!("Read-only mode")
                 },
-                act(|v, _, cx| v.toggle_read_only(cx)),
+                act(|v, w, cx| v.toggle_input_lock(w, cx)),
             )
             .shortcut("⇧⌘L"),
             Entry::item(tr!("Clear Buffer"), act(|v, _, cx| v.clear(cx)))
@@ -1486,6 +1909,23 @@ impl TerminalView {
             // Let the platform IME handle navigation/commit/cancel during composition.
             return;
         }
+        // A dropped link: the same as the band's buttons, whatever keyboard
+        // protocol the program that dropped left on.
+        if self.down_info().is_some() {
+            match reconnect_key(k) {
+                Some(true) if self.can_reconnect() => {
+                    self.reconnect(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                Some(false) => {
+                    self.dismiss_drop(window, cx);
+                    cx.stop_propagation();
+                    return;
+                }
+                _ => {}
+            }
+        }
         let action = if ev.is_held {
             KeyAction::Repeat
         } else {
@@ -1510,7 +1950,7 @@ impl TerminalView {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        if self.read_only {
+        if self.paste_blocked(cx) {
             return;
         }
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
@@ -1519,25 +1959,41 @@ impl TerminalView {
         if text.is_empty() {
             return;
         }
-        let bracketed = self
-            .session
-            .term
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .mode(sys::GHOSTTY_MODE_BRACKETED_PASTE);
+        let bracketed = self.bracketed_paste();
         if crate::vt::paste_needs_confirm(&text, bracketed) {
-            let has_escape = text.contains("\x1b[201~");
-            let line_count = text.lines().count().max(1);
-            self.pending_paste = Some(PendingPaste {
-                text,
-                bracketed,
-                has_escape,
-                line_count,
-            });
+            self.pending_paste = Some(PendingPaste::new(text, bracketed, self.paste_destination()));
             cx.notify();
             return;
         }
         self.commit_paste(&text, bracketed);
+    }
+
+    /// Read-only, or a link that is down (its keys answer the reconnect
+    /// prompt): say so instead of pasting.
+    fn paste_blocked(&mut self, cx: &mut Context<Self>) -> bool {
+        let notice = if self.read_only {
+            ClipboardNotice::PasteReadOnly
+        } else if self.pane_link() == PaneLink::Down {
+            ClipboardNotice::PasteOffline
+        } else {
+            return false;
+        };
+        self.show_clipboard_notice(notice, cx);
+        true
+    }
+
+    /// Who would receive a paste: the pane's name and where it goes.
+    fn paste_destination(&self) -> (SharedString, String) {
+        (self.origin.clone(), paste_address(self.session.launch.as_ref()))
+    }
+
+    /// The program asked for bracketed paste (DEC 2004).
+    fn bracketed_paste(&self) -> bool {
+        self.session
+            .term
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mode(sys::GHOSTTY_MODE_BRACKETED_PASTE)
     }
 
     fn commit_paste(&mut self, text: &str, bracketed: bool) {
@@ -1566,6 +2022,11 @@ impl TerminalView {
                 tr!("Paste potentially unsafe text?").into(),
                 tr!("This text contains an escape sequence that can end bracketed paste early.").into(),
             )
+        } else if p.is_plain_line() {
+            (
+                tr!("Paste this text?").into(),
+                tr!("Check it before it is sent to the terminal.").into(),
+            )
         } else if p.line_count <= 1 {
             (
                 tr!("Paste command with line break?").into(),
@@ -1573,11 +2034,46 @@ impl TerminalView {
             )
         } else {
             (
-                tr!("Paste multiple lines?").into(),
-                tr!("{} lines will be sent directly to the terminal.", p.line_count),
+                tr!("Paste {} lines?", p.line_count),
+                if p.bracketed {
+                    tr!("Check it before it is sent to the terminal.").into()
+                } else {
+                    tr!("The commands could run immediately.").into()
+                },
             )
         };
         let preview = format_paste_preview(&p.text);
+        let kind = self
+            .session
+            .launch
+            .as_ref()
+            .map_or(crate::profiles::KindTag::Local, Launch::tag);
+        let destination = div()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .min_w_0()
+            .text_size(px(12.))
+            .child(crate::ui::icon(kind.icon(), 12., to_hsla(th.muted)))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .max_w(relative(0.6))
+                    .truncate()
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(to_hsla(th.foreground))
+                    .child(tr!("Destination: {dest_label}", dest_label = p.dest_name)),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_family(crate::theme::mono_font())
+                    .text_size(px(11.5))
+                    .text_color(to_hsla(th.muted))
+                    .child(p.dest_address.clone()),
+            );
         div()
             .id("paste-confirm-backdrop")
             .absolute()
@@ -1617,6 +2113,7 @@ impl TerminalView {
                             .text_color(to_hsla(th.foreground))
                             .child(title),
                     )
+                    .child(destination)
                     .child(div().text_size(px(12.)).text_color(to_hsla(th.muted)).child(subtitle))
                     .child(
                         div()
@@ -1642,13 +2139,23 @@ impl TerminalView {
                             .justify_end()
                             .gap(px(8.))
                             .child(
-                                crate::ui::btn("paste-cancel", tr!("Cancel"), crate::ui::ButtonKind::Secondary)
-                                    .on_click(cx.listener(|v, _, _, cx| v.cancel_pending_paste(cx))),
+                                crate::ui::btn_with(
+                                    th,
+                                    "paste-cancel",
+                                    tr!("Cancel"),
+                                    crate::ui::ButtonKind::Secondary,
+                                )
+                                .on_click(cx.listener(|v, _, _, cx| v.cancel_pending_paste(cx))),
                             )
                             .child(
-                                crate::ui::btn(
+                                crate::ui::btn_with(
+                                    th,
                                     "paste-confirm",
-                                    tr!("Paste"),
+                                    if p.line_count > 1 {
+                                        tr!("Paste {} lines", p.line_count)
+                                    } else {
+                                        tr!("Paste").into()
+                                    },
                                     if p.has_escape {
                                         crate::ui::ButtonKind::Danger
                                     } else {
@@ -1660,6 +2167,165 @@ impl TerminalView {
                     ),
             )
             .into_any_element()
+    }
+
+    /// The band at the foot of a pane whose remote link dropped or could not
+    /// connect: why (naming a VPN gateway that is down, or a gateway that no
+    /// longer exists) and buttons for what the backend waits for. They send
+    /// the keys the reconnect prompt reads, and work in read-only mode too.
+    fn render_incident_band(&self, th: &Theme, cx: &mut Context<Self>) -> Option<AnyElement> {
+        use crate::gateway::{Gateway, GatewayKind};
+        use crate::ui::ButtonKind;
+        let info = self.down_info()?;
+        let gateway = self.session.launch.as_ref().and_then(Launch::gateway);
+        let hops = gateway.map(Gateway::hops).unwrap_or_default();
+        let hop_name = |g: &Gateway| {
+            if g.name.trim().is_empty() {
+                g.id.clone()
+            } else {
+                g.name.clone()
+            }
+        };
+        let vpn_down = hops
+            .iter()
+            .find(|g| g.kind.in_vm() && matches!(crate::vmd::state(&g.id), crate::vmd::TunnelState::Down(_)));
+        let missing = hops.iter().find(|g| matches!(g.kind, GatewayKind::Missing));
+        let (icon_name, title): (&'static str, String) = if let Some(g) = vpn_down {
+            ("shield", tr!("VPN “{}” is down", hop_name(g)))
+        } else if let Some(g) = missing {
+            ("gateway", tr!("The gateway “{}” no longer exists", hop_name(g)))
+        } else {
+            match info.wait {
+                DownWait::AutoRetry => ("refresh", tr!("Connection lost").into()),
+                DownWait::Device => ("cpu", tr!("Device disconnected").into()),
+                DownWait::Choice if info.was_up => ("alert", tr!("Connection lost").into()),
+                DownWait::Choice => ("alert", tr!("Couldn't connect").into()),
+            }
+        };
+        // The whole route, unless the title already names its only hop.
+        let route = gateway
+            .filter(|_| hops.len() > 1 || (vpn_down.is_none() && missing.is_none()))
+            .map(|g| format!(" · {}", tr!("via {}", g.route_label())));
+        let first_line = info.reason.lines().next().unwrap_or_default().to_string();
+        let body: String = match (info.wait, &self.session.launch) {
+            (DownWait::AutoRetry, _) => crate::i18n::tr(crate::session::AUTO_RECONNECT_HINT).into(),
+            (DownWait::Device, Some(Launch::Serial { device, .. })) => tr!(
+                "Waiting for {device} to come back… · Esc to stop waiting.",
+                device = device
+            ),
+            (DownWait::Choice, _) if vpn_down.is_some() => {
+                tr!("The session is paused: it never connects without its VPN.").into()
+            }
+            _ => first_line,
+        };
+        let tone = to_hsla(if info.wait == DownWait::Choice {
+            th.ansi[1]
+        } else {
+            th.ansi[3]
+        });
+        let actions = match info.wait {
+            DownWait::Choice => div()
+                .child(
+                    crate::ui::btn_with(th, "incident-close", tr!("Close"), ButtonKind::Ghost)
+                        .tooltip(crate::ui::tooltip("Esc"))
+                        .on_click(cx.listener(|v, _, window, cx| {
+                            v.dismiss_drop(window, cx);
+                            cx.stop_propagation();
+                        })),
+                )
+                .child(
+                    crate::ui::btn_with(th, "incident-reconnect", tr!("Reconnect"), ButtonKind::Primary)
+                        .tooltip(crate::ui::tooltip(crate::i18n::tr(crate::session::RECONNECT_HINT)))
+                        .on_click(cx.listener(|v, _, window, cx| {
+                            v.reconnect(window, cx);
+                            cx.stop_propagation();
+                        })),
+                ),
+            DownWait::AutoRetry | DownWait::Device => div().child(
+                crate::ui::btn_with(
+                    th,
+                    "incident-stop",
+                    if info.wait == DownWait::AutoRetry {
+                        tr!("Cancel")
+                    } else {
+                        tr!("Stop waiting")
+                    },
+                    ButtonKind::Secondary,
+                )
+                .tooltip(crate::ui::tooltip("Esc"))
+                .on_click(cx.listener(|v, _, window, cx| {
+                    v.dismiss_drop(window, cx);
+                    cx.stop_propagation();
+                })),
+            ),
+        };
+        Some(
+            div()
+                .id("incident-band")
+                .flex_none()
+                .w_full()
+                .min_h(px(48.))
+                .px(px(14.))
+                .py(px(8.))
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .bg(crate::theme::surface_elevated(th).blend(tone.opacity(0.12)))
+                .border_t_1()
+                .border_color(tone.opacity(0.45))
+                .font_family(".SystemUIFont")
+                .cursor(CursorStyle::Arrow)
+                // Not the terminal's: no selection or menu from here. (No
+                // `occlude`: a drag that ends here must still reach the pane.)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+                .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
+                .child(crate::ui::icon(icon_name, 15., tone))
+                .child(
+                    div()
+                        .id("incident-text")
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.))
+                        .when(!info.reason.is_empty(), |d| {
+                            d.tooltip(crate::ui::tooltip(info.reason.clone()))
+                        })
+                        .child(
+                            div()
+                                .flex()
+                                .min_w_0()
+                                .text_size(px(12.5))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .max_w(relative(0.75))
+                                        .truncate()
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(to_hsla(th.foreground))
+                                        .child(title),
+                                )
+                                .children(route.map(|r| {
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .truncate()
+                                        .text_color(to_hsla(th.muted))
+                                        .child(r)
+                                })),
+                        )
+                        .child(
+                            div()
+                                .truncate()
+                                .text_size(px(11.5))
+                                .text_color(to_hsla(th.muted))
+                                .child(body),
+                        ),
+                )
+                .child(actions.flex_none().flex().items_center().gap(px(8.)))
+                .into_any_element(),
+        )
     }
 
     fn copy(&mut self, cx: &mut Context<Self>) {
@@ -1796,11 +2462,14 @@ impl TerminalView {
                 return;
             }
             self.sync_remote_cursor(&r, ev.position, window.is_window_active(), cx);
+            if r.view_only.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
             if (r.clipboard_sync.load(std::sync::atomic::Ordering::Relaxed)
                 || r.offer_clipboard.load(std::sync::atomic::Ordering::Relaxed))
                 && let Some(t) = cx.read_from_clipboard().and_then(|c| c.text())
             {
-                let _ = r.input.send(RemoteInput::Clipboard(t.to_string()));
+                Self::send_remote(&r, RemoteInput::Clipboard(t.to_string()));
             }
             self.remote_buttons |= Self::button_bit(ev.button);
             self.remote_mouse(&r, ev.position);
@@ -1898,7 +2567,9 @@ impl TerminalView {
             if self.ocr_mode {
                 return;
             }
-            self.remote_mouse(&r, ev.position);
+            if !r.view_only.load(std::sync::atomic::Ordering::Relaxed) {
+                self.remote_mouse(&r, ev.position);
+            }
             if r.actual_size.load(std::sync::atomic::Ordering::Relaxed)
                 || r.cursor.lock().unwrap_or_else(|e| e.into_inner()).is_some()
             {
@@ -1959,13 +2630,26 @@ impl TerminalView {
                 cx.notify();
                 return;
             }
-            self.remote_buttons &= !Self::button_bit(ev.button);
+            let bit = Self::button_bit(ev.button);
+            // Not pressed on the desktop (a click on the band above it): no
+            // release to send, or the pointer would jump to the picture's
+            // edge. A drag from the desktop released over the band still is.
+            if self.remote_buttons & bit == 0 {
+                return;
+            }
+            self.remote_buttons &= !bit;
+            if r.view_only.load(std::sync::atomic::Ordering::Relaxed) {
+                return;
+            }
             if let Some((x, y)) = self.remote_point_opt(&r, ev.position, true) {
-                let _ = r.input.send(RemoteInput::Mouse {
-                    x,
-                    y,
-                    buttons: self.remote_buttons,
-                });
+                Self::send_remote(
+                    &r,
+                    RemoteInput::Mouse {
+                        x,
+                        y,
+                        buttons: self.remote_buttons,
+                    },
+                );
             }
             return;
         }
@@ -2014,12 +2698,15 @@ impl TerminalView {
         self.scroll_accum -= lines as f32;
         if let Some(r) = self.active_remote() {
             if let Some((x, y)) = self.remote_point(&r, ev.position) {
-                let _ = r.input.send(RemoteInput::Wheel {
-                    x,
-                    y,
-                    dy: lines,
-                    dx: cols_dx,
-                });
+                Self::send_remote(
+                    &r,
+                    RemoteInput::Wheel {
+                        x,
+                        y,
+                        dy: lines,
+                        dx: cols_dx,
+                    },
+                );
             }
             return;
         }
@@ -2131,9 +2818,7 @@ impl EntityInputHandler for TerminalView {
         self.marked = None;
         if !text.is_empty() {
             match self.active_remote() {
-                Some(r) => {
-                    let _ = r.input.send(RemoteInput::Text(text.to_string()));
-                }
+                Some(r) => Self::send_remote(&r, RemoteInput::Text(text.to_string())),
                 None if !self.read_only && self.pending_paste.is_none() => {
                     self.hide_mouse_while_typing(cx);
                     self.input(text.as_bytes().to_vec());
@@ -3134,7 +3819,9 @@ fn paint_cached_rows(
 impl Render for TerminalView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(browser) = self.proxmox_browser.clone() {
-            self.sync_secure_input(false);
+            if self.sync_secure_input(false) {
+                cx.defer_in(window, |v, _, cx| v.sync_status(cx));
+            }
             return div()
                 .id("proxmox-pane")
                 .size_full()
@@ -3165,7 +3852,10 @@ impl Render for TerminalView {
         let focused = self.focus.is_focused(window);
         let active_focused = focused && window.is_window_active();
         self.is_pane_focused = active_focused;
-        self.sync_secure_input(active_focused);
+        if self.sync_secure_input(active_focused) {
+            // Not from inside the draw: the workspace repaints on the event.
+            cx.defer_in(window, |v, _, cx| v.sync_status(cx));
+        }
         let focus = self.focus.clone();
         let link_cursor = self.hover_link.is_some();
         let hide_cursor = self.mouse_hidden && !link_cursor && self.menu.is_none() && self.pending_paste.is_none();
@@ -3217,7 +3907,8 @@ impl Render for TerminalView {
                     ),
             )
         });
-        let read_only_pill = self.read_only.then(|| {
+        // The status bar shows the lock; floating here only while it is hidden.
+        let read_only_pill = (self.read_only && !crate::settings::get().show_status_bar).then(|| {
             div()
                 .id("read-only-pill")
                 .absolute()
@@ -3243,15 +3934,12 @@ impl Render for TerminalView {
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                 .child(crate::ui::icon("lock", 12., to_hsla(th.ansi[3])))
                 .child(tr!("Read-only"))
+                .tooltip(crate::ui::tooltip(tr!("Read-only · ⇧⌘L to allow typing")))
                 .on_click(cx.listener(|v, _, _, cx| v.toggle_read_only(cx)))
         });
         let secure_input_pill = self.secure_input_on.then(|| {
-            let top_px = match (self.search.is_some(), self.read_only) {
-                (true, true) => 92.,
-                (true, false) => 58.,
-                (false, true) => 46.,
-                (false, false) => 12.,
-            };
+            let top_px =
+                if self.search.is_some() { 58. } else { 12. } + if read_only_pill.is_some() { 34. } else { 0. };
             div()
                 .id("secure-input-pill")
                 .absolute()
@@ -3271,8 +3959,11 @@ impl Render for TerminalView {
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(to_hsla(th.foreground))
-                .child(crate::ui::icon("lock", 12., to_hsla(th.ansi[2])))
+                .child(crate::ui::icon("key", 12., to_hsla(th.ansi[2])))
                 .child(tr!("Secure input"))
+                .tooltip(crate::ui::tooltip(tr!(
+                    "macOS Secure Keyboard Input is on: other apps can't read what you type here."
+                )))
         });
         let font_zoom_pill = (self.font_size_delta.abs() > 0.01).then(|| {
             let st = crate::settings::get();
@@ -3407,6 +4098,7 @@ impl Render for TerminalView {
                 }))
         });
         let menu = self.menu.map(|pos| self.render_menu(pos, cx));
+        let incident_band = self.render_incident_band(th, cx);
 
         div()
             .id("terminal")
@@ -3441,7 +4133,7 @@ impl Render for TerminalView {
                     v.clear(cx);
                 }
             }))
-            .on_action(cx.listener(|v, _: &ToggleReadOnly, _, cx| v.toggle_read_only(cx)))
+            .on_action(cx.listener(|v, _: &ToggleReadOnly, window, cx| v.toggle_input_lock(window, cx)))
             .on_action(cx.listener(|v, _: &ZoomIn, _, cx| v.zoom_by(ZOOM_STEP, cx)))
             .on_action(cx.listener(|v, _: &ZoomOut, _, cx| v.zoom_by(-ZOOM_STEP, cx)))
             .on_action(cx.listener(|v, _: &ZoomReset, _, cx| v.zoom_reset(cx)))
@@ -3469,73 +4161,84 @@ impl Render for TerminalView {
             .on_key_up(cx.listener(Self::on_key_up))
             .cursor(cursor_style)
             .size_full()
+            .flex()
+            .flex_col()
             .when(own_theme, |d| d.bg(to_hsla(th.background)))
-            .px(px(PADDING_X))
-            .py(px(PADDING_Y))
             .child(
-                canvas(
-                    {
-                        let entity = entity.clone();
-                        move |bounds, window, cx| {
-                            let (m, eff_size) = {
-                                let v = entity.read(cx);
-                                let st = crate::settings::get();
-                                let (_, s) = v.effective_font(&st);
-                                (metrics(window, &v.session.terminal, v.font_size_delta), s)
-                            };
-                            let scale = window.scale_factor();
-                            let (frame, opts) = entity.update(cx, |view, _| {
-                                if let Some(r) = &view.session.remote {
-                                    *r.viewport.lock().unwrap_or_else(|e| e.into_inner()) =
-                                        (f32::from(bounds.size.width), f32::from(bounds.size.height), scale);
+                div()
+                    .id("terminal-grid")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .px(px(PADDING_X))
+                    .py(px(PADDING_Y))
+                    .child(
+                        canvas(
+                            {
+                                let entity = entity.clone();
+                                move |bounds, window, cx| {
+                                    let (m, eff_size) = {
+                                        let v = entity.read(cx);
+                                        let st = crate::settings::get();
+                                        let (_, s) = v.effective_font(&st);
+                                        (metrics(window, &v.session.terminal, v.font_size_delta), s)
+                                    };
+                                    let scale = window.scale_factor();
+                                    let (frame, opts) = entity.update(cx, |view, _| {
+                                        if let Some(r) = &view.session.remote {
+                                            *r.viewport.lock().unwrap_or_else(|e| e.into_inner()) =
+                                                (f32::from(bounds.size.width), f32::from(bounds.size.height), scale);
+                                        }
+                                        view.metrics = Some(m);
+                                        view.grid_origin = bounds.origin;
+                                        view.grid_size_px = bounds.size;
+                                        view.sync_render_cache(bounds, m, focused, window);
+                                        let cursor_wide = view.cached_cursor.is_some_and(|c| {
+                                            view.row_cache
+                                                .get(c.viewport_y as usize)
+                                                .and_then(|r| r.cells.get(c.viewport_x as usize))
+                                                .is_some_and(|cell| cell.wide == CellWide::Wide)
+                                        });
+                                        let frame = PaintFrame {
+                                            rows: view.row_cache.iter().map(|r| r.paint.clone()).collect(),
+                                            cursor: view.cached_cursor,
+                                            cursor_wide,
+                                            cursor_color: view.cached_cursor_color,
+                                            bg: view.cached_bg,
+                                            marked: view.marked.clone(),
+                                            effective_font_size: eff_size,
+                                            kitty_placements: view.kitty_placements.clone(),
+                                            kitty_images: view
+                                                .kitty_images
+                                                .iter()
+                                                .map(|(k, (_, img))| (*k, img.clone()))
+                                                .collect(),
+                                        };
+                                        (frame, view.session.terminal.clone())
+                                    });
+                                    (m, frame, opts)
                                 }
-                                view.metrics = Some(m);
-                                view.grid_origin = bounds.origin;
-                                view.grid_size_px = bounds.size;
-                                view.sync_render_cache(bounds, m, focused, window);
-                                let cursor_wide = view.cached_cursor.is_some_and(|c| {
-                                    view.row_cache
-                                        .get(c.viewport_y as usize)
-                                        .and_then(|r| r.cells.get(c.viewport_x as usize))
-                                        .is_some_and(|cell| cell.wide == CellWide::Wide)
-                                });
-                                let frame = PaintFrame {
-                                    rows: view.row_cache.iter().map(|r| r.paint.clone()).collect(),
-                                    cursor: view.cached_cursor,
-                                    cursor_wide,
-                                    cursor_color: view.cached_cursor_color,
-                                    bg: view.cached_bg,
-                                    marked: view.marked.clone(),
-                                    effective_font_size: eff_size,
-                                    kitty_placements: view.kitty_placements.clone(),
-                                    kitty_images: view
-                                        .kitty_images
-                                        .iter()
-                                        .map(|(k, (_, img))| (*k, img.clone()))
-                                        .collect(),
-                                };
-                                (frame, view.session.terminal.clone())
-                            });
-                            (m, frame, opts)
-                        }
-                    },
-                    move |bounds, (m, frame, opts), window, cx| {
-                        window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
-                        paint_cached_rows(frame, bounds, m, focused, th, &opts, window, cx);
-                    },
-                )
-                .size_full(),
+                            },
+                            move |bounds, (m, frame, opts), window, cx| {
+                                window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                                paint_cached_rows(frame, bounds, m, focused, th, &opts, window, cx);
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .when(flash, |d| {
+                        d.child(div().absolute().inset_0().bg(to_hsla(th.foreground).opacity(0.18)))
+                    })
+                    .children(progress_bar)
+                    .children(read_only_pill)
+                    .children(secure_input_pill)
+                    .children(font_zoom_pill)
+                    .children(clipboard_notice)
+                    .children(search_bar)
+                    .children(scroll_bottom_pill),
             )
-            .when(flash, |d| {
-                d.child(div().absolute().inset_0().bg(to_hsla(th.foreground).opacity(0.18)))
-            })
-            .children(progress_bar)
-            .children(read_only_pill)
-            .children(secure_input_pill)
-            .children(font_zoom_pill)
-            .children(clipboard_notice)
-            .children(search_bar)
-            .children(scroll_bottom_pill)
+            .children(incident_band)
             .children(paste_modal)
             .children(menu)
             .into_any_element()
@@ -3549,6 +4252,34 @@ fn pan_offset(view: f32, content: f32, pointer: f32) -> f32 {
         (view - content) / 2.0
     } else {
         -(content - view) * pointer.clamp(0.0, 1.0)
+    }
+}
+
+/// What a key means to a dropped link (see `session::reconnect_choice`):
+/// R or Return reconnect (`true`), Esc closes or stops waiting (`false`).
+fn reconnect_key(k: &Keystroke) -> Option<bool> {
+    let m = k.modifiers;
+    if m.control || m.alt || m.platform {
+        return None;
+    }
+    match k.key.as_str() {
+        "r" => Some(true),
+        "enter" if !m.shift => Some(true),
+        "escape" if !m.shift => Some(false),
+        _ => None,
+    }
+}
+
+/// Where a paste goes, for its confirmation card: the address of the
+/// connection and the gateways it goes through, or this Mac and the shell.
+fn paste_address(launch: Option<&Launch>) -> String {
+    match launch {
+        None => tr!("This Mac").to_string(),
+        Some(l @ Launch::Local(_)) => format!("{} · {}", tr!("This Mac"), l.address()),
+        Some(l) => match l.gateway() {
+            Some(g) => format!("{} · {}", l.address(), tr!("via {}", g.route_label())),
+            None => l.address(),
+        },
     }
 }
 
@@ -3604,52 +4335,62 @@ impl TerminalView {
             crate::remote::restore_local_cursor();
         }
         let accent = to_hsla(th.accent);
-        let toolbar_btn = |id: &'static str, active: bool, danger: bool| {
+        let accent_fg = crate::theme::accent_text(th);
+        let fg = to_hsla(th.foreground);
+        let muted = to_hsla(th.muted);
+        let red = to_hsla(th.ansi[1]);
+        let tool_btn = |id: &'static str, active: bool, danger: bool| {
             let hover_bg = to_hsla(th.surface_hover);
-            let active_bg = accent.opacity(0.2);
-            let danger_bg = to_hsla(th.ansi[1]).opacity(0.18);
             div()
                 .id(id)
-                .h(px(22.))
-                .px(px(8.))
+                .flex_none()
+                .h(px(26.))
+                .px(px(9.))
                 .flex()
                 .items_center()
-                .gap(px(5.))
-                .rounded_full()
-                .text_size(px(11.))
+                .gap(px(6.))
+                .rounded(px(6.))
+                .whitespace_nowrap()
+                .text_size(px(12.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if danger {
-                    to_hsla(th.ansi[1])
+                    red
                 } else if active {
-                    accent
+                    accent_fg
                 } else {
-                    to_hsla(th.foreground)
+                    fg
                 })
-                .when(danger, |d| d.bg(danger_bg))
-                .when(active && !danger, |d| d.bg(active_bg))
+                .when(danger, |d| d.bg(red.opacity(0.14)))
+                .when(active && !danger, |d| d.bg(accent.opacity(0.14)))
                 .cursor_pointer()
                 .hover(move |d| d.bg(hover_bg))
         };
+        // Pane width of the last frame: narrow panes leave out the shortcut
+        // hints (⇧⌘C, ⇧⌘V), and the band wraps rather than spill over the
+        // pane next to it.
+        let band_w = r.viewport.lock().unwrap_or_else(|e| e.into_inner()).0;
+        let hints = band_w == 0. || band_w >= 460.;
+        let shortcut = |keys: &'static str| hints.then(|| div().text_size(px(10.5)).text_color(muted).child(keys));
         let r_paste = r.clone();
         let r_cad = r.clone();
+        // A band above the picture, so it never hides part of the desktop.
         let toolbar = div()
             .id("remote-toolbar")
-            .absolute()
-            .top(px(10.))
-            .right(px(12.))
-            .h(px(28.))
-            .px(px(4.))
+            .flex_none()
+            .w_full()
+            .min_h(px(36.))
+            .py(px(5.))
+            .px(px(8.))
             .flex()
+            .flex_wrap()
             .items_center()
-            .gap(px(2.))
-            .rounded_full()
-            .bg(crate::theme::surface_elevated(th).opacity(0.9))
-            .border_1()
-            .border_color(crate::theme::hairline_strong(th))
-            .shadow_md()
+            .gap(px(4.))
+            .overflow_hidden()
+            .bg(crate::theme::chrome_bg(th))
+            .border_b_1()
+            .border_color(crate::theme::hairline(th))
             .font_family(".SystemUIFont")
             .cursor(CursorStyle::Arrow)
-            .occlude()
             .on_hover(cx.listener(|v, &hovered, window, cx| {
                 v.remote_toolbar_hovered = hovered;
                 if let Some(r) = v.active_remote() {
@@ -3659,44 +4400,14 @@ impl TerminalView {
             }))
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .on_mouse_down(MouseButton::Right, |_, _, cx| cx.stop_propagation())
+            .on_mouse_down(MouseButton::Middle, |_, _, cx| cx.stop_propagation())
             .on_mouse_move(|_, _, cx| cx.stop_propagation())
-            .when(!view_only, |d| {
-                if typing_paste {
-                    let r_cancel = r_paste.clone();
-                    d.child(
-                        toolbar_btn("remote-cancel-paste", false, true)
-                            .child(crate::ui::icon("close", 11., to_hsla(th.ansi[1])))
-                            .child(tr!("Stop pasting"))
-                            .on_click(cx.listener(move |v, _, window, cx| {
-                                let _ = r_cancel.input.send(RemoteInput::CancelType);
-                                window.focus(&v.focus);
-                                cx.notify();
-                            })),
-                    )
-                } else {
-                    let r_type = r_paste.clone();
-                    d.child(
-                        toolbar_btn("remote-paste", false, false)
-                            .child(crate::ui::icon("clipboard", 12., to_hsla(th.foreground)))
-                            .child(tr!("Paste"))
-                            .child(div().text_size(px(10.)).text_color(to_hsla(th.muted)).child("⇧⌘V"))
-                            .on_click(cx.listener(move |v, _, window, cx| {
-                                v.type_clipboard_to_remote(&r_type, cx);
-                                window.focus(&v.focus);
-                            })),
-                    )
-                }
-            })
             .child(
-                toolbar_btn("remote-ocr", ocr_mode, false)
+                tool_btn("remote-ocr", ocr_mode, false)
                     .when(ocr_busy, |d| d.opacity(0.6).cursor_default())
-                    .child(crate::ui::icon(
-                        "scan-text",
-                        12.,
-                        if ocr_mode { accent } else { to_hsla(th.foreground) },
-                    ))
+                    .child(crate::ui::icon("scan-text", 14., if ocr_mode { accent_fg } else { fg }))
                     .child(if ocr_busy { tr!("Reading…") } else { tr!("Copy text") })
-                    .child(div().text_size(px(10.)).text_color(to_hsla(th.muted)).child("⇧⌘C"))
+                    .children(shortcut("⇧⌘C"))
                     .on_click(cx.listener(|v, _, window, cx| {
                         if v.ocr_busy {
                             return;
@@ -3711,17 +4422,103 @@ impl TerminalView {
                     })),
             )
             .when(!view_only, |d| {
-                d.child(div().mx(px(2.)).w(px(1.)).h(px(14.)).bg(crate::theme::hairline(th)))
-                    .child(
-                        toolbar_btn("remote-cad", false, false)
-                            .child("Ctrl+Alt+Del")
-                            .on_click(cx.listener(move |v, _, window, _| {
-                                let _ = r_cad.input.send(RemoteInput::CtrlAltDel);
-                                window.focus(&v.focus);
-                            })),
+                let paste = if typing_paste {
+                    tool_btn("remote-cancel-paste", false, true)
+                        .child(crate::ui::icon("close", 14., red))
+                        .child(tr!("Stop pasting"))
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            Self::send_remote(&r_paste, RemoteInput::CancelType);
+                            window.focus(&v.focus);
+                            cx.notify();
+                        }))
+                } else {
+                    tool_btn("remote-paste", false, false)
+                        .child(crate::ui::icon("clipboard", 14., fg))
+                        .child(tr!("Paste"))
+                        .children(shortcut("⇧⌘V"))
+                        .on_click(cx.listener(move |v, _, window, cx| {
+                            v.type_clipboard_to_remote(&r_paste, cx);
+                            window.focus(&v.focus);
+                        }))
+                };
+                d.child(paste).child(crate::ui::vsep()).child(
+                    tool_btn("remote-cad", false, false)
+                        .child(crate::ui::icon("keyboard", 14., fg))
+                        .child(tr!("Ctrl+Alt+Del"))
+                        .tooltip(crate::ui::tooltip(tr!("Send Ctrl+Alt+Del to “{}”", self.origin)))
+                        .on_click(cx.listener(move |v, _, window, _| {
+                            Self::send_remote(&r_cad, RemoteInput::CtrlAltDel);
+                            window.focus(&v.focus);
+                        })),
+                )
+            })
+            .child(div().flex_1())
+            // The status bar has the switch: here it only says why Paste and
+            // Ctrl+Alt+Del are gone, unless the bar is hidden.
+            .map(|d| {
+                if !crate::settings::get().show_status_bar {
+                    d.child(
+                        crate::ui::toggle_btn(
+                            "remote-view-only",
+                            if view_only { "lock" } else { "unlock" },
+                            Some(if view_only {
+                                tr!("View only").into()
+                            } else {
+                                tr!("Remote control").into()
+                            }),
+                            view_only,
+                        )
+                        .tooltip(crate::ui::tooltip("⇧⌘L"))
+                        .on_click(cx.listener(|v, _, window, cx| {
+                            v.toggle_input_lock(window, cx);
+                            window.focus(&v.focus);
+                        })),
                     )
+                } else if view_only {
+                    d.child(
+                        div()
+                            .id("remote-view-only")
+                            .flex_none()
+                            .px(px(6.))
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .text_size(px(12.))
+                            .text_color(muted)
+                            .child(crate::ui::icon("eye", 14., muted))
+                            .child(tr!("View only"))
+                            .tooltip(crate::ui::tooltip("⇧⌘L")),
+                    )
+                } else {
+                    d
+                }
+            })
+            .when(self.can_edit_profile(), |d| {
+                d.child(
+                    crate::ui::icon_btn("remote-edit", "sliders", 26., false)
+                        .tooltip(crate::ui::tooltip(tr!("Edit connection…")))
+                        .on_click(cx.listener(|v, _, _, cx| v.request_edit_profile(cx))),
+                )
             });
-        let ocr_hint = (ocr_active && self.clipboard_notice.is_none()).then(|| {
+        let pill = |id: &'static str, border: Hsla| {
+            div()
+                .id(id)
+                .px(px(10.))
+                .h(px(26.))
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .rounded_full()
+                .bg(crate::theme::surface_elevated(th))
+                .border_1()
+                .border_color(border)
+                .shadow_md()
+                .font_family(".SystemUIFont")
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(fg)
+        };
+        let bottom_center = || {
             div()
                 .absolute()
                 .bottom(px(14.))
@@ -3729,32 +4526,29 @@ impl TerminalView {
                 .right_0()
                 .flex()
                 .justify_center()
-                .child(
-                    div()
-                        .id("ocr-hint")
-                        .px(px(10.))
-                        .h(px(26.))
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .rounded_full()
-                        .bg(crate::theme::surface_elevated(th))
-                        .border_1()
-                        .border_color(accent.opacity(0.55))
-                        .shadow_md()
-                        .font_family(".SystemUIFont")
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(to_hsla(th.foreground))
-                        .child(crate::ui::icon("scan-text", 12., accent))
-                        .child(tr!("Drag over text to copy · Esc to cancel")),
-                )
+        };
+        let ocr_hint = (ocr_active && self.clipboard_notice.is_none()).then(|| {
+            bottom_center().child(
+                pill("ocr-hint", accent.opacity(0.55))
+                    .child(crate::ui::icon("scan-text", 12., accent))
+                    .child(tr!("Drag over text to copy · Esc to cancel")),
+            )
+        });
+        // Where the clipboard is being typed, and how to stop it.
+        let typing_hint = (typing_paste && !ocr_active && self.clipboard_notice.is_none()).then(|| {
+            let amber = to_hsla(th.ansi[3]);
+            bottom_center().child(
+                pill("typing-hint", amber.opacity(0.55))
+                    .child(crate::ui::icon("clipboard", 12., amber))
+                    .child(tr!("Typing the clipboard into “{}”… · Esc to stop", self.origin)),
+            )
         });
         let clipboard_notice = self.render_clipboard_notice(px(14.), th);
         div()
             .id("remote")
-            .relative()
             .track_focus(&self.focus)
+            .key_context("RemoteDesktop")
+            .on_action(cx.listener(|v, _: &ToggleReadOnly, window, cx| v.toggle_input_lock(window, cx)))
             .on_hover(cx.listener(|v, &hovered, window, cx| {
                 v.remote_hovered = hovered;
                 if !hovered {
@@ -3784,7 +4578,8 @@ impl TerminalView {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::on_mouse_up))
             .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_mouse_up))
             .size_full()
-            .bg(black())
+            .flex()
+            .flex_col()
             .cursor(if ocr_active {
                 CursorStyle::Crosshair
             } else if over_video {
@@ -3792,133 +4587,154 @@ impl TerminalView {
             } else {
                 CursorStyle::Arrow
             })
-            .child(
-                canvas(
-                    {
-                        let (entity, r) = (entity.clone(), r.clone());
-                        move |bounds, window, cx| {
-                            let scale = window.scale_factor();
-                            *r.viewport.lock().unwrap_or_else(|e| e.into_inner()) =
-                                (f32::from(bounds.size.width), f32::from(bounds.size.height), scale);
-                            let generation = r.generation.load(std::sync::atomic::Ordering::Relaxed);
-                            let cached = entity.read(cx).video.clone();
-                            if let Some((g, img)) = &cached
-                                && *g == generation
-                            {
-                                return Some(img.clone());
-                            }
-                            // New frame: upload it, free the previous one.
-                            let img = {
-                                let s = r.screen.lock().unwrap_or_else(|e| e.into_inner());
-                                if s.width == 0 || s.height == 0 {
-                                    return None;
-                                }
-                                let buf = image::RgbaImage::from_raw(s.width, s.height, s.bgra.clone())?;
-                                Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
-                            };
-                            if let Some((_, old)) = cached {
-                                let _ = window.drop_image(old);
-                            }
-                            entity.update(cx, |v, _| v.video = Some((generation, img.clone())));
-                            Some(img)
-                        }
-                    },
-                    move |bounds, img, window, cx| {
-                        window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
-                        let Some(img) = img else { return };
-                        let isize = img.size(0);
-                        let (iw, ih) = (isize.width.0 as f32, isize.height.0 as f32);
-                        if iw <= 0.0 || ih <= 0.0 {
-                            return;
-                        }
-                        let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                        let actual = rp.actual_size.load(std::sync::atomic::Ordering::Relaxed);
-                        let k = if actual { 1.0 } else { (bw / iw).min(bh / ih) };
-                        let (dw, dh) = (iw * k, ih * k);
-                        let mouse = window.mouse_position();
-                        let mx = f32::from(mouse.x - bounds.origin.x) / bw;
-                        let my = f32::from(mouse.y - bounds.origin.y) / bh;
-                        let dest = Bounds::new(
-                            point(
-                                bounds.origin.x + px(pan_offset(bw, dw, mx)),
-                                bounds.origin.y + px(pan_offset(bh, dh, my)),
-                            ),
-                            size(px(dw), px(dh)),
-                        );
-                        let ocr_drag = entity.read(cx).ocr_drag;
-                        window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                            let _ = window.paint_image(dest, Corners::default(), img, 0, false);
-                            if let Some((start, end)) = ocr_drag {
-                                let x0 = start.x.min(end.x).max(dest.origin.x);
-                                let y0 = start.y.min(end.y).max(dest.origin.y);
-                                let x1 = start.x.max(end.x).min(dest.origin.x + dest.size.width);
-                                let y1 = start.y.max(end.y).min(dest.origin.y + dest.size.height);
-                                if x1 > x0 && y1 > y0 {
-                                    window.paint_quad(quad(
-                                        Bounds::new(point(x0, y0), size(x1 - x0, y1 - y0)),
-                                        px(3.),
-                                        accent.opacity(0.18),
-                                        px(1.5),
-                                        accent,
-                                        BorderStyle::Solid,
-                                    ));
-                                }
-                            }
-                        });
-                        let hide_remote_pointer = entity.update(cx, |v, cx| {
-                            v.video_rect = Some(dest);
-                            let want = v.wants_hidden_remote_cursor(&rp, mouse, window.is_window_active());
-                            if want != v.remote_over_video {
-                                v.remote_over_video = want;
-                                if want {
-                                    crate::remote::hide_local_cursor();
-                                } else {
-                                    crate::remote::restore_local_cursor();
-                                }
-                                cx.notify();
-                            }
-                            v.ocr_mode || v.ocr_drag.is_some() || v.remote_toolbar_hovered
-                        });
-                        // The remote pointer, where the mouse is.
-                        let cursor = rp.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                        if !hide_remote_pointer
-                            && !rp.view_only.load(std::sync::atomic::Ordering::Relaxed)
-                            && let Some(c) = cursor
-                            && dest.contains(&mouse)
-                        {
-                            let cached = entity.read(cx).cursor_img.clone();
-                            let cimg = match cached {
-                                Some((g, i)) if g == c.generation => Some(i),
-                                old => {
-                                    if let Some((_, o)) = old {
-                                        let _ = window.drop_image(o);
-                                    }
-                                    let made = image::RgbaImage::from_raw(c.width, c.height, c.bgra.clone())
-                                        .map(|b| Arc::new(RenderImage::new(vec![image::Frame::new(b)])));
-                                    entity.update(cx, |v, _| v.cursor_img = made.clone().map(|i| (c.generation, i)));
-                                    made
-                                }
-                            };
-                            if let Some(cimg) = cimg {
-                                let at = point(mouse.x - px(c.hot_x as f32 * k), mouse.y - px(c.hot_y as f32 * k));
-                                let csize = size(px(c.width as f32 * k), px(c.height as f32 * k));
-                                let _ = window.paint_image(Bounds::new(at, csize), Corners::default(), cimg, 0, false);
-                            }
-                        }
-                    },
-                )
-                .size_full(),
-            )
             .child(toolbar)
-            .children(ocr_hint)
-            .children(clipboard_notice)
+            .child(
+                div()
+                    .id("remote-video")
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .bg(black())
+                    .child(
+                        canvas(
+                            {
+                                let (entity, r) = (entity.clone(), r.clone());
+                                move |bounds, window, cx| {
+                                    let scale = window.scale_factor();
+                                    *r.viewport.lock().unwrap_or_else(|e| e.into_inner()) =
+                                        (f32::from(bounds.size.width), f32::from(bounds.size.height), scale);
+                                    let generation = r.generation.load(std::sync::atomic::Ordering::Relaxed);
+                                    let cached = entity.read(cx).video.clone();
+                                    if let Some((g, img)) = &cached
+                                        && *g == generation
+                                    {
+                                        return Some(img.clone());
+                                    }
+                                    // New frame: upload it, free the previous one.
+                                    let img = {
+                                        let s = r.screen.lock().unwrap_or_else(|e| e.into_inner());
+                                        if s.width == 0 || s.height == 0 {
+                                            return None;
+                                        }
+                                        let buf = image::RgbaImage::from_raw(s.width, s.height, s.bgra.clone())?;
+                                        Arc::new(RenderImage::new(vec![image::Frame::new(buf)]))
+                                    };
+                                    if let Some((_, old)) = cached {
+                                        let _ = window.drop_image(old);
+                                    }
+                                    entity.update(cx, |v, _| v.video = Some((generation, img.clone())));
+                                    Some(img)
+                                }
+                            },
+                            move |bounds, img, window, cx| {
+                                window.handle_input(&focus, ElementInputHandler::new(bounds, entity.clone()), cx);
+                                let Some(img) = img else { return };
+                                let isize = img.size(0);
+                                let (iw, ih) = (isize.width.0 as f32, isize.height.0 as f32);
+                                if iw <= 0.0 || ih <= 0.0 {
+                                    return;
+                                }
+                                let (bw, bh) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
+                                let actual = rp.actual_size.load(std::sync::atomic::Ordering::Relaxed);
+                                let k = if actual { 1.0 } else { (bw / iw).min(bh / ih) };
+                                let (dw, dh) = (iw * k, ih * k);
+                                let mouse = window.mouse_position();
+                                let mx = f32::from(mouse.x - bounds.origin.x) / bw;
+                                let my = f32::from(mouse.y - bounds.origin.y) / bh;
+                                let dest = Bounds::new(
+                                    point(
+                                        bounds.origin.x + px(pan_offset(bw, dw, mx)),
+                                        bounds.origin.y + px(pan_offset(bh, dh, my)),
+                                    ),
+                                    size(px(dw), px(dh)),
+                                );
+                                let ocr_drag = entity.read(cx).ocr_drag;
+                                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                                    let _ = window.paint_image(dest, Corners::default(), img, 0, false);
+                                    if let Some((start, end)) = ocr_drag {
+                                        let x0 = start.x.min(end.x).max(dest.origin.x);
+                                        let y0 = start.y.min(end.y).max(dest.origin.y);
+                                        let x1 = start.x.max(end.x).min(dest.origin.x + dest.size.width);
+                                        let y1 = start.y.max(end.y).min(dest.origin.y + dest.size.height);
+                                        if x1 > x0 && y1 > y0 {
+                                            window.paint_quad(quad(
+                                                Bounds::new(point(x0, y0), size(x1 - x0, y1 - y0)),
+                                                px(3.),
+                                                accent.opacity(0.18),
+                                                px(1.5),
+                                                accent,
+                                                BorderStyle::Solid,
+                                            ));
+                                        }
+                                    }
+                                });
+                                let hide_remote_pointer = entity.update(cx, |v, cx| {
+                                    v.video_rect = Some(dest);
+                                    let want = v.wants_hidden_remote_cursor(&rp, mouse, window.is_window_active());
+                                    if want != v.remote_over_video {
+                                        v.remote_over_video = want;
+                                        if want {
+                                            crate::remote::hide_local_cursor();
+                                        } else {
+                                            crate::remote::restore_local_cursor();
+                                        }
+                                        cx.notify();
+                                    }
+                                    v.ocr_mode || v.ocr_drag.is_some() || v.remote_toolbar_hovered
+                                });
+                                // The remote pointer, where the mouse is.
+                                let cursor = rp.cursor.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                if !hide_remote_pointer
+                                    && !rp.view_only.load(std::sync::atomic::Ordering::Relaxed)
+                                    && let Some(c) = cursor
+                                    && dest.contains(&mouse)
+                                {
+                                    let cached = entity.read(cx).cursor_img.clone();
+                                    let cimg = match cached {
+                                        Some((g, i)) if g == c.generation => Some(i),
+                                        old => {
+                                            if let Some((_, o)) = old {
+                                                let _ = window.drop_image(o);
+                                            }
+                                            let made = image::RgbaImage::from_raw(c.width, c.height, c.bgra.clone())
+                                                .map(|b| Arc::new(RenderImage::new(vec![image::Frame::new(b)])));
+                                            entity.update(cx, |v, _| {
+                                                v.cursor_img = made.clone().map(|i| (c.generation, i))
+                                            });
+                                            made
+                                        }
+                                    };
+                                    if let Some(cimg) = cimg {
+                                        let at =
+                                            point(mouse.x - px(c.hot_x as f32 * k), mouse.y - px(c.hot_y as f32 * k));
+                                        let csize = size(px(c.width as f32 * k), px(c.height as f32 * k));
+                                        let _ = window.paint_image(
+                                            Bounds::new(at, csize),
+                                            Corners::default(),
+                                            cimg,
+                                            0,
+                                            false,
+                                        );
+                                    }
+                                }
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .children(ocr_hint)
+                    .children(typing_hint)
+                    .children(clipboard_notice),
+            )
             .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{find_url, format_paste_preview, pan_offset};
+    use super::{
+        PendingPaste, abbreviate_home, find_url, format_paste_preview, pan_offset, paste_address, reconnect_key,
+    };
     use crate::session::{GridSize, Session};
     use crate::vt::Search as VtSearch;
 
@@ -3973,6 +4789,79 @@ mod tests {
         assert_eq!(search.selected_index(), Some(0)); // back to line 2
         let (_, cur3) = search.collect_viewport_spans(&s.term.lock().unwrap());
         assert_eq!(cur3[0].row, 2);
+    }
+
+    #[test]
+    fn home_is_abbreviated() {
+        let home = std::path::Path::new("/Users/ana");
+        assert_eq!(abbreviate_home("/Users/ana", Some(home)), "~");
+        assert_eq!(abbreviate_home("/Users/ana/", Some(home)), "~");
+        assert_eq!(abbreviate_home("/Users/ana/src/rusty", Some(home)), "~/src/rusty");
+        assert_eq!(abbreviate_home("/Users/anabel", Some(home)), "/Users/anabel");
+        assert_eq!(abbreviate_home("/tmp", Some(home)), "/tmp");
+        assert_eq!(abbreviate_home("/tmp", None), "/tmp");
+        assert_eq!(
+            abbreviate_home("/Users/ana/x", Some(std::path::Path::new("/Users/ana/"))),
+            "~/x"
+        );
+    }
+
+    #[test]
+    fn pending_paste_kinds() {
+        let to = || ("web-1".into(), "ana@10.0.0.5".to_string());
+        let p = PendingPaste::new("ls -la".into(), false, to());
+        assert!(p.is_plain_line() && !p.has_escape && p.line_count == 1);
+        assert_eq!(
+            (p.dest_name.as_ref(), p.dest_address.as_str()),
+            ("web-1", "ana@10.0.0.5")
+        );
+        assert!(!PendingPaste::new("ls -la\n".into(), false, to()).is_plain_line());
+        let p = PendingPaste::new("a\nb\nc".into(), true, to());
+        assert!(!p.is_plain_line() && p.line_count == 3);
+        assert!(PendingPaste::new("x\x1b[201~y".into(), true, to()).has_escape);
+    }
+
+    #[test]
+    fn paste_names_its_destination() {
+        use crate::profiles::{Launch, LocalOpts};
+        assert_eq!(paste_address(None), "This Mac");
+        let local = Launch::Local(LocalOpts {
+            shell: Some("/bin/zsh".into()),
+            ..Default::default()
+        });
+        assert_eq!(paste_address(Some(&local)), "This Mac · /bin/zsh");
+        let mut ssh = Launch::Ssh(crate::ssh::SshTarget {
+            host: "10.0.0.5".into(),
+            port: 22,
+            user: "ana".into(),
+            ..Default::default()
+        });
+        assert_eq!(paste_address(Some(&ssh)), "ana@10.0.0.5");
+        let vpn = crate::gateway::Gateway {
+            id: "gwa".into(),
+            name: "Office VPN".into(),
+            ..crate::gateway::Gateway::new_socks5()
+        };
+        let bastion = crate::gateway::Gateway {
+            id: "gwb".into(),
+            name: "Bastion".into(),
+            via: Some(Box::new(vpn)),
+            ..crate::gateway::Gateway::new_socks5()
+        };
+        ssh.set_gateway(Some(bastion));
+        assert_eq!(paste_address(Some(&ssh)), "ana@10.0.0.5 · via Office VPN → Bastion");
+    }
+
+    #[test]
+    fn dropped_link_keys() {
+        let key = |s: &str| reconnect_key(&gpui::Keystroke::parse(s).unwrap());
+        assert_eq!(key("r"), Some(true));
+        assert_eq!(key("shift-r"), Some(true));
+        assert_eq!(key("enter"), Some(true));
+        assert_eq!(key("escape"), Some(false));
+        for other in ["shift-enter", "shift-escape", "cmd-r", "ctrl-r", "alt-r", "x", "space"] {
+            assert_eq!(key(other), None, "{other}");
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! Shared pieces for remote desktops (VNC, RDP): the framebuffer the view
-//! paints, the input events it sends back, and key tables.
+//! paints, the input events it sends back (and which of them a view-only
+//! desktop still lets through), and key tables.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -156,6 +157,22 @@ pub enum Input {
     Close,
 }
 
+impl Input {
+    /// Whether it still goes out while the desktop is view-only: closing,
+    /// stopping a typed paste, and letting go of keys, modifiers and mouse
+    /// buttons (so switching to view-only never leaves anything held down).
+    pub fn passes_view_only(&self) -> bool {
+        matches!(
+            self,
+            Input::Close
+                | Input::CancelType
+                | Input::Key { down: false, .. }
+                | Input::Modifier { down: false, .. }
+                | Input::Mouse { buttons: 0, .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Mod {
     Shift,
@@ -184,7 +201,8 @@ pub struct Remote {
     pub cmd_as_ctrl: AtomicBool,
     /// One remote pixel per point, panned with the pointer, instead of fitted.
     pub actual_size: AtomicBool,
-    /// Watch-only session (no keyboard or mouse goes to the server).
+    /// Watch-only session (no keyboard or mouse goes to the server). Starts
+    /// as the profile says; ⇧⌘L switches it while connected (not saved).
     pub view_only: AtomicBool,
     /// True while a paced clipboard paste (`Input::TypeText`) is actively typing.
     pub typing_paste: AtomicBool,
@@ -782,6 +800,46 @@ mod tests {
         assert_eq!(scancode("f10"), Some(0x44));
         assert_eq!(scancode("left"), Some(0xe04b));
         assert_eq!(scancode("ñ"), None);
+    }
+
+    #[test]
+    fn view_only_lets_go_but_never_acts() {
+        let release = [
+            Input::Close,
+            Input::CancelType,
+            Input::Key {
+                key: "a".into(),
+                down: false,
+            },
+            Input::Modifier {
+                which: Mod::Shift,
+                down: false,
+            },
+            Input::Mouse { x: 1, y: 2, buttons: 0 },
+        ];
+        assert!(release.iter().all(Input::passes_view_only));
+        let act = [
+            Input::Mouse { x: 1, y: 2, buttons: 1 },
+            Input::Wheel {
+                x: 1,
+                y: 2,
+                dy: 1,
+                dx: 0,
+            },
+            Input::Key {
+                key: "a".into(),
+                down: true,
+            },
+            Input::Modifier {
+                which: Mod::Control,
+                down: true,
+            },
+            Input::Text("x".into()),
+            Input::TypeText("x".into()),
+            Input::CtrlAltDel,
+            Input::Clipboard("x".into()),
+        ];
+        assert!(!act.iter().any(Input::passes_view_only));
     }
 
     #[test]

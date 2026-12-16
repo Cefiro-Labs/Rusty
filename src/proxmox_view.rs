@@ -1,16 +1,22 @@
 //! Interactive Proxmox VE Server / Cluster dashboard tab.
 //!
-//! Displays live cluster vs standalone topology, lists running and stopped
-//! VMs/containers with their auto-detected video/console hardware, lets the
-//! user start stopped machines (or "Start & connect"), open consoles in tabs
-//! or splits, and save individual machines as linked profiles.
+//! A header with the live topology (standalone server or cluster, nodes
+//! online, quorum) and the node shell; filters by state, node and text pinned
+//! above the list; and the VMs/containers in aligned rows (name, type and
+//! VMID, node, state) with their auto-detected video/console hardware. Each
+//! machine shows one action (open its console, or start it); its ⋯ button and
+//! right click open a menu with the rest: other console modes, splits, start
+//! and connect, save as a linked profile, and reboot / shut down after a
+//! confirmation naming the machine, its ID and its node.
 
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::Duration;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 
+use crate::menu::{Entry, context_menu_at};
 use crate::profiles::{Profile, ProfileKind, Store, new_id};
 use crate::proxmox::{
     ClusterSnapshot, ClusterTopology, ConsoleKind, ListError, PowerAction, ProxmoxAuth, ProxmoxMode, ProxmoxResource,
@@ -18,7 +24,10 @@ use crate::proxmox::{
 };
 use crate::session::{LINK_CONNECTING, LINK_DOWN, LINK_UP, Link};
 use crate::text_input::{InputEvent, TextInput};
-use crate::theme::{Rgb, hairline, hairline_strong, mono_font, surface_elevated, theme, to_hsla};
+use crate::theme::{
+    Rgb, accent_text, ensure_min_contrast, hairline, hairline_strong, mono_font, surface_elevated, theme, to_hsla,
+};
+use crate::ui::ButtonKind;
 
 pub enum ProxmoxViewEvent {
     OpenMachine { target: Box<ProxmoxTarget>, in_split: bool },
@@ -41,6 +50,22 @@ struct UntrustedPrompt {
     changed: bool,
 }
 
+/// The open ⋯ / right-click menu of a machine.
+struct VmMenu {
+    /// `(node, vmid)` of the machine.
+    key: (String, u32),
+    /// Where it opened (window coordinates)…
+    position: Point<Pixels>,
+    /// …and which corner of the menu sits there.
+    corner: Corner,
+}
+
+/// Widths of the fixed columns of a machine row, so rows line up.
+const NODE_COL_W: f32 = 110.;
+const STATE_COL_W: f32 = 124.;
+const ACTION_COL_W: f32 = 160.;
+const MORE_BTN: f32 = 28.;
+
 pub struct ProxmoxView {
     target: ProxmoxTarget,
     link: Link,
@@ -59,10 +84,11 @@ pub struct ProxmoxView {
     node_filter: Option<String>,
     status_filter: StatusFilter,
     show_incompatible: bool,
-    /// `(node, vmid)` currently starting or stopping, mapped to whether to auto-connect when running.
-    busy_vms: HashMap<(String, u32), bool>,
+    /// `(node, vmid)` with a power action in flight, and which one.
+    busy_vms: HashMap<(String, u32), PowerAction>,
     /// Saved machine profile VMIDs already linked to this server (for visual feedback).
     saved_vmids: HashSet<(String, u32)>,
+    menu: Option<VmMenu>,
     req_seq: u64,
     _subs: Vec<Subscription>,
 }
@@ -91,6 +117,57 @@ fn video_badge_color(tag: VideoTag, t: &crate::theme::Theme) -> Rgb {
         VideoTag::NovncQxl => t.ansi[3],
         VideoTag::NoConsole | VideoTag::Template => t.ansi[1],
         VideoTag::Novnc | VideoTag::AutoUnknown => t.foreground,
+    }
+}
+
+/// Second line of a machine row: type and VMID, CPU and memory use while it
+/// runs, and the detected hardware.
+fn machine_meta(res: &ProxmoxResource) -> String {
+    let mut parts = vec![res.resource.short().to_string()];
+    if let Some(id) = res.vmid {
+        parts.push(id.to_string());
+    }
+    if res.status == "running" {
+        if let Some(cpu) = res.cpu {
+            parts.push(format!("CPU {:.0}%", cpu * 100.0));
+        }
+        if let Some(mem) = fmt_mem(res.mem, res.maxmem) {
+            parts.push(format!("RAM {mem}"));
+        }
+    }
+    if !res.probe.detail.is_empty() {
+        parts.push(res.probe.detail.clone());
+    }
+    parts.join(" · ")
+}
+
+/// What a machine shows while a power action runs on it.
+fn busy_label(action: PowerAction) -> &'static str {
+    match action {
+        PowerAction::Start => tr!("Starting…"),
+        PowerAction::Resume => tr!("Resuming…"),
+        PowerAction::Shutdown => tr!("Shutting down…"),
+        PowerAction::Reboot => tr!("Rebooting…"),
+    }
+}
+
+/// Icon of a console transport in menus.
+fn console_icon(console: Option<ResolvedConsole>) -> &'static str {
+    match console {
+        Some(ResolvedConsole::Terminal) => "terminal",
+        _ => "monitor",
+    }
+}
+
+/// A menu action on machine `res` of the dashboard `view`.
+fn vm_action(
+    view: &WeakEntity<ProxmoxView>,
+    res: &ProxmoxResource,
+    f: impl Fn(&mut ProxmoxView, ProxmoxResource, &mut Window, &mut Context<ProxmoxView>) + 'static,
+) -> impl Fn(&mut Window, &mut App) + 'static {
+    let (view, res) = (view.clone(), res.clone());
+    move |window, cx| {
+        let _ = view.update(cx, |v, cx| f(v, res.clone(), window, cx));
     }
 }
 
@@ -145,6 +222,7 @@ impl ProxmoxView {
             show_incompatible: false,
             busy_vms: HashMap::new(),
             saved_vmids: HashSet::new(),
+            menu: None,
             req_seq: 0,
             _subs: subs,
         };
@@ -371,7 +449,7 @@ impl ProxmoxView {
         if self.busy_vms.contains_key(&key) {
             return;
         }
-        self.busy_vms.insert(key.clone(), auto_connect);
+        self.busy_vms.insert(key.clone(), action);
         self.error = None;
         cx.notify();
 
@@ -479,6 +557,55 @@ impl ProxmoxView {
         .detach();
     }
 
+    /// Shut down or reboot `res` once the user confirms it in an alert that
+    /// names the machine, its ID and its node (other actions run directly).
+    fn confirm_power(
+        &mut self,
+        res: ProxmoxResource,
+        action: PowerAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(vmid) = res.vmid else { return };
+        let (kind, node) = (res.resource.short(), res.node.clone());
+        let (title, detail, confirm) = match action {
+            PowerAction::Shutdown => (
+                tr!("Shut down “{}”?", res.name),
+                tr!(
+                    "Proxmox will ask {kind} {vmid} on node {node} to shut down. Open consoles to it will be disconnected.",
+                    kind = kind,
+                    vmid = vmid,
+                    node = node
+                ),
+                tr!("Shut down"),
+            ),
+            PowerAction::Reboot => (
+                tr!("Reboot “{}”?", res.name),
+                tr!(
+                    "Proxmox will restart {kind} {vmid} on node {node}. Open consoles to it will be disconnected.",
+                    kind = kind,
+                    vmid = vmid,
+                    node = node
+                ),
+                tr!("Reboot"),
+            ),
+            PowerAction::Start | PowerAction::Resume => return self.trigger_power(res, action, false, window, cx),
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &title,
+            Some(&detail),
+            &[PromptButton::ok(confirm), PromptButton::cancel(tr!("Cancel"))],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update_in(cx, |v, window, cx| v.trigger_power(res, action, false, window, cx));
+            }
+        })
+        .detach();
+    }
+
     fn save_as_machine_profile(&mut self, res: &ProxmoxResource, cx: &mut Context<Self>) {
         let Some(vmid) = res.vmid else { return };
         let linked = self.target.server_id.clone();
@@ -539,272 +666,318 @@ impl ProxmoxView {
         }
     }
 
+    /// One machine: name, type · VMID and hardware; node (clusters); state;
+    /// its one visible action; and the ⋯ menu with everything else.
     fn render_machine_row(&self, res: &ProxmoxResource, show_node: bool, cx: &mut Context<Self>) -> AnyElement {
         let t = theme();
+        let muted = to_hsla(t.muted);
         let vmid = res.vmid.unwrap_or(0);
         let key = (res.node.clone(), vmid);
-        let busy = self.busy_vms.contains_key(&key);
+        let busy = self.busy_vms.get(&key).copied();
         let running = res.status == "running";
         let paused = res.status == "paused";
         let compat = res.probe.compatible;
-        let already_saved = self.saved_vmids.contains(&key);
+        let menu_here = self.menu.as_ref().is_some_and(|m| m.key == key);
+        let id = |what: &str| SharedString::from(format!("pve-{what}-{}-{vmid}", res.node));
 
-        let status_dot = if busy {
-            to_hsla(t.ansi[3])
+        let (dot, state) = match busy {
+            Some(action) => (Some(to_hsla(t.ansi[3])), busy_label(action)),
+            None if running => (Some(to_hsla(t.ansi[2])), tr!("Running")),
+            None if paused => (Some(to_hsla(t.ansi[3])), tr!("Paused")),
+            None => (None, tr!("Stopped")),
+        };
+        let badge_col = to_hsla(video_badge_color(res.probe.tag, t));
+
+        // The one visible action; inert while a power action runs.
+        let action: AnyElement = if !compat {
+            div()
+                .id(id("na"))
+                .text_size(px(11.5))
+                .text_color(muted)
+                .child(tr!("Not connectable"))
+                .when(!res.probe.detail.is_empty(), |d| {
+                    d.tooltip(crate::ui::tooltip(res.probe.detail.clone()))
+                })
+                .into_any_element()
         } else if running {
-            to_hsla(t.ansi[2])
-        } else if paused {
-            to_hsla(t.ansi[3])
+            let mode = res.probe.primary.map(ResolvedConsole::label).unwrap_or("Auto");
+            let b = crate::ui::btn(id("con"), tr!("Connect · {mode}", mode = mode), ButtonKind::Secondary);
+            if busy.is_some() {
+                b.opacity(0.55).cursor_default().into_any_element()
+            } else {
+                let r = res.clone();
+                b.tooltip(crate::ui::tooltip(tr!("⌥-click opens it in a split")))
+                    .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| {
+                        v.open_console(&r, ConsoleKind::Auto, ev.modifiers().alt, cx);
+                    }))
+                    .into_any_element()
+            }
         } else {
-            to_hsla(t.muted).opacity(0.45)
+            let act = if paused {
+                PowerAction::Resume
+            } else {
+                PowerAction::Start
+            };
+            let b = crate::ui::btn(
+                id("start"),
+                if paused { tr!("Resume") } else { tr!("Start") },
+                ButtonKind::Secondary,
+            );
+            if busy.is_some() {
+                b.opacity(0.55).cursor_default().into_any_element()
+            } else {
+                let r = res.clone();
+                b.on_click(cx.listener(move |v, _, window, cx| {
+                    v.trigger_power(r.clone(), act, false, window, cx);
+                }))
+                .into_any_element()
+            }
         };
 
-        let badge_col = to_hsla(video_badge_color(res.probe.tag, t));
-        let mut meta_parts: Vec<String> = Vec::new();
-        if show_node {
-            meta_parts.push(res.node.clone());
-        }
-        if !res.probe.detail.is_empty() {
-            meta_parts.push(res.probe.detail.clone());
-        }
-        if running {
-            if let Some(cpu) = res.cpu {
-                meta_parts.push(format!("CPU {:.0}%", cpu * 100.0));
-            }
-            if let Some(mem) = fmt_mem(res.mem, res.maxmem) {
-                meta_parts.push(format!("RAM {mem}"));
-            }
-        } else if busy {
-            meta_parts.push(tr!("Starting… waiting for VM to boot").into());
-        } else if paused {
-            meta_parts.push(tr!("Paused").into());
+        let more: AnyElement = if compat {
+            let k = key.clone();
+            crate::ui::icon_btn(id("more"), "more", MORE_BTN, menu_here)
+                .tooltip(crate::ui::tooltip(tr!("More actions")))
+                .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    v.menu = Some(VmMenu {
+                        key: k.clone(),
+                        position: ev.position(),
+                        corner: Corner::TopRight,
+                    });
+                    cx.notify();
+                }))
+                .into_any_element()
         } else {
-            meta_parts.push(tr!("Stopped").into());
-        }
-
-        let r_connect = res.clone();
-        let r_alt = res.clone();
-        let r_start = res.clone();
-        let r_start_con = res.clone();
-        let r_shutdown = res.clone();
-        let r_reboot = res.clone();
-        let r_save = res.clone();
-        let row_id = SharedString::from(format!("pve-vm-{}-{vmid}", res.node));
+            div().flex_none().w(px(MORE_BTN)).into_any_element()
+        };
 
         div()
-            .id(row_id)
-            .px(px(14.))
-            .py(px(10.))
-            .rounded(px(10.))
-            .bg(to_hsla(t.surface))
-            .border_1()
-            .border_color(hairline(t))
-            .when(!compat, |d| d.opacity(0.65))
+            .id(id("vm"))
+            .flex_none()
+            .min_h(px(56.))
+            .px(px(8.))
             .flex()
             .items_center()
-            .justify_between()
             .gap(px(12.))
+            .border_b_1()
+            .border_color(hairline(t))
+            .when(menu_here, |d| d.bg(to_hsla(t.surface_hover).opacity(0.6)))
+            .hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.6)))
+            .when(!compat, |d| d.opacity(0.65))
+            .when(compat, |d| {
+                d.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        v.menu = Some(VmMenu {
+                            key: key.clone(),
+                            position: ev.position,
+                            corner: Corner::TopLeft,
+                        });
+                        cx.notify();
+                    }),
+                )
+            })
             .child(
                 div()
-                    .flex_1()
+                    .flex_grow()
+                    .flex_basis(px(160.))
+                    .min_w(px(64.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_hsla(t.foreground))
+                                    .child(res.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .bg(to_hsla(t.background))
+                                    .border_1()
+                                    .border_color(badge_col.opacity(0.35))
+                                    .font_family(mono_font())
+                                    .text_size(px(10.5))
+                                    .text_color(badge_col)
+                                    .child(res.probe.tag.badge()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(muted)
+                            .child(machine_meta(res)),
+                    ),
+            )
+            .when(show_node, |d| {
+                d.child(
+                    div()
+                        .w(px(NODE_COL_W))
+                        .min_w_0()
+                        .truncate()
+                        .font_family(mono_font())
+                        .text_size(px(12.))
+                        .text_color(muted)
+                        .child(res.node.clone()),
+                )
+            })
+            .child(
+                div()
+                    .id(id("state"))
+                    .w(px(STATE_COL_W))
                     .min_w_0()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .child(div().flex_none().size(px(8.)).rounded_full().bg(status_dot))
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(36.))
-                            .py(px(2.))
-                            .rounded(px(5.))
-                            .bg(to_hsla(t.surface_hover))
-                            .flex()
-                            .justify_center()
-                            .font_family(mono_font())
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(to_hsla(t.muted))
-                            .child(res.resource.short()),
-                    )
-                    .child(
-                        div()
-                            .flex_none()
-                            .w(px(44.))
-                            .font_family(mono_font())
-                            .text_size(px(12.))
-                            .text_color(to_hsla(t.muted))
-                            .child(vmid.to_string()),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(to_hsla(t.foreground))
-                                            .overflow_hidden()
-                                            .whitespace_nowrap()
-                                            .text_ellipsis()
-                                            .child(res.name.clone()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_none()
-                                            .px(px(6.))
-                                            .py(px(1.))
-                                            .rounded(px(5.))
-                                            .bg(to_hsla(t.background))
-                                            .border_1()
-                                            .border_color(badge_col.opacity(0.35))
-                                            .font_family(mono_font())
-                                            .text_size(px(10.5))
-                                            .text_color(badge_col)
-                                            .child(res.probe.tag.badge()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(to_hsla(t.muted))
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .child(meta_parts.join(" · ")),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .when(!compat, |d| {
-                        d.child(
-                            div()
-                                .px(px(8.))
-                                .text_size(px(11.5))
-                                .text_color(to_hsla(t.muted))
-                                .child(tr!("Not connectable")),
-                        )
-                    })
-                    .when(compat && busy, |d| {
-                        d.child(
-                            div()
-                                .px(px(10.))
-                                .py(px(5.))
-                                .rounded(px(7.))
-                                .bg(to_hsla(t.surface_hover))
-                                .text_size(px(12.))
-                                .text_color(to_hsla(t.ansi[3]))
-                                .child(tr!("Starting…")),
-                        )
-                    })
-                    .when(compat && !busy && running, |d| {
-                        let primary_lbl = res.probe.primary.map(ResolvedConsole::label).unwrap_or("Auto");
-                        let connect_label = tr!("Connect · {mode}", mode = primary_lbl);
-                        d.when_some(res.probe.secondary, |d, sec| {
-                            let r_alt = r_alt.clone();
-                            d.child(
-                                crate::ui::btn(
-                                    SharedString::from(format!("pve-alt-{}-{vmid}", res.node)),
-                                    sec.label(),
-                                    crate::ui::ButtonKind::Secondary,
-                                )
-                                .on_click(cx.listener(
-                                    move |v, ev: &ClickEvent, _, cx| {
-                                        v.open_console(&r_alt, sec.as_kind(), ev.modifiers().alt, cx);
-                                    },
-                                )),
-                            )
-                        })
-                        .child(
-                            crate::ui::btn(
-                                SharedString::from(format!("pve-con-{}-{vmid}", res.node)),
-                                connect_label,
-                                crate::ui::ButtonKind::Primary,
-                            )
-                            .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| {
-                                v.open_console(&r_connect, ConsoleKind::Auto, ev.modifiers().alt, cx);
-                            })),
-                        )
-                        .child(
-                            crate::ui::btn(
-                                SharedString::from(format!("pve-reboot-{}-{vmid}", res.node)),
-                                tr!("Reboot"),
-                                crate::ui::ButtonKind::Ghost,
-                            )
-                            .on_click(cx.listener(move |v, _, window, cx| {
-                                v.trigger_power(r_reboot.clone(), PowerAction::Reboot, false, window, cx);
-                            })),
-                        )
-                        .child(
-                            crate::ui::btn(
-                                SharedString::from(format!("pve-down-{}-{vmid}", res.node)),
-                                tr!("Shutdown"),
-                                crate::ui::ButtonKind::Ghost,
-                            )
-                            .on_click(cx.listener(move |v, _, window, cx| {
-                                v.trigger_power(r_shutdown.clone(), PowerAction::Shutdown, false, window, cx);
-                            })),
-                        )
-                    })
-                    .when(compat && !busy && !running, |d| {
-                        let act = if paused {
-                            PowerAction::Resume
-                        } else {
-                            PowerAction::Start
-                        };
-                        d.child(
-                            crate::ui::btn(
-                                SharedString::from(format!("pve-start-{}-{vmid}", res.node)),
-                                if paused { tr!("Resume") } else { tr!("Start") },
-                                crate::ui::ButtonKind::Secondary,
-                            )
-                            .on_click(cx.listener(move |v, _, window, cx| {
-                                v.trigger_power(r_start.clone(), act, false, window, cx);
-                            })),
-                        )
-                        .child(
-                            crate::ui::btn(
-                                SharedString::from(format!("pve-start-con-{}-{vmid}", res.node)),
-                                if paused {
-                                    tr!("Resume & connect")
-                                } else {
-                                    tr!("Start & connect")
-                                },
-                                crate::ui::ButtonKind::Primary,
-                            )
-                            .on_click(cx.listener(move |v, _, window, cx| {
-                                v.trigger_power(r_start_con.clone(), act, true, window, cx);
-                            })),
-                        )
-                    })
-                    .when(compat, |d| {
-                        d.child(
-                            crate::ui::btn(
-                                SharedString::from(format!("pve-save-{}-{vmid}", res.node)),
-                                if already_saved { tr!("Saved") } else { tr!("+ Profile") },
-                                crate::ui::ButtonKind::Ghost,
-                            )
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                v.save_as_machine_profile(&r_save, cx);
-                            })),
-                        )
+                    .gap(px(7.))
+                    .text_size(px(12.))
+                    .child(crate::ui::status_dot(dot, 8.))
+                    .child(div().min_w_0().truncate().child(state))
+                    .when(busy == Some(PowerAction::Start), |d| {
+                        d.tooltip(crate::ui::tooltip(tr!("Starting… waiting for VM to boot")))
                     }),
             )
+            .child(div().flex_none().w(px(ACTION_COL_W)).flex().justify_end().child(action))
+            .child(more)
             .into_any_element()
+    }
+
+    /// The ⋯ / right-click menu of machine `res`: every action on it.
+    fn render_vm_menu(&self, res: &ProxmoxResource, menu: &VmMenu, cx: &mut Context<Self>) -> AnyElement {
+        let vmid = res.vmid.unwrap_or(0);
+        let busy = self.busy_vms.contains_key(&menu.key);
+        let running = res.status == "running";
+        let paused = res.status == "paused";
+        let view = cx.entity().downgrade();
+        let on_close: crate::menu::Callback = {
+            let view = view.clone();
+            Rc::new(move |_, cx| {
+                let _ = view.update(cx, |v, cx| {
+                    v.menu = None;
+                    cx.notify();
+                });
+            })
+        };
+
+        let mut items = vec![Entry::label(format!("{} · {vmid} · {}", res.name, res.node))];
+        if running {
+            let primary = res.probe.primary;
+            let mode = primary.map(ResolvedConsole::label).unwrap_or("Auto");
+            items.push(
+                Entry::item(
+                    tr!("Connect · {mode}", mode = mode),
+                    vm_action(&view, res, |v, r, _, cx| {
+                        v.open_console(&r, ConsoleKind::Auto, false, cx)
+                    }),
+                )
+                .icon(console_icon(primary))
+                .enabled(!busy),
+            );
+            items.push(
+                Entry::item(
+                    tr!("Open in a split"),
+                    vm_action(&view, res, |v, r, _, cx| {
+                        v.open_console(&r, ConsoleKind::Auto, true, cx)
+                    }),
+                )
+                .icon("split")
+                .enabled(!busy),
+            );
+            if let Some(sec) = res.probe.secondary {
+                items.push(
+                    Entry::item(
+                        tr!("Open with {mode}", mode = sec.label()),
+                        vm_action(&view, res, move |v, r, _, cx| {
+                            v.open_console(&r, sec.as_kind(), false, cx)
+                        }),
+                    )
+                    .icon(console_icon(Some(sec)))
+                    .enabled(!busy),
+                );
+                items.push(
+                    Entry::item(
+                        tr!("Open with {mode} in a split", mode = sec.label()),
+                        vm_action(&view, res, move |v, r, _, cx| {
+                            v.open_console(&r, sec.as_kind(), true, cx)
+                        }),
+                    )
+                    .icon("split")
+                    .enabled(!busy),
+                );
+            }
+        } else {
+            let act = if paused {
+                PowerAction::Resume
+            } else {
+                PowerAction::Start
+            };
+            items.push(
+                Entry::item(
+                    if paused { tr!("Resume") } else { tr!("Start") },
+                    vm_action(&view, res, move |v, r, w, cx| v.trigger_power(r, act, false, w, cx)),
+                )
+                .icon("play")
+                .enabled(!busy),
+            );
+            items.push(
+                Entry::item(
+                    if paused {
+                        tr!("Resume & connect")
+                    } else {
+                        tr!("Start & connect")
+                    },
+                    vm_action(&view, res, move |v, r, w, cx| v.trigger_power(r, act, true, w, cx)),
+                )
+                .icon(console_icon(res.probe.primary))
+                .enabled(!busy),
+            );
+        }
+        items.push(Entry::Separator);
+        let save = Entry::item(
+            tr!("Save as profile"),
+            vm_action(&view, res, |v, r, _, cx| v.save_as_machine_profile(&r, cx)),
+        )
+        .icon("plus");
+        items.push(if self.saved_vmids.contains(&menu.key) {
+            save.shortcut(tr!("Saved"))
+        } else {
+            save
+        });
+        if running {
+            items.extend([
+                Entry::Separator,
+                Entry::item(
+                    tr!("Reboot…"),
+                    vm_action(&view, res, |v, r, w, cx| v.confirm_power(r, PowerAction::Reboot, w, cx)),
+                )
+                .icon("refresh")
+                .enabled(!busy),
+                Entry::item(
+                    tr!("Shut down…"),
+                    vm_action(&view, res, |v, r, w, cx| {
+                        v.confirm_power(r, PowerAction::Shutdown, w, cx)
+                    }),
+                )
+                .icon("power")
+                .danger()
+                .enabled(!busy),
+            ]);
+        }
+        context_menu_at(menu.position, menu.corner, items, on_close).into_any_element()
     }
 }
 
@@ -812,9 +985,11 @@ impl Render for ProxmoxView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
         let accent = to_hsla(t.accent);
+        let muted = to_hsla(t.muted);
 
-        // Header metadata derived from live snapshot (or target before loaded).
-        let (topo_badge, topo_ok, is_cluster, cluster_nodes, default_shell_node) = match &self.snapshot {
+        // Header data from the live snapshot (or the target before it loads):
+        // topology text and dot, quorum, nodes and the node for "Node shell".
+        let (topology, topo_dot, quorum, is_cluster, cluster_nodes, default_shell_node) = match &self.snapshot {
             Some(snap) => match &snap.topology {
                 ClusterTopology::Standalone { node, online } => (
                     if *online {
@@ -822,7 +997,8 @@ impl Render for ProxmoxView {
                     } else {
                         tr!("Standalone server · {node} · offline", node = node)
                     },
-                    *online,
+                    Some(to_hsla(if *online { t.ansi[2] } else { t.ansi[3] })),
+                    None,
                     false,
                     Vec::new(),
                     Some(node.clone()),
@@ -830,62 +1006,52 @@ impl Render for ProxmoxView {
                 ClusterTopology::Cluster { name, quorate, nodes } => {
                     let online_n = nodes.iter().filter(|n| n.online).count();
                     let total_n = nodes.len();
-                    let q_str = match quorate {
-                        Some(true) => tr!("Quorum OK"),
-                        Some(false) => tr!("No quorum"),
-                        None => "",
-                    };
-                    let badge = match (name.as_deref(), q_str.is_empty()) {
-                        (Some(cname), false) => tr!(
-                            "Cluster “{cname}” · {online_n}/{total_n} nodes · {q_str}",
-                            cname = cname,
-                            online_n = online_n,
-                            total_n = total_n,
-                            q_str = q_str
-                        ),
-                        (Some(cname), true) => tr!(
+                    let text = match name.as_deref() {
+                        Some(cname) => tr!(
                             "Cluster “{cname}” · {online_n}/{total_n} nodes",
                             cname = cname,
                             online_n = online_n,
                             total_n = total_n
                         ),
-                        (None, false) => tr!(
-                            "Cluster · {online_n}/{total_n} nodes · {q_str}",
-                            online_n = online_n,
-                            total_n = total_n,
-                            q_str = q_str
-                        ),
-                        (None, true) => tr!(
+                        None => tr!(
                             "Cluster · {online_n}/{total_n} nodes",
                             online_n = online_n,
                             total_n = total_n
                         ),
                     };
-                    let first_online = self
+                    let ok = quorate.unwrap_or(true) && online_n > 0;
+                    let quorum = quorate.map(|q| {
+                        let (text, color) = if q {
+                            (tr!("Quorum OK"), t.ansi[2])
+                        } else {
+                            (tr!("No quorum"), t.ansi[3])
+                        };
+                        (text, to_hsla(ensure_min_contrast(color, t.surface, 4.5)))
+                    });
+                    let shell_node = self
                         .node_filter
                         .clone()
                         .or_else(|| nodes.iter().find(|n| n.online).map(|n| n.name.clone()))
                         .or_else(|| nodes.first().map(|n| n.name.clone()));
                     (
-                        badge,
-                        quorate.unwrap_or(true) && online_n > 0,
+                        text,
+                        Some(to_hsla(if ok { t.ansi[2] } else { t.ansi[3] })),
+                        quorum,
                         true,
                         nodes.clone(),
-                        first_online,
+                        shell_node,
                     )
                 }
             },
-            None => (
-                if self.loading {
-                    tr!("Connecting…").into()
-                } else {
-                    tr!("Proxmox VE").into()
-                },
-                true,
+            None if self.loading => (
+                tr!("Connecting…").to_string(),
+                Some(to_hsla(t.ansi[3])),
+                None,
                 false,
                 Vec::new(),
                 None,
             ),
+            None => (tr!("Proxmox VE").to_string(), None, None, false, Vec::new(), None),
         };
 
         let active_host = self
@@ -903,62 +1069,54 @@ impl Render for ProxmoxView {
         let header = div()
             .flex_none()
             .px(px(22.))
-            .py(px(16.))
+            .pt(px(16.))
+            .pb(px(14.))
             .border_b_1()
             .border_color(hairline(t))
             .bg(to_hsla(t.surface).opacity(0.65))
             .flex()
             .items_center()
-            .justify_between()
             .gap(px(12.))
             .child(
                 div()
+                    .flex_1()
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(4.))
+                    .gap(px(5.))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .flex_wrap()
-                            .child(crate::ui::icon("proxmox", 16., accent))
+                            .child(crate::ui::icon("proxmox", 16., accent_text(t)))
                             .child(
                                 div()
+                                    .min_w_0()
+                                    .truncate()
                                     .text_size(px(15.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(to_hsla(t.foreground))
                                     .child(self.target.label()),
-                            )
-                            .child(
-                                div()
-                                    .px(px(8.))
-                                    .py(px(2.))
-                                    .rounded_full()
-                                    .bg(to_hsla(t.background))
-                                    .border_1()
-                                    .border_color(if topo_ok {
-                                        to_hsla(t.ansi[2]).opacity(0.45)
-                                    } else {
-                                        to_hsla(t.ansi[3]).opacity(0.55)
-                                    })
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(if topo_ok {
-                                        to_hsla(t.ansi[2])
-                                    } else {
-                                        to_hsla(t.ansi[3])
-                                    })
-                                    .child(topo_badge),
                             ),
                     )
                     .child(
                         div()
-                            .font_family(mono_font())
-                            .text_size(px(11.5))
-                            .text_color(to_hsla(t.muted))
-                            .child(subtitle),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x(px(6.))
+                            .gap_y(px(2.))
+                            .text_size(px(12.))
+                            .text_color(muted)
+                            .child(crate::ui::status_dot(topo_dot, 7.))
+                            .child(topology)
+                            .when_some(quorum, |d, (text, color)| {
+                                d.child("·")
+                                    .child(div().font_weight(FontWeight::MEDIUM).text_color(color).child(text))
+                            })
+                            .child("·")
+                            .child(div().font_family(mono_font()).text_size(px(11.5)).child(subtitle)),
                     ),
             )
             .child(
@@ -966,24 +1124,17 @@ impl Render for ProxmoxView {
                     .flex_none()
                     .flex()
                     .items_center()
-                    .gap(px(8.))
-                    .when_some(default_shell_node, |d, n| {
-                        d.child(
-                            crate::ui::btn("pve-node-shell", tr!("Node shell"), crate::ui::ButtonKind::Secondary)
-                                .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| {
-                                    v.open_node_shell(n.clone(), ev.modifiers().alt, cx);
-                                })),
-                        )
-                    })
+                    .gap(px(6.))
                     .child(
-                        crate::ui::btn(
+                        crate::ui::btn_icon(
                             "pve-refresh",
+                            "refresh",
                             if self.loading {
                                 tr!("Loading…")
                             } else {
                                 tr!("Refresh")
                             },
-                            crate::ui::ButtonKind::Secondary,
+                            ButtonKind::Ghost,
                         )
                         .when(self.loading, |d| d.opacity(0.55).cursor_default())
                         .on_click(cx.listener(|v, _, window, cx| {
@@ -991,8 +1142,42 @@ impl Render for ProxmoxView {
                                 v.refresh(window, cx);
                             }
                         })),
-                    ),
+                    )
+                    .when_some(default_shell_node, |d, n| {
+                        d.child(
+                            crate::ui::btn_icon("pve-node-shell", "terminal", tr!("Node shell"), ButtonKind::Secondary)
+                                .tooltip(crate::ui::tooltip(tr!(
+                                    "Shell on {node} · ⌥-click opens it in a split",
+                                    node = n
+                                )))
+                                .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| {
+                                    v.open_node_shell(n.clone(), ev.modifiers().alt, cx);
+                                })),
+                        )
+                    }),
             );
+
+        // The menu of a machine that is still listed (it closes otherwise).
+        let list_shown = self.untrusted.is_none() && !self.needs_secret;
+        let menu_target = self
+            .menu
+            .as_ref()
+            .filter(|_| list_shown)
+            .and_then(|m| {
+                self.snapshot.as_ref()?.resources.iter().find(|r| {
+                    r.probe.compatible
+                        && r.resource != ResourceKind::Node
+                        && r.node == m.key.0
+                        && r.vmid == Some(m.key.1)
+                })
+            })
+            .cloned();
+        if menu_target.is_none() {
+            self.menu = None;
+        }
+        let menu = menu_target
+            .zip(self.menu.as_ref())
+            .map(|(res, m)| self.render_vm_menu(&res, m, cx));
 
         // Body: Untrusted cert prompt, secret prompt, loading spinner, or live machine list.
         let body: AnyElement = if let Some(u) = &self.untrusted {
@@ -1026,7 +1211,7 @@ impl Render for ProxmoxView {
                                     tr!("Untrusted Proxmox certificate")
                                 }),
                         )
-                        .child(div().text_size(px(12.5)).text_color(to_hsla(t.muted)).child(if u.changed {
+                        .child(div().text_size(px(12.5)).text_color(muted).child(if u.changed {
                             tr!(
                                 "Server {id} presented a different TLS certificate. Only trust it if you regenerated it.",
                                 id = u.key_id
@@ -1054,9 +1239,9 @@ impl Render for ProxmoxView {
                                     "pve-dash-trust",
                                     tr!("Trust certificate"),
                                     if u.changed {
-                                        crate::ui::ButtonKind::Danger
+                                        ButtonKind::Danger
                                     } else {
-                                        crate::ui::ButtonKind::Primary
+                                        ButtonKind::Primary
                                     },
                                 )
                                 .on_click(cx.listener(|v, _, window, cx| v.trust_cert_and_retry(window, cx))),
@@ -1093,7 +1278,7 @@ impl Render for ProxmoxView {
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .child(tr!("Sign in to Proxmox")),
                         )
-                        .child(div().text_size(px(12.)).text_color(to_hsla(t.muted)).child(label))
+                        .child(div().text_size(px(12.)).text_color(muted).child(label))
                         .child(self.secret_input.clone())
                         .child(
                             div()
@@ -1125,7 +1310,7 @@ impl Render for ProxmoxView {
                         )
                         .child(
                             div().flex().justify_end().child(
-                                crate::ui::btn("pve-dash-login", tr!("Connect"), crate::ui::ButtonKind::Primary)
+                                crate::ui::btn("pve-dash-login", tr!("Connect"), ButtonKind::Primary)
                                     .on_click(cx.listener(|v, _, window, cx| v.submit_secret(window, cx))),
                             ),
                         ),
@@ -1138,7 +1323,7 @@ impl Render for ProxmoxView {
                 .items_center()
                 .justify_center()
                 .text_size(px(13.))
-                .text_color(to_hsla(t.muted))
+                .text_color(muted)
                 .child(tr!("Loading VMs and containers from Proxmox…"))
                 .into_any_element()
         } else if let Some(snap) = &self.snapshot {
@@ -1148,6 +1333,7 @@ impl Render for ProxmoxView {
                 .iter()
                 .filter(|r| r.resource != ResourceKind::Node)
                 .collect();
+            let no_guests = guests.is_empty();
             let compat_guests: Vec<&ProxmoxResource> = guests.iter().copied().filter(|r| r.probe.compatible).collect();
             let running_count = compat_guests.iter().filter(|r| r.status == "running").count();
             let stopped_count = compat_guests.len().saturating_sub(running_count);
@@ -1229,12 +1415,17 @@ impl Render for ProxmoxView {
                 bar
             });
 
-            let filter_bar = div()
+            // Filters stay put above the list while it scrolls.
+            let toolbar = div()
+                .flex_none()
+                .px(px(22.))
+                .pt(px(12.))
+                .pb(px(10.))
                 .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(10.))
+                .flex_col()
+                .gap(px(8.))
+                .border_b_1()
+                .border_color(hairline(t))
                 .child(
                     div()
                         .flex()
@@ -1275,7 +1466,7 @@ impl Render for ProxmoxView {
                             })),
                         )
                         .when(incompat_count > 0, |d| {
-                            d.child(
+                            d.child(div().flex_1()).child(
                                 crate::ui::chip(
                                     "pve-toggle-incompat",
                                     tr!("Incompatible ({n})", n = incompat_count),
@@ -1288,14 +1479,17 @@ impl Render for ProxmoxView {
                             )
                         }),
                 )
-                .child(div().w(px(260.)).child(self.search.clone()));
+                .children(node_bar)
+                .child(self.search.clone());
 
             let section_heading = |title: String| {
                 div()
-                    .pt(px(6.))
+                    .flex_none()
+                    .pt(px(14.))
+                    .pb(px(6.))
                     .text_size(px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(to_hsla(t.muted))
+                    .text_color(muted)
                     .child(title)
             };
 
@@ -1305,15 +1499,9 @@ impl Render for ProxmoxView {
                 .min_h_0()
                 .overflow_y_scroll()
                 .px(px(22.))
-                .py(px(14.))
+                .pb(px(14.))
                 .flex()
-                .flex_col()
-                .gap(px(10.));
-
-            if let Some(nb) = node_bar {
-                list = list.child(nb);
-            }
-            list = list.child(filter_bar);
+                .flex_col();
 
             if !running_rows.is_empty() {
                 list = list.child(section_heading(tr!("READY TO CONNECT ({n})", n = running_rows.len())));
@@ -1343,11 +1531,22 @@ impl Render for ProxmoxView {
                         .flex()
                         .justify_center()
                         .text_size(px(12.5))
-                        .text_color(to_hsla(t.muted))
-                        .child(tr!("No matching machines.")),
+                        .text_color(muted)
+                        .child(if no_guests {
+                            tr!("No VMs or containers on this server.")
+                        } else {
+                            tr!("No matching machines.")
+                        }),
                 );
             }
-            list.into_any_element()
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(toolbar)
+                .child(list)
+                .into_any_element()
         } else {
             div()
                 .flex_1()
@@ -1360,56 +1559,78 @@ impl Render for ProxmoxView {
                 .child(
                     div()
                         .text_size(px(13.))
-                        .text_color(to_hsla(t.muted))
+                        .text_color(muted)
                         .child(tr!("Couldn't connect to Proxmox.")),
                 )
                 .child(
-                    crate::ui::btn("pve-retry-empty", tr!("Retry"), crate::ui::ButtonKind::Primary)
+                    crate::ui::btn("pve-retry-empty", tr!("Retry"), ButtonKind::Primary)
                         .on_click(cx.listener(|v, _, window, cx| v.refresh(window, cx))),
                 )
                 .into_any_element()
         };
 
-        let notice_pill = self.notice.as_ref().map(|(_, text)| {
-            div()
-                .absolute()
-                .bottom(px(14.))
-                .left_0()
-                .right_0()
-                .flex()
-                .justify_center()
-                .child(
-                    div()
-                        .px(px(12.))
-                        .h(px(28.))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .rounded_full()
-                        .bg(surface_elevated(t))
-                        .border_1()
-                        .border_color(hairline_strong(t))
-                        .shadow_md()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(to_hsla(t.foreground))
-                        .child(crate::ui::icon("check", 12., to_hsla(t.ansi[2])))
-                        .child(text.clone()),
-                )
-        });
+        let notice_pill = self
+            .notice
+            .as_ref()
+            .map(|(_, text)| crate::ui::notice_pill(text.clone()));
 
+        // No background of its own: like a terminal, the pane shows the
+        // window's (theme, opacity, animated gradient).
         div()
             .id("proxmox-dashboard")
             .relative()
             .size_full()
             .flex()
             .flex_col()
-            .bg(to_hsla(t.background))
             .font_family(".SystemUIFont")
             .text_color(to_hsla(t.foreground))
             .child(header)
             .child(body)
             .when_some(self.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
             .children(notice_pill)
+            .children(menu)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fmt_mem, machine_meta};
+    use crate::proxmox::{ConsoleProbe, ProxmoxResource, ResourceKind};
+
+    fn vm(status: &str) -> ProxmoxResource {
+        ProxmoxResource {
+            node: "pve1".into(),
+            resource: ResourceKind::Qemu,
+            vmid: Some(101),
+            name: "web".into(),
+            status: status.into(),
+            template: false,
+            cpu: Some(0.034),
+            mem: Some(512 * 1024 * 1024),
+            maxmem: Some(2 * 1024 * 1024 * 1024),
+            probe: ConsoleProbe {
+                detail: "vga: std".into(),
+                ..Default::default()
+            },
+        }
+    }
+
+    #[test]
+    fn memory_is_used_over_total() {
+        assert_eq!(
+            fmt_mem(Some(512 * 1024 * 1024), Some(1 << 31)).unwrap(),
+            "512 MB / 2.0 GB"
+        );
+        assert_eq!(fmt_mem(None, Some(1 << 30)).unwrap(), "1.0 GB");
+        assert_eq!(fmt_mem(Some(1), Some(0)), None);
+    }
+
+    #[test]
+    fn meta_line_shows_usage_only_while_running() {
+        assert_eq!(
+            machine_meta(&vm("running")),
+            "VM · 101 · CPU 3% · RAM 512 MB / 2.0 GB · vga: std"
+        );
+        assert_eq!(machine_meta(&vm("stopped")), "VM · 101 · vga: std");
     }
 }

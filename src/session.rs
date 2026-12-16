@@ -1,5 +1,7 @@
 //! A terminal session: an emulated screen (`libghostty-vt`) fed by a byte
-//! stream from some backend (local PTY, SSH, Telnet, serial).
+//! stream from some backend (local PTY, SSH, Telnet, serial). Remote
+//! backends report their connection state (`Link`) and, while it is down,
+//! why and what they wait for (`DownInfo`).
 
 use std::io::{Read, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -199,6 +201,56 @@ pub async fn auto_reconnect_countdown(keys: &flume::Receiver<Vec<u8>>) -> bool {
     wait.is_err()
 }
 
+/// What a backend whose link is down waits for (see [`DownInfo`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DownWait {
+    /// The user's choice: R or Return reconnects, Esc closes the tab
+    /// ([`RECONNECT_HINT`]).
+    #[default]
+    Choice,
+    /// The countdown before reconnecting on its own; Esc cancels it
+    /// ([`AUTO_RECONNECT_HINT`]).
+    AutoRetry,
+    /// A serial port waiting for its device to come back; Esc stops waiting.
+    Device,
+}
+
+/// Why a remote link went down and what its backend waits for, so the pane
+/// can explain the drop and offer the right buttons. The backend fills it in
+/// just before it prints the reason, and clears it when it connects again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownInfo {
+    /// The error, as printed in the terminal.
+    pub reason: String,
+    /// It had connected before (a drop, not a failed connection).
+    pub was_up: bool,
+    pub wait: DownWait,
+}
+
+impl DownInfo {
+    pub fn new(reason: &str, was_up: bool, wait: DownWait) -> Self {
+        DownInfo {
+            reason: reason.trim().to_string(),
+            was_up,
+            wait,
+        }
+    }
+}
+
+/// Shared between a backend loop and the view: `Some` while the link is down.
+pub type DownSlot = Arc<Mutex<Option<DownInfo>>>;
+
+pub fn set_down(slot: &DownSlot, info: Option<DownInfo>) {
+    *slot.lock().unwrap_or_else(|e| e.into_inner()) = info;
+}
+
+/// Change what a down link waits for (nothing if it is not down).
+pub fn set_down_wait(slot: &DownSlot, wait: DownWait) {
+    if let Some(info) = slot.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+        info.wait = wait;
+    }
+}
+
 /// Blocking version of [`auto_reconnect_countdown`], for thread-based sessions.
 pub fn auto_reconnect_countdown_blocking(keys: &flume::Receiver<Vec<u8>>) -> bool {
     while keys.try_recv().is_ok() {}
@@ -254,6 +306,8 @@ pub trait Resizer: Send {
 pub struct TabSetup {
     pub script: Vec<crate::script::Step>,
     pub terminal: crate::term_options::TermOptions,
+    /// Id of the saved profile the tab was opened from, if any.
+    pub profile_id: Option<String>,
 }
 
 pub struct Session {
@@ -279,11 +333,16 @@ pub struct Session {
     pub remote: Option<Arc<crate::remote::Remote>>,
     /// Connection state of a remote backend (`LINK_*`), shown on the tab.
     pub link: Link,
+    /// Why the link is down and what the backend waits for, while it is.
+    pub down: DownSlot,
     ui: flume::Sender<SessionEvent>,
     /// Login script of the profile (kept for splits and restore).
     pub script: Vec<crate::script::Step>,
     /// Theme, font, log... of the profile (kept for splits and restore).
     pub terminal: crate::term_options::TermOptions,
+    /// Saved profile this session was opened from (kept for splits, restore,
+    /// "edit profile" and the sidebar's open-session marks).
+    pub profile_id: Option<String>,
     shared: Arc<Shared>,
     zmodem_pick: flume::Sender<Option<Vec<std::path::PathBuf>>>,
     /// Directory reported by the shell with OSC 7 (`file://host/path`).
@@ -536,11 +595,13 @@ impl Session {
             serial_break: None,
             remote: None,
             link: Link::default(),
+            down: DownSlot::default(),
             ui: ui_tx.clone(),
             reported_cwd,
             secret_prompt: Arc::new(AtomicBool::new(false)),
             script: Vec::new(),
             terminal: Default::default(),
+            profile_id: None,
             shared,
             zmodem_pick: pick_tx,
             settings_gen: crate::settings::generation(),
@@ -551,6 +612,12 @@ impl Session {
     /// with a 150 ms safety ceiling so a crashed app can never freeze the view.
     pub fn is_render_held(&self) -> bool {
         render_hold_active(&self.render_hold, &self.render_hold_since)
+    }
+
+    /// Why the link is down and what the backend waits for (`None` while it
+    /// is not, or for a backend that does not report it).
+    pub fn down_info(&self) -> Option<DownInfo> {
+        self.down.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     /// True when the local PTY or Rusty's own interactive prompt is awaiting a password.
@@ -808,11 +875,12 @@ impl Session {
         let _ = self.to_backend.send(BackendMsg::Data(bytes));
     }
 
-    /// Script and terminal options, to open another tab like this one.
+    /// Script, terminal options and profile, to open another tab like this one.
     pub fn setup(&self) -> TabSetup {
         TabSetup {
             script: self.script.clone(),
             terminal: self.terminal.clone(),
+            profile_id: self.profile_id.clone(),
         }
     }
 
@@ -1187,6 +1255,34 @@ mod tests {
         tx.send(b"q".to_vec()).unwrap();
         drop(tx);
         assert!(!t.join().unwrap());
+    }
+
+    #[test]
+    fn down_info_is_set_changed_and_cleared() {
+        struct NoResize;
+        impl Resizer for NoResize {
+            fn resize(&self, _: GridSize, _: u16, _: u16) {}
+        }
+        let s = Session::from_streams(
+            GridSize { cols: 80, rows: 10 },
+            Box::new(std::io::empty()),
+            Box::new(std::io::sink()),
+            Box::new(NoResize),
+        );
+        assert_eq!(s.down_info(), None);
+        // Nothing to change while the link is not down.
+        set_down_wait(&s.down, DownWait::Choice);
+        assert_eq!(s.down_info(), None);
+        set_down(
+            &s.down,
+            Some(DownInfo::new("\nThe connection was lost.\n", true, DownWait::AutoRetry)),
+        );
+        set_down_wait(&s.down, DownWait::Choice);
+        let info = s.down_info().unwrap();
+        assert_eq!(info.wait, DownWait::Choice);
+        assert!(info.was_up && info.reason == "The connection was lost.");
+        set_down(&s.down, None);
+        assert_eq!(s.down_info(), None);
     }
 
     #[test]

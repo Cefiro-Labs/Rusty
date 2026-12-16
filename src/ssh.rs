@@ -209,6 +209,36 @@ impl SshTarget {
             .clone()
             .unwrap_or_else(|| format!("{}@{}", self.user, self.host))
     }
+
+    /// The hops the connection itself adds before the target, after its
+    /// gateway's: its ProxyJump hosts or, with no gateway (which replaces
+    /// it), its proxy. A proxy's credentials are left out.
+    pub fn own_hops(&self) -> Vec<String> {
+        let jumps: Vec<String> = self
+            .proxy_jump
+            .iter()
+            .flat_map(|j| j.split(','))
+            .map(str::trim)
+            .filter(|h| !h.is_empty())
+            .map(str::to_string)
+            .collect();
+        if !jumps.is_empty() || self.gateway.is_some() {
+            return jumps;
+        }
+        use crate::proxy::ProxyKind;
+        match self.proxy.kind {
+            ProxyKind::None => Vec::new(),
+            ProxyKind::Command => vec!["ProxyCommand".into()],
+            kind => {
+                let addr = self.proxy.value.rsplit('@').next().unwrap_or_default().trim();
+                vec![if addr.is_empty() {
+                    kind.label().to_string()
+                } else {
+                    format!("{} {addr}", kind.label())
+                }]
+            }
+        }
+    }
 }
 
 /// Split "host", "host:port", "[v6]", "[v6]:port" or a bare IPv6 address.
@@ -1344,13 +1374,15 @@ pub fn connect_session_with_snapshot(target: SshTarget, snapshot: Option<&[u8]>)
     session.forwards = Some(forwards.clone());
     let handle_slot = session.ssh_handle.clone();
     let link = session.link.clone();
+    let down = session.down.clone();
     let tty = Tty::new(screen_tx, keys_rx);
     session.secret_prompt = tty.secret_prompt.clone();
 
     runtime().spawn(async move {
-        use crate::session::{LINK_CONNECTING, LINK_DOWN, set_link};
+        use crate::session::{DownInfo, DownWait, LINK_CONNECTING, LINK_DOWN, set_down, set_down_wait, set_link};
         loop {
             set_link(&link, LINK_CONNECTING);
+            set_down(&down, None);
             tty.info(&tr!("Connecting to {}@{}:{}…", target.user, target.host, target.port));
             let result = run_shell(&target, &tty, &resize_rx, &handle_slot, &forwards, &link).await;
             if result.is_err() {
@@ -1366,13 +1398,17 @@ pub fn connect_session_with_snapshot(target: SshTarget, snapshot: Option<&[u8]>)
                 Err(e) => format!("{e:#}"),
             };
             set_link(&link, LINK_DOWN);
+            let auto = was_up && target.options.auto_reconnect;
+            let wait = if auto { DownWait::AutoRetry } else { DownWait::Choice };
+            set_down(&down, Some(DownInfo::new(&why, was_up, wait)));
             tty.error(&format!("\n{why}"));
-            if was_up && target.options.auto_reconnect {
+            if auto {
                 tty.info(crate::i18n::tr(crate::session::AUTO_RECONNECT_HINT));
                 if crate::session::auto_reconnect_countdown(&tty.keys).await {
                     tty.print("\n");
                     continue;
                 }
+                set_down_wait(&down, DownWait::Choice);
             }
             tty.info(crate::i18n::tr(crate::session::RECONNECT_HINT));
             if crate::session::wait_reconnect_choice_async(&tty.keys).await {
@@ -1578,5 +1614,23 @@ mod options_tests {
         assert!(c.preferred.kex.contains(&russh::kex::DH_G14_SHA1));
         assert!(c.preferred.mac.contains(&russh::mac::HMAC_SHA1));
         assert_eq!(SshOptions::default().term_name(), "xterm-256color");
+    }
+
+    #[test]
+    fn own_hops_are_the_jumps_or_the_proxy_without_credentials() {
+        use crate::proxy::{Proxy, ProxyKind};
+        let mut t = SshTarget::default();
+        assert!(t.own_hops().is_empty());
+        t.proxy = Proxy {
+            kind: ProxyKind::Socks5,
+            value: "me:secret@10.0.0.1:1080".into(),
+        };
+        assert_eq!(t.own_hops(), ["SOCKS5 10.0.0.1:1080"]);
+        // A gateway replaces the proxy.
+        t.gateway = Some(crate::gateway::Gateway::new_socks5());
+        assert!(t.own_hops().is_empty());
+        // A ProxyJump goes after the gateway, and wins over the proxy.
+        t.proxy_jump = Some("a, b".into());
+        assert_eq!(t.own_hops(), ["a", "b"]);
     }
 }
