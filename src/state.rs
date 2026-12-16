@@ -1,5 +1,6 @@
 //! Open windows, tabs and splits, saved to ~/.config/rusty/session.toml so
-//! they come back on the next launch.
+//! they come back on the next launch (or only on the next one, after
+//! [`mark_restore_once`]: restarting to install an update).
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -77,6 +78,44 @@ pub enum SavedPane {
 
 pub fn path() -> Option<PathBuf> {
     dirs::home_dir().map(|h| h.join(".config/rusty/session.toml"))
+}
+
+/// Marker next to `session.toml`: restore the session on the next launch
+/// even if `restore_session` is off.
+fn restore_once_path() -> Option<PathBuf> {
+    path().map(|p| p.with_file_name("restore-once"))
+}
+
+/// Restores the saved session on the next launch only (restarting to
+/// install an update brings the tabs back whatever the setting).
+pub fn mark_restore_once() {
+    if let Some(p) = restore_once_path() {
+        let _ = mark_at(&p);
+    }
+}
+
+/// Whether the next launch was marked to restore the session; removes the
+/// mark, so it counts once.
+pub fn take_restore_once() -> bool {
+    restore_once_path().is_some_and(|p| take_at(&p))
+}
+
+fn mark_at(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+    if let Some(dir) = path.parent() {
+        std::fs::DirBuilder::new().recursive(true).mode(0o700).create(dir)?;
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .mode(0o600)
+        .open(path)
+        .map(drop)
+}
+
+fn take_at(path: &Path) -> bool {
+    std::fs::remove_file(path).is_ok()
 }
 
 pub fn snapshots_dir() -> Option<PathBuf> {
@@ -281,6 +320,20 @@ mod tests {
         let text = codec::to_string(&s).unwrap();
         assert!(text.contains("profile = \"p-web\""), "{text}");
         assert_eq!(codec::from_str::<SavedState>(&text), Some(s), "{text}");
+    }
+
+    #[test]
+    fn restore_once_counts_once() {
+        let dir = std::env::temp_dir().join(format!("rusty-restore-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let marker = dir.join("rusty/restore-once");
+        assert!(!take_at(&marker), "no mark yet");
+        mark_at(&marker).unwrap();
+        mark_at(&marker).unwrap();
+        assert!(take_at(&marker));
+        assert!(!take_at(&marker), "only once");
+        assert!(!marker.exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

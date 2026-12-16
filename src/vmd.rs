@@ -13,6 +13,11 @@
 //! - [`states`]: tunnel states for the sidebar, polled in the background
 //!   while the daemon runs (never starts it).
 //! - [`run_daemon`]: entry point of `rusty --vmd`.
+//! - [`stop_for_update`]: stops the daemon for good once an update has
+//!   swapped in the new app (the new app must not keep talking to the old
+//!   daemon), also one still booting (found through `vmd.lock`). From then on
+//!   no daemon starts until Rusty reopens, unless the install fails
+//!   ([`release_update_hold`]).
 //!
 //! Configurations and passwords never touch `profiles.toml`: they are in the
 //! Keychain under `gateway:<id>` (WireGuard/OpenVPN configuration, or the
@@ -21,8 +26,8 @@
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::unix::net::UnixStream;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -151,6 +156,103 @@ fn last_log_line_since(offset: u64) -> Option<String> {
         .map(sanitize_server_text)
 }
 
+/// Set while an update replaces the app ([`stop_for_update`]): no daemon may
+/// start until Rusty reopens as the new version.
+static UPDATING: AtomicBool = AtomicBool::new(false);
+/// Held while spawning a daemon, and while [`UPDATING`] is set, so no spawn
+/// slips in between.
+static SPAWN: Mutex<()> = Mutex::new(());
+/// The daemon this app spawned last (0: none), until it is reaped. It may
+/// not hold `vmd.lock` yet.
+static SPAWNED: AtomicI32 = AtomicI32::new(0);
+
+fn updating() -> bool {
+    UPDATING.load(Ordering::Acquire)
+}
+
+fn updating_error() -> String {
+    tr!("Rusty is installing an update. The gateway VM starts again when Rusty reopens.").into()
+}
+
+/// Lets the VM start again after an update that didn't install.
+pub fn release_update_hold() {
+    let _spawn = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+    UPDATING.store(false, Ordering::Release);
+}
+
+/// A daemon this app spawned: reaped on a thread of its own once the start
+/// ends, however it ends, so it never lingers as a zombie.
+struct Spawned(Option<std::process::Child>);
+
+impl Spawned {
+    /// It has exited (and is reaped): its exit status.
+    fn exited(&mut self) -> Option<std::process::ExitStatus> {
+        let status = self.0.as_mut()?.try_wait().ok().flatten()?;
+        if let Some(c) = self.0.take() {
+            forget_spawned(c.id());
+        }
+        Some(status)
+    }
+}
+
+impl Drop for Spawned {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = std::thread::Builder::new().name("vmd-reaper".into()).spawn(move || {
+                let _ = c.wait();
+                forget_spawned(c.id());
+            });
+        }
+    }
+}
+
+fn forget_spawned(pid: u32) {
+    if let Ok(pid) = i32::try_from(pid) {
+        let _ = SPAWNED.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
+    }
+}
+
+/// The daemon this app spawned, while it runs.
+fn spawned_daemon() -> Option<libc::pid_t> {
+    let pid = SPAWNED.load(Ordering::Acquire);
+    if pid > 1 && alive(pid) {
+        return Some(pid);
+    }
+    let _ = SPAWNED.compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire);
+    None
+}
+
+/// Whether process `pid` still runs. A child of this app that has exited is
+/// reaped here and counts as gone (`kill(pid, 0)` succeeds on a zombie); a
+/// process of another user (`EPERM`) counts as running.
+fn alive(pid: libc::pid_t) -> bool {
+    if pid <= 1 {
+        return false;
+    }
+    match unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) } {
+        r if r == pid => return false,
+        0 => return true,
+        _ => {}
+    }
+    let found = unsafe { libc::kill(pid, 0) } == 0;
+    found || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+/// Sends `sig` to the process group `pid` leads (the daemon calls `setsid`,
+/// and gvproxy is in its group), or to `pid` alone if it leads none.
+fn signal_group(pid: libc::pid_t, sig: libc::c_int) {
+    if pid <= 1 {
+        return;
+    }
+    unsafe {
+        if libc::getpgid(pid) == pid {
+            libc::killpg(pid, sig);
+        } else {
+            libc::kill(pid, sig);
+        }
+    }
+}
+
 /// Single-flight guard so multiple tabs starting concurrently spawn at most one
 /// `rusty --vmd` daemon.
 fn start_gate() -> &'static (Mutex<bool>, Condvar) {
@@ -167,8 +269,12 @@ impl Drop for StartLeader {
     }
 }
 
-/// Starts the daemon unless it is already running, and waits for it.
+/// Starts the daemon unless it is already running, and waits for it. Never
+/// while an update is being installed ([`stop_for_update`]).
 fn ensure_running_cancelable(progress: &dyn Fn(&str), cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+    if updating() {
+        return Err(updating_error());
+    }
     if running() {
         return Ok(());
     }
@@ -181,6 +287,9 @@ fn ensure_running_cancelable(progress: &dyn Fn(&str), cancelled: &dyn Fn() -> bo
             while *starting {
                 if cancelled() {
                     return Err(tr!("VM start cancelled").into());
+                }
+                if updating() {
+                    return Err(updating_error());
                 }
                 if running() {
                     return Ok(());
@@ -233,31 +342,30 @@ fn ensure_running_cancelable(progress: &dyn Fn(&str), cancelled: &dyn Fn() -> bo
             Ok(())
         });
     }
-    let mut child = Some(cmd.spawn().map_err(|e| tr!("can't start the VM: {e}", e = e))?);
+    let mut child = {
+        // Checked and spawned at once: `stop_for_update` can't miss it.
+        let _spawn = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        if updating() {
+            return Err(updating_error());
+        }
+        let c = cmd.spawn().map_err(|e| tr!("can't start the VM: {e}", e = e))?;
+        SPAWNED.store(i32::try_from(c.id()).unwrap_or(0), Ordering::Release);
+        Spawned(Some(c))
+    };
     let start = Instant::now();
     let mut shown = String::new();
     loop {
         if running() {
-            if let Some(mut c) = child.take() {
-                std::thread::spawn(move || {
-                    let _ = c.wait();
-                });
-            }
             refresh_states();
             return Ok(());
         }
         if cancelled() {
-            if let Some(mut c) = child.take() {
-                std::thread::spawn(move || {
-                    let _ = c.wait();
-                });
-            }
             return Err(tr!("VM start cancelled").into());
         }
-        if let Some(c) = child.as_mut()
-            && let Ok(Some(status)) = c.try_wait()
-        {
-            child = None;
+        if updating() {
+            return Err(updating_error());
+        }
+        if let Some(status) = child.exited() {
             if running() {
                 refresh_states();
                 return Ok(());
@@ -998,6 +1106,99 @@ pub fn stop() -> Result<(), String> {
     res
 }
 
+/// Tunnels in the VM that are up or coming up, i.e. what stopping the VM
+/// would cut (for the text that asks first). Blocking: asks the daemon.
+pub fn live_tunnel_count() -> usize {
+    active_tunnels()
+        .iter()
+        .filter(|(_, state)| human_state(state) != "down")
+        .count()
+}
+
+/// Stops the VM daemon right after an update swapped Rusty's bundle (the
+/// daemon goes on running the old binary it already mapped), so the new app
+/// doesn't keep talking to the old daemon (old binary, image and gvproxy).
+///
+/// First it forbids starting a daemon until Rusty reopens (a start in
+/// progress gives up; [`release_update_hold`] lifts it if the install fails).
+/// Then, unlike [`wait_stopped`], it waits until no daemon holds `vmd.lock`
+/// (held until its process exits), which also finds a daemon still booting,
+/// before `control.sock` exists. It asks the daemon to stop as soon as it
+/// answers; halfway through `timeout` it sends SIGTERM to the daemon's
+/// process group (gvproxy included; a booting daemon has no handler yet),
+/// and SIGKILL at the end. `Ok` when no daemon runs.
+pub fn stop_for_update(timeout: Duration) -> Result<(), String> {
+    {
+        let _spawn = SPAWN.lock().unwrap_or_else(|e| e.into_inner());
+        UPDATING.store(true, Ordering::Release);
+    }
+    let res = stop_daemon(&base(), timeout, &ask_to_stop, &spawned_daemon);
+    refresh_states();
+    res
+}
+
+/// Asks the daemon on its control socket to stop: `None` when nothing
+/// answers there (yet), else the pid it gave.
+fn ask_to_stop() -> Option<Option<libc::pid_t>> {
+    let pid = status()?["pid"]
+        .as_i64()
+        .and_then(|p| libc::pid_t::try_from(p).ok())
+        .filter(|p| *p > 1);
+    let _ = stop();
+    Some(pid)
+}
+
+/// [`stop_for_update`]'s wait, for the daemon of `base`: `ask` asks it to
+/// stop (see [`ask_to_stop`]) and `spawned` is a daemon this app started
+/// that may not hold the lock yet.
+fn stop_daemon(
+    base: &Path,
+    timeout: Duration,
+    ask: &dyn Fn() -> Option<Option<libc::pid_t>>,
+    spawned: &dyn Fn() -> Option<libc::pid_t>,
+) -> Result<(), String> {
+    use daemon::LockHolder;
+    let start = Instant::now();
+    let mut asked = false;
+    let mut answered_pid = None;
+    let mut signal = 0;
+    loop {
+        let holder = daemon::lock_holder(base);
+        let child = spawned();
+        if holder == LockHolder::Free && child.is_none() {
+            return Ok(());
+        }
+        if !asked
+            && holder != LockHolder::Free
+            && let Some(pid) = ask()
+        {
+            asked = true;
+            answered_pid = pid;
+        }
+        let holder_pid = match holder {
+            LockHolder::Daemon(pid) => pid.or(answered_pid),
+            LockHolder::Free => None,
+        };
+        let waited = start.elapsed();
+        let next = if signal == 0 && waited >= timeout / 2 {
+            libc::SIGTERM
+        } else if signal == libc::SIGTERM && waited >= timeout {
+            libc::SIGKILL
+        } else if waited >= timeout + Duration::from_secs(2) {
+            return Err(tr!("the gateway VM didn't stop").into());
+        } else {
+            0
+        };
+        if next != 0 {
+            signal = next;
+            for pid in [holder_pid, child].into_iter().flatten() {
+                signal_group(pid, signal);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 /// Waits briefly until the VM control socket is gone (after [`stop`]).
 pub fn wait_stopped(timeout: Duration) {
     let start = Instant::now();
@@ -1043,6 +1244,119 @@ pub fn tunnel_log(gw_id: &str) -> Option<Vec<String>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder under `$TMPDIR` removed at the end of the test.
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> TempDir {
+            let p = std::env::temp_dir().join(format!("rusty-vmd-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&p);
+            std::fs::create_dir_all(&p).unwrap();
+            TempDir(p)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// A stand-in for a booting daemon: holds `vmd.lock` of `dir` (like
+    /// the daemon, without writing its pid) in a process group of its own.
+    fn hold_lock(dir: &Path) -> std::process::Child {
+        use std::os::unix::process::CommandExt;
+        let child = std::process::Command::new("/usr/bin/lockf")
+            .arg("-k")
+            .arg(dir.join("vmd.lock"))
+            .args(["/bin/sleep", "60"])
+            .process_group(0)
+            .stdin(std::process::Stdio::null())
+            .spawn()
+            .expect("lockf is needed for this test");
+        let start = Instant::now();
+        while daemon::lock_holder(dir) == daemon::LockHolder::Free {
+            assert!(start.elapsed() < Duration::from_secs(5), "lockf didn't take the lock");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child
+    }
+
+    #[test]
+    fn zombies_are_not_alive() {
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        // Exited but not reaped: a zombie, which kill(pid, 0) still finds.
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(unsafe { libc::kill(pid, 0) }, 0, "a zombie");
+        assert!(!alive(pid));
+        assert_eq!(unsafe { libc::kill(pid, 0) }, -1, "reaped");
+        assert!(child.wait().is_err(), "already reaped");
+        assert!(alive(std::process::id() as libc::pid_t));
+        assert!(!alive(1) && !alive(0) && !alive(-5), "never init or groups");
+    }
+
+    #[test]
+    fn nothing_to_stop_without_a_daemon() {
+        let dir = TempDir::new("none");
+        let asked = AtomicBool::new(false);
+        let ask = || {
+            asked.store(true, Ordering::Relaxed);
+            None
+        };
+        let start = Instant::now();
+        assert_eq!(stop_daemon(&dir.0, Duration::from_secs(5), &ask, &|| None), Ok(()));
+        assert!(start.elapsed() < Duration::from_secs(1));
+        assert!(!asked.load(Ordering::Relaxed), "no daemon, nothing to ask");
+    }
+
+    #[test]
+    fn stops_a_daemon_that_is_still_booting() {
+        // Holds the lock, no control socket, its pid known only as the
+        // daemon this app spawned: found anyway, and its group is ended.
+        let dir = TempDir::new("booting");
+        let mut child = hold_lock(&dir.0);
+        let pid = child.id() as libc::pid_t;
+        let timeout = Duration::from_millis(1200);
+        let start = Instant::now();
+        let spawned = || alive(pid).then_some(pid);
+        assert_eq!(stop_daemon(&dir.0, timeout, &|| None, &spawned), Ok(()));
+        assert!(start.elapsed() >= timeout / 2, "waited for it instead of giving up");
+        assert_eq!(daemon::lock_holder(&dir.0), daemon::LockHolder::Free);
+        let _ = child.wait();
+    }
+
+    #[test]
+    fn ends_the_group_of_a_daemon_that_answered_but_hangs() {
+        let dir = TempDir::new("hung");
+        let mut child = hold_lock(&dir.0);
+        let pid = child.id() as libc::pid_t;
+        let asked = std::sync::atomic::AtomicUsize::new(0);
+        let ask = || {
+            asked.fetch_add(1, Ordering::Relaxed);
+            Some(Some(pid))
+        };
+        assert_eq!(stop_daemon(&dir.0, Duration::from_millis(800), &ask, &|| None), Ok(()));
+        assert_eq!(asked.load(Ordering::Relaxed), 1, "asked once");
+        let _ = child.wait();
+        // `sleep`, in its group, went too: nothing holds the lock.
+        assert_eq!(daemon::lock_holder(&dir.0), daemon::LockHolder::Free);
+    }
+
+    #[test]
+    fn no_daemon_starts_while_updating() {
+        // Only the flag: the real `stop_for_update` would look for the
+        // user's daemon.
+        {
+            let _spawn = SPAWN.lock().unwrap();
+            UPDATING.store(true, Ordering::Release);
+        }
+        let err = ensure_running_cancelable(&|_| {}, &|| false).unwrap_err();
+        assert_eq!(err, updating_error());
+        release_update_hold();
+        assert!(!updating());
+    }
 
     #[test]
     fn vm_id_matching_does_not_collide_prefixes() {

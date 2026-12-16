@@ -175,6 +175,17 @@ pub struct Settings {
     /// Status bar under the panes (focused pane's link, address, route…).
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub show_status_bar: bool,
+    /// Look for new versions on GitHub shortly after launch and every few
+    /// hours (`updater`).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub check_updates: bool,
+    /// Download a new version in the background as soon as it is found, so
+    /// installing it is just a restart.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub download_updates: bool,
+    /// Also offer prereleases (betas, release candidates).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub update_prereleases: bool,
 }
 
 impl Default for Settings {
@@ -217,6 +228,9 @@ impl Default for Settings {
             language: String::new(),
             sidebar_compact: true,
             show_status_bar: true,
+            check_updates: true,
+            download_updates: true,
+            update_prereleases: false,
         }
     }
 }
@@ -459,5 +473,33 @@ mod tests {
         let text = toml::to_string_pretty(&off).unwrap();
         assert!(text.contains("sidebar_compact = false") && text.contains("show_status_bar = false"));
         assert_eq!(toml::from_str::<Settings>(&text).unwrap(), off);
+    }
+
+    /// Updates are checked for and downloaded unless turned off, without
+    /// prereleases; only changes from that are written to the file.
+    #[test]
+    fn update_preferences_default_and_round_trip() {
+        let def = Settings::default();
+        assert!(def.check_updates && def.download_updates && !def.update_prereleases);
+        let old: Settings = toml::from_str("font_size = 14.0").unwrap();
+        assert!(old.check_updates && old.download_updates && !old.update_prereleases);
+        let text = toml::to_string_pretty(&def).unwrap();
+        assert!(!text.contains("updates") && !text.contains("prereleases"), "{text}");
+
+        let changed = Settings {
+            check_updates: false,
+            download_updates: false,
+            update_prereleases: true,
+            ..Settings::default()
+        };
+        let text = toml::to_string_pretty(&changed).unwrap();
+        for line in [
+            "check_updates = false",
+            "download_updates = false",
+            "update_prereleases = true",
+        ] {
+            assert!(text.contains(line), "{text}");
+        }
+        assert_eq!(toml::from_str::<Settings>(&text).unwrap(), changed);
     }
 }

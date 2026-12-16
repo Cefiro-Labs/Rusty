@@ -64,7 +64,7 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
 | Módulo | Qué hace |
 |---|---|
 | `main.rs` | Arranque, menús de la app, fuentes del sistema |
-| `workspace.rs` | Ventana: barra superior y sus menús (dividir, «⋯» de la sesión, ruta), pestañas, divisiones con filas de título, barra de estado del panel con foco, bienvenida, modales, guardar/restaurar sesión; marcas de sesiones abiertas para la barra lateral (`OpenSessions`) |
+| `workspace.rs` | Ventana: barra superior y sus menús (dividir, «⋯» de la sesión, ruta, botón «Actualizar», con texto solo si no estrecha la pestaña activa), pestañas, divisiones con filas de título, barra de estado del panel con foco, bienvenida, modales (la hoja de actualización espera a que se cierre un editor: `open_update_sheet`), guardar/restaurar sesión, reiniciar para actualizar (`restart_to_update`); marcas de sesiones abiertas para la barra lateral (`OpenSessions`) |
 | `session_details.rs` | Hoja «Detalles de la sesión» (⌘I) de un panel: destino, ruta desde este Mac por sus gateways, estado, entrada, carpeta y perfil; copiar dirección |
 | `terminal_view.rs` | Dibuja un `Session`; teclado, ratón, scroll, búsqueda, enlaces; banda de incidencia cuando cae la conexión, barra del escritorio remoto y su modo solo ver; `PaneStatus` para la barra de estado |
 | `vt/` | Wrapper Rust seguro sobre `libghostty-vt` (C ABI 1.0, enlace estático vía `build.rs`): terminal, `RenderState`, búsqueda, selección, encoders de teclado/ratón y Kitty Graphics |
@@ -94,8 +94,10 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
 | `profiles.rs` | Perfiles, carpetas y gateways en `~/.config/rusty/profiles.toml`; carpetas y gateways son contenedores del árbol, y una conexión sale por la cadena de gateways que tiene encima (`gateway_chain`) |
 | `profile_editor.rs` | Editor modal de perfiles (el archivo más grande): rail de secciones según el protocolo, selector de protocolo, ruta heredada, validación que salta al campo; también el diálogo de carpetas |
 | `sidebar.rs` | Barra lateral de perfiles y hosts de `~/.ssh/config`: filas compactas o detalladas (`sidebar_compact`), marcas de sesión abierta/activa de su ventana (`OpenSessions`), conexión rápida en la búsqueda y pie con botón de creación y Ajustes |
-| `settings.rs` / `settings_dialog.rs` | Ajustes globales (`settings.toml`) y su hoja ⌘, (con vista previa del terminal en Apariencia y Tipografía) |
-| `state.rs` | Ventanas/pestañas abiertas en `~/.config/rusty/session.toml` |
+| `settings.rs` / `settings_dialog.rs` | Ajustes globales (`settings.toml`) y su hoja ⌘, (con vista previa del terminal en Apariencia y Tipografía, y la página Actualizaciones) |
+| `state.rs` | Ventanas/pestañas abiertas en `~/.config/rusty/session.toml`; marca `restore-once` para restaurarlas tras actualizar |
+| `updater.rs` | Actualizaciones desde las releases de GitHub: comprobar (`/usr/bin/curl` sin su configuración), descargar a `$TMPDIR/rusty-update` (se reanuda y se corta al salir; nunca en una compilación de desarrollo), verificar (SHA-256 de la API y/o del `.sha256`, `codesign` con requisito anclado al Team ID de la instalada, entitlement de virtualización), preparar la copia y, al instalar (`install_blocking`), comprobarla otra vez, sustituir el bundle con `renamex_np(RENAME_SWAP)` y solo entonces parar la VM (`vmd::stop_for_update`; si no para, se deshace el cambio); reabrir con `relaunch`. Una tarea a la vez, con la última petición en cola (`busy()`); `prereleases_changed()` al cambiar ese ajuste; estado global (`state()`/`generation()`) para la UI |
+| `update_dialog.rs` | Hoja «Actualización de software»: versión nueva, fecha en el idioma de la interfaz, notas de la release (Markdown simplificado como lo lee GitHub), progreso, Descargar / Cancelar / Reiniciar para actualizar (desactivados mientras corre otra tarea), Salir de Rusty si no pudo reabrirse, bloqueos (instalar a mano desde GitHub); cerrarla no detiene nada. También lo que muestran el botón «Actualizar» de la barra superior (`offer`) y Ajustes (`status`, `last_checked`) |
 | `config.rs` | `config.toml` antiguo, importado una vez a `profiles.toml` |
 | `keychain.rs` | Contraseñas en el Llavero (servicio «Rusty», cuenta = id del perfil) |
 | `cert_store.rs` | Certificados de cliente del Llavero de macOS (FNMT…) exportados para las VPN de la VM |
@@ -108,9 +110,10 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
 
 Todo bajo `~/.config/rusty/`: `settings.toml`, `profiles.toml` (perfiles, carpetas y
 gateways), `session.toml`, `snapshots/` (snapshots binarios de `libghostty-vt`),
-`rdp_known_hosts`, `known_hosts.d/<gateway>` (y `config.toml` antiguo). SSH usa
+`rdp_known_hosts`, `known_hosts.d/<gateway>`, `restore-once` (y `config.toml` antiguo). SSH usa
 `~/.ssh/config` y `~/.ssh/known_hosts`. La VM de gateways y los scripts de integración de
-shell se guardan en `~/Library/Application Support/Rusty/`.
+shell se guardan en `~/Library/Application Support/Rusty/`; las actualizaciones descargadas, en
+`$TMPDIR/rusty-update/`.
 
 ## Convenciones
 

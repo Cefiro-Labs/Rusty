@@ -12,6 +12,71 @@ scripts/bundle.sh
 Crea `dist/Rusty.app` (con icono). Arrástrala a Aplicaciones. Para desarrollo:
 `cargo run --release`.
 
+## Actualizaciones
+
+Rusty se actualiza solo desde las [releases de GitHub](https://github.com/Cefiro-Labs/Rusty/releases):
+
+- **Comprueba** si hay una versión nueva unos segundos después de abrirse y cada 6 horas (si
+  falla, sin conexión o con GitHub limitando peticiones, lo reintenta a los 30 minutos), o
+  cuando se pide en **Rusty › Buscar actualizaciones…** o **Ajustes › Actualizaciones ›
+  Comprobar ahora**. Si al pedirlo hay abierto un editor (perfil, carpeta, gateway…), la hoja
+  de actualización se abre al cerrarlo. Solo se ofrecen versiones con imagen para la
+  arquitectura del Mac (`Rusty-<versión>-arm64.dmg` en Apple Silicon); las preliminares (betas,
+  RC), solo si se activan. Al desactivarlas con una preliminar en oferta, se retira (se detiene
+  su descarga) y se vuelve a buscar.
+- **La descarga** va a `$TMPDIR/rusty-update/`, una carpeta temporal privada del usuario. Empieza
+  sola en segundo plano solo con **Buscar** y **Descargar actualizaciones automáticamente**
+  activados y en una copia firmada con un Developer ID; si no, con **Descargar** en la hoja. Se puede cancelar, se reanuda donde se quedó
+  si se corta la conexión y se detiene al salir de Rusty. Una compilación de desarrollo
+  (`cargo run`) avisa de las versiones nuevas pero nunca las descarga.
+- **Se verifica antes de instalar**: tamaño y SHA-256 del `.dmg` frente al resumen que publica
+  GitHub y/o al archivo `.sha256` de la release (al menos uno; si están los dos, deben
+  coincidir). La `Rusty.app` que sale de la imagen debe pasar `codesign --verify --deep
+  --strict`, ser Rusty (identificador, versión y ejecutable) y tener el entitlement de
+  virtualización que necesita la VM de gateways. Si la instalada está firmada con un Developer
+  ID, la nueva debe cumplir además un requisito de firma anclado en la CA de Apple con el mismo
+  Team ID (una firma ad hoc puede declarar cualquier Team ID, así que no cuenta). Una copia
+  firmada ad hoc (la de `scripts/bundle.sh`, o una release compilada sin los secretos de Apple)
+  no tiene con qué comprobar quién hizo la actualización: confía solo en la release de GitHub
+  (los dos resúmenes vienen de ella).
+- Con una versión nueva, la barra superior muestra el botón **Actualizar** (con el porcentaje
+  mientras se descarga, **Verificando…** mientras se comprueba, **Reiniciar para actualizar**
+  cuando está lista e **Instalando…** al instalarla; tras un fallo, un icono de alerta con el
+  motivo al pasar el puntero). Si no cabe sin estrechar la pestaña activa, solo muestra el
+  icono. Abre la hoja **Actualización de software**: versión nueva y actual, fecha, tamaño,
+  notas de la versión, progreso y los botones **Ver en GitHub**, **Más tarde**, **Descargar**,
+  **Cancelar la descarga** o **Reiniciar para actualizar**. Cerrar la hoja (Más tarde, Esc o
+  ×) no detiene nada, ni la descarga ni la instalación; los botones que empiezan una tarea
+  esperan, desactivados, a que acabe la que esté en marcha.
+- **Reiniciar para actualizar** pregunta antes, como al salir, si hay programas o conexiones
+  abiertas o túneles VPN activos (salvo con «Confirmar antes de cerrar» desactivado).
+  Comprueba que la app que se va a sustituir sigue siendo la versión en marcha y que la nueva
+  es más reciente, y vuelve a verificar la copia junto a la app. Después cambia `Rusty.app` por
+  la nueva de una vez (`renamex_np` con `RENAME_SWAP`, sin sobrescribir nada de la app en
+  marcha) y solo entonces detiene la VM de gateways (se cortan sus túneles; la versión nueva
+  arranca la suya al conectar): si macOS no deja sustituir la app, los túneles siguen, y si la
+  VM no se detiene, vuelve a poner la app anterior. Por último guarda la sesión y vuelve a abrir
+  Rusty con sus ventanas y pestañas, aunque «Restaurar sesión anterior» esté desactivado. Si algo falla, la app instalada no
+  cambia y la hoja vuelve a abrirse para decir por qué, con **Reintentar** y **Mostrar el DMG
+  en el Finder** para instalarla a mano. Si la versión nueva ya está instalada pero Rusty no
+  consigue volver a abrirse, la hoja lo dice y ofrece **Salir de Rusty**: al abrirlo de nuevo
+  se restauran sus ventanas y pestañas.
+- **Cuándo no puede instalarse sola**: si Rusty se ejecuta desde el propio DMG o desde una
+  carpeta sin permiso de escritura (en Aplicaciones, cuando hace falta una cuenta de
+  administrador), si macOS la ha trasladado a una ubicación temporal (*App Translocation*, al
+  abrirla con cuarentena sin moverla a Aplicaciones) o en una compilación de desarrollo
+  (`cargo run`). La hoja lo explica y ofrece **Descargar de GitHub** para instalarla a mano. Si
+  macOS impide sustituir la app, indica dónde permitirlo (Ajustes del Sistema › Privacidad y
+  seguridad › Gestión de apps).
+- **Ajustes › Actualizaciones**: estado y última comprobación, **Comprobar ahora**, **Ver la
+  actualización…** y los interruptores **Buscar actualizaciones automáticamente**, **Descargar
+  actualizaciones automáticamente** (solo con la búsqueda automática activada) e **Incluir
+  versiones preliminares** (`check_updates`, `download_updates` y `update_prereleases` en
+  `settings.toml`).
+- **Privacidad**: solo se contacta con GitHub (la API de releases y sus descargas), por HTTPS
+  con `/usr/bin/curl` (sin leer su configuración ni otras CA) y un User-Agent genérico
+  (`Rusty/<versión>`), sin datos del usuario.
+
 ## Atajos
 
 | Atajo | Acción |
@@ -148,6 +213,9 @@ recordatorio de que cada conexión puede usar su propio tema, fuente y tamaño e
 Terminal (y cuántas tienen tema propio). En **Apariencia › Ventana** están también **Mostrar la
 barra de estado** y **Usar filas compactas en la barra lateral** (solo el nombre de cada
 conexión; la búsqueda sigue mostrando la dirección).
+
+**Actualizaciones**: página **Actualizaciones** (*Updates* con la interfaz en inglés); ver
+[Actualizaciones](#actualizaciones).
 
 **Idioma**: la interfaz está en inglés por defecto; en Ajustes › Behavior › Language se cambia
 a español (los menús de la barra se actualizan en un par de segundos).

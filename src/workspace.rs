@@ -1,8 +1,12 @@
 //! A window's contents: the header (traffic-light zone, tabs, session tools
-//! and their menus), split panes with their title rows, the status bar of
-//! the focused pane, side panels, the welcome screen and modals. Also the
-//! list of open windows, session save/restore, and the map of the sessions
-//! open in each window that the sidebar marks (`OpenSessions`).
+//! and their menus, and the Update button while an update is on offer),
+//! split panes with their title rows, the status bar of the focused pane,
+//! side panels, the welcome screen and modals, among them the Software
+//! Update sheet (`open_update_sheet`, which waits for an open editor to
+//! close). Also the list of open windows, session save/restore (restored
+//! once after an update even with `restore_session` off), restarting to
+//! install an update (`restart_to_update`), and the map of the sessions open
+//! in each window that the sidebar marks (`OpenSessions`).
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
@@ -23,7 +27,7 @@ use crate::state::{SavedPane, SavedState, SavedTab, SavedWindow};
 use crate::terminal_view::{PaneLink, TerminalEvent, TerminalView};
 use crate::theme::{
     Theme, accent_text, chrome_bg, color_by_name, ensure_min_contrast, hairline, hairline_strong, kind_color,
-    mono_font, theme, to_hsla,
+    mono_font, on_accent, theme, to_hsla,
 };
 
 pub const TITLEBAR_H: f32 = 36.0;
@@ -60,6 +64,7 @@ actions!(
         Minimize,
         Zoom,
         About,
+        CheckForUpdates,
         Hide,
         HideOthers,
         ShowAll
@@ -452,10 +457,12 @@ pub fn with_active_or_new_window(
     }
 }
 
-/// Restore the last session (or open one empty window).
+/// Restore the last session (or open one empty window). It comes back when
+/// `restore_session` is on, or once after restarting to install an update.
 pub fn open_initial_windows(cx: &mut App) {
-    let saved = crate::settings::get()
-        .restore_session
+    // Always taken, so the mark never outlives this launch.
+    let once = crate::state::take_restore_once();
+    let saved = (crate::settings::get().restore_session || once)
         .then(crate::state::load)
         .flatten()
         .filter(|s| s.windows.iter().any(|w| !w.tabs.is_empty()));
@@ -524,6 +531,112 @@ pub fn quit_confirmed(window: &mut Window, cx: &mut App) {
                 save_session_with_snapshots(cx);
                 cx.quit();
             });
+        }
+    })
+    .detach();
+}
+
+/// A restart to update is under way (asking first, or installing): the
+/// Software Update sheet keeps its Restart button off meanwhile, and
+/// Settings its Check Now.
+static RESTARTING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn restart_pending() -> bool {
+    RESTARTING.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// Clears [`RESTARTING`] whichever way the restart ends.
+struct RestartPending;
+
+impl Drop for RestartPending {
+    fn drop(&mut self) {
+        RESTARTING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// Restart to install the update that is ready (Software Update sheet).
+/// Like [`quit_confirmed`], it asks first when connections or programs are
+/// running, or VPN tunnels of the gateway VM are up (installing stops the
+/// VM), unless confirmation is off in Settings. Then the update is installed
+/// off the UI thread (the sheet and the header's button show `Installing`;
+/// the sheet may be closed meanwhile), the session is saved and Rusty
+/// reopens as the new version ([`crate::updater::relaunch`]) with its
+/// windows and tabs (restored once even if `restore_session` is off). If
+/// installing fails, or the new version can't be reopened (then it is
+/// installed and Rusty must be quit and opened by hand), nothing quits and
+/// the sheet opens again to say why. Never restarts when this copy can't
+/// replace itself ([`crate::updater::install_blocking`] checks it again).
+/// Deferred like quitting: it reads every workspace.
+pub fn restart_to_update(window: &mut Window, cx: &mut App) {
+    use std::sync::atomic::Ordering;
+    let st = crate::updater::state();
+    if st.phase != crate::updater::Phase::Ready || st.blocker.is_some() || RESTARTING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let pending = RestartPending;
+    let mut reasons = busy_everywhere(cx);
+    let handle = window.window_handle();
+    cx.spawn(async move |cx| {
+        let _pending = pending;
+        // Blocking: asks the VM daemon.
+        let tunnels = cx
+            .background_executor()
+            .spawn(async { crate::vmd::live_tunnel_count() })
+            .await;
+        match tunnels {
+            0 => {}
+            1 => reasons.insert(0, tr!("1 VPN tunnel of the gateway VM").into()),
+            n => reasons.insert(0, tr!("{n} VPN tunnels of the gateway VM", n = n)),
+        }
+        if !reasons.is_empty() && crate::settings::get().confirm_close {
+            let detail = format!(
+                "{}\n\n{}",
+                close_detail(&reasons),
+                tr!("Your windows and tabs come back when Rusty reopens.")
+            );
+            let Ok(answer) = handle.update(cx, |_, window, cx| {
+                window.prompt(
+                    PromptLevel::Warning,
+                    tr!("Restart Rusty to update?"),
+                    Some(&detail),
+                    &[tr!("Restart"), tr!("Cancel")],
+                    cx,
+                )
+            }) else {
+                return;
+            };
+            if answer.await != Ok(0) {
+                return;
+            }
+        }
+        // Seconds (it stops the VM first): on a thread of its own. On
+        // failure the updater's state says why.
+        let (tx, rx) = flume::bounded(1);
+        let spawned = std::thread::Builder::new()
+            .name("update-install".into())
+            .spawn(move || {
+                let _ = tx.send(crate::updater::install_blocking());
+            });
+        let installed = spawned.is_ok() && matches!(rx.recv_async().await, Ok(Ok(())));
+        // Saved before reopening, so the new version restores it (once: the
+        // install left the mark). If it can't reopen, the state says to quit
+        // and open Rusty by hand; the mark waits for that.
+        let reopening = installed
+            && cx
+                .update(|cx| {
+                    save_session_with_snapshots(cx);
+                    let reopening = crate::updater::state()
+                        .installed
+                        .is_some_and(|app| crate::updater::relaunch(&app).is_ok());
+                    if reopening {
+                        cx.quit();
+                    }
+                    reopening
+                })
+                .unwrap_or(false);
+        // Whatever went wrong, the sheet shows it (the user may have closed it).
+        if !reopening {
+            let _ = handle.update(cx, |_, window, cx| crate::update_dialog::open(window, cx));
         }
     })
     .detach();
@@ -1076,7 +1189,18 @@ struct TabStripProbe {
     /// The strip's width and the active tab's left edge and width (layout
     /// bounds, without the scroll offset).
     seen: Cell<[Pixels; 3]>,
+    /// What the header's update button took from the room on the last
+    /// frame, margin included (zero without it): with the room, what the
+    /// strip would have without the button, which decides whether its
+    /// label fits ([`Workspace::update_label_fits`]).
+    update_w: Cell<Pixels>,
 }
+
+/// The widest a tab gets (the narrowest is 88 pt).
+const TAB_MAX_W: f32 = 200.;
+/// The header's update button as an icon, and the space before it.
+const UPDATE_ICON_W: f32 = 26.;
+const UPDATE_BTN_GAP: f32 = 8.;
 
 /// Fills the spacer after "+" and measures the strip (laid out just before).
 /// When the room, the strip or the active tab changed (a resize, the
@@ -1162,7 +1286,13 @@ pub struct Workspace {
     bounds: WindowBounds,
     _bounds_sub: Option<Subscription>,
     _appearance_sub: Option<Subscription>,
-    /// Redraws the tab badges when a VPN tunnel changes state.
+    /// The update the header's button offers ([`crate::update_dialog::offer`]).
+    update_offer: Option<crate::update_dialog::Offer>,
+    /// The Software Update sheet was asked for while an editor was open: it
+    /// opens once that closes ([`Self::open_update_sheet`]).
+    update_sheet_pending: bool,
+    /// Redraws the tab badges when a VPN tunnel changes state, and the
+    /// header's update button when the update state does.
     _tunnels: Option<Task<()>>,
     /// Open sessions last handed to the sidebar.
     open_sessions_sent: OpenSessions,
@@ -1170,6 +1300,8 @@ pub struct Workspace {
 
 impl Workspace {
     pub fn new(initial: Initial, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // Read before the offer below, so a change in between is caught by the first poll.
+        let updates_gen = crate::updater::generation();
         let mut ws = Self {
             tabs: Vec::new(),
             active: 0,
@@ -1196,18 +1328,30 @@ impl Workspace {
             bounds: window.window_bounds(),
             _bounds_sub: None,
             _appearance_sub: None,
+            update_offer: crate::update_dialog::offer(&crate::updater::state()),
+            update_sheet_pending: false,
             _tunnels: None,
             open_sessions_sent: OpenSessions::default(),
         };
         ws._tunnels = Some(cx.spawn_in(window, async move |this, cx| {
             let mut seen = crate::vmd::generation();
+            let mut updates_seen = updates_gen;
             loop {
                 cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
                 let now = crate::vmd::generation();
                 let tunnels_changed = now != seen;
                 seen = now;
+                let updates = crate::updater::generation();
+                let offer = (updates != updates_seen).then(|| crate::update_dialog::offer(&crate::updater::state()));
+                updates_seen = updates;
                 // Also catches link changes no repaint brought to the sidebar.
                 let alive = this.update_in(cx, |ws, window, cx| {
+                    if let Some(offer) = offer
+                        && offer != ws.update_offer
+                    {
+                        ws.update_offer = offer;
+                        cx.notify();
+                    }
                     if tunnels_changed {
                         cx.notify();
                     }
@@ -1832,6 +1976,15 @@ impl Workspace {
         if self.modal.take().is_some() {
             self.focus_active(window, cx);
             cx.notify();
+            // Deferred: whoever closed it may open another sheet right away
+            // (then the update sheet waits for that one too).
+            if self.update_sheet_pending {
+                cx.defer_in(window, |ws, window, cx| {
+                    if ws.update_sheet_pending {
+                        ws.open_update_sheet(window, cx);
+                    }
+                });
+            }
         }
     }
 
@@ -1962,6 +2115,30 @@ impl Workspace {
     pub fn open_settings_tab(&mut self, tab: crate::settings_dialog::Tab, window: &mut Window, cx: &mut Context<Self>) {
         let d = cx.new(|cx| crate::settings_dialog::SettingsDialog::new_on(tab, window, cx));
         self.open_modal(d.into(), cx);
+    }
+
+    /// The Software Update sheet. It takes the place of a sheet that only
+    /// shows things (Settings, the VM's logs, session details), never of an
+    /// editor with changes to lose: then it opens as soon as that editor
+    /// closes ([`Self::close_modal`]). Already open, it stays as it is.
+    pub fn open_update_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use std::any::TypeId;
+        let replaceable = [
+            TypeId::of::<crate::settings_dialog::SettingsDialog>(),
+            TypeId::of::<crate::logs_dialog::LogsDialog>(),
+            TypeId::of::<crate::session_details::SessionDetails>(),
+        ];
+        let current = self.modal.as_ref().map(|m| m.entity_type());
+        self.update_sheet_pending = false;
+        if current == Some(TypeId::of::<crate::update_dialog::UpdateDialog>()) {
+            return;
+        }
+        if current.is_none_or(|m| replaceable.contains(&m)) {
+            let d = crate::update_dialog::build(window, cx);
+            self.open_modal(d.into(), cx);
+        } else {
+            self.update_sheet_pending = true;
+        }
     }
 
     pub fn new_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3156,10 +3333,10 @@ impl Workspace {
             // with less than 88 pt of room it gets narrower than the others).
             .map(|d| {
                 if active {
-                    let cap = room.map_or(px(200.), |r| r.min(px(200.)));
+                    let cap = room.map_or(px(TAB_MAX_W), |r| r.min(px(TAB_MAX_W)));
                     d.flex_none().min_w(cap.min(px(88.))).max_w(cap)
                 } else {
-                    d.flex_shrink().min_w(px(88.)).max_w(px(200.))
+                    d.flex_shrink().min_w(px(88.)).max_w(px(TAB_MAX_W))
                 }
             })
             .rounded(px(6.))
@@ -3470,6 +3647,7 @@ impl Workspace {
                 )
                 .on_click(|_, _, cx| cx.stop_propagation())
         });
+        let update_btn = self.update_button(window, cx);
         // With the sidebar shown, Settings is in its footer.
         let settings_btn = (!self.show_sidebar).then(|| {
             crate::ui::toggle_btn("settings", "settings", None, false)
@@ -3489,6 +3667,7 @@ impl Workspace {
                     .child(split_btn)
                     .children(session_btn)
             })
+            .when_some(update_btn, |d, b| d.child(b.ml(px(UPDATE_BTN_GAP - 4.))))
             .children(settings_btn);
 
         keep_focus(
@@ -3543,6 +3722,123 @@ impl Workspace {
                 )))
                 .child(tools),
         )
+    }
+
+    /// The header's button for an update on offer: "Update" (the percentage
+    /// while it downloads, "Verifying…" while the download is checked),
+    /// "Restart to Update" in the accent once it is ready ("Installing…"
+    /// meanwhile), and after a failure the alert icon, with the reason as
+    /// its tooltip. It opens the Software Update sheet. Only its icon when
+    /// its label doesn't fit ([`Self::update_label_fits`]).
+    fn update_button(&self, window: &Window, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        use crate::update_dialog::OfferKind;
+        let Some(offer) = self.update_offer.as_ref() else {
+            self.tab_probe.update_w.set(px(0.));
+            return None;
+        };
+        let t = theme();
+        let v = &offer.version;
+        let (icon, label, tip): (&'static str, String, String) = match offer.kind {
+            OfferKind::Get => ("download", tr!("Update").into(), tr!("Rusty {} is available", v)),
+            OfferKind::Downloading(pct) => (
+                "download",
+                tr!("{pct}%", pct = pct),
+                tr!("Downloading Rusty {version} · {pct}%", version = v, pct = pct),
+            ),
+            OfferKind::Verifying => ("shield", tr!("Verifying…").into(), tr!("Verifying Rusty {}…", v)),
+            OfferKind::Failed => (
+                "alert",
+                tr!("Update").into(),
+                offer.error.clone().unwrap_or_else(|| tr!("The update failed.").into()),
+            ),
+            OfferKind::Restart => (
+                "refresh",
+                tr!("Restart to Update").into(),
+                tr!("Rusty {} is ready to install", v),
+            ),
+            OfferKind::Installing => ("refresh", tr!("Installing…").into(), tr!("Installing Rusty {}…", v)),
+        };
+        let wide = self.update_label_fits(&label, window);
+        let accent = to_hsla(t.accent);
+        // Ready: the call to action, in solid accent; before, a tint of it.
+        let solid = matches!(offer.kind, OfferKind::Restart | OfferKind::Installing);
+        let (bg, hover, fg) = if solid {
+            (accent, accent.opacity(0.88), on_accent(t))
+        } else {
+            (accent.opacity(0.14), accent.opacity(0.24), accent_text(t))
+        };
+        let icon_color = if offer.kind == OfferKind::Failed {
+            to_hsla(t.ansi[1])
+        } else {
+            fg
+        };
+        let probe = self.tab_probe.clone();
+        Some(
+            div()
+                .id("update-btn")
+                .relative()
+                .flex_none()
+                .h(px(22.))
+                .when(wide, |d| d.px(px(9.)))
+                .when(!wide, |d| d.w(px(UPDATE_ICON_W)).justify_center())
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .rounded_full()
+                .bg(bg)
+                .hover(move |d| d.bg(hover))
+                .text_color(fg)
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .whitespace_nowrap()
+                .cursor_pointer()
+                .child(crate::ui::icon(icon, 13., icon_color))
+                .when(wide, |d| d.child(label))
+                .child(
+                    canvas(
+                        move |bounds, _, _| probe.update_w.set(bounds.size.width + px(UPDATE_BTN_GAP)),
+                        |_, _, _, _| {},
+                    )
+                    .absolute()
+                    .size_full(),
+                )
+                .tooltip(crate::ui::tooltip(tip))
+                .on_click(cx.listener(|ws, _, window, cx| {
+                    cx.stop_propagation();
+                    ws.open_update_sheet(window, cx);
+                })),
+        )
+    }
+
+    /// Whether the update button's `label` fits in the header: only while
+    /// the tab strip keeps room for a whole active tab besides it, so the
+    /// label never takes width from the tab. Measured from the room the
+    /// strip would have without the button (last frame's room plus what the
+    /// button took then), which the choice doesn't change, so it can't
+    /// flip back and forth. With the sidebar shown, that room is what is
+    /// left of the window beside it.
+    fn update_label_fits(&self, label: &str, window: &Window) -> bool {
+        let Some(room) = self.tab_probe.room.get() else {
+            return false;
+        };
+        let run = TextRun {
+            len: label.len(),
+            font: Font {
+                weight: FontWeight::SEMIBOLD,
+                ..font(".SystemUIFont")
+            },
+            color: to_hsla(theme().foreground),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let text = window
+            .text_system()
+            .shape_line(SharedString::from(label.to_string()), px(12.), &[run], None);
+        // Padding, icon and gap, then the text.
+        let wide = px(9. + 13. + 5. + 9.) + text.width + px(UPDATE_BTN_GAP);
+        // The strip has 2 pt of padding on each side.
+        room + self.tab_probe.update_w.get() - wide >= px(TAB_MAX_W + 4.)
     }
 
     /// The bar under the panes, following the focused pane: its link state

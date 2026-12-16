@@ -43,6 +43,8 @@ mod terminal_view;
 mod text_input;
 mod theme;
 mod ui;
+mod update_dialog;
+mod updater;
 mod vmd;
 mod vnc_client;
 mod vt;
@@ -56,8 +58,8 @@ use terminal_view::{
     ToggleReadOnly, ZoomIn, ZoomOut, ZoomReset,
 };
 use workspace::{
-    About, CloseActive, ConnectGateway, DisconnectGateway, EqualizeSplits, Hide, HideOthers, Minimize, NewTab,
-    NewWindow, NextTab, OpenSettings, OpenVmSettings, PrevTab, QuickConnect, Quit, ShowAll, ShowSessionDetails,
+    About, CheckForUpdates, CloseActive, ConnectGateway, DisconnectGateway, EqualizeSplits, Hide, HideOthers, Minimize,
+    NewTab, NewWindow, NextTab, OpenSettings, OpenVmSettings, PrevTab, QuickConnect, Quit, ShowAll, ShowSessionDetails,
     SplitDown, SplitRight, ToggleSftp, ToggleSidebar, ToggleSplitZoom, ToggleStatusBar, Zoom,
 };
 
@@ -83,6 +85,7 @@ fn install_menus(gateways: &[gateway::Gateway], cx: &mut App) {
             name: "Rusty".into(),
             items: vec![
                 MenuItem::action(tr!("About Rusty"), About),
+                MenuItem::action(tr!("Check for Updates…"), CheckForUpdates),
                 MenuItem::separator(),
                 MenuItem::action(tr!("Settings…"), OpenSettings),
                 MenuItem::separator(),
@@ -254,6 +257,7 @@ fn main() {
         let initial_gws = load_vm_gateways();
         install_menus(&initial_gws, cx);
         watch_gateways_menu(cx);
+        updater::start(cx);
         cx.on_action(|a: &ConnectGateway, cx| {
             let id = a.id.clone();
             workspace::with_active_or_new_window(cx, move |ws, window, cx| {
@@ -264,6 +268,12 @@ fn main() {
             workspace::with_active_or_new_window(cx, |ws, window, cx| {
                 ws.open_settings_tab(settings_dialog::Tab::Gateways, window, cx);
             });
+        });
+        // A check the user asked for, shown in the Software Update sheet
+        // (right away, or once an open editor closes).
+        cx.on_action(|_: &CheckForUpdates, cx| {
+            updater::check(true);
+            workspace::with_active_or_new_window(cx, |ws, window, cx| ws.open_update_sheet(window, cx));
         });
         cx.on_action(|_: &OpenSettings, cx| {
             workspace::with_active_or_new_window(cx, |ws, window, cx| {

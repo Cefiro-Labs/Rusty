@@ -12,7 +12,8 @@
 //!   has had no `connect` stream open for `N` seconds (0: never).
 //!
 //! With no gateway up and no connection for [`DaemonConfig::idle_exit`], it
-//! powers off and exits on its own. Only one daemon runs per user (a lock).
+//! powers off and exits on its own. Only one daemon runs per user (a lock,
+//! `vmd.lock`, which holds its pid: [`lock_holder`]).
 //! When the Mac wakes up or changes networks ([`Watch`]) it sets the VM's
 //! clock and asks the agent to renew every tunnel (`gw_kick`).
 
@@ -199,16 +200,56 @@ pub fn serve(
     }
 }
 
-/// Takes the per-user daemon lock; `None` if another daemon holds it.
+fn lock_path(base: &Path) -> PathBuf {
+    base.join("vmd.lock")
+}
+
+/// Takes the per-user daemon lock; `None` if another daemon holds it. The
+/// daemon that gets it writes its pid there, so the app can find it (and
+/// its process group) before `control.sock` exists, while the VM boots.
 fn lock(base: &Path) -> Result<Option<std::fs::File>, String> {
-    let f = std::fs::OpenOptions::new()
+    use std::io::Write as _;
+    let mut f = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(base.join("vmd.lock"))
+        .open(lock_path(base))
         .map_err(|e| format!("vmd.lock: {e}"))?;
     let r = unsafe { libc::flock(std::os::fd::AsRawFd::as_raw_fd(&f), libc::LOCK_EX | libc::LOCK_NB) };
-    Ok((r == 0).then_some(f))
+    if r != 0 {
+        return Ok(None);
+    }
+    // Only now: truncating before the lock would erase the holder's pid.
+    let _ = f.set_len(0).and_then(|()| writeln!(f, "{}", std::process::id()));
+    Ok(Some(f))
+}
+
+/// Who holds the daemon lock of `base` ([`lock_holder`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LockHolder {
+    /// No daemon: none started, or it has exited.
+    Free,
+    /// A daemon runs (or is booting), with the pid it wrote, if it did
+    /// already (a daemon of an older Rusty doesn't).
+    Daemon(Option<i32>),
+}
+
+/// Whether a daemon holds the lock of `base`, without waiting. The probe
+/// holds a shared lock for an instant: a daemon starting at that very moment
+/// exits as if another one ran.
+pub fn lock_holder(base: &Path) -> LockHolder {
+    use std::io::Read as _;
+    let Ok(mut f) = std::fs::File::open(lock_path(base)) else {
+        return LockHolder::Free;
+    };
+    let fd = std::os::fd::AsRawFd::as_raw_fd(&f);
+    if unsafe { libc::flock(fd, libc::LOCK_SH | libc::LOCK_NB) } == 0 {
+        unsafe { libc::flock(fd, libc::LOCK_UN) };
+        return LockHolder::Free;
+    }
+    let mut text = String::new();
+    let _ = f.read_to_string(&mut text);
+    LockHolder::Daemon(text.trim().parse::<i32>().ok().filter(|p| *p > 1))
 }
 
 fn log(msg: &str) {
@@ -528,11 +569,26 @@ mod tests {
     fn daemon_requests_and_lock() {
         let dir = std::env::temp_dir().join(format!("rusty-vmd-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(lock_path(&dir));
+        assert_eq!(lock_holder(&dir), LockHolder::Free, "no lock file yet");
         let a = lock(&dir).unwrap();
         assert!(a.is_some());
+        let me = std::process::id() as i32;
+        assert_eq!(lock_holder(&dir), LockHolder::Daemon(Some(me)), "found by its pid");
         assert!(lock(&dir).unwrap().is_none(), "second daemon must not start");
+        assert_eq!(
+            lock_holder(&dir),
+            LockHolder::Daemon(Some(me)),
+            "the loser keeps the pid"
+        );
         drop(a);
-        assert!(lock(&dir).unwrap().is_some());
+        assert_eq!(lock_holder(&dir), LockHolder::Free);
+        // A stale pid from an earlier daemon is overwritten, not appended.
+        std::fs::write(lock_path(&dir), "123456789\n").unwrap();
+        let b = lock(&dir).unwrap();
+        assert!(b.is_some());
+        assert_eq!(std::fs::read_to_string(lock_path(&dir)).unwrap(), format!("{me}\n"));
+        drop(b);
 
         let path = control_path(&dir);
         let _ = std::fs::remove_file(&path);

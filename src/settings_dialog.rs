@@ -3,7 +3,8 @@
 //! terminal preview, kept in view above the scrolling page (in a short window,
 //! at the top of the page), drawn the way the terminal draws: the theme being
 //! chosen (with its gradient), the font, size, line height, weight, cursor
-//! and minimum contrast.
+//! and minimum contrast. The Updates page shows where updates stand (see
+//! [`crate::updater`]), checks on demand and holds their preferences.
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -24,6 +25,7 @@ pub enum Tab {
     Appearance,
     Typography,
     Behavior,
+    Updates,
     Gateways,
 }
 
@@ -101,8 +103,13 @@ pub struct SettingsDialog {
     vm_error: Option<String>,
     /// Saved connections with a theme of their own (read when the sheet opens).
     profile_themes: usize,
+    /// The updater's state last drawn ([`crate::updater::generation`]), and
+    /// whether an update was on offer then (the rail's badge).
+    updates_seen: u64,
+    update_offered: bool,
     focus: FocusHandle,
     _sub: Subscription,
+    /// The VM's state while its page is shown, and the update state.
     _vm_poll: Task<()>,
 }
 
@@ -437,9 +444,13 @@ impl SettingsDialog {
         let focus = cx.focus_handle();
         window.focus(&focus);
         let vm_poll = cx.spawn(async move |this, cx| {
+            let mut tick = 0u32;
             loop {
-                let on_gateways = this.read_with(cx, |d, _| d.tab == Tab::Gateways).unwrap_or(false);
-                if on_gateways {
+                let Ok(on_gateways) = this.read_with(cx, |d, _| d.tab == Tab::Gateways) else {
+                    break;
+                };
+                // The VM every 2 s while its page is shown.
+                if on_gateways && tick.is_multiple_of(4) {
                     let vm = cx.background_executor().spawn(async { query_vm_state() }).await;
                     if this
                         .update(cx, |d, cx| {
@@ -452,10 +463,15 @@ impl SettingsDialog {
                     {
                         break;
                     }
-                } else if this.upgrade().is_none() {
+                }
+                // Updates as soon as they change.
+                if this.update(cx, |d, cx| d.sync_updates(tick, cx)).is_err() {
                     break;
                 }
-                cx.background_executor().timer(std::time::Duration::from_secs(2)).await;
+                tick = tick.wrapping_add(1);
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(500))
+                    .await;
             }
         });
         cx.spawn(async move |this, cx| {
@@ -489,9 +505,29 @@ impl SettingsDialog {
             vm_busy: false,
             vm_error: None,
             profile_themes: 0,
+            updates_seen: crate::updater::generation(),
+            update_offered: crate::update_dialog::offer(&crate::updater::state()).is_some(),
             focus,
             _sub: sub,
             _vm_poll: vm_poll,
+        }
+    }
+
+    /// Redraws when the update state changed and it shows: on the Updates
+    /// page, or in the rail's badge. On that page also every 30 s, for
+    /// "Last checked …".
+    fn sync_updates(&mut self, tick: u32, cx: &mut Context<Self>) {
+        let generation = crate::updater::generation();
+        let on_page = self.tab == Tab::Updates;
+        if generation != self.updates_seen {
+            self.updates_seen = generation;
+            let offered = crate::update_dialog::offer(&crate::updater::state()).is_some();
+            if on_page || offered != self.update_offered {
+                self.update_offered = offered;
+                cx.notify();
+            }
+        } else if on_page && tick.is_multiple_of(60) {
+            cx.notify();
         }
     }
 
@@ -1483,6 +1519,201 @@ impl SettingsDialog {
 }
 
 impl SettingsDialog {
+    fn render_updates(&self, st: &Settings) -> Div {
+        use crate::updater::Phase;
+        let t = theme();
+        let up = crate::updater::state();
+        let (tone, status) = crate::update_dialog::status(&up);
+        // A check the user asked for while an update is on offer: the
+        // status line keeps the offer, this line says it checks.
+        let checking = up.checking || up.phase == Phase::Checking;
+        let last = if checking && up.phase != Phase::Checking {
+            Some(tr!("Checking for updates…").to_string())
+        } else {
+            crate::update_dialog::last_checked(&up, std::time::SystemTime::now())
+        };
+        // When failed, the status line already is the error.
+        let error = up.error.clone().filter(|_| up.phase != Phase::Failed);
+        // Another update task runs (an automatic check, the download…), or
+        // the update is being installed: checking waits.
+        let busy = crate::updater::busy()
+            || crate::workspace::restart_pending()
+            || up.installed.is_some()
+            || matches!(
+                up.phase,
+                Phase::Checking | Phase::Downloading { .. } | Phase::Verifying | Phase::Installing
+            );
+        let offered = crate::update_dialog::offer(&up).is_some();
+        let muted = |text: String| {
+            div()
+                .w_full()
+                .min_w_0()
+                .text_size(px(11.5))
+                .text_color(to_hsla(t.muted))
+                .child(text)
+        };
+
+        let version_card = ui::card()
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(14.))
+                    .py(px(12.))
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(ui::icon("rusty-mark", 26., to_hsla(t.accent)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_hsla(t.foreground))
+                                    .child(format!("Rusty {}", crate::updater::current_version())),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(7.))
+                                    .child(ui::status_dot(crate::update_dialog::tone_color(tone, t), 7.))
+                                    .child(muted(status).flex_1()),
+                            )
+                            .children(last.map(muted))
+                            .when_some(error, |d, e| {
+                                d.child(div().text_size(px(11.5)).text_color(to_hsla(t.ansi[1])).child(e))
+                            }),
+                    ),
+            )
+            .child(ui::divider())
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(8.))
+                    .px(px(14.))
+                    .py(px(11.))
+                    .child(
+                        ui::btn(
+                            "upd-check",
+                            if checking { tr!("Checking…") } else { tr!("Check Now") },
+                            ButtonKind::Secondary,
+                        )
+                        // Nothing to do while another update task runs.
+                        .when(busy, |b| b.opacity(0.55).cursor_default())
+                        .on_click(move |_, _, _| {
+                            if !busy {
+                                crate::updater::check(true);
+                            }
+                        }),
+                    )
+                    .when(offered, |d| {
+                        d.child(
+                            ui::btn("upd-view", tr!("View Update…"), ButtonKind::Secondary).on_click(
+                                |_, window, cx| {
+                                    window.defer(cx, crate::update_dialog::open);
+                                },
+                            ),
+                        )
+                    }),
+            );
+
+        let checks = st.check_updates;
+        let prefs_card = ui::card()
+            .child(
+                div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
+                    ui::switch_row(
+                        "upd-auto-check",
+                        st.check_updates,
+                        tr!("Check for updates automatically"),
+                        Some(tr!("Shortly after launch and every 6 hours")),
+                    )
+                    .on_click(|_, _, cx| change(|s| s.check_updates = !s.check_updates, cx)),
+                ),
+            )
+            .child(ui::divider())
+            .child(
+                div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
+                    ui::switch_row(
+                        "upd-auto-download",
+                        st.download_updates,
+                        tr!("Download updates automatically"),
+                        Some(tr!("In the background, so installing one is just a restart")),
+                    )
+                    // Nothing is found to download without checking.
+                    .when(!checks, |r| r.opacity(0.5).cursor_default())
+                    .on_click(move |_, _, cx| {
+                        if checks {
+                            change(|s| s.download_updates = !s.download_updates, cx);
+                        }
+                    }),
+                ),
+            )
+            .child(ui::divider())
+            .child(
+                div().w_full().min_w_0().px(px(14.)).py(px(11.)).child(
+                    ui::switch_row(
+                        "upd-prereleases",
+                        st.update_prereleases,
+                        tr!("Include pre-releases"),
+                        Some(tr!("Betas and release candidates, before the final version")),
+                    )
+                    .on_click(|_, _, cx| {
+                        change(|s| s.update_prereleases = !s.update_prereleases, cx);
+                        // What is on offer may change: withdraw it, look again.
+                        crate::updater::prereleases_changed();
+                    }),
+                ),
+            );
+
+        div()
+            .w_full()
+            .min_w_0()
+            .p(px(22.))
+            .flex()
+            .flex_col()
+            .gap(px(18.))
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .child(ui::section_heading(tr!("SOFTWARE UPDATE")))
+                    .child(version_card),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .child(ui::section_heading(tr!("AUTOMATIC UPDATES")))
+                    .child(prefs_card)
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(2.))
+                            .pt(px(10.))
+                            .text_size(px(11.5))
+                            .text_color(to_hsla(t.muted))
+                            .child(tr!(
+                                "Updates come from GitHub Releases (Cefiro-Labs/Rusty) and are verified (SHA-256 checksum and code signature) before they are installed. They are downloaded to a temporary folder; only GitHub is contacted."
+                            )),
+                    ),
+            )
+    }
+}
+
+impl SettingsDialog {
     /// Back to the default settings, after asking: it can't be undone.
     fn reset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let answer = window.prompt(
@@ -1501,8 +1732,9 @@ impl SettingsDialog {
             let _ = this.update(cx, |d, cx| {
                 d.font_error = None;
                 let def = Settings::default();
-                // The language and the layout of the window (panel widths,
-                // collapsed folders) are not look-and-feel values: keep them.
+                // The language, the layout of the window (panel widths,
+                // collapsed folders) and the update preferences are not
+                // look-and-feel values: keep them.
                 change(
                     |s| {
                         *s = Settings {
@@ -1510,6 +1742,9 @@ impl SettingsDialog {
                             collapsed_folders: std::mem::take(&mut s.collapsed_folders),
                             sidebar_width: s.sidebar_width,
                             sftp_width: s.sftp_width,
+                            check_updates: s.check_updates,
+                            download_updates: s.download_updates,
+                            update_prereleases: s.update_prereleases,
                             ..Settings::default()
                         }
                     },
@@ -1826,6 +2061,7 @@ impl Render for SettingsDialog {
             Tab::Appearance => self.render_appearance(&st, cx),
             Tab::Typography => self.render_typography(&st, cx),
             Tab::Behavior => self.render_behavior(&st),
+            Tab::Updates => self.render_updates(&st),
             Tab::Gateways => self.render_gateways(&st, cx),
         };
         // The sample stays in view above the page while themes and fonts are
@@ -1835,7 +2071,7 @@ impl Render for SettingsDialog {
         let preview = match self.tab {
             Tab::Appearance => Some(edited_theme(&st, self.theme_slot)),
             Tab::Typography => Some(theme()),
-            Tab::Behavior | Tab::Gateways => None,
+            Tab::Behavior | Tab::Updates | Tab::Gateways => None,
         }
         .map(|th| {
             div()
@@ -1851,7 +2087,9 @@ impl Render for SettingsDialog {
         let (band, inline) = if pinned { (preview, None) } else { (None, preview) };
 
         let nav_item = |id: &'static str, tab: Tab, icon_name: &'static str, label: &'static str| {
-            ui::nav_item(id, icon_name, label, self.tab == tab, None).on_click(cx.listener(move |d, _, _, cx| {
+            // Updates: a badge while one is on offer.
+            let count = (tab == Tab::Updates && self.update_offered).then_some(1);
+            ui::nav_item(id, icon_name, label, self.tab == tab, count).on_click(cx.listener(move |d, _, _, cx| {
                 d.tab = tab;
                 if tab == Tab::Gateways {
                     d.refresh_vm(cx);
@@ -1887,6 +2125,7 @@ impl Render for SettingsDialog {
                             .child(nav_item("nav-app", Tab::Appearance, "palette", tr!("Appearance")))
                             .child(nav_item("nav-typ", Tab::Typography, "type", tr!("Typography")))
                             .child(nav_item("nav-beh", Tab::Behavior, "sliders", tr!("Behavior")))
+                            .child(nav_item("nav-upd", Tab::Updates, "download", tr!("Updates")))
                             .child(nav_item("nav-gw", Tab::Gateways, "gateway", tr!("VPN gateways")))
                             .child(div().flex_1())
                             .child(
