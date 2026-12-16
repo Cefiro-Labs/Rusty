@@ -43,6 +43,8 @@ fn curl(args: &[&str], url: &str) -> Result<Vec<u8>, String> {
     };
     let out = Command::new(curl_bin)
         .args([
+            // First, or curl ignores it: no ~/.curlrc (it could turn off TLS checks).
+            "-q",
             "-fsSL",
             "--proto",
             "=https",
