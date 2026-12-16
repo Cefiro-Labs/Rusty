@@ -1,6 +1,10 @@
-//! Modal dialogs: profile editor and group name dialog.
+//! Modal dialogs: the profile editor (a sheet with a title bar, a rail of the
+//! sections that apply to the protocol, an error bar pinned above the footer)
+//! and the folder dialog.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashSet};
+use std::rc::Rc;
 
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -29,7 +33,8 @@ const BAUDS: [u32; 8] = [9600, 19200, 38400, 57600, 115200, 230400, 460800, 9216
 
 // ---- small building blocks ---------------------------------------------------
 
-/// A page of the profile editor. Each protocol shows the pages it needs.
+/// A section of the profile editor (an entry of its left rail). Each protocol
+/// shows the sections it needs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum EditorTab {
     General,
@@ -79,11 +84,33 @@ impl EditorTab {
             EditorTab::Display => tr!("Display"),
             EditorTab::Devices => tr!("Devices"),
             EditorTab::Experience => tr!("Experience"),
-            EditorTab::Input => tr!("Keyboard and session"),
+            EditorTab::Input => tr!("Keyboard"),
         }
     }
 
-    /// The pages a protocol shows, General first.
+    /// Icon of its entry in the rail (see `src/icons.rs`).
+    fn icon(self) -> &'static str {
+        match self {
+            EditorTab::General => "sliders",
+            EditorTab::Network => "gateway",
+            EditorTab::Security => "shield",
+            EditorTab::Forwards => "link",
+            EditorTab::Session => "terminal",
+            EditorTab::Files => "folder",
+            EditorTab::Login => "key",
+            EditorTab::Startup => "play",
+            EditorTab::Terminal => "palette",
+            EditorTab::Port => "cpu",
+            EditorTab::Text => "type",
+            EditorTab::Control => "eye",
+            EditorTab::Display => "monitor",
+            EditorTab::Devices => "clipboard",
+            EditorTab::Experience => "layers",
+            EditorTab::Input => "keyboard",
+        }
+    }
+
+    /// The sections a protocol shows, General first.
     fn for_kind(
         kind: KindTag,
         proxmox_mode: crate::proxmox::ProxmoxMode,
@@ -106,6 +133,34 @@ impl EditorTab {
             KindTag::Serial => &[General, Port, Text, Terminal, Login],
             KindTag::Telnet => &[General, Text, Terminal, Login],
             KindTag::Local => &[General, Startup, Terminal, Login],
+        }
+    }
+}
+
+/// Why the form can't be saved: the message, the section it belongs to and,
+/// when one causes it, the field to focus.
+struct Invalid {
+    tab: EditorTab,
+    field: Option<Entity<TextInput>>,
+    message: String,
+}
+
+impl Invalid {
+    fn new(tab: EditorTab, field: Option<&Entity<TextInput>>, message: impl Into<String>) -> Self {
+        Invalid {
+            tab,
+            field: field.cloned(),
+            message: message.into(),
+        }
+    }
+
+    /// For `map_err`: an error about `field`, in section `tab`.
+    fn at(tab: EditorTab, field: &Entity<TextInput>) -> impl FnOnce(String) -> Invalid {
+        let field = field.clone();
+        move |message| Invalid {
+            tab,
+            field: Some(field),
+            message,
         }
     }
 }
@@ -641,6 +696,9 @@ pub struct ProfileEditor {
     groups: Vec<Group>,
     devices: Vec<String>,
     shells: Vec<String>,
+    /// `~/.ssh/config`, read when the editor opens: a host there may bring its
+    /// own ProxyJump or ProxyCommand.
+    ssh_config: crate::ssh_config::SshConfig,
     error: Option<String>,
     focus: FocusHandle,
     name: Entity<TextInput>,
@@ -706,6 +764,10 @@ pub struct ProfileEditor {
     rdp_h: Entity<TextInput>,
     rdp_folder: Entity<TextInput>,
     folder_picker: Option<FolderPicker>,
+    /// Where the protocol pop-up menu is open (window coordinates).
+    kind_menu: Option<Point<Pixels>>,
+    /// Bounds of the protocol selector in the last frame, to open its menu under it.
+    kind_anchor: Rc<Cell<Bounds<Pixels>>>,
     /// Snapshot of the form when it opened, to warn about unsaved edits.
     initial: String,
     _subs: Vec<Subscription>,
@@ -965,6 +1027,7 @@ impl ProfileEditor {
             groups,
             devices: serial_devices(),
             shells: available_shells(),
+            ssh_config: crate::ssh_config::SshConfig::load_default(),
             error: None,
             focus: cx.focus_handle(),
             name: mk(tr!("My server"), profile.name.clone(), cx),
@@ -1068,6 +1131,8 @@ impl ProfileEditor {
             sftp_remote: mk(tr!("The terminal's (e.g. /var/www or ~/project)"), sftp_remote, cx),
             sftp_local: mk("~/Downloads", sftp_local, cx),
             folder_picker: None,
+            kind_menu: None,
+            kind_anchor: Rc::default(),
             initial: String::new(),
             _subs: Vec::new(),
         };
@@ -1201,6 +1266,16 @@ impl ProfileEditor {
         .is_some()
     }
 
+    /// Why a connection that can't use a gateway can't hang where it is.
+    fn gateway_conflict(&self) -> Option<String> {
+        (!self.kind.uses_gateway() && self.through_gateway()).then(|| {
+            tr!(
+                "“{}” can't go through a gateway: choose a remote connection or another folder.",
+                self.kind.label()
+            )
+        })
+    }
+
     /// Everything the form holds, as text, to tell whether it was edited.
     fn fingerprint(&self, cx: &App) -> String {
         let mut out = format!(
@@ -1259,6 +1334,23 @@ impl ProfileEditor {
             }
         })
         .detach();
+    }
+
+    /// Switch protocol. The fields typed for other protocols stay, in case
+    /// it switches back.
+    fn set_kind(&mut self, k: KindTag, window: &mut Window, cx: &mut Context<Self>) {
+        if self.kind != k {
+            self.kind = k;
+            if !self.existing && k == KindTag::Proxmox {
+                self.save_password = true;
+            }
+            self.error = None;
+            self.tab = EditorTab::General;
+            self.update_port_placeholder(cx);
+        }
+        // The field that had the focus may belong to the old protocol.
+        self.name.read(cx).focus(window);
+        cx.notify();
     }
 
     fn update_port_placeholder(&mut self, cx: &mut Context<Self>) {
@@ -1322,25 +1414,26 @@ impl ProfileEditor {
         e.read(cx).text().trim().to_string()
     }
 
-    /// The profile the form describes, or the error to show and the page of
-    /// the field that causes it.
-    fn build(&self, cx: &App) -> Result<Profile, (EditorTab, String)> {
+    /// The profile the form describes, or why it can't be saved.
+    fn build(&self, cx: &App) -> Result<Profile, Invalid> {
         use EditorTab as Tab;
-        let on = |tab: EditorTab| move |e: String| (tab, e);
-        let missing_host = || (Tab::General, tr!("The host is missing.").to_string());
-        let parse_port = |s: String, default: u16| -> Result<u16, (EditorTab, String)> {
-            if s.is_empty() {
-                Ok(default)
-            } else {
-                s.parse().map_err(|_| (Tab::General, tr!("Invalid port: “{s}”", s = s)))
-            }
+        let missing_host = || Invalid::new(Tab::General, Some(&self.host), tr!("The host is missing."));
+        let missing_proxmox_user = || {
+            Invalid::new(
+                Tab::General,
+                Some(&self.user),
+                tr!("The Proxmox user or API token ID is missing."),
+            )
+        };
+        let port = |default: u16| {
+            parse_port(&self.text(&self.port, cx), default).map_err(Invalid::at(Tab::General, &self.port))
         };
         let kind = match self.kind {
             KindTag::Local => {
-                let env = parse_env(&self.text(&self.env, cx)).map_err(on(Tab::General))?;
+                let env = parse_env(&self.text(&self.env, cx)).map_err(Invalid::at(Tab::General, &self.env))?;
                 ProfileKind::Local {
                     shell: self.text(&self.shell, cx),
-                    args: split_words(&self.text(&self.args, cx)).map_err(on(Tab::General))?,
+                    args: split_words(&self.text(&self.args, cx)).map_err(Invalid::at(Tab::General, &self.args))?,
                     cwd: self.text(&self.cwd, cx),
                     env,
                     options: crate::profiles::LocalOptions {
@@ -1362,7 +1455,8 @@ impl ProfileEditor {
                     }
                     let f = Forward { kind: *kind, spec };
                     f.parse()
-                        .map_err(|e| (Tab::Forwards, tr!("Forwarding “{}”: {e}", f.spec, e = e)))?;
+                        .map_err(|e| tr!("Forwarding “{}”: {e}", f.spec, e = e))
+                        .map_err(Invalid::at(Tab::Forwards, input))?;
                     forwards.push(f);
                 }
                 let proxy = Proxy {
@@ -1370,11 +1464,15 @@ impl ProfileEditor {
                     value: self.text(&self.proxy, cx),
                 };
                 if proxy.kind != ProxyKind::None && proxy.value.is_empty() {
-                    return Err((Tab::Network, tr!("The proxy address or command is missing.").into()));
+                    return Err(Invalid::new(
+                        Tab::Network,
+                        Some(&self.proxy),
+                        tr!("The proxy address or command is missing."),
+                    ));
                 }
                 ProfileKind::Ssh {
                     host,
-                    port: parse_port(self.text(&self.port, cx), 22)?,
+                    port: port(22)?,
                     port_explicit: !self.text(&self.port, cx).is_empty(),
                     user: self.text(&self.user, cx),
                     auth: self.auth,
@@ -1387,7 +1485,7 @@ impl ProfileEditor {
                     proxy,
                     shell: self.text(&self.ssh_shell, cx),
                     options: crate::ssh::SshOptions {
-                        env: parse_env(&self.text(&self.env, cx)).map_err(on(Tab::Session))?,
+                        env: parse_env(&self.text(&self.env, cx)).map_err(Invalid::at(Tab::Session, &self.env))?,
                         term: self.text(&self.term, cx),
                         sftp: crate::sftp_panel::SftpOptions {
                             remote_dir: self.text(&self.sftp_remote, cx),
@@ -1405,7 +1503,7 @@ impl ProfileEditor {
                 }
                 ProfileKind::Telnet {
                     host,
-                    port: parse_port(self.text(&self.port, cx), 23)?,
+                    port: port(23)?,
                     options: crate::telnet::TelnetOptions {
                         term: self.text(&self.term, cx),
                         ..self.telnet.clone()
@@ -1415,14 +1513,19 @@ impl ProfileEditor {
             KindTag::Serial => {
                 let device = self.text(&self.device, cx);
                 if device.is_empty() {
-                    return Err((Tab::General, tr!("The device is missing.").into()));
+                    return Err(Invalid::new(
+                        Tab::General,
+                        Some(&self.device),
+                        tr!("The device is missing."),
+                    ));
                 }
                 let b = self.text(&self.baud, cx);
                 let baud = if b.is_empty() {
                     115_200
                 } else {
                     b.parse()
-                        .map_err(|_| (Tab::General, tr!("Invalid baud rate: “{b}”", b = b)))?
+                        .map_err(|_| tr!("Invalid baud rate: “{b}”", b = b))
+                        .map_err(Invalid::at(Tab::General, &self.baud))?
                 };
                 ProfileKind::Serial {
                     device,
@@ -1437,7 +1540,7 @@ impl ProfileEditor {
                 }
                 ProfileKind::Vnc {
                     host,
-                    port: parse_port(self.text(&self.port, cx), 5900)?,
+                    port: port(5900)?,
                     user: self.text(&self.user, cx),
                     save_password: self.save_password,
                     options: self.vnc.clone(),
@@ -1451,12 +1554,13 @@ impl ProfileEditor {
                 let mut options = self.rdp.clone();
                 options.shared_folder = self.text(&self.rdp_folder, cx);
                 if self.rdp_custom {
-                    let dim = |e: &Entity<TextInput>, what: &str| -> Result<u16, (EditorTab, String)> {
+                    let dim = |e: &Entity<TextInput>, what: &str| -> Result<u16, Invalid> {
                         let t = self.text(e, cx);
                         match t.parse::<u16>() {
                             Ok(v) if (200..=8192).contains(&v) => Ok(v),
-                            _ => Err((
+                            _ => Err(Invalid::new(
                                 Tab::Display,
+                                Some(e),
                                 tr!(
                                     "Invalid {what}: “{t}” (between 200 and 8192 pixels)",
                                     what = what,
@@ -1470,7 +1574,7 @@ impl ProfileEditor {
                 }
                 ProfileKind::Rdp {
                     host,
-                    port: parse_port(self.text(&self.port, cx), 3389)?,
+                    port: port(3389)?,
                     user: self.text(&self.user, cx),
                     domain: self.text(&self.domain, cx),
                     save_password: self.save_password,
@@ -1483,10 +1587,10 @@ impl ProfileEditor {
                     if host.is_empty() {
                         return Err(missing_host());
                     }
-                    let port = parse_port(self.text(&self.port, cx), crate::proxmox::DEFAULT_PORT)?;
+                    let port = port(crate::proxmox::DEFAULT_PORT)?;
                     let user = self.text(&self.user, cx);
                     if user.is_empty() {
-                        return Err((Tab::General, tr!("The Proxmox user or API token ID is missing.").into()));
+                        return Err(missing_proxmox_user());
                     }
                     ProfileKind::Proxmox {
                         mode: crate::proxmox::ProxmoxMode::Server,
@@ -1517,16 +1621,20 @@ impl ProfileEditor {
                         if host.is_empty() {
                             return Err(missing_host());
                         }
-                        let port = parse_port(self.text(&self.port, cx), crate::proxmox::DEFAULT_PORT)?;
+                        let port = port(crate::proxmox::DEFAULT_PORT)?;
                         let user = self.text(&self.user, cx);
                         if user.is_empty() {
-                            return Err((Tab::General, tr!("The Proxmox user or API token ID is missing.").into()));
+                            return Err(missing_proxmox_user());
                         }
                         (host, port, user, self.save_password)
                     };
                     let node = self.text(&self.proxmox_node, cx);
                     if node.is_empty() {
-                        return Err((Tab::General, tr!("The Proxmox node is missing.").into()));
+                        return Err(Invalid::new(
+                            Tab::General,
+                            Some(&self.proxmox_node),
+                            tr!("The Proxmox node is missing."),
+                        ));
                     }
                     let vmid = if self.proxmox_resource == crate::proxmox::ResourceKind::Node {
                         None
@@ -1534,7 +1642,13 @@ impl ProfileEditor {
                         let s = self.text(&self.proxmox_vmid, cx);
                         match s.parse::<u32>() {
                             Ok(id) if id > 0 => Some(id),
-                            _ => return Err((Tab::General, tr!("Enter a valid VMID (e.g. 100).").into())),
+                            _ => {
+                                return Err(Invalid::new(
+                                    Tab::General,
+                                    Some(&self.proxmox_vmid),
+                                    tr!("Enter a valid VMID (e.g. 100)."),
+                                ));
+                            }
                         }
                     };
                     ProfileKind::Proxmox {
@@ -1561,14 +1675,8 @@ impl ProfileEditor {
                 }
             },
         };
-        if !self.kind.uses_gateway() && self.through_gateway() {
-            return Err((
-                Tab::General,
-                tr!(
-                    "“{}” can't go through a gateway: choose a remote connection or another folder.",
-                    self.kind.label()
-                ),
-            ));
+        if let Some(e) = self.gateway_conflict() {
+            return Err(Invalid::new(Tab::General, None, e));
         }
         let mut name = self.text(&self.name, cx);
         if name.is_empty() {
@@ -1611,16 +1719,21 @@ impl ProfileEditor {
                 ProfileKind::Serial { device, .. } => device.trim_start_matches("/dev/").into(),
             };
         }
-        let login_script: Vec<Step> = self
-            .script
-            .iter()
-            .map(|(e, s)| Step {
+        let mut login_script: Vec<Step> = Vec::new();
+        for (e, s) in &self.script {
+            let step = Step {
                 expect: e.read(cx).text().to_string(),
                 send: s.read(cx).text().to_string(),
-            })
-            .filter(|st| !st.expect.is_empty() || !st.send.is_empty())
-            .collect();
-        crate::script::Runner::new(&login_script).map_err(|e| (Tab::Login, tr!("Login script: {e}", e = e)))?;
+            };
+            if step.expect.is_empty() && step.send.is_empty() {
+                continue;
+            }
+            // Step by step, to point at the row that fails.
+            crate::script::Runner::new(std::slice::from_ref(&step))
+                .map_err(|err| tr!("Login script: {e}", e = err))
+                .map_err(Invalid::at(Tab::Login, e))?;
+            login_script.push(step);
+        }
         Ok(Profile {
             id: self.id.clone(),
             name,
@@ -1646,19 +1759,26 @@ impl ProfileEditor {
         })
     }
 
-    /// Show a validation error on the page of the field that causes it.
-    fn invalid(&mut self, (tab, error): (EditorTab, String), cx: &mut Context<Self>) {
-        if EditorTab::for_kind(self.kind, self.proxmox_mode, self.proxmox_console).contains(&tab) {
-            self.tab = tab;
+    /// Show a validation error: go to the section of the field that causes
+    /// it and focus that field.
+    fn invalid(&mut self, inv: Invalid, window: &mut Window, cx: &mut Context<Self>) {
+        let shown = EditorTab::for_kind(self.kind, self.proxmox_mode, self.proxmox_console).contains(&inv.tab);
+        if shown {
+            self.tab = inv.tab;
         }
-        self.error = Some(error);
+        match inv.field.filter(|_| shown) {
+            // Rendered with the section in the next frame, which keeps the focus.
+            Some(field) => field.read(cx).focus(window),
+            None => window.focus(&self.focus),
+        }
+        self.error = Some(inv.message);
         cx.notify();
     }
 
     fn save(&mut self, connect: bool, window: &mut Window, cx: &mut Context<Self>) {
         let profile = match self.build(cx) {
             Ok(p) => p,
-            Err(e) => return self.invalid(e, cx),
+            Err(e) => return self.invalid(e, window, cx),
         };
         fn auth_target(k: &ProfileKind) -> (&'static str, &str, &str) {
             match k {
@@ -1743,7 +1863,7 @@ impl ProfileEditor {
     fn duplicate(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let mut p = match self.build(cx) {
             Ok(p) => p,
-            Err(e) => return self.invalid(e, cx),
+            Err(e) => return self.invalid(e, window, cx),
         };
         p.id = new_id("p");
         p.name = tr!("{} (copy)", p.name);
@@ -2169,7 +2289,7 @@ impl ProfileEditor {
 
         let reset = crate::ui::btn(
             ("rdp-defaults", tab as usize),
-            tr!("Reset this tab"),
+            tr!("Reset this section"),
             crate::ui::ButtonKind::Ghost,
         )
         .on_click(cx.listener(move |ed, _, _, cx| {
@@ -2255,7 +2375,7 @@ impl ProfileEditor {
         page.child(crate::ui::divider()).child(div().flex().child(reset))
     }
 
-    /// Put one RDP page back to the defaults, leaving the other pages alone.
+    /// Put one RDP section back to the defaults, leaving the others alone.
     fn reset_rdp_page(&mut self, tab: EditorTab, cx: &mut Context<Self>) {
         let d = crate::rdp_client::RdpOptions::default();
         let o = &mut self.rdp;
@@ -3004,11 +3124,11 @@ impl ProfileEditor {
             })
     }
 
-    /// Everything except the General page.
+    /// The contents of a section.
     fn render_tab_page(&self, tab: EditorTab, cx: &mut Context<Self>) -> Div {
         let col = div().flex().flex_col().gap(px(12.));
         match tab {
-            EditorTab::General => self.render_kind_fields(cx),
+            EditorTab::General => self.render_general_page(cx),
             EditorTab::Network => self.render_ssh_page(
                 tab,
                 col.child(field(tr!("Jump through (ProxyJump)"), self.jump.clone()))
@@ -3055,7 +3175,8 @@ impl ProfileEditor {
         }
     }
 
-    /// How many settings on a page differ from the defaults, for its tab label.
+    /// How many settings in a section differ from the defaults, for its
+    /// counter in the rail.
     fn tab_count(&self, tab: EditorTab, cx: &App) -> usize {
         let d = crate::rdp_client::RdpOptions::default();
         let o = &self.rdp;
@@ -3190,6 +3311,235 @@ impl ProfileEditor {
                     + n(o.auto_reconnect != d.auto_reconnect)
             }
         }
+    }
+
+    /// General: name and protocol, the connection fields, then where it
+    /// hangs in the sidebar (with the route that gives it) and its color.
+    fn render_general_page(&self, cx: &mut Context<Self>) -> Div {
+        let t = theme();
+        let folder_field = folder_selector_control(
+            "prof-folder-picker",
+            self.group.as_deref(),
+            &self.containers(),
+            |ed, window, cx| {
+                ed.folder_picker = Some(FolderPicker::new(ed.group.clone()));
+                window.focus(&ed.focus);
+                cx.notify();
+            },
+            |ed, cx| {
+                ed.group = None;
+                cx.notify();
+            },
+            cx,
+        );
+
+        let mut colors = div().flex().items_center().gap(px(8.)).child(
+            div()
+                .id("color-none")
+                .size(px(22.))
+                .rounded_full()
+                .cursor_pointer()
+                .border_1()
+                .border_color(if self.color.is_none() {
+                    to_hsla(t.foreground)
+                } else {
+                    crate::theme::hairline_strong(t)
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(crate::ui::icon("close", 11., to_hsla(t.muted)))
+                .on_click(cx.listener(|ed, _, _, cx| {
+                    ed.color = None;
+                    cx.notify();
+                })),
+        );
+        for c in COLORS {
+            let on = self.color.as_deref() == Some(c);
+            colors = colors.child(
+                div()
+                    .id(SharedString::from(format!("color-{c}")))
+                    .size(px(22.))
+                    .rounded_full()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .bg(to_hsla(color_by_name(c)))
+                    .when(on, |d| {
+                        d.border_2().border_color(to_hsla(t.foreground)).child(crate::ui::icon(
+                            "check",
+                            11.,
+                            to_hsla(t.background),
+                        ))
+                    })
+                    .on_click(cx.listener(move |ed, _, _, cx| {
+                        ed.color = Some(c.to_string());
+                        cx.notify();
+                    })),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .child(
+                // In a narrow sheet Protocol goes under Name instead of squeezing it.
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(10.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(150.))
+                            .child(field(tr!("Name"), self.name.clone())),
+                    )
+                    .child(
+                        div()
+                            .flex_none()
+                            .w(px(172.))
+                            .child(field(tr!("Protocol"), self.protocol_selector(cx))),
+                    ),
+            )
+            .child(self.render_kind_fields(cx))
+            .child(crate::ui::divider())
+            .child(field(tr!("Location"), folder_field))
+            .children(self.route_hint(cx))
+            .child(field(tr!("Color"), colors))
+    }
+
+    /// Pop-up button showing the protocol; its menu offers the others.
+    fn protocol_selector(&self, cx: &mut Context<Self>) -> Stateful<Div> {
+        let t = theme();
+        let open = self.kind_menu.is_some();
+        let anchor = self.kind_anchor.clone();
+        div()
+            .id("prof-kind")
+            .relative()
+            .w_full()
+            .h(px(32.))
+            .px(px(10.))
+            .rounded(px(8.))
+            .bg(crate::theme::surface_input(t))
+            .border_1()
+            .border_color(if open {
+                to_hsla(t.accent)
+            } else {
+                crate::theme::hairline_strong(t)
+            })
+            .when(!open, |d| d.hover(|d| d.border_color(to_hsla(t.accent).opacity(0.55))))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .cursor_pointer()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ed, _: &MouseDownEvent, _, cx| {
+                    ed.kind_menu = Some(ed.kind_anchor.get().bottom_left() + point(px(0.), px(4.)));
+                    cx.notify();
+                }),
+            )
+            .child(
+                canvas(move |bounds, _, _| anchor.set(bounds), |_, _, _, _| {})
+                    .absolute()
+                    .size_full(),
+            )
+            .child(crate::ui::icon(self.kind.icon(), 14., crate::theme::accent_text(t)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(px(13.))
+                    .text_color(to_hsla(t.foreground))
+                    .child(self.kind.label()),
+            )
+            .child(crate::ui::icon("chevron-down", 12., to_hsla(t.muted)))
+    }
+
+    /// The protocol menu, open under its selector.
+    fn render_kind_menu(&self, position: Point<Pixels>, cx: &mut Context<Self>) -> AnyElement {
+        let weak = cx.entity().downgrade();
+        let w = weak.clone();
+        let on_close: crate::menu::Callback = Rc::new(move |_: &mut Window, cx: &mut App| {
+            let _ = w.update(cx, |ed, cx| {
+                ed.kind_menu = None;
+                cx.notify();
+            });
+        });
+        // Behind a gateway only remote connections make sense.
+        let through_gateway = self.through_gateway();
+        let entries = KindTag::ALL
+            .into_iter()
+            .filter(|k| k.uses_gateway() || !through_gateway || *k == self.kind)
+            .map(|k| {
+                let w = weak.clone();
+                crate::menu::Entry::item(k.label(), move |window, cx| {
+                    let _ = w.update(cx, |ed, cx| ed.set_kind(k, window, cx));
+                })
+                .icon(k.icon())
+                .checked(k == self.kind)
+            })
+            .collect();
+        crate::menu::context_menu_at(position, Corner::TopLeft, entries, on_close).into_any_element()
+    }
+
+    /// Under Location: where its traffic goes out, which it inherits from
+    /// where it hangs (or, for a linked Proxmox machine, from its server).
+    /// Whether `~/.ssh/config` gives this host a ProxyJump or ProxyCommand.
+    fn config_route(&self, host: &str) -> bool {
+        let host = host.trim();
+        if host.is_empty() {
+            return false;
+        }
+        let t = crate::ssh::SshTarget::resolve(host, &self.ssh_config);
+        t.proxy_jump.is_some() || t.proxy.kind != ProxyKind::None
+    }
+
+    fn route_hint(&self, cx: &App) -> Option<Div> {
+        let t = theme();
+        if let Some(e) = self.gateway_conflict() {
+            return Some(crate::ui::info_box("alert", to_hsla(t.ansi[3]), e, ""));
+        }
+        if !self.kind.uses_gateway() {
+            return None;
+        }
+        let (gw, detail) = match self.proxmox_gateway_for(self.group.as_deref()) {
+            Some(gw) => (gw, tr!("Inherited from its location. Choose another one to change it.")),
+            None => match self.exit_gateway() {
+                Some(gw) => (gw, tr!("Inherited from the linked Proxmox server.")),
+                None if own_route(
+                    self.kind,
+                    self.jump.read(cx).text(),
+                    self.proxy_kind,
+                    self.config_route(self.host.read(cx).text()),
+                ) =>
+                {
+                    return Some(crate::ui::info_box(
+                        "gateway",
+                        to_hsla(t.muted),
+                        tr!("No gateway"),
+                        tr!("Goes through its own jump host or proxy (see Network)."),
+                    ));
+                }
+                None => {
+                    return Some(crate::ui::info_box(
+                        "gateway",
+                        to_hsla(t.muted),
+                        tr!("Direct connection"),
+                        tr!("Traffic leaves from this Mac."),
+                    ));
+                }
+            },
+        };
+        let title = tr!("Goes out through {route}", route = gw.route_label());
+        // A deleted or unfinished hop: connecting fails instead of going direct.
+        Some(match gw.hops().into_iter().find_map(|h| h.problem()) {
+            Some(problem) => crate::ui::info_box("alert", to_hsla(t.ansi[1]), title, problem),
+            None => crate::ui::info_box("gateway", crate::theme::accent_text(t), title, detail),
+        })
     }
 
     fn render_kind_fields(&self, cx: &mut Context<Self>) -> Div {
@@ -3373,7 +3723,7 @@ impl ProfileEditor {
                         })),
                     )
                     .child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(if rdp {
-                        tr!("Resolution, clipboard, sound and more in the tabs above.")
+                        tr!("Resolution, clipboard, sound and more in the sections on the left.")
                     } else {
                         tr!("For another Mac: turn on “Screen Sharing” and enter your macOS user.")
                     }))
@@ -3827,6 +4177,26 @@ impl ProfileEditor {
         .gateway_chain(group)
     }
 
+    /// The Proxmox server/cluster a machine takes its host, credentials and
+    /// gateway from.
+    fn linked_proxmox_server(&self) -> Option<&Profile> {
+        if self.kind != KindTag::Proxmox || self.proxmox_mode != crate::proxmox::ProxmoxMode::Machine {
+            return None;
+        }
+        let sid = self.proxmox_server_id.as_deref()?;
+        self.proxmox_servers.iter().find(|s| s.id == sid)
+    }
+
+    /// The gateway it goes out through, as `Store::launch` resolves it: the
+    /// one above its location or, for a machine linked to a Proxmox server,
+    /// the one above the server.
+    fn exit_gateway(&self) -> Option<crate::gateway::Gateway> {
+        self.proxmox_gateway_for(self.group.as_deref()).or_else(|| {
+            self.linked_proxmox_server()
+                .and_then(|srv| self.proxmox_gateway_for(srv.group.as_deref()))
+        })
+    }
+
     #[allow(clippy::type_complexity)]
     fn resolve_proxmox_api_params(
         &self,
@@ -3842,9 +4212,7 @@ impl ProfileEditor {
         Option<String>,
         Option<crate::gateway::Gateway>,
     )> {
-        if self.proxmox_mode == crate::proxmox::ProxmoxMode::Machine
-            && let Some(sid) = self.proxmox_server_id.as_deref()
-            && let Some(srv) = self.proxmox_servers.iter().find(|s| s.id == sid)
+        if let Some(srv) = self.linked_proxmox_server()
             && let ProfileKind::Proxmox {
                 host,
                 port,
@@ -3855,9 +4223,6 @@ impl ProfileEditor {
                 ..
             } = &srv.kind
         {
-            let gw = self
-                .proxmox_gateway_for(self.group.as_deref())
-                .or_else(|| self.proxmox_gateway_for(srv.group.as_deref()));
             return Some((
                 host.clone(),
                 *port,
@@ -3866,7 +4231,7 @@ impl ProfileEditor {
                 user.clone(),
                 String::new(),
                 save_password.then(|| srv.id.clone()),
-                gw,
+                self.exit_gateway(),
             ));
         }
 
@@ -3875,17 +4240,9 @@ impl ProfileEditor {
             self.host.read(cx).focus(window);
             return None;
         }
-        let port_s = self.text(&self.port, cx);
-        let port = if port_s.is_empty() {
-            crate::proxmox::DEFAULT_PORT
-        } else {
-            match port_s.parse::<u16>() {
-                Ok(p) if p > 0 => p,
-                _ => {
-                    self.port.read(cx).focus(window);
-                    return None;
-                }
-            }
+        let Ok(port) = parse_port(&self.text(&self.port, cx), crate::proxmox::DEFAULT_PORT) else {
+            self.port.read(cx).focus(window);
+            return None;
         };
         let user = self.text(&self.user, cx);
         if user.is_empty() {
@@ -3898,7 +4255,6 @@ impl ProfileEditor {
             return None;
         }
         let keychain_id = self.proxmox_has_saved_secret.then(|| self.id.clone());
-        let gw = self.proxmox_gateway_for(self.group.as_deref());
         Some((
             host,
             port,
@@ -3907,7 +4263,7 @@ impl ProfileEditor {
             user,
             typed_secret,
             keychain_id,
-            gw,
+            self.exit_gateway(),
         ))
     }
 
@@ -3924,9 +4280,8 @@ impl ProfileEditor {
             cx.notify();
             return false;
         }
-        let port_s = self.text(&self.port, cx);
-        if !port_s.is_empty() && port_s.parse::<u16>().is_err_and(|_| true) {
-            self.error = Some(tr!("Invalid port: “{s}”", s = port_s));
+        if let Err(e) = parse_port(&self.text(&self.port, cx), crate::proxmox::DEFAULT_PORT) {
+            self.error = Some(e);
             self.port.read(cx).focus(window);
             cx.notify();
             return false;
@@ -4713,175 +5068,106 @@ impl Focusable for ProfileEditor {
 impl Render for ProfileEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
-        // Behind a gateway only remote connections make sense.
-        let through_gateway = self.through_gateway();
-        let kinds = KindTag::ALL
-            .iter()
-            .filter(|k| k.uses_gateway() || !through_gateway || self.kind == **k)
-            .fold(div().flex().flex_wrap().gap(px(6.)), |d, &k| {
-                d.child(
-                    crate::ui::chip(
-                        SharedString::from(format!("kind-{}", k.label())),
-                        k.label(),
-                        self.kind == k,
-                    )
-                    .on_click(cx.listener(move |ed, _, _, cx| {
-                        ed.kind = k;
-                        if !ed.existing && k == KindTag::Proxmox {
-                            ed.save_password = true;
-                        }
-                        ed.error = None;
-                        ed.tab = EditorTab::General;
-                        ed.update_port_placeholder(cx);
-                        cx.notify();
-                    })),
-                )
-            });
-
-        let containers = self.containers();
-        let folder_field = folder_selector_control(
-            "prof-folder-picker",
-            self.group.as_deref(),
-            &containers,
-            |ed, window, cx| {
-                ed.folder_picker = Some(FolderPicker::new(ed.group.clone()));
-                window.focus(&ed.focus);
-                cx.notify();
-            },
-            |ed, cx| {
-                ed.group = None;
-                cx.notify();
-            },
-            cx,
-        );
-
-        let mut colors = div().flex().items_center().gap(px(8.)).child(
-            div()
-                .id("color-none")
-                .size(px(22.))
-                .rounded_full()
-                .cursor_pointer()
-                .border_1()
-                .border_color(if self.color.is_none() {
-                    to_hsla(t.foreground)
-                } else {
-                    crate::theme::hairline_strong(t)
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(crate::ui::icon("close", 11., to_hsla(t.muted)))
-                .on_click(cx.listener(|ed, _, _, cx| {
-                    ed.color = None;
-                    cx.notify();
-                })),
-        );
-        for c in COLORS {
-            let on = self.color.as_deref() == Some(c);
-            colors = colors.child(
-                div()
-                    .id(SharedString::from(format!("color-{c}")))
-                    .size(px(22.))
-                    .rounded_full()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .bg(to_hsla(color_by_name(c)))
-                    .when(on, |d| {
-                        d.border_2().border_color(to_hsla(t.foreground)).child(crate::ui::icon(
-                            "check",
-                            11.,
-                            to_hsla(t.background),
-                        ))
-                    })
-                    .on_click(cx.listener(move |ed, _, _, cx| {
-                        ed.color = Some(c.to_string());
-                        cx.notify();
-                    })),
-            );
-        }
-
-        // Tabs for the pages this protocol needs; a count shows on pages with changes.
+        // The sections this protocol needs; a counter shows on those with changes.
         let tabs = EditorTab::for_kind(self.kind, self.proxmox_mode, self.proxmox_console);
         let tab = if tabs.contains(&self.tab) {
             self.tab
         } else {
             EditorTab::General
         };
-        let tab_bar = (tabs.len() > 1).then(|| {
-            tabs.iter().copied().fold(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(4.))
-                    .p(px(3.))
-                    .rounded(px(8.))
-                    .bg(to_hsla(t.background))
-                    .border_1()
-                    .border_color(crate::theme::hairline(t)),
-                |d, tb| {
-                    let count = self.tab_count(tb, cx);
-                    let label = if count > 0 {
-                        format!("{} ({count})", tb.label())
-                    } else {
-                        tb.label().to_string()
-                    };
-                    d.child(
-                        crate::ui::chip(("editor-tab", tb as usize), label, tb == tab)
-                            .h(px(24.))
-                            .px(px(8.))
-                            .on_click(cx.listener(move |ed, _, _, cx| {
-                                ed.tab = tb;
-                                // The error belongs to the page it pointed at.
-                                ed.error = None;
-                                cx.notify();
-                            })),
-                    )
-                },
+        let nav = tabs.iter().copied().fold(crate::ui::nav_rail("editor-nav"), |d, tb| {
+            let count = self.tab_count(tb, cx);
+            d.child(
+                crate::ui::nav_item(
+                    ("editor-nav", tb as usize),
+                    tb.icon(),
+                    tb.label(),
+                    tb == tab,
+                    (count > 0).then_some(count),
+                )
+                .on_click(cx.listener(move |ed, _, window, cx| {
+                    ed.tab = tb;
+                    // The error belongs to the section it pointed at.
+                    ed.error = None;
+                    // The focused field may belong to the section left behind.
+                    window.focus(&ed.focus);
+                    cx.notify();
+                })),
             )
         });
 
+        let body = div()
+            // Keyed by section, so a change of section starts at the top.
+            .id(("editor-body", (self.kind as usize) * 32 + tab as usize))
+            .flex_1()
+            .min_w_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .p(px(20.))
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .when(tab != EditorTab::General, |d| {
+                d.child(
+                    div()
+                        .text_size(px(15.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(to_hsla(t.foreground))
+                        .child(tab.label()),
+                )
+            })
+            .child(self.render_tab_page(tab, cx));
+
+        let group = || div().flex_none().flex().items_center().gap(px(8.));
+        // In a narrow window Cancel / Save / Save and connect wrap to a row of
+        // their own (on the right) instead of being cut off by the sheet.
         let footer = crate::ui::sheet_footer()
+            .flex_wrap()
+            .justify_end()
             .when(self.existing, |d| {
                 d.child(
-                    crate::ui::btn("delete", tr!("Delete…"), crate::ui::ButtonKind::Danger)
-                        .on_click(cx.listener(|ed, _, window, cx| ed.delete(window, cx))),
-                )
-                .child(
-                    crate::ui::btn("duplicate", tr!("Duplicate"), crate::ui::ButtonKind::Ghost)
-                        .on_click(cx.listener(|ed, _, window, cx| ed.duplicate(window, cx))),
+                    group()
+                        .child(
+                            crate::ui::btn("delete", tr!("Delete…"), crate::ui::ButtonKind::Danger)
+                                .on_click(cx.listener(|ed, _, window, cx| ed.delete(window, cx))),
+                        )
+                        .child(
+                            crate::ui::btn("duplicate", tr!("Duplicate"), crate::ui::ButtonKind::Ghost)
+                                .on_click(cx.listener(|ed, _, window, cx| ed.duplicate(window, cx))),
+                        ),
                 )
             })
             .child(div().flex_1())
             .child(
-                crate::ui::btn("cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost)
-                    .on_click(cx.listener(|ed, _, window, cx| ed.request_close(window, cx))),
-            )
-            .child(
-                crate::ui::btn("save", tr!("Save"), crate::ui::ButtonKind::Secondary)
-                    .on_click(cx.listener(|ed, _, window, cx| ed.save(false, window, cx))),
-            )
-            .child(
-                crate::ui::btn(
-                    "save-connect",
-                    if self.kind == KindTag::Local {
-                        tr!("Open")
-                    } else if self.kind == KindTag::Proxmox && self.proxmox_mode == crate::proxmox::ProxmoxMode::Server
-                    {
-                        tr!("Open explorer")
-                    } else {
-                        tr!("Connect")
-                    },
-                    crate::ui::ButtonKind::Primary,
-                )
-                .on_click(cx.listener(|ed, _, window, cx| ed.save(true, window, cx))),
+                group()
+                    .child(
+                        crate::ui::btn("cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost)
+                            .min_w(px(78.))
+                            .on_click(cx.listener(|ed, _, window, cx| ed.request_close(window, cx))),
+                    )
+                    .child(
+                        crate::ui::btn("save", tr!("Save"), crate::ui::ButtonKind::Secondary)
+                            .min_w(px(78.))
+                            .on_click(cx.listener(|ed, _, window, cx| ed.save(false, window, cx))),
+                    )
+                    .child(
+                        crate::ui::btn(
+                            "save-connect",
+                            if self.kind == KindTag::Local {
+                                tr!("Save and open")
+                            } else {
+                                tr!("Save and connect")
+                            },
+                            crate::ui::ButtonKind::Primary,
+                        )
+                        .on_click(cx.listener(|ed, _, window, cx| ed.save(true, window, cx))),
+                    ),
             );
 
         let picker_overlay = self.folder_picker.as_ref().map(|picker| {
             render_folder_picker(
                 tr!("Choose folder"),
-                &containers,
+                &self.containers(),
                 None,
                 picker,
                 |ed: &mut ProfileEditor| &mut ed.folder_picker,
@@ -4895,11 +5181,12 @@ impl Render for ProfileEditor {
             .as_ref()
             .map(|picker| self.render_proxmox_picker(picker, cx));
 
-        // Wide enough for the eight SSH pages in one row, and as tall on every
-        // page, so the tabs don't move under the pointer when changing page.
-        let main_dialog = crate::ui::sheet_frame(620.)
+        let kind_menu = self.kind_menu.map(|pos| self.render_kind_menu(pos, cx));
+
+        // As tall on every section, so the rail doesn't move under the pointer.
+        let main_dialog = crate::ui::sheet_frame(740.)
             .id("profile-editor")
-            .h(px(620.))
+            .h(px(600.))
             .track_focus(&self.focus)
             .on_key_down(cx.listener(|ed, ev: &KeyDownEvent, window, cx| {
                 if ed.proxmox_picker.is_some() {
@@ -4932,61 +5219,17 @@ impl Render for ProfileEditor {
                     cx.stop_propagation();
                 }
             }))
-            .child(
-                div()
-                    .px(px(18.))
-                    .pt(px(16.))
-                    .pb(px(12.))
-                    .flex()
-                    .flex_col()
-                    .items_start()
-                    .gap(px(10.))
-                    .border_b_1()
-                    .border_color(crate::theme::hairline(t))
-                    .child(
-                        div()
-                            .text_size(px(15.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(if self.existing {
-                                tr!("Edit connection")
-                            } else {
-                                tr!("New connection")
-                            }),
-                    )
-                    // Protocol first; its pages go in their own band below.
-                    .child(div().w_full().child(field(tr!("Protocol"), kinds))),
-            )
-            .when_some(tab_bar, |d, bar| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .px(px(18.))
-                        .py(px(8.))
-                        .border_b_1()
-                        .border_color(crate::theme::hairline(t))
-                        .bg(to_hsla(t.background).opacity(0.35))
-                        .child(bar),
-                )
-            })
-            .child(
-                div()
-                    // Keyed by page, so a change of page starts at the top.
-                    .id(("editor-body", (self.kind as usize) * 32 + tab as usize))
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(14.))
-                    .p(px(18.))
-                    .overflow_y_scroll()
-                    .when(tab == EditorTab::General, |d| {
-                        d.child(field(tr!("Name"), self.name.clone()))
-                            .child(field(tr!("Location"), folder_field))
-                            .child(field(tr!("Color"), colors))
-                            .child(crate::ui::divider())
-                    })
-                    .child(self.render_tab_page(tab, cx)),
-            )
+            .child(crate::ui::sheet_title_bar(
+                self.kind.icon(),
+                if self.existing {
+                    tr!("Edit connection")
+                } else {
+                    tr!("New connection")
+                },
+                crate::ui::sheet_close_btn("pe-close")
+                    .on_click(cx.listener(|ed, _, window, cx| ed.request_close(window, cx))),
+            ))
+            .child(div().flex_1().min_h_0().flex().flex_row().child(nav).child(body))
             .when_some(self.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
             .child(footer);
 
@@ -4996,9 +5239,22 @@ impl Render for ProfileEditor {
             .flex()
             .items_center()
             .justify_center()
+            // ⌘W closes what is open on top first, and asks before
+            // throwing away edits, like Cancel.
+            .on_action(cx.listener(|ed, _: &crate::workspace::CloseActive, window, cx| {
+                if ed.kind_menu.take().is_some()
+                    || ed.proxmox_picker.take().is_some()
+                    || ed.folder_picker.take().is_some()
+                {
+                    cx.notify();
+                } else {
+                    ed.request_close(window, cx);
+                }
+            }))
             .child(main_dialog)
             .children(picker_overlay)
             .children(proxmox_overlay)
+            .children(kind_menu)
     }
 }
 
@@ -5114,7 +5370,6 @@ impl GroupDialog {
 
 impl Render for GroupDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = theme();
         let title = if self.id.is_some() {
             tr!("Edit folder")
         } else if self.parent.is_some() {
@@ -5173,18 +5428,12 @@ impl Render for GroupDialog {
                     cx.stop_propagation();
                 }
             }))
-            .child(
-                div()
-                    .flex_none()
-                    .px(px(18.))
-                    .pt(px(16.))
-                    .pb(px(12.))
-                    .border_b_1()
-                    .border_color(crate::theme::hairline(t))
-                    .text_size(px(15.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(title),
-            )
+            .child(crate::ui::sheet_title_bar(
+                "folder",
+                title,
+                crate::ui::sheet_close_btn("g-close")
+                    .on_click(cx.listener(|d, _, window, cx| close_modal(&d.workspace, window, cx))),
+            ))
             .child(
                 div()
                     .id("group-dialog-body")
@@ -5221,6 +5470,24 @@ impl Render for GroupDialog {
             .justify_center()
             .child(main_dialog)
             .children(picker_overlay)
+    }
+}
+
+/// Whether a connection with no gateway still doesn't go straight from this
+/// Mac: an SSH one with its own ProxyJump or proxy (Network), or one whose
+/// host gets them from `~/.ssh/config` (`from_config`).
+fn own_route(kind: KindTag, jump: &str, proxy: ProxyKind, from_config: bool) -> bool {
+    kind == KindTag::Ssh && (!jump.trim().is_empty() || proxy != ProxyKind::None || from_config)
+}
+
+/// The port typed in the form (`default` when empty): 1 to 65535.
+fn parse_port(s: &str, default: u16) -> Result<u16, String> {
+    if s.is_empty() {
+        return Ok(default);
+    }
+    match s.parse::<u16>() {
+        Ok(p) if p > 0 => Ok(p),
+        _ => Err(tr!("Invalid port: “{s}” (between 1 and 65535)", s = s)),
     }
 }
 
@@ -5301,8 +5568,13 @@ fn quote_word(word: &str) -> String {
 }
 
 #[cfg(test)]
-mod word_tests {
-    use super::{quote_word, split_words};
+mod tests {
+    use gpui::AssetSource;
+
+    use super::{EditorTab, own_route, parse_port, quote_word, split_words};
+    use crate::profiles::KindTag;
+    use crate::proxmox::{ConsoleKind, ProxmoxMode};
+    use crate::proxy::ProxyKind;
 
     #[test]
     fn quoting_round_trips() {
@@ -5311,6 +5583,42 @@ mod word_tests {
         assert!(split_words("'sin cerrar").is_err());
         for w in ["simple", "con espacio", "it's", r#"both ' and ""#, "", r"back\slash"] {
             assert_eq!(split_words(&quote_word(w)).unwrap(), [w], "{w:?}");
+        }
+    }
+
+    #[test]
+    fn ports_go_from_1_to_65535() {
+        assert_eq!(parse_port("", 22), Ok(22));
+        assert_eq!(parse_port("2222", 22), Ok(2222));
+        assert_eq!(parse_port("65535", 8006), Ok(65535));
+        for bad in ["0", "65536", "70000", "-1", "ssh"] {
+            assert!(parse_port(bad, 22).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn only_ssh_with_a_jump_or_proxy_has_its_own_route() {
+        assert!(!own_route(KindTag::Ssh, "", ProxyKind::None, false));
+        assert!(!own_route(KindTag::Ssh, "  ", ProxyKind::None, false));
+        assert!(own_route(KindTag::Ssh, "bastion", ProxyKind::None, false));
+        assert!(own_route(KindTag::Ssh, "", ProxyKind::Socks5, false));
+        // A ProxyJump or ProxyCommand from ~/.ssh/config.
+        assert!(own_route(KindTag::Ssh, "", ProxyKind::None, true));
+        // What another protocol left in the hidden SSH fields doesn't count.
+        assert!(!own_route(KindTag::Telnet, "bastion", ProxyKind::Socks5, true));
+    }
+
+    #[test]
+    fn every_section_has_an_icon() {
+        for kind in KindTag::ALL {
+            for mode in ProxmoxMode::ALL {
+                for console in ConsoleKind::ALL {
+                    for tab in EditorTab::for_kind(kind, mode, console) {
+                        let path = format!("icons/{}.svg", tab.icon());
+                        assert!(crate::icons::Assets.load(&path).unwrap().is_some(), "{tab:?}: {path}");
+                    }
+                }
+            }
         }
     }
 }

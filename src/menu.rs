@@ -19,11 +19,18 @@ pub enum Entry {
         shortcut: Option<&'static str>,
         danger: bool,
         enabled: bool,
+        /// Leading 14 px icon (see `src/icons.rs`).
+        icon: Option<&'static str>,
+        /// `Some` reserves a check-mark column; `Some(true)` draws the mark.
+        checked: Option<bool>,
         action: Callback,
     },
     Separator,
     /// A row of color dots; None = no color.
     Colors(ColorPick),
+    /// A muted caption that cannot be clicked nor reached with the keyboard
+    /// (e.g. a menu header naming what it acts on).
+    Label(SharedString),
 }
 
 /// Called with the color picked in a menu's row of dots.
@@ -36,8 +43,32 @@ impl Entry {
             shortcut: None,
             danger: false,
             enabled: true,
+            icon: None,
+            checked: None,
             action: Rc::new(action),
         }
+    }
+
+    /// A muted, non-interactive caption row.
+    pub fn label(text: impl Into<SharedString>) -> Self {
+        Entry::Label(text.into())
+    }
+
+    /// Show a leading icon (by its `src/icons.rs` name).
+    pub fn icon(mut self, name: &'static str) -> Self {
+        if let Entry::Item { icon, .. } = &mut self {
+            *icon = Some(name);
+        }
+        self
+    }
+
+    /// Reserve a check-mark column, marked when `on`. Give it to every item
+    /// of a group of choices so their labels line up.
+    pub fn checked(mut self, on: bool) -> Self {
+        if let Entry::Item { checked, .. } = &mut self {
+            *checked = Some(on);
+        }
+        self
     }
 
     pub fn shortcut(mut self, s: &'static str) -> Self {
@@ -145,6 +176,19 @@ pub fn install_keyboard(cx: &mut App) {
 /// A menu at `position` (window coordinates). `on_close` runs after any
 /// choice and on a click outside.
 pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Callback) -> impl IntoElement {
+    context_menu_at(position, Corner::TopLeft, entries, on_close)
+}
+
+/// A menu with its `corner` at `position` (window coordinates): e.g.
+/// `Corner::BottomLeft` at a button's top-left corner opens it upward, above
+/// the button. Like [`context_menu`] otherwise (it still moves to stay inside
+/// the window).
+pub fn context_menu_at(
+    position: Point<Pixels>,
+    corner: Corner,
+    entries: Vec<Entry>,
+    on_close: Callback,
+) -> impl IntoElement {
     let t = theme();
     // Keep the keyboard highlight while the same menu is redrawn.
     let alive = Rc::new(());
@@ -201,11 +245,25 @@ pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Call
     for (i, e) in entries.into_iter().enumerate() {
         match e {
             Entry::Separator => menu = menu.child(div().my(px(4.)).h(px(1.)).bg(crate::theme::hairline(t))),
+            Entry::Label(text) => {
+                menu = menu.child(
+                    div()
+                        .px(px(14.))
+                        .py(px(4.))
+                        .max_w(px(360.))
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(to_hsla(t.muted))
+                        .child(text),
+                )
+            }
             Entry::Item {
                 label,
                 shortcut,
                 danger,
                 enabled,
+                icon,
+                checked,
                 action,
             } => {
                 let close = on_close.clone();
@@ -213,6 +271,29 @@ pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Call
                 let hot_bg = if danger { to_hsla(t.ansi[1]) } else { to_hsla(t.accent) };
                 let hot_fg = if danger { white() } else { crate::theme::on_accent(t) };
                 let lit = enabled && current == Some(i);
+                // Icons and check marks are drawn in their own color, so they
+                // follow the highlight like the text does.
+                let glyph = |name: &'static str, color: Hsla| {
+                    crate::ui::icon(name, 14., if lit { hot_fg } else { color })
+                        .when(enabled, |s| s.group_hover(group.clone(), move |s| s.text_color(hot_fg)))
+                };
+                let label: AnyElement = if icon.is_some() || checked.is_some() {
+                    let base = if danger { to_hsla(t.ansi[1]) } else { to_hsla(t.muted) };
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .when_some(checked, |d, on| {
+                            d.child(div().flex_none().size(px(14.)).when(on, |d| {
+                                d.child(glyph("check", if danger { base } else { to_hsla(t.foreground) }))
+                            }))
+                        })
+                        .when_some(icon, |d, name| d.child(glyph(name, base)))
+                        .child(label)
+                        .into_any_element()
+                } else {
+                    label.into_any_element()
+                };
                 menu = menu.child(
                     div()
                         .id(("menu-item", i))
@@ -294,6 +375,7 @@ pub fn context_menu(position: Point<Pixels>, entries: Vec<Entry>, on_close: Call
     }
     deferred(
         anchored()
+            .anchor(corner)
             .position(position)
             .snap_to_window_with_margin(px(8.))
             .child(menu),

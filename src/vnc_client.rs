@@ -39,7 +39,8 @@ impl VncQuality {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VncOptions {
-    /// Watch only: no keyboard or mouse goes to the server.
+    /// Watch only: no keyboard or mouse goes to the server. Only the
+    /// starting state: ⇧⌘L switches it while connected.
     pub view_only: bool,
     /// Real size (one remote pixel per point) instead of fitting the pane.
     pub actual_size: bool,
@@ -116,21 +117,23 @@ pub fn connect_session(target: VncTarget) -> Session {
     {
         use std::sync::atomic::Ordering::Relaxed;
         let o = &target.options;
-        remote
-            .offer_clipboard
-            .store(o.clipboard.to_remote() && !o.view_only, Relaxed);
+        // Only while not watching only: the view checks `view_only` live.
+        remote.offer_clipboard.store(o.clipboard.to_remote(), Relaxed);
         remote.cmd_as_ctrl.store(o.cmd_as_ctrl, Relaxed);
         remote.actual_size.store(o.actual_size, Relaxed);
         remote.view_only.store(o.view_only, Relaxed);
     }
     session.remote = Some(remote.clone());
     session.link = remote.link.clone();
+    let down = session.down.clone();
     let tty = Tty::new(screen_tx, keys_rx);
     session.secret_prompt = tty.secret_prompt.clone();
 
     runtime().spawn(async move {
+        use crate::session::{DownInfo, DownWait, set_down, set_down_wait};
         loop {
             crate::session::set_link(&remote.link, crate::session::LINK_CONNECTING);
+            set_down(&down, None);
             // A panic in the connection must not leave the tab stuck.
             let (t, y, rm, i) = (target.clone(), tty.clone(), remote.clone(), input.clone());
             let r = match runtime().spawn(async move { run(&t, &y, &rm, &i).await }).await {
@@ -147,12 +150,16 @@ pub fn connect_session(target: VncTarget) -> Session {
                 Err(e) => format!("{e:#}"),
             };
             crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
+            let auto = was_up && target.options.auto_reconnect;
+            let wait = if auto { DownWait::AutoRetry } else { DownWait::Choice };
+            set_down(&down, Some(DownInfo::new(&why, was_up, wait)));
             tty.error(&format!("\n{why}"));
-            if was_up && target.options.auto_reconnect {
+            if auto {
                 tty.info(crate::i18n::tr(crate::session::AUTO_RECONNECT_HINT));
                 if crate::session::auto_reconnect_countdown(&tty.keys).await {
                     continue;
                 }
+                set_down_wait(&down, DownWait::Choice);
             }
             tty.info(crate::i18n::tr(crate::session::RECONNECT_HINT));
             if !crate::session::wait_reconnect_choice_async(&tty.keys).await {
@@ -376,10 +383,15 @@ async fn run_vnc_loop(
     refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut buttons = 0u8;
     // The server may push clipboard text at any time. It only replaces the
-    // local clipboard while the user is working on this desktop.
+    // local clipboard while the user is working on this desktop (never while
+    // only watching it).
     let mut last_input: Option<std::time::Instant> = None;
-    let clipboard_ok = |last: Option<std::time::Instant>| last.is_some_and(|t| t.elapsed() < Duration::from_secs(60));
     let to_local = o.clipboard.to_local();
+    let clipboard_ok = |last: Option<std::time::Instant>| {
+        to_local
+            && !remote.view_only.load(Ordering::Relaxed)
+            && last.is_some_and(|t| t.elapsed() < Duration::from_secs(60))
+    };
     let pf = if reduced { Pixels::Rgb565 } else { Pixels::Bgra };
     // Paced clipboard-typing queue so QEMU's PS/2 buffer doesn't drop characters.
     let mut type_queue: VecDeque<char> = VecDeque::new();
@@ -392,12 +404,12 @@ async fn run_vnc_loop(
                     Ok(ev) => ev,
                     Err(e) => break Err(anyhow!("VNC: {e}")),
                 };
-                if let Err(e) = handle_event(ev, remote, to_local && clipboard_ok(last_input), pf) {
+                if let Err(e) = handle_event(ev, remote, clipboard_ok(last_input), pf) {
                     break Err(e);
                 }
                 // Drain what is already there before repainting.
                 while let Ok(Some(ev)) = vnc.poll_event().await {
-                    if let Err(e) = handle_event(ev, remote, to_local && clipboard_ok(last_input), pf) {
+                    if let Err(e) = handle_event(ev, remote, clipboard_ok(last_input), pf) {
                         remote.typing_paste.store(false, Ordering::Relaxed);
                         return Err(e);
                     }
@@ -437,11 +449,15 @@ async fn run_vnc_loop(
             }
             i = input.recv_async() => {
                 let Ok(i) = i else { break Ok(()) };
-                // Watching only: everything but closing stays here.
-                if o.view_only && i != Input::Close {
-                    continue;
+                // Watching only (switchable while connected): nothing that
+                // acts on the desktop goes out, only letting go and closing.
+                if remote.view_only.load(Ordering::Relaxed) {
+                    if !i.passes_view_only() {
+                        continue;
+                    }
+                } else {
+                    last_input = Some(std::time::Instant::now());
                 }
-                last_input = Some(std::time::Instant::now());
                 let events: Vec<X11Event> = match i {
                     Input::Mouse { x, y, buttons: b } => {
                         buttons = b;
@@ -840,6 +856,20 @@ mod tests {
                 !matches!(ev, ServerEvent::PointerMove { .. }),
                 "solo ver: no debe llegar el ratón"
             );
+        }
+        // ⇧⌘L while connected: the same session takes the mouse again.
+        r.view_only.store(false, std::sync::atomic::Ordering::Relaxed);
+        r.input.send(Input::Mouse { x: 7, y: 9, buttons: 1 }).unwrap();
+        let start = Instant::now();
+        loop {
+            if let Ok(ServerEvent::PointerMove { .. }) = events.try_recv() {
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "control remoto: debe llegar el ratón"
+            );
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 

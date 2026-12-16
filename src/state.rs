@@ -62,6 +62,9 @@ pub enum SavedPane {
         /// Optional snapshot id under `~/.config/rusty/snapshots/<id>.bin`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         snapshot: Option<String>,
+        /// Id of the saved profile the pane was opened from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<String>,
     },
     Split {
         /// true = side by side.
@@ -188,6 +191,22 @@ mod tests {
         assert_eq!(s.windows[0].bounds, None);
     }
 
+    /// Sessions saved before panes knew their profile still load.
+    #[test]
+    fn old_leaves_have_no_profile() {
+        let text = "[state]\n[[state.windows]]\nactive = 0\n[[state.windows.tabs]]\n[state.windows.tabs.root]\n\
+                    kind = \"leaf\"\ntitle = \"zsh\"\ncolor = [1, 2, 3]\n\
+                    [state.windows.tabs.root.launch]\ntype = \"local\"\n";
+        let s: SavedState = codec::from_str(text).unwrap();
+        let SavedPane::Leaf { profile, title, .. } = &s.windows[0].tabs[0].root else {
+            panic!("not a leaf")
+        };
+        assert_eq!(title, "zsh");
+        assert_eq!(*profile, None);
+        // And a pane without a profile writes no `profile` key.
+        assert!(!codec::to_string(&s).unwrap().contains("profile"));
+    }
+
     #[test]
     fn roundtrip() {
         let leaf = |launch| SavedPane::Leaf {
@@ -204,6 +223,13 @@ mod tests {
                 ..Default::default()
             },
             snapshot: None,
+            profile: None,
+        };
+        let with_profile = |mut p: SavedPane| {
+            if let SavedPane::Leaf { profile, .. } = &mut p {
+                *profile = Some("p-web".into());
+            }
+            p
         };
         let s = SavedState {
             windows: vec![SavedWindow {
@@ -226,7 +252,7 @@ mod tests {
                         root: SavedPane::Split {
                             row: true,
                             ratio: 0.3,
-                            a: Box::new(leaf(Launch::Ssh(SshTarget {
+                            a: Box::new(with_profile(leaf(Launch::Ssh(SshTarget {
                                 alias: Some("web".into()),
                                 host: "10.0.0.1".into(),
                                 port: 22,
@@ -241,7 +267,7 @@ mod tests {
                                 }],
                                 agent_forward: true,
                                 ..Default::default()
-                            }))),
+                            })))),
                             b: Box::new(leaf(Launch::Serial {
                                 device: "/dev/cu.x".into(),
                                 baud: 9600,
@@ -253,6 +279,7 @@ mod tests {
             }],
         };
         let text = codec::to_string(&s).unwrap();
+        assert!(text.contains("profile = \"p-web\""), "{text}");
         assert_eq!(codec::from_str::<SavedState>(&text), Some(s), "{text}");
     }
 

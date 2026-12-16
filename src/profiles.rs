@@ -440,6 +440,67 @@ impl Launch {
     }
 }
 
+/// `host`, or `host:port` when the port is not the protocol's usual one
+/// (IPv6 addresses go in brackets then).
+fn host_port(host: &str, port: u16, usual: u16) -> String {
+    if port == usual {
+        host.to_string()
+    } else if host.contains(':') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    }
+}
+
+/// `user@` in front of `rest`, unless there is no user.
+fn with_user(user: &str, rest: String) -> String {
+    if user.trim().is_empty() {
+        rest
+    } else {
+        format!("{user}@{rest}")
+    }
+}
+
+impl Launch {
+    /// Where it connects, for the status bar, tooltips and dialogs: SSH
+    /// `user@host[:port]`, Telnet `host[:port]`, serial `device · baud`,
+    /// VNC/RDP `[user@]host[:port]`, Proxmox `host[:port]` plus ` · node/VMID`
+    /// for a machine, local the shell. Usual ports are left out.
+    pub fn address(&self) -> String {
+        match self {
+            Launch::Local(o) => o
+                .shell
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(crate::settings::effective_default_shell),
+            Launch::Ssh(t) => with_user(&t.user, host_port(&t.host, t.port, 22)),
+            Launch::Telnet { host, port, .. } => host_port(host, *port, 23),
+            Launch::Serial { device, baud, .. } => format!("{device} · {baud}"),
+            Launch::Vnc(t) => with_user(&t.user, host_port(&t.host, t.port, 5900)),
+            Launch::Rdp(t) => with_user(&t.user, host_port(&t.host, t.port, 3389)),
+            Launch::Proxmox(t) => {
+                let server = host_port(&t.host, t.port, crate::proxmox::DEFAULT_PORT);
+                let machine = if t.mode == crate::proxmox::ProxmoxMode::Server || t.node.is_empty() {
+                    None
+                } else {
+                    match (t.resource, t.vmid) {
+                        (crate::proxmox::ResourceKind::Node, _) => Some(t.node.clone()),
+                        (_, Some(id)) => Some(format!("{}/{id}", t.node)),
+                        (_, None) => Some(t.node.clone()),
+                    }
+                };
+                match machine {
+                    Some(m) if t.host.is_empty() => m,
+                    Some(m) => format!("{server} · {m}"),
+                    None => server,
+                }
+            }
+        }
+    }
+}
+
 impl Profile {
     /// A blank SSH profile in `group`, ready for the editor.
     pub fn new_ssh(group: Option<String>, host: impl Into<String>) -> Self {
@@ -471,11 +532,12 @@ impl Profile {
         }
     }
 
-    /// Login script and terminal options for its tabs.
+    /// Login script, terminal options and its own id for its tabs.
     pub fn setup(&self) -> crate::session::TabSetup {
         crate::session::TabSetup {
             script: self.login_script.clone(),
             terminal: self.terminal.clone(),
+            profile_id: Some(self.id.clone()),
         }
     }
 
@@ -1502,6 +1564,109 @@ pub fn is_login_shell_bin(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn launch_addresses() {
+        let ssh = |user: &str, host: &str, port| {
+            Launch::Ssh(SshTarget {
+                user: user.into(),
+                host: host.into(),
+                port,
+                ..Default::default()
+            })
+        };
+        assert_eq!(ssh("ana", "web.lan", 22).address(), "ana@web.lan");
+        assert_eq!(ssh("ana", "web.lan", 2222).address(), "ana@web.lan:2222");
+        assert_eq!(ssh("", "10.0.0.1", 22).address(), "10.0.0.1");
+        assert_eq!(ssh("root", "fe80::1", 2200).address(), "root@[fe80::1]:2200");
+
+        let telnet = |port| Launch::Telnet {
+            host: "router".into(),
+            port,
+            options: Default::default(),
+            gateway: None,
+        };
+        assert_eq!(telnet(23).address(), "router");
+        assert_eq!(telnet(2323).address(), "router:2323");
+
+        let serial = Launch::Serial {
+            device: "/dev/cu.usbserial".into(),
+            baud: 115_200,
+            options: Default::default(),
+        };
+        assert_eq!(serial.address(), "/dev/cu.usbserial · 115200");
+
+        let vnc = |user: &str, port| {
+            Launch::Vnc(crate::vnc_client::VncTarget {
+                host: "mac.lan".into(),
+                port,
+                user: user.into(),
+                keychain_id: None,
+                name: None,
+                options: Default::default(),
+                gateway: None,
+            })
+        };
+        assert_eq!(vnc("", 5900).address(), "mac.lan");
+        assert_eq!(vnc("ana", 5901).address(), "ana@mac.lan:5901");
+
+        let rdp = |user: &str, port| {
+            Launch::Rdp(crate::rdp_client::RdpTarget {
+                host: "win.lan".into(),
+                port,
+                user: user.into(),
+                domain: String::new(),
+                keychain_id: None,
+                name: None,
+                options: Default::default(),
+                gateway: None,
+            })
+        };
+        assert_eq!(rdp("admin", 3389).address(), "admin@win.lan");
+        assert_eq!(rdp("", 3390).address(), "win.lan:3390");
+
+        use crate::proxmox::{ProxmoxMode, ProxmoxTarget, ResourceKind};
+        let pve = |mode, port, node: &str, resource, vmid| {
+            Launch::Proxmox(ProxmoxTarget {
+                mode,
+                host: "pve.lan".into(),
+                port,
+                node: node.into(),
+                resource,
+                vmid,
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            pve(ProxmoxMode::Server, 8006, "", ResourceKind::Qemu, None).address(),
+            "pve.lan"
+        );
+        assert_eq!(
+            pve(ProxmoxMode::Server, 8443, "pve1", ResourceKind::Qemu, Some(101)).address(),
+            "pve.lan:8443"
+        );
+        assert_eq!(
+            pve(ProxmoxMode::Machine, 8006, "pve1", ResourceKind::Qemu, Some(101)).address(),
+            "pve.lan · pve1/101"
+        );
+        assert_eq!(
+            pve(ProxmoxMode::Machine, 8006, "pve1", ResourceKind::Node, None).address(),
+            "pve.lan · pve1"
+        );
+
+        let local = |shell: Option<&str>| {
+            Launch::Local(LocalOpts {
+                shell: shell.map(str::to_string),
+                ..Default::default()
+            })
+        };
+        assert_eq!(
+            local(Some("/opt/homebrew/bin/fish")).address(),
+            "/opt/homebrew/bin/fish"
+        );
+        assert_eq!(local(None).address(), crate::settings::effective_default_shell());
+        assert_eq!(local(Some("  ")).address(), crate::settings::effective_default_shell());
+    }
 
     #[test]
     fn roundtrip_all_kinds() {

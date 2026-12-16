@@ -387,13 +387,15 @@ pub fn connect_session_with_snapshot(
     session.serial_break = Some(break_tx);
 
     let link = session.link.clone();
+    let down = session.down.clone();
     std::thread::spawn(move || {
-        use crate::session::{LINK_CONNECTING, LINK_DOWN, set_link};
+        use crate::session::{DownInfo, DownWait, LINK_CONNECTING, LINK_DOWN, set_down, set_down_wait, set_link};
         let say = |s: String| {
             let _ = screen_tx.send(s.replace('\n', "\r\n").into_bytes());
         };
         loop {
             set_link(&link, LINK_CONNECTING);
+            set_down(&down, None);
             let Some(e) = run_once(&device, baud, &opts, &screen_tx, &keys_rx, &break_rx, &link, &say) else {
                 break;
             };
@@ -404,7 +406,10 @@ pub fn connect_session_with_snapshot(
             // mid-session starts on a fresh line; a failed open is line one.
             let was_up = link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
             set_link(&link, LINK_DOWN);
-            if opts.auto_reopen && (was_up || !std::path::Path::new(&device).exists()) {
+            let reopen = opts.auto_reopen && (was_up || !std::path::Path::new(&device).exists());
+            let wait = if reopen { DownWait::Device } else { DownWait::Choice };
+            set_down(&down, Some(DownInfo::new(&e, was_up, wait)));
+            if reopen {
                 say(format!(
                     "{}\x1b[31m{e}\x1b[0m\n\x1b[2m{}\x1b[0m\n",
                     if was_up { "\n" } else { "" },
@@ -416,7 +421,7 @@ pub fn connect_session_with_snapshot(
                 match wait_for_device(&device, &keys_rx) {
                     Some(true) => continue,
                     None => break,
-                    Some(false) => {}
+                    Some(false) => set_down_wait(&down, DownWait::Choice),
                 }
             } else {
                 say(format!("{}\x1b[31m{e}\x1b[0m\n", if was_up { "\n" } else { "" },));

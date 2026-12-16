@@ -358,13 +358,15 @@ pub fn connect_session_with_snapshot(
     });
 
     let link = session.link.clone();
+    let down = session.down.clone();
     std::thread::spawn(move || {
-        use crate::session::{LINK_CONNECTING, LINK_DOWN, set_link};
+        use crate::session::{DownInfo, DownWait, LINK_CONNECTING, LINK_DOWN, set_down, set_down_wait, set_link};
         let say = |s: String| {
             let _ = screen_tx.send(s.replace('\n', "\r\n").into_bytes());
         };
         loop {
             set_link(&link, LINK_CONNECTING);
+            set_down(&down, None);
             let failure = run_once(
                 &host,
                 port,
@@ -384,8 +386,11 @@ pub fn connect_session_with_snapshot(
             }
             let was_up = link.load(std::sync::atomic::Ordering::Relaxed) == crate::session::LINK_UP;
             set_link(&link, LINK_DOWN);
+            let auto = was_up && opts.auto_reconnect;
+            let wait = if auto { DownWait::AutoRetry } else { DownWait::Choice };
+            set_down(&down, Some(DownInfo::new(&e, was_up, wait)));
             say(format!("\n\x1b[31m{e}\x1b[0m\n"));
-            if was_up && opts.auto_reconnect {
+            if auto {
                 say(format!(
                     "\x1b[2m{}\x1b[0m\n",
                     crate::i18n::tr(crate::session::AUTO_RECONNECT_HINT)
@@ -394,6 +399,7 @@ pub fn connect_session_with_snapshot(
                     say("\n".into());
                     continue;
                 }
+                set_down_wait(&down, DownWait::Choice);
             }
             say(format!(
                 "\x1b[2m{}\x1b[0m\n",

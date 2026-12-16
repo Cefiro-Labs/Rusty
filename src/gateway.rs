@@ -316,6 +316,39 @@ impl Gateway {
         path
     }
 
+    /// Every gateway a connection crosses, outermost first (the one nearest
+    /// the Mac, reached directly), ending with this one, which the target is
+    /// reached from. Walks the `via` chain filled by `Store::gateway_chain`.
+    pub fn hops(&self) -> Vec<&Gateway> {
+        let mut hops = vec![self];
+        let mut cur = self;
+        while let Some(next) = cur.via.as_deref() {
+            // A chain longer than any tree could build is a cycle: stop.
+            if hops.len() > 64 {
+                break;
+            }
+            hops.push(next);
+            cur = next;
+        }
+        hops.reverse();
+        hops
+    }
+
+    /// The route as text, e.g. `Office VPN → Bastion` (see [`Gateway::hops`]).
+    pub fn route_label(&self) -> String {
+        self.hops()
+            .iter()
+            .map(|g| {
+                if g.name.trim().is_empty() {
+                    g.id.as_str()
+                } else {
+                    g.name.as_str()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" → ")
+    }
+
     /// Prefix of this gateway's entries in `rdp_known_hosts`.
     pub fn rdp_key_prefix(&self) -> String {
         format!("gw/{}/", self.file_id())
@@ -561,6 +594,29 @@ pub(crate) mod testing {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn hops_go_from_the_mac_outwards() {
+        let named = |id: &str, name: &str, via: Option<Gateway>| Gateway {
+            id: id.into(),
+            name: name.into(),
+            via: via.map(Box::new),
+            ..testing::socks5_gateway(1)
+        };
+        let alone = named("gw1", "VPN", None);
+        assert_eq!(alone.hops().len(), 1);
+        assert_eq!(alone.route_label(), "VPN");
+
+        // The profile goes out through "Bastión", reached through "VPN".
+        let inner = named("gw2", "Bastión", Some(named("gw1", "VPN", None)));
+        let ids: Vec<&str> = inner.hops().iter().map(|g| g.id.as_str()).collect();
+        assert_eq!(ids, ["gw1", "gw2"]);
+        assert_eq!(inner.route_label(), "VPN → Bastión");
+
+        let three = named("gw3", "", Some(inner));
+        assert_eq!(three.route_label(), "VPN → Bastión → gw3");
+        assert_eq!(Gateway::missing("gw9").route_label(), "gw9");
+    }
 
     #[test]
     fn toml_roundtrip_and_paths() {

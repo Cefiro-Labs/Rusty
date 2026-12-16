@@ -41,14 +41,18 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
 
 1. `main.rs` carga ajustes, registra atajos y menús, y abre las ventanas (restaurando la
    sesión guardada).
-2. `workspace.rs` es el contenido de una ventana: barra de pestañas, árbol de paneles
-   divididos, barra lateral, panel SFTP y modales. También guarda/restaura la sesión.
+2. `workspace.rs` es el contenido de una ventana: barra superior (pestañas y herramientas del
+   panel activo con sus menús), árbol de paneles divididos (con una fila de título por panel),
+   barra de estado del panel con foco, barra lateral, panel SFTP y modales. También
+   guarda/restaura la sesión.
 3. Cada panel es un `TerminalView` (o una vista de escritorio remoto) que dibuja un
    `Session`.
 4. `session.rs` define `Session`: una instancia de `vt::Terminal` (`libghostty-vt`) alimentada por un flujo de
    bytes de algún backend. Hilos lector/escritor comunican con la UI mediante canales
    `flume` (`SessionEvent` hacia la UI, `BackendMsg` hacia el backend). El estado de
-   conexión es un `Link` (`AtomicU8`: `LINK_CONNECTING`, `LINK_UP`, `LINK_DOWN`).
+   conexión es un `Link` (`AtomicU8`: `LINK_CONNECTING`, `LINK_UP`, `LINK_DOWN`) y, mientras
+   está caído, un `DownInfo` (`Session::down_info()`) con el motivo y lo que espera el
+   backend.
 5. Cada backend expone `connect_session(...) -> Session`: `ssh.rs`, `telnet.rs`,
    `serial.rs`, `rdp_client.rs`, `vnc_client.rs`; el shell local (PTY con
    `portable-pty`) está en `session.rs`.
@@ -60,39 +64,43 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
 | Módulo | Qué hace |
 |---|---|
 | `main.rs` | Arranque, menús de la app, fuentes del sistema |
-| `workspace.rs` | Ventana: pestañas, divisiones, paneles, modales, guardar/restaurar sesión |
-| `terminal_view.rs` | Dibuja un `Session`; teclado, ratón, scroll, búsqueda, enlaces |
+| `workspace.rs` | Ventana: barra superior y sus menús (dividir, «⋯» de la sesión, ruta), pestañas, divisiones con filas de título, barra de estado del panel con foco, bienvenida, modales, guardar/restaurar sesión; marcas de sesiones abiertas para la barra lateral (`OpenSessions`) |
+| `session_details.rs` | Hoja «Detalles de la sesión» (⌘I) de un panel: destino, ruta desde este Mac por sus gateways, estado, entrada, carpeta y perfil; copiar dirección |
+| `terminal_view.rs` | Dibuja un `Session`; teclado, ratón, scroll, búsqueda, enlaces; banda de incidencia cuando cae la conexión, barra del escritorio remoto y su modo solo ver; `PaneStatus` para la barra de estado |
 | `vt/` | Wrapper Rust seguro sobre `libghostty-vt` (C ABI 1.0, enlace estático vía `build.rs`): terminal, `RenderState`, búsqueda, selección, encoders de teclado/ratón y Kitty Graphics |
-| `session.rs` | `Session`, PTY local, eventos, reconexión, integración Zmodem/scripts/log |
+| `session.rs` | `Session`, PTY local, eventos, reconexión (`Link` y `DownInfo`: por qué cayó y qué espera), integración Zmodem/scripts/log |
 | `shell_integration.rs` | Integración automática de shell local (`zsh`, `bash`, `fish`) con OSC 7 y OSC 133 |
 | `secure_input.rs` | Entrada segura de macOS (`EnableSecureEventInput`/`DisableSecureEventInput`) balanceada |
 | `keys.rs` | Pulsaciones gpui → bytes de terminal (xterm, Option como Meta) |
 | `ssh.rs` | Cliente russh: autenticación, known_hosts, certificados, ProxyJump, runtime tokio |
 | `ssh_config.rs` | Lector mínimo de `~/.ssh/config` (Host, comodines, Include) |
-| `forward.rs` / `forwards_dialog.rs` | Redirecciones -L/-R/-D y su diálogo en vivo |
+| `forward.rs` / `forwards_dialog.rs` | Redirecciones -L/-R/-D (cada una sabe si viene de la conexión o se añadió en la pestaña) y su diálogo en vivo |
 | `proxy.rs` | SOCKS5, HTTP CONNECT y ProxyCommand |
-| `gateway.rs` / `gateway_dialog.rs` | Gateways (proxy, salto SSH o VPN en la micro-VM) por los que salen perfiles y carpetas; `connect()` da el flujo a cada backend; known_hosts por gateway |
+| `gateway.rs` / `gateway_dialog.rs` | Gateways (proxy, salto SSH o VPN en la micro-VM) por los que salen perfiles y carpetas; `connect()` da el flujo a cada backend; `hops()`/`route_label()` dan la ruta («VPN → Bastión»); known_hosts por gateway; editor con páginas, ruta y, en una VPN guardada, sus registros |
 | `vmd.rs` | Gateways VPN: arranca el daemon `rusty --vmd` (crate `vm/vmm`), levanta el túnel con la configuración del Llavero y abre flujos dentro; estados para la barra lateral |
+| `saml.rs` | Inicio de sesión SAML de los gateways VPN en el navegador del Mac (FortiGate, Cisco AnyConnect) |
+| `logs_dialog.rs` | Registros de la VM de gateways: uno por túnel con su estado, y los del daemon, la consola y la red |
 | `x11.rs` | Reenvío X11 hacia XQuartz |
-| `sftp_panel.rs` | Panel SFTP lateral que reutiliza la conexión SSH de la pestaña |
+| `sftp_panel.rs` | Panel SFTP lateral que reutiliza la conexión SSH de la pestaña: cabecera con cierre, ruta, acciones, barra de selección y transferencias fijas al pie con su host |
 | `telnet.rs` | Cliente Telnet (ECHO, SGA, NAWS, TERMINAL-TYPE) |
 | `serial.rs` | Puerto serie (termios en crudo), vista hex, BREAK |
 | `rdp_client.rs` | RDP con IronRDP (TLS + NLA, sonido, portapapeles, unidades) |
 | `vnc_client.rs` | VNC con vnc-rs (contraseña VNC o ARD) |
-| `remote.rs` | Piezas comunes RDP/VNC: framebuffer, entrada, tablas de teclas |
+| `proxmox.rs` / `proxmox_view.rs` | Proxmox VE: API, consolas noVNC y `termproxy`, TOFU por gateway; Dashboard de servidor/clúster con filtros fijos y una acción visible por máquina (el resto en «⋯», energía con confirmación) |
+| `remote.rs` | Piezas comunes RDP/VNC: framebuffer, entrada (y qué deja pasar el modo solo ver), tablas de teclas |
 | `zmodem.rs` | `sz`/`rz` sobre el hilo lector de la sesión |
 | `script.rs` | Scripts de inicio «espera → escribe» |
 | `term_options.rs` | Opciones de terminal por perfil (tema, fuente, log, campana…) |
 | `profiles.rs` | Perfiles, carpetas y gateways en `~/.config/rusty/profiles.toml`; carpetas y gateways son contenedores del árbol, y una conexión sale por la cadena de gateways que tiene encima (`gateway_chain`) |
-| `profile_editor.rs` | Editor modal de perfiles (el archivo más grande) |
-| `sidebar.rs` | Barra lateral de perfiles y hosts de `~/.ssh/config` |
-| `settings.rs` / `settings_dialog.rs` | Ajustes globales (`settings.toml`) y su hoja ⌘, |
+| `profile_editor.rs` | Editor modal de perfiles (el archivo más grande): rail de secciones según el protocolo, selector de protocolo, ruta heredada, validación que salta al campo; también el diálogo de carpetas |
+| `sidebar.rs` | Barra lateral de perfiles y hosts de `~/.ssh/config`: filas compactas o detalladas (`sidebar_compact`), marcas de sesión abierta/activa de su ventana (`OpenSessions`), conexión rápida en la búsqueda y pie con botón de creación y Ajustes |
+| `settings.rs` / `settings_dialog.rs` | Ajustes globales (`settings.toml`) y su hoja ⌘, (con vista previa del terminal en Apariencia y Tipografía) |
 | `state.rs` | Ventanas/pestañas abiertas en `~/.config/rusty/session.toml` |
 | `config.rs` | `config.toml` antiguo, importado una vez a `profiles.toml` |
 | `keychain.rs` | Contraseñas en el Llavero (servicio «Rusty», cuenta = id del perfil) |
 | `cert_store.rs` | Certificados de cliente del Llavero de macOS (FNMT…) exportados para las VPN de la VM |
-| `theme.rs` / `gradients.rs` | Temas de color y fondos de gradiente animados |
-| `ui.rs`, `menu.rs`, `text_input.rs`, `icons.rs` | Primitivas de UI, menús contextuales, campo de texto, iconos SVG |
+| `theme.rs` / `gradients.rs` | Temas de color y fondos de gradiente animados; tokens de la interfaz (`chrome_bg`, `surface_elevated`, `hairline`, `accent_text`, `on_accent`…) |
+| `ui.rs`, `menu.rs`, `text_input.rs`, `icons.rs` | Primitivas de UI (botones, hojas con `sheet_title_bar`/`nav_rail`/`error_bar`/`sheet_footer`, `status_dot`…), menús contextuales (iconos, marcas, rótulos; `context_menu_at` los ancla a un botón), campo de texto (con icono opcional y hueco para controles superpuestos), iconos SVG |
 | `i18n.rs` | Idioma de la interfaz: macro `tr!`, traducciones de `locales/*.toml` |
 | `ssh_tests.rs` | Test e2e con un servidor SSH/SFTP russh en localhost (`#[cfg(test)]`) |
 
@@ -125,7 +133,14 @@ shell se guardan en `~/Library/Application Support/Rusty/`.
   `TelnetOptions`) o en `term_options.rs` si son comunes, UI en `profile_editor.rs`, y
   documentarlas en el README.
 - Un backend nuevo sigue el patrón `connect_session(...) -> Session`, informa su estado con
-  `session::set_link` y usa `RECONNECT_HINT`/`wait_reconnect_choice` para reconectar.
+  `session::set_link` y usa `RECONNECT_HINT`/`wait_reconnect_choice` para reconectar. Además
+  dice por qué cae el enlace: justo tras `set_link(LINK_DOWN)` y antes de imprimir el error,
+  `session::set_down(&down, Some(DownInfo::new(motivo, was_up, espera)))` sobre
+  `session.down`, donde `DownWait` es `Choice` (R/Intro o Esc), `AutoRetry` (cuenta atrás de
+  `AUTO_RECONNECT_HINT`) o `Device` (serie esperando al dispositivo); `set_down_wait` lo pasa
+  a `Choice` si se cancela la espera, y `set_down(&down, None)` lo limpia en cada
+  `LINK_CONNECTING`. No lo pone al cerrarse limpiamente. La banda de incidencia del panel y
+  sus botones dependen de ello.
 - Tests unitarios en un `mod tests` al final de cada módulo; los e2e levantan servidores
   reales en localhost en vez de usar mocks.
 - Formato con `cargo fmt` antes de hacer commit.
@@ -135,8 +150,9 @@ shell se guardan en `~/Library/Application Support/Rusty/`.
 Antes de entregar un cambio de UI, ábrelo en la app (`cargo run --release`) y recorre cada
 pestaña y cada modo; que compile y pasen los tests no basta. Comprueba:
 
-- **Errores visibles**: el mensaje de error va en una barra fija sobre el pie del diálogo,
-  fuera del cuerpo con scroll, y al validar se salta a la pestaña del campo que falla.
+- **Errores visibles**: el mensaje de error va en `ui::error_bar`, fijo sobre el pie del
+  diálogo y fuera del cuerpo con scroll, y al validar se salta a la sección del campo que
+  falla y se enfoca ese campo.
 - **Estados coherentes en cualquier orden**: importar archivos en otro orden, cambiar de
   modo o reabrir un elemento guardado debe dejar etiquetas, placeholders y avisos correctos.
   Lo que se rellena solo (p. ej. la contraseña de un `.p12` exportado) no debe poder romperse
@@ -147,10 +163,19 @@ pestaña y cada modo; que compile y pasen los tests no basta. Comprueba:
   si hay muchos elementos; Escape/clic fuera para cerrar; datos útiles (p. ej. caducidad).
   Toda acción tiene su contraria (Usar → Quitar), y los controles se desactivan mientras
   hay una tarea en curso (exportar, cargar, guardar).
-- **Coherencia con `ProfileEditor`**: cada pestaña dentro de `section(...)`, mismos estilos
-  de botón para la misma jerarquía, contadores en las pestañas, el scroll vuelve arriba al
-  cambiar de pestaña (clave del cuerpo por pestaña) y la cabecera cabe en una fila.
-- **Confirmación**: las acciones sin efecto visible (copiar…) muestran un aviso breve.
+- **Coherencia con `ProfileEditor`**: hoja `ui::sheet_frame` con `ui::sheet_title_bar` (icono,
+  título y `ui::sheet_close_btn`; en un editor, la × pasa por el mismo aviso de cambios sin
+  guardar que Cancelar y Esc), las secciones en un rail a la izquierda
+  (`ui::nav_rail`/`ui::nav_item`) con contadores y solo las que aplican, y pie
+  `ui::sheet_footer`; así son también Ajustes y el editor de gateways. Cada sección dentro de
+  `section(...)`, mismos estilos de botón para la misma jerarquía, el scroll vuelve arriba al
+  cambiar de sección (clave del cuerpo por sección) y la cabecera cabe en una fila.
+- **Colores del tema**: nada de colores fijos. Usa los tokens de `theme.rs` (`chrome_bg`,
+  `surface_elevated`, `surface_input`, `hairline`, `accent_text`, `on_accent`) y
+  `t.ansi[2]`/`[3]`/`[1]` para ok/aviso/error, y compruébalo en temas claros, de gradiente y
+  con opacidad < 1.
+- **Confirmación**: las acciones sin efecto visible (copiar…) muestran un aviso breve
+  (`ui::notice_pill` o la etiqueta del botón, p. ej. «¡Copiado!»).
 
 ## VM de gateways (`vm/`)
 

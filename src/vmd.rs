@@ -782,7 +782,9 @@ fn bring_up(gw: &Gateway, tty: &Tty) -> Result<String, String> {
 /// menu): shows the progress, asks for OTP codes, and closes itself once the
 /// VPN is up.
 pub fn console_session(gw: Gateway) -> crate::session::Session {
-    use crate::session::{GridSize, LINK_CONNECTING, LINK_DOWN, LINK_UP, Resizer, Session, set_link};
+    use crate::session::{
+        DownInfo, DownWait, GridSize, LINK_CONNECTING, LINK_DOWN, LINK_UP, Resizer, Session, set_down, set_link,
+    };
     struct NoResize;
     impl Resizer for NoResize {
         fn resize(&self, _: GridSize, _: u16, _: u16) {}
@@ -800,11 +802,13 @@ pub fn console_session(gw: Gateway) -> crate::session::Session {
     );
     session.transient = true;
     let link = session.link.clone();
+    let down = session.down.clone();
     let tty = Tty::new(screen_tx, keys_rx.clone());
     session.secret_prompt = tty.secret_prompt.clone();
     std::thread::spawn(move || {
         loop {
             set_link(&link, LINK_CONNECTING);
+            set_down(&down, None);
             match bring_up(&gw, &tty) {
                 Ok(_) => {
                     set_link(&link, LINK_UP);
@@ -821,6 +825,7 @@ pub fn console_session(gw: Gateway) -> crate::session::Session {
                         break;
                     }
                     set_link(&link, LINK_DOWN);
+                    set_down(&down, Some(DownInfo::new(&e, false, DownWait::Choice)));
                     tty.error(&e);
                     tty.info(crate::i18n::tr(crate::session::RECONNECT_HINT));
                     if !crate::session::wait_reconnect_choice(&keys_rx) {

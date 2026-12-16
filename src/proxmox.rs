@@ -475,22 +475,24 @@ pub fn connect_session_with_snapshot(target: ProxmoxTarget, snapshot: Option<&[u
     let (remote, input) = Remote::new(session.waker());
     {
         let o = &target.vnc_options;
-        remote
-            .offer_clipboard
-            .store(o.clipboard.to_remote() && !o.view_only, Ordering::Relaxed);
+        // Only while not watching only: the view checks `view_only` live.
+        remote.offer_clipboard.store(o.clipboard.to_remote(), Ordering::Relaxed);
         remote.cmd_as_ctrl.store(o.cmd_as_ctrl, Ordering::Relaxed);
         remote.actual_size.store(o.actual_size, Ordering::Relaxed);
         remote.view_only.store(o.view_only, Ordering::Relaxed);
     }
     session.remote = Some(remote.clone());
     session.link = remote.link.clone();
+    let down = session.down.clone();
     let tty = Tty::new(screen_tx.clone(), keys_rx.clone());
     session.secret_prompt = tty.secret_prompt.clone();
 
     runtime().spawn(async move {
+        use crate::session::{DownInfo, DownWait, set_down, set_down_wait};
         let mut last_size = GridSize { cols: 80, rows: 24 };
         loop {
             crate::session::set_link(&remote.link, crate::session::LINK_CONNECTING);
+            set_down(&down, None);
             while let Ok(sz) = resize_rx.try_recv() {
                 last_size = sz;
             }
@@ -528,12 +530,16 @@ pub fn connect_session_with_snapshot(target: ProxmoxTarget, snapshot: Option<&[u
                 Err(e) => format!("{e:#}"),
             };
             crate::session::set_link(&remote.link, crate::session::LINK_DOWN);
+            let auto = was_up && target.vnc_options.auto_reconnect;
+            let wait = if auto { DownWait::AutoRetry } else { DownWait::Choice };
+            set_down(&down, Some(DownInfo::new(&why, was_up, wait)));
             tty.error(&format!("\n{why}"));
-            if was_up && target.vnc_options.auto_reconnect {
+            if auto {
                 tty.info(crate::i18n::tr(crate::session::AUTO_RECONNECT_HINT));
                 if crate::session::auto_reconnect_countdown(&tty.keys).await {
                     continue;
                 }
+                set_down_wait(&down, DownWait::Choice);
             }
             tty.info(crate::i18n::tr(crate::session::RECONNECT_HINT));
             if !crate::session::wait_reconnect_choice_async(&tty.keys).await {

@@ -169,6 +169,12 @@ pub struct Settings {
     /// Interface language code (`en`, `es`); empty means English.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub language: String,
+    /// One-line rows in the sidebar tree; off shows the address under each name.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub sidebar_compact: bool,
+    /// Status bar under the panes (focused pane's link, address, route…).
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub show_status_bar: bool,
 }
 
 impl Default for Settings {
@@ -209,6 +215,8 @@ impl Default for Settings {
             vm_cpus: 2,
             vm_memory_mib: 512,
             language: String::new(),
+            sidebar_compact: true,
+            show_status_bar: true,
         }
     }
 }
@@ -426,5 +434,30 @@ mod tests {
                 .right_click,
             RightClick::Menu
         );
+    }
+
+    /// The sidebar density and the status bar are on unless turned off, and
+    /// only a change from that default is written to the file.
+    #[test]
+    fn sidebar_compact_and_status_bar_default_on() {
+        let def = Settings::default();
+        assert!(def.sidebar_compact && def.show_status_bar);
+        let old: Settings = toml::from_str("font_size = 14.0").unwrap();
+        assert!(old.sidebar_compact && old.show_status_bar);
+
+        let text = toml::to_string_pretty(&def).unwrap();
+        assert!(
+            !text.contains("sidebar_compact") && !text.contains("show_status_bar"),
+            "{text}"
+        );
+
+        let off = Settings {
+            sidebar_compact: false,
+            show_status_bar: false,
+            ..Settings::default()
+        };
+        let text = toml::to_string_pretty(&off).unwrap();
+        assert!(text.contains("sidebar_compact = false") && text.contains("show_status_bar = false"));
+        assert_eq!(toml::from_str::<Settings>(&text).unwrap(), off);
     }
 }
