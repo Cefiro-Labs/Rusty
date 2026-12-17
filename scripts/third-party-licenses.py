@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Write the license notices of every crate linked into the `rusty` binary.
+"""Write the license notices of every crate linked into the `cefiro-terminal` binary.
 
 Walks `cargo metadata` from the root package through normal (not dev or build)
 dependencies for the macOS target, and prints, for each crate, its license
@@ -49,11 +49,11 @@ def main() -> None:
 
     out = sys.stdout
     printed = {}
-    out.write("Rusty — third-party software\n\n")
-    out.write("The rusty binary statically links the following open source components.\n\n")
+    out.write("Cefiro Terminal — third-party software\n\n")
+    out.write("The cefiro-terminal binary statically links the following open source components.\n\n")
     for pid in sorted(seen, key=lambda i: (packages[i]["name"], packages[i]["version"])):
         p = packages[pid]
-        if p["name"] in ("rusty", "rusty-vmm"):
+        if p["name"] in ("cefiro-terminal", "cefiro-terminal-vmm"):
             continue
         out.write("=" * 80 + "\n")
         out.write(f"{p['name']} {p['version']} — {p.get('license') or 'see files below'}\n")

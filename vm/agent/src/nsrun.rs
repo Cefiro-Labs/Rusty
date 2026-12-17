@@ -1,24 +1,24 @@
-//! `rusty-agent nsrun [--dir DIR] NETNS -- ARGV…`: runs a VPN client inside a gateway.
+//! `cefiro-terminal-vm-agent nsrun [--dir DIR] NETNS -- ARGV…`: runs a VPN client inside a gateway.
 //!
 //! Joins the gateway's network namespace and creates private mount and PID
 //! namespaces, so the client gets its own `/etc` (an overlay), `/run`, `/tmp`,
-//! and `/var/lib/rusty` (only its own state dir when `--dir` is given), and
+//! and `/var/lib/cefiro-terminal` (only its own state dir when `--dir` is given), and
 //! everything it starts dies with it.
 //! The process forks: the child is PID 1 of the new PID namespace and execs
 //! the client; the parent waits, forwarding signals and the exit code.
 //!
-//! `rusty-agent ovpn-up` / `ovpn-down` are OpenVPN's hooks: they write the DNS
+//! `cefiro-terminal-vm-agent ovpn-up` / `ovpn-down` are OpenVPN's hooks: they write the DNS
 //! servers pushed by the server (`foreign_option_N=dhcp-option DNS …`) to the
-//! gateway's private `/run/rusty-dns` (leaving `/etc/resolv.conf` intact so
+//! gateway's private `/run/cefiro-terminal-dns` (leaving `/etc/resolv.conf` intact so
 //! OpenVPN can re-resolve its server hostname on reconnect) and mark the tunnel
-//! up/down via `/run/rusty-vpn-up`.
+//! up/down via `/run/cefiro-terminal-vpn-up`.
 
 use crate::util::{self, check, cstr, mount};
 use std::path::Path;
 use std::sync::atomic::{AtomicI32, Ordering};
 
-pub const UP_MARKER: &str = "/run/rusty-vpn-up";
-pub const DNS_FILE: &str = "/run/rusty-dns";
+pub const UP_MARKER: &str = "/run/cefiro-terminal-vpn-up";
+pub const DNS_FILE: &str = "/run/cefiro-terminal-dns";
 
 static CHILD: AtomicI32 = AtomicI32::new(0);
 
@@ -35,10 +35,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         _ => (None, args),
     };
     let [netns, dashdash, argv @ ..] = rest else {
-        return Err("usage: rusty-agent nsrun [--dir DIR] NETNS -- COMMAND…".into());
+        return Err("usage: cefiro-terminal-vm-agent nsrun [--dir DIR] NETNS -- COMMAND…".into());
     };
     if dashdash != "--" || argv.is_empty() {
-        return Err("usage: rusty-agent nsrun [--dir DIR] NETNS -- COMMAND…".into());
+        return Err("usage: cefiro-terminal-vm-agent nsrun [--dir DIR] NETNS -- COMMAND…".into());
     }
     util::enter_netns(netns)?;
     check(
@@ -48,7 +48,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     // Mounts made from now on must not propagate back to the VM.
     mount("none", "/", "", libc::MS_REC | libc::MS_PRIVATE, None)?;
     private_etc()?;
-    // Pid files, control sockets (pppd, charon) and rusty-dns/marker live here.
+    // Pid files, control sockets (pppd, charon) and cefiro-terminal-dns/marker live here.
     mount(
         "tmpfs",
         "/run",
@@ -81,7 +81,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             unsafe { libc::execvp(ptrs[0], ptrs.as_ptr()) };
             Err(format!("{}: {}", argv[0], std::io::Error::last_os_error()))
         })();
-        eprintln!("rusty-agent nsrun: {}", r.unwrap_err());
+        eprintln!("cefiro-terminal-vm-agent nsrun: {}", r.unwrap_err());
         unsafe { libc::_exit(127) };
     }
     CHILD.store(pid, Ordering::Relaxed);
@@ -129,11 +129,11 @@ fn private_etc() -> Result<(), String> {
         0,
         Some("lowerdir=/etc,upperdir=/mnt/etc,workdir=/mnt/work"),
     )?;
-    let _ = std::fs::remove_file("/etc/rusty-vpn-up");
+    let _ = std::fs::remove_file("/etc/cefiro-terminal-vpn-up");
     Ok(())
 }
 
-/// Gives the gateway private `/tmp`, `/var/tmp` and `/var/lib/rusty` containing
+/// Gives the gateway private `/tmp`, `/var/tmp` and `/var/lib/cefiro-terminal` containing
 /// ONLY its own state directory `gw_dir`, hiding other gateways' credentials.
 fn isolate_state_dirs(gw_dir: &str) -> Result<(), String> {
     mount(
@@ -152,7 +152,7 @@ fn isolate_state_dirs(gw_dir: &str) -> Result<(), String> {
             Some("mode=1777,size=8m"),
         )?;
     }
-    if Path::new("/var/lib/rusty").exists() {
+    if Path::new("/var/lib/cefiro-terminal").exists() {
         let has_dir = Path::new(gw_dir).exists();
         if has_dir {
             std::fs::create_dir_all("/mnt/gw").map_err(|e| format!("/mnt/gw: {e}"))?;
@@ -160,7 +160,7 @@ fn isolate_state_dirs(gw_dir: &str) -> Result<(), String> {
         }
         mount(
             "tmpfs",
-            "/var/lib/rusty",
+            "/var/lib/cefiro-terminal",
             "tmpfs",
             libc::MS_NOSUID | libc::MS_NODEV,
             Some("mode=0700,size=4m"),
@@ -202,7 +202,9 @@ fn pushed_dns_and_domains(vars: impl Iterator<Item = (String, String)>) -> (Vec<
                 for dom in w {
                     let dom = dom.trim_matches('.');
                     if !dom.is_empty()
-                        && dom.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                        && dom
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
                         && !domains.iter().any(|d: &String| d.eq_ignore_ascii_case(dom))
                     {
                         domains.push(dom.to_string());
@@ -231,14 +233,14 @@ pub fn ovpn_up() -> Result<(), String> {
     } else {
         servers.join(", ")
     };
-    println!("rusty-agent: {}", msg!("tunnel up, DNS: {dns}"));
+    println!("cefiro-terminal-vm-agent: {}", msg!("tunnel up, DNS: {dns}"));
     Ok(())
 }
 
 pub fn ovpn_down() -> Result<(), String> {
     let _ = std::fs::remove_file(UP_MARKER);
     let _ = std::fs::remove_file(DNS_FILE);
-    println!("rusty-agent: {}", msg!("OpenVPN tunnel closed"));
+    println!("cefiro-terminal-vm-agent: {}", msg!("OpenVPN tunnel closed"));
     Ok(())
 }
 

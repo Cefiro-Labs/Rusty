@@ -6,8 +6,8 @@
 //! boots. The uplink (`eth0`, served by gvproxy on the host) is configured
 //! statically from the kernel command line:
 //!
-//! - `rusty.ip=192.168.127.2/24`, `rusty.gw=192.168.127.1`, `rusty.dns=192.168.127.1`
-//! - `rusty.listen=vsock:1024` (or `tcp:0.0.0.0:1024` to test under QEMU)
+//! - `cefiro-terminal.ip=192.168.127.2/24`, `cefiro-terminal.gw=192.168.127.1`, `cefiro-terminal.dns=192.168.127.1`
+//! - `cefiro-terminal.listen=vsock:1024` (or `tcp:0.0.0.0:1024` to test under QEMU)
 
 use crate::gateway;
 use crate::util::{mount, run};
@@ -20,7 +20,7 @@ pub fn run_as_init() -> Result<(), String> {
     if let Err(e) = setup() {
         // Fail closed: never expose the control server without root firewall rules.
         println!(
-            "rusty-agent: {}",
+            "cefiro-terminal-vm-agent: {}",
             msg!("fatal error while starting: {e}; shutting down")
         );
         std::thread::sleep(Duration::from_secs(1));
@@ -33,17 +33,17 @@ pub fn run_as_init() -> Result<(), String> {
     let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let params = parse_cmdline(&cmdline);
     let listen = params
-        .get("rusty.listen")
+        .get("cefiro-terminal.listen")
         .cloned()
         .unwrap_or_else(|| "vsock:1024".into());
-    if params.get("rusty.allow_exec").is_some_and(|v| v == "1") {
+    if params.get("cefiro-terminal.allow_exec").is_some_and(|v| v == "1") {
         crate::server::set_allow_exec(true);
     }
 
     let pid = unsafe { libc::fork() };
     if pid < 0 {
         let e = std::io::Error::last_os_error();
-        println!("rusty-agent: {}", msg!("fork failed: {e}; shutting down"));
+        println!("cefiro-terminal-vm-agent: {}", msg!("fork failed: {e}; shutting down"));
         unsafe {
             libc::sync();
             libc::reboot(libc::RB_POWER_OFF);
@@ -52,7 +52,7 @@ pub fn run_as_init() -> Result<(), String> {
     }
     if pid == 0 {
         if let Err(e) = crate::server::serve(&listen) {
-            println!("rusty-agent: {e}");
+            println!("cefiro-terminal-vm-agent: {e}");
         }
         unsafe { libc::_exit(1) };
     }
@@ -61,7 +61,10 @@ pub fn run_as_init() -> Result<(), String> {
         let mut status = 0;
         let r = unsafe { libc::waitpid(-1, &mut status, 0) };
         if r == pid {
-            println!("rusty-agent: {}", msg!("the control server exited; shutting down"));
+            println!(
+                "cefiro-terminal-vm-agent: {}",
+                msg!("the control server exited; shutting down")
+            );
             std::thread::sleep(Duration::from_secs(1));
             unsafe {
                 libc::sync();
@@ -100,7 +103,13 @@ fn setup() -> Result<(), String> {
         mount("tmpfs", dir, "tmpfs", nosuid, Some("mode=0755"))?;
     }
     std::fs::set_permissions("/tmp", std::os::unix::fs::PermissionsExt::from_mode(0o1777)).ok();
-    for dir in ["/run/etc", "/run/etc-work", "/var/lib/rusty", "/var/log", "/var/tmp"] {
+    for dir in [
+        "/run/etc",
+        "/run/etc-work",
+        "/var/lib/cefiro-terminal",
+        "/var/log",
+        "/var/tmp",
+    ] {
         std::fs::create_dir_all(dir).map_err(|e| format!("{dir}: {e}"))?;
     }
     // charon and pppd write pid files and sockets in /var/run
@@ -112,27 +121,27 @@ fn setup() -> Result<(), String> {
         0,
         Some("lowerdir=/etc,upperdir=/run/etc,workdir=/run/etc-work"),
     )?;
-    let hostname = b"rusty-gw";
+    let hostname = b"cefiro-terminal-gw";
     unsafe { libc::sethostname(hostname.as_ptr().cast(), hostname.len()) };
 
     let cmdline = std::fs::read_to_string("/proc/cmdline").unwrap_or_default();
     let p = parse_cmdline(&cmdline);
     let get = |k: &str, d: &str| p.get(k).cloned().unwrap_or_else(|| d.to_string());
     let (ip, gw, dns) = (
-        get("rusty.ip", "192.168.127.2/24"),
-        get("rusty.gw", "192.168.127.1"),
-        get("rusty.dns", "192.168.127.1"),
+        get("cefiro-terminal.ip", "192.168.127.2/24"),
+        get("cefiro-terminal.gw", "192.168.127.1"),
+        get("cefiro-terminal.dns", "192.168.127.1"),
     );
     std::fs::write("/etc/resolv.conf", format!("nameserver {dns}\n")).map_err(|e| format!("resolv.conf: {e}"))?;
     gateway::set_uplink_dns(&dns);
-    std::fs::write("/etc/hostname", "rusty-gw\n").ok();
+    std::fs::write("/etc/hostname", "cefiro-terminal-gw\n").ok();
     run(&["ip", "link", "set", "lo", "up"])?;
     run(&["ip", "link", "set", "eth0", "up"])?;
     run(&["ip", "addr", "add", &ip, "dev", "eth0"])?;
     run(&["ip", "route", "add", "default", "via", &gw])?;
     gateway::set_uplink("eth0");
     gateway::setup_root()?;
-    println!("rusty-agent: {}", msg!("network ready ({ip} via {gw})"));
+    println!("cefiro-terminal-vm-agent: {}", msg!("network ready ({ip} via {gw})"));
     Ok(())
 }
 
@@ -148,9 +157,11 @@ fn parse_cmdline(cmdline: &str) -> HashMap<String, String> {
 mod tests {
     #[test]
     fn cmdline() {
-        let p = super::parse_cmdline("console=hvc0 ro rusty.listen=tcp:0.0.0.0:1024 rusty.ip=10.0.2.15/24\n");
-        assert_eq!(p["rusty.listen"], "tcp:0.0.0.0:1024");
-        assert_eq!(p["rusty.ip"], "10.0.2.15/24");
+        let p = super::parse_cmdline(
+            "console=hvc0 ro cefiro-terminal.listen=tcp:0.0.0.0:1024 cefiro-terminal.ip=10.0.2.15/24\n",
+        );
+        assert_eq!(p["cefiro-terminal.listen"], "tcp:0.0.0.0:1024");
+        assert_eq!(p["cefiro-terminal.ip"], "10.0.2.15/24");
         assert!(!p.contains_key("ro"));
     }
 }

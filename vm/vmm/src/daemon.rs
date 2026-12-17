@@ -1,7 +1,7 @@
 //! The VM daemon: keeps the gateway VM running in the background, apart from
-//! the app, so closing Rusty does not cut the tunnels.
+//! the app, so closing Cefiro Terminal does not cut the tunnels.
 //!
-//! Rusty starts it on demand (`rusty --vmd`, see `crate::spawn`) and talks to
+//! Cefiro Terminal starts it on demand (`cefiro-terminal --vmd`, see `crate::spawn`) and talks to
 //! it through `control.sock` in the daemon directory (mode 0700; peers must be
 //! the same user). Each connection carries the agent's protocol unchanged,
 //! except these requests, answered by the daemon itself:
@@ -17,8 +17,8 @@
 //! When the Mac wakes up or changes networks ([`Watch`]) it sets the VM's
 //! clock and asks the agent to renew every tunnel (`gw_kick`).
 
-use crate::bridge::{self, Dial};
 pub use crate::bridge::same_user;
+use crate::bridge::{self, Dial};
 use std::collections::BTreeMap;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -52,12 +52,12 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// `~/Library/Application Support/Rusty/vm`.
+/// `~/Library/Application Support/Cefiro Terminal/vm`.
 pub fn default_base() -> PathBuf {
     let home = std::env::var_os("HOME")
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"));
-    home.join("Library/Application Support/Rusty/vm")
+    home.join("Library/Application Support/Cefiro Terminal/vm")
 }
 
 pub fn control_path(base: &Path) -> PathBuf {
@@ -151,7 +151,10 @@ pub fn serve(
             let req = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
             let op = req["op"].as_str().map(String::from);
             // Status polling (and Settings' Monitoring charts) must not keep an idle VM alive.
-            if !matches!(op.as_deref(), Some("vmd_status" | "gw_list" | "gw_log" | "ping" | "stats")) {
+            if !matches!(
+                op.as_deref(),
+                Some("vmd_status" | "gw_list" | "gw_log" | "ping" | "stats")
+            ) {
                 LAST_USE.store(now_secs(), Ordering::Relaxed);
             }
             // Clear stale idle bookkeeping whenever a gateway is created or torn down.
@@ -230,7 +233,7 @@ pub enum LockHolder {
     /// No daemon: none started, or it has exited.
     Free,
     /// A daemon runs (or is booting), with the pid it wrote, if it did
-    /// already (a daemon of an older Rusty doesn't).
+    /// already (a daemon of an older Cefiro Terminal doesn't).
     Daemon(Option<i32>),
 }
 
@@ -330,7 +333,11 @@ impl Watch {
         let why = if slept > Duration::from_secs(10) {
             Some(msg!("the Mac slept {} s", slept.as_secs()))
         } else if net != self.net {
-            let now = if net.is_empty() { msg!("no network") } else { net.clone() };
+            let now = if net.is_empty() {
+                msg!("no network")
+            } else {
+                net.clone()
+            };
             Some(msg!("the Mac's network changed ({now})"))
         } else {
             None
@@ -373,13 +380,17 @@ fn expire_idle_gateways(dial: &Dial) {
 /// own process: it blocks and owns the VM.
 #[cfg(target_os = "macos")]
 pub fn run(cfg: DaemonConfig) -> Result<(), String> {
-    crate::sign::ensure_entitled("rusty-vmd")?;
+    crate::sign::ensure_entitled("cefiro-terminal-vmd")?;
     ensure_private_dir(&cfg.base)?;
     let Some(_lock) = lock(&cfg.base)? else {
         log(&msg!("another gateway VM is already running"));
         return Ok(());
     };
-    log(&msg!("starting the gateway VM ({} CPU, {} MiB)", cfg.cpus, cfg.memory_mib));
+    log(&msg!(
+        "starting the gateway VM ({} CPU, {} MiB)",
+        cfg.cpus,
+        cfg.memory_mib
+    ));
     let (kernel, rootfs) = crate::image::ensure_image(&|m| log(m))?;
     let gvproxy = crate::image::ensure_gvproxy(&cfg.base, &|m| log(m))?;
     let opts = crate::vm::Options {
@@ -471,13 +482,10 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
             // sleep before kicking the remaining live ones.
             set_time(&dial);
             expire_idle_gateways(&dial);
-            let kicked = bridge::request_timeout(
-                &dial,
-                &serde_json::json!({ "op": "gw_kick" }),
-                Duration::from_secs(10),
-            )
-            .map(|r| r["kicked"].as_array().map_or(0, Vec::len))
-            .unwrap_or(0);
+            let kicked =
+                bridge::request_timeout(&dial, &serde_json::json!({ "op": "gw_kick" }), Duration::from_secs(10))
+                    .map(|r| r["kicked"].as_array().map_or(0, Vec::len))
+                    .unwrap_or(0);
             log(&msg!("{why}: clock set and {kicked} tunnels renewed"));
         }
         // After the Mac sleeps the guest clock is behind: TLS and TOTP need it right.
@@ -490,13 +498,10 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
                 LAST_USE.store(now_secs(), Ordering::Relaxed);
             }
             // Only treat the VM as empty when `gw_list` genuinely succeeded with 0 gateways.
-            let gateways = bridge::request_timeout(
-                &dial,
-                &serde_json::json!({ "op": "gw_list" }),
-                Duration::from_secs(5),
-            )
-            .ok()
-            .and_then(|r| r["gateways"].as_array().map(Vec::len));
+            let gateways =
+                bridge::request_timeout(&dial, &serde_json::json!({ "op": "gw_list" }), Duration::from_secs(5))
+                    .ok()
+                    .and_then(|r| r["gateways"].as_array().map(Vec::len));
             let idle = now_secs().saturating_sub(LAST_USE.load(Ordering::Relaxed));
             if gateways == Some(0) && !any_active && idle > cfg.idle_exit.as_secs() {
                 log(&msg!("no gateways or connections for {idle} s: shutting down"));
@@ -509,11 +514,7 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
     let _ = std::fs::remove_file(&control);
     if machine.is_running() {
         log(&msg!("shutting down the VM"));
-        let _ = bridge::request_timeout(
-            &dial,
-            &serde_json::json!({ "op": "poweroff" }),
-            Duration::from_secs(2),
-        );
+        let _ = bridge::request_timeout(&dial, &serde_json::json!({ "op": "poweroff" }), Duration::from_secs(2));
         for _ in 0..30 {
             if !machine.is_running() {
                 break;
@@ -560,7 +561,7 @@ mod tests {
 
     #[test]
     fn daemon_requests_and_lock() {
-        let dir = std::env::temp_dir().join(format!("rusty-vmd-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-vmd-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let _ = std::fs::remove_file(lock_path(&dir));
         assert_eq!(lock_holder(&dir), LockHolder::Free, "no lock file yet");

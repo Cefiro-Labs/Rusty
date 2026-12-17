@@ -1,7 +1,7 @@
 //! macOS Secure Keyboard Input (`EnableSecureEventInput` / `DisableSecureEventInput`).
 //!
 //! Automatically enabled while the focused terminal pane of an active window is
-//! at a password prompt (local PTY `ICANON && !ECHO`, Rusty SSH/VNC/RDP/VPN
+//! at a password prompt (local PTY `ICANON && !ECHO`, Cefiro Terminal SSH/VNC/RDP/VPN
 //! secret prompt, or `libghostty-vt`'s `password_input` cursor flag) and always
 //! released on blur, window deactivation, prompt completion, or pane close.
 

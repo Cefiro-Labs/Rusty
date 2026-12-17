@@ -87,20 +87,20 @@ fn load_system_mono_fonts(cx: &App) {
 fn install_menus(gateways: &[gateway::Gateway], cx: &mut App) {
     cx.set_menus(vec![
         Menu {
-            name: "Rusty".into(),
+            name: "Cefiro Terminal".into(),
             items: vec![
-                MenuItem::action(tr!("About Rusty"), About),
+                MenuItem::action(tr!("About Cefiro Terminal"), About),
                 MenuItem::action(tr!("Check for Updates…"), CheckForUpdates),
                 MenuItem::separator(),
                 MenuItem::action(tr!("Settings…"), OpenSettings),
                 MenuItem::separator(),
                 MenuItem::os_submenu(tr!("Services"), SystemMenuType::Services),
                 MenuItem::separator(),
-                MenuItem::action(tr!("Hide Rusty"), Hide),
+                MenuItem::action(tr!("Hide Cefiro Terminal"), Hide),
                 MenuItem::action(tr!("Hide Others"), HideOthers),
                 MenuItem::action(tr!("Show All"), ShowAll),
                 MenuItem::separator(),
-                MenuItem::action(tr!("Quit Rusty"), Quit),
+                MenuItem::action(tr!("Quit Cefiro Terminal"), Quit),
             ],
         },
         Menu {
@@ -246,7 +246,7 @@ fn watch_gateways_menu(cx: &mut App) {
 
 fn main() {
     settings::load();
-    // `rusty --vmd`: the background process that owns the gateway micro-VM.
+    // `cefiro-terminal --vmd`: the background process that owns the gateway micro-VM.
     if std::env::args().nth(1).as_deref() == Some("--vmd") {
         vmd::run_daemon();
     }

@@ -1,4 +1,4 @@
-//! SAML login of VPN gateways in the Mac's browser (see `rusty_vmm::saml`).
+//! SAML login of VPN gateways in the Mac's browser (see `cefiro_terminal_vmm::saml`).
 //!
 //! - FortiGate: the browser ends on `127.0.0.1:8020/?id=…`; that session id
 //!   is exchanged here with the FortiGate for its `SVPNCOOKIE`, which
@@ -14,7 +14,7 @@ use std::net::TcpStream;
 use std::sync::Arc;
 use std::time::Duration;
 
-use rusty_vmm::saml::{self, Waiter};
+use cefiro_terminal_vmm::saml::{self, Waiter};
 
 /// Opens an `https://` URL in the user's default browser.
 fn open_browser(url: &str) -> Result<(), String> {
@@ -52,7 +52,7 @@ pub fn fortinet_cookie(
     progress(tr!("Signed in in the browser; validating it with the FortiGate…"));
     let result = fortinet_exchange(server, trusted_cert, &id);
     let page = match &result {
-        Ok(_) => tr!("Signed in. You can go back to Rusty: the VPN is connecting.").to_string(),
+        Ok(_) => tr!("Signed in. You can go back to Cefiro Terminal: the VPN is connecting.").to_string(),
         Err(e) => tr!("Couldn't sign in to the VPN: {e}", e = e),
     };
     let _ = saml::reply(&mut redirect.stream, "200 OK", &page);

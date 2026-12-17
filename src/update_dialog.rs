@@ -2,7 +2,7 @@
 //! Updates › View Update…): what [`crate::updater`] found, with
 //! its release notes, the download's progress and the way to install it:
 //! restart to update ([`crate::workspace::restart_to_update`]) or, when this
-//! copy can't replace itself, get it from GitHub; once installed, if Rusty
+//! copy can't replace itself, get it from GitHub; once installed, if Cefiro Terminal
 //! couldn't reopen itself, quit it. Redrawn as soon as the updater's state
 //! changes (polled every 250 ms). The buttons that start a task (check,
 //! download) are off while another one runs ([`updater::busy`]); closing the
@@ -26,7 +26,7 @@ use crate::updater::{self, Blocker, Phase, Release, State};
 use crate::workspace::Workspace;
 
 /// Where to go when a release has no page of its own.
-const RELEASES_PAGE: &str = "https://github.com/Cefiro-Labs/Rusty/releases";
+const RELEASES_PAGE: &str = "https://github.com/Cefiro-Labs/cefiro-terminal/releases";
 const POLL: Duration = Duration::from_millis(250);
 /// Polls between two counts of the VM's tunnels while an update is ready (~2 s).
 const TUNNELS_EVERY: u32 = 8;
@@ -47,12 +47,12 @@ pub enum OfferKind {
     /// The download is being checked (checksum, disk image, signature).
     Verifying,
     /// The last attempt failed ([`Offer::error`]): it can be retried or,
-    /// when the update is installed but Rusty couldn't reopen, Rusty must be
+    /// when the update is installed but Cefiro Terminal couldn't reopen, Cefiro Terminal must be
     /// quit and opened by hand.
     Failed,
     /// Downloaded and verified: restart to update.
     Restart,
-    /// Being installed; Rusty reopens next.
+    /// Being installed; Cefiro Terminal reopens next.
     Installing,
 }
 
@@ -123,22 +123,22 @@ pub fn status(st: &State) -> (Tone, String) {
         Phase::UpToDate => match &st.no_build {
             Some(v) => (
                 Tone::Busy,
-                tr!("Rusty {} is available but there is no build for this Mac", v),
+                tr!("Cefiro Terminal {} is available but there is no build for this Mac", v),
             ),
             None => (Tone::Ok, tr!("Up to date").into()),
         },
-        Phase::Available => (Tone::Offer, tr!("Rusty {} is available", version)),
+        Phase::Available => (Tone::Offer, tr!("Cefiro Terminal {} is available", version)),
         Phase::Downloading { done, total } => (
             Tone::Offer,
             tr!(
-                "Downloading Rusty {version} · {pct}%",
+                "Downloading Cefiro Terminal {version} · {pct}%",
                 version = version,
                 pct = percent(done, total)
             ),
         ),
-        Phase::Verifying => (Tone::Offer, tr!("Verifying Rusty {}…", version)),
-        Phase::Ready => (Tone::Offer, tr!("Rusty {} is ready to install", version)),
-        Phase::Installing => (Tone::Busy, tr!("Installing Rusty {}…", version)),
+        Phase::Verifying => (Tone::Offer, tr!("Verifying Cefiro Terminal {}…", version)),
+        Phase::Ready => (Tone::Offer, tr!("Cefiro Terminal {} is ready to install", version)),
+        Phase::Installing => (Tone::Busy, tr!("Installing Cefiro Terminal {}…", version)),
         Phase::Failed => (
             Tone::Error,
             st.error.clone().unwrap_or_else(|| tr!("The update failed.").into()),
@@ -405,7 +405,7 @@ fn list_item(t: &str) -> Option<(String, &str)> {
 /// `<!-- comments -->` go. Like on GitHub, a run of `*` or `_` is a mark only
 /// when one like it closes it later on the line ([`can_open`],
 /// [`closing_run`]), and a backtick only with one to close it: in
-/// `a * b`, `snake_case`, `*.ovpn`, `Rusty-*-arm64.dmg` or `` a ` b `` they
+/// `a * b`, `snake_case`, `*.ovpn`, `Cefiro-Terminal-*-arm64.dmg` or `` a ` b `` they
 /// stay.
 fn inline_text(s: &str) -> String {
     let chars: Vec<char> = s.chars().collect();
@@ -846,11 +846,11 @@ impl Render for UpdateDialog {
                     head = match &st.no_build {
                         Some(v) => head
                             .child(headline(tr!(
-                                "Rusty {} is available but there is no build for this Mac",
+                                "Cefiro Terminal {} is available but there is no build for this Mac",
                                 v
                             )))
-                            .child(muted(tr!("You have Rusty {}.", current))),
-                        None => head.child(headline(tr!("Rusty {} is up to date", current))),
+                            .child(muted(tr!("You have Cefiro Terminal {}.", current))),
+                        None => head.child(headline(tr!("Cefiro Terminal {} is up to date", current))),
                     }
                     .children(last_checked(&st, SystemTime::now()).map(muted));
                     footer = footer
@@ -869,7 +869,7 @@ impl Render for UpdateDialog {
                 Phase::Failed => {
                     head = head
                         .child(headline(tr!("Couldn't check for updates")))
-                        .child(muted(tr!("You have Rusty {}.", current)));
+                        .child(muted(tr!("You have Cefiro Terminal {}.", current)));
                     footer = footer
                         .child(div().flex_1())
                         .child(close_btn("upd-done", tr!("Done"), ButtonKind::Secondary))
@@ -889,7 +889,7 @@ impl Render for UpdateDialog {
             Some(r) => {
                 let restarting = crate::workspace::restart_pending();
                 let installing = st.phase == Phase::Installing || restarting;
-                // Installed, but Rusty couldn't reopen itself: only quitting is left.
+                // Installed, but Cefiro Terminal couldn't reopen itself: only quitting is left.
                 let reopen = st.installed.is_some();
                 // `NoBuild` only comes with no release.
                 let blocker = st.blocker.clone().filter(|b| *b != Blocker::NoBuild);
@@ -909,10 +909,10 @@ impl Render for UpdateDialog {
                 }
                 head = head
                     .child(headline(if reopen {
-                        tr!("Rusty {} is installed", r.version)
+                        tr!("Cefiro Terminal {} is installed", r.version)
                     } else {
                         tr!(
-                            "Rusty {new} is available — you have {current}",
+                            "Cefiro Terminal {new} is available — you have {current}",
                             new = r.version,
                             current = current
                         )
@@ -961,7 +961,7 @@ impl Render for UpdateDialog {
                     }
                     Phase::Ready if blocker.is_none() => {
                         let mut note = tr!(
-                            "Restarting closes open connections; your windows and tabs come back when Rusty reopens."
+                            "Restarting closes open connections; your windows and tabs come back when Cefiro Terminal reopens."
                         )
                         .to_string();
                         match self.live_tunnels {
@@ -984,7 +984,7 @@ impl Render for UpdateDialog {
                     below = below.child(ui::info_box(
                         "alert",
                         to_hsla(t.ansi[3]),
-                        tr!("Rusty can't install this update by itself"),
+                        tr!("Cefiro Terminal can't install this update by itself"),
                         b.message(),
                     ));
                     has_below = true;
@@ -1055,9 +1055,9 @@ impl Render for UpdateDialog {
                             ),
                         }
                     }
-                    // The new version is in place: it runs once Rusty is opened again.
+                    // The new version is in place: it runs once Cefiro Terminal is opened again.
                     Phase::Failed if reopen => footer.child(later()).child(
-                        ui::btn("upd-quit", tr!("Quit Rusty"), ButtonKind::Primary)
+                        ui::btn("upd-quit", tr!("Quit Cefiro Terminal"), ButtonKind::Primary)
                             .on_click(|_, window, cx| window.defer(cx, crate::workspace::quit_confirmed)),
                     ),
                     Phase::Failed => {
@@ -1116,13 +1116,13 @@ mod tests {
         Release {
             version: version.into(),
             tag: format!("v{version}"),
-            name: format!("Rusty v{version}"),
+            name: format!("Cefiro Terminal v{version}"),
             notes: String::new(),
-            html_url: format!("https://github.com/Cefiro-Labs/Rusty/releases/tag/v{version}"),
+            html_url: format!("https://github.com/Cefiro-Labs/cefiro-terminal/releases/tag/v{version}"),
             published_at: "2026-12-01T10:00:00Z".into(),
             prerelease: false,
             asset: Asset {
-                name: format!("Rusty-{version}-arm64.dmg"),
+                name: format!("Cefiro-Terminal-{version}-arm64.dmg"),
                 url: String::new(),
                 size: 64_276_070,
                 sha256: None,
@@ -1163,13 +1163,13 @@ mod tests {
         // (the phase stays `Ready`); after a failed install, even with the
         // staged copy kept, a check offers no restart the sheet can't do.
         let ready = State {
-            staged: Some("/tmp/Rusty-0.3.0.app".into()),
+            staged: Some("/tmp/Cefiro-Terminal-0.3.0.app".into()),
             checking: true,
             ..state(Phase::Ready, Some(release("0.3.0")))
         };
         assert_eq!(offer(&ready).map(|o| o.kind), Some(OfferKind::Restart));
         let after_failure = State {
-            staged: Some("/tmp/Rusty-0.3.0.app".into()),
+            staged: Some("/tmp/Cefiro-Terminal-0.3.0.app".into()),
             ..state(Phase::Checking, Some(release("0.3.0")))
         };
         assert_eq!(offer(&after_failure).map(|o| o.kind), Some(OfferKind::Get));
@@ -1299,27 +1299,33 @@ mod tests {
     #[test]
     fn inline_marks_are_taken_out() {
         let cases = [
-            ("**Rusty** is *fast*", "Rusty is fast"),
+            ("**Cefiro Terminal** is *fast*", "Cefiro Terminal is fast"),
             ("__bold__ and _em_.", "bold and em."),
             ("run `cargo test` now", "run cargo test now"),
             ("``a ` b``", "a ` b"),
             ("see [the docs](https://x.y/a_(b)) here", "see the docs here"),
             ("[**v0.1.0**](https://github.com/x)", "v0.1.0"),
-            ("![logo](a.png) Rusty", "logo Rusty"),
+            ("![logo](a.png) Cefiro Terminal", "logo Cefiro Terminal"),
             (
-                "<https://github.com/Cefiro-Labs/Rusty>",
-                "https://github.com/Cefiro-Labs/Rusty",
+                "<https://github.com/Cefiro-Labs/cefiro-terminal>",
+                "https://github.com/Cefiro-Labs/cefiro-terminal",
             ),
             ("a < b > c", "a < b > c"),
-            ("snake_case and rusty_vmm", "snake_case and rusty_vmm"),
+            (
+                "snake_case and cefiro_terminal_vmm",
+                "snake_case and cefiro_terminal_vmm",
+            ),
             ("2 * 3 = 6, 2*3", "2 * 3 = 6, 2*3"),
             ("\\*not em\\* and \\`tick\\`", "*not em* and `tick`"),
             ("[not a link] (x)", "[not a link] (x)"),
             ("unclosed `tick", "unclosed `tick"),
             // What GitHub leaves as it is: globs, a lone mark, `_` in a word.
             ("Import *.ovpn and *.conf files", "Import *.ovpn and *.conf files"),
-            ("Cleans ~/.config/rusty/* on reset", "Cleans ~/.config/rusty/* on reset"),
-            ("Rusty-*-arm64.dmg", "Rusty-*-arm64.dmg"),
+            (
+                "Cleans ~/.config/cefiro-terminal/* on reset",
+                "Cleans ~/.config/cefiro-terminal/* on reset",
+            ),
+            ("Cefiro-Terminal-*-arm64.dmg", "Cefiro-Terminal-*-arm64.dmg"),
             ("releases vm-v* removed", "releases vm-v* removed"),
             ("_private stays", "_private stays"),
             ("foo__init__bar and a__b", "foo__init__bar and a__b"),
@@ -1347,9 +1353,9 @@ mod tests {
 
     #[test]
     fn parses_release_notes() {
-        let md = "## Rusty v0.3.0\r\n\
+        let md = "## Cefiro Terminal v0.3.0\r\n\
                   \r\n\
-                  **Rusty** gets updates. See [v0.2.0](https://github.com/x).\r\n\
+                  **Cefiro Terminal** gets updates. See [v0.2.0](https://github.com/x).\r\n\
                   \r\n\
                   \r\n\
                   ### Novedades ###\n\
@@ -1363,11 +1369,11 @@ mod tests {
                   ---\n\
                   > **Firma ad-hoc:** si macOS la bloquea:\n\
                   > ```sh\n\
-                  > xattr -dr com.apple.quarantine /Applications/Rusty.app\n\
+                  > codesign --verify '/Applications/Cefiro Terminal.app'\n\
                   > ```\n\
                   <!-- hidden -->\n\
                   ```\n\
-                  abc123  Rusty-0.3.0-arm64.dmg\n\
+                  abc123  Cefiro-Terminal-0.3.0-arm64.dmg\n\
                   ```\n\
                   #NoHeading and C# stays\n\
                   #### C#\n\
@@ -1380,9 +1386,9 @@ mod tests {
         assert_eq!(
             parse_notes(md),
             vec![
-                Note::Heading(2, "Rusty v0.3.0".into()),
+                Note::Heading(2, "Cefiro Terminal v0.3.0".into()),
                 Note::Gap,
-                Note::Text("Rusty gets updates. See v0.2.0.".into()),
+                Note::Text("Cefiro Terminal gets updates. See v0.2.0.".into()),
                 Note::Gap,
                 Note::Heading(3, "Novedades".into()),
                 item(0, "•", "Actualizaciones en la app"),
@@ -1394,8 +1400,8 @@ mod tests {
                 item(0, "10.", "décimo"),
                 Note::Gap,
                 Note::Quote("Firma ad-hoc: si macOS la bloquea:".into()),
-                Note::Code("xattr -dr com.apple.quarantine /Applications/Rusty.app".into()),
-                Note::Code("abc123  Rusty-0.3.0-arm64.dmg".into()),
+                Note::Code("codesign --verify '/Applications/Cefiro Terminal.app'".into()),
+                Note::Code("abc123  Cefiro-Terminal-0.3.0-arm64.dmg".into()),
                 Note::Text("#NoHeading and C# stays".into()),
                 Note::Heading(4, "C#".into()),
             ]

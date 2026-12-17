@@ -499,7 +499,7 @@ unsafe extern "C" fn cb_semantic_prompt(
 }
 
 unsafe extern "C" fn cb_xtversion(_term: sys::GhosttyTerminal, _userdata: *mut c_void) -> sys::GhosttyString {
-    const VER: &[u8] = concat!("Rusty ", env!("CARGO_PKG_VERSION")).as_bytes();
+    const VER: &[u8] = concat!("Cefiro Terminal ", env!("CARGO_PKG_VERSION")).as_bytes();
     sys::GhosttyString {
         ptr: VER.as_ptr(),
         len: VER.len(),
@@ -792,7 +792,7 @@ impl Terminal {
         }
     }
 
-    /// Synchronize Rusty's active theme palette into `libghostty-vt` so OSC 10/11/12/4
+    /// Synchronize Cefiro Terminal's active theme palette into `libghostty-vt` so OSC 10/11/12/4
     /// queries and `RenderState` color resolution match the UI theme.
     pub fn apply_theme(&mut self, theme: &Theme) {
         let fg = rgb_to_c(theme.foreground);
@@ -1123,7 +1123,7 @@ impl Terminal {
             return false;
         }
 
-        // Re-apply Kitty Graphics safety limits & Rusty callbacks on the restored terminal.
+        // Re-apply Kitty Graphics safety limits & Cefiro Terminal callbacks on the restored terminal.
         let limit: u64 = 64 * 1024 * 1024;
         let no = false;
         unsafe {
@@ -2692,7 +2692,7 @@ mod tests {
             },
         );
         term.set_scrollback_lines(100);
-        term.vt_write(b"\x1b]2;Hola Rusty\x07");
+        term.vt_write(b"\x1b]2;Hola Cefiro Terminal\x07");
         term.vt_write(b"\x1b]7;file://web1/home/ana/Mis%20cosas\x1b\\");
         // OSC 52 write "hola" (aG9sYQ==)
         term.vt_write(b"\x1b]52;c;aG9sYQ==\x07");
@@ -2702,7 +2702,7 @@ mod tests {
             term.vt_write(format!("line {i}\r\n").as_bytes());
         }
 
-        assert_eq!(*got_title.lock().unwrap(), "Hola Rusty");
+        assert_eq!(*got_title.lock().unwrap(), "Hola Cefiro Terminal");
         assert_eq!(*got_pwd.lock().unwrap(), "/home/ana/Mis cosas");
         assert_eq!(*got_clip.lock().unwrap(), "hola");
         assert!(term.scrollbar().total > 5);

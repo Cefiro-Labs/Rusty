@@ -1,6 +1,6 @@
-# Manual de Rusty
+# Manual de Cefiro Terminal
 
-Todo lo que hace [Rusty](../README.md), función por función: terminal nativa para macOS
+Todo lo que hace [Cefiro Terminal](../README.md), función por función: terminal nativa para macOS
 escrita en Rust (gpui + libghostty-vt + russh), con perfiles Local, SSH, Telnet, Serie, RDP,
 VNC, Proxmox VE y TrueNAS, carpetas, gateways y SFTP.
 
@@ -13,34 +13,40 @@ VNC, Proxmox VE y TrueNAS, carpetas, gateways y SFTP.
 
 ## Instalar
 
-Descarga `Rusty-<versión>-arm64.dmg` de la [última release](https://github.com/Cefiro-Labs/Rusty/releases/latest)
-y arrastra Rusty a Aplicaciones. Necesita macOS 13 o posterior en un Mac con Apple silicon.
+Descarga `Cefiro-Terminal-<versión>-arm64.dmg` de la [última release](https://github.com/Cefiro-Labs/cefiro-terminal/releases/latest)
+y arrastra Cefiro Terminal a Aplicaciones. Necesita macOS 13 o posterior en un Mac con Apple silicon.
 
-Para compilarla tú: `scripts/bundle.sh` crea `dist/Rusty.app` firmada ad hoc, y
+La versión 0.4.0 se instala por separado de Rusty. Usa el identificador `io.cefiro.terminal`,
+el servicio del Llavero `Cefiro Terminal` y la carpeta `~/.config/cefiro-terminal/`.
+No importa ni borra las conexiones de Rusty. Registra tus perfiles en la nueva aplicación.
+En scripts propios, cambia `TERM_PROGRAM=Rusty` por `TERM_PROGRAM=cefiro-terminal` y el prefijo
+`RUSTY_` de las variables de desarrollo por `CEFIRO_TERMINAL_`.
+
+Para compilarla tú: `scripts/bundle.sh` crea `dist/Cefiro Terminal.app` firmada ad hoc, y
 `cargo run --release` la ejecuta en desarrollo.
 
 ## Actualizaciones
 
-Rusty se actualiza solo desde las [releases de GitHub](https://github.com/Cefiro-Labs/Rusty/releases):
+Cefiro Terminal se actualiza solo desde las [releases de GitHub](https://github.com/Cefiro-Labs/cefiro-terminal/releases):
 
 - **Comprueba** si hay una versión nueva unos segundos después de abrirse y cada 6 horas (si
   falla, sin conexión o con GitHub limitando peticiones, lo reintenta a los 30 minutos), o
   cuando se pide con **Ajustes › Actualizaciones › Comprobar ahora**, que muestra el resultado
-  en esa misma página, o con **Rusty › Buscar actualizaciones…**, que abre esa página y pulsa
+  en esa misma página, o con **Cefiro Terminal › Buscar actualizaciones…**, que abre esa página y pulsa
   **Comprobar ahora** (si hay abierto un editor —perfil, carpeta, gateway…—, Ajustes se abre al
   cerrarlo). Solo se ofrecen versiones con imagen para la
-  arquitectura del Mac (`Rusty-<versión>-arm64.dmg` en Apple Silicon); las preliminares (betas,
+  arquitectura del Mac (`Cefiro-Terminal-<versión>-arm64.dmg` en Apple Silicon); las preliminares (betas,
   RC), solo si se activan. Al desactivarlas con una preliminar en oferta, se retira (se detiene
   su descarga) y se vuelve a buscar.
-- **La descarga** va a `$TMPDIR/rusty-update/`, una carpeta temporal privada del usuario. Empieza
+- **La descarga** va a `$TMPDIR/cefiro-terminal-update/`, una carpeta temporal privada del usuario. Empieza
   sola en segundo plano solo con **Buscar** y **Descargar actualizaciones automáticamente**
   activados y en una copia firmada con un Developer ID; si no, con **Descargar** en la hoja. Se puede cancelar, se reanuda donde se quedó
-  si se corta la conexión y se detiene al salir de Rusty. Una compilación de desarrollo
+  si se corta la conexión y se detiene al salir de Cefiro Terminal. Una compilación de desarrollo
   (`cargo run`) avisa de las versiones nuevas pero nunca las descarga.
 - **Se verifica antes de instalar**: tamaño y SHA-256 del `.dmg` frente al resumen que publica
   GitHub y/o al archivo `.sha256` de la release (al menos uno; si están los dos, deben
-  coincidir). La `Rusty.app` que sale de la imagen debe pasar `codesign --verify --deep
-  --strict`, ser Rusty (identificador, versión y ejecutable) y tener el entitlement de
+  coincidir). La `Cefiro Terminal.app` que sale de la imagen debe pasar `codesign --verify --deep
+  --strict`, ser Cefiro Terminal (identificador, versión y ejecutable) y tener el entitlement de
   virtualización que necesita la VM de gateways. Si la instalada está firmada con un Developer
   ID, la nueva debe cumplir además un requisito de firma anclado en la CA de Apple con el mismo
   Team ID (una firma ad hoc puede declarar cualquier Team ID, así que no cuenta). Una copia
@@ -59,17 +65,17 @@ Rusty se actualiza solo desde las [releases de GitHub](https://github.com/Cefiro
 - **Reiniciar para actualizar** pregunta antes, como al salir, si hay programas o conexiones
   abiertas o túneles VPN activos (salvo con «Confirmar antes de cerrar» desactivado).
   Comprueba que la app que se va a sustituir sigue siendo la versión en marcha y que la nueva
-  es más reciente, y vuelve a verificar la copia junto a la app. Después cambia `Rusty.app` por
+  es más reciente, y vuelve a verificar la copia junto a la app. Después cambia `Cefiro Terminal.app` por
   la nueva de una vez (`renamex_np` con `RENAME_SWAP`, sin sobrescribir nada de la app en
   marcha) y solo entonces detiene la VM de gateways (se cortan sus túneles; la versión nueva
   arranca la suya al conectar): si macOS no deja sustituir la app, los túneles siguen, y si la
   VM no se detiene, vuelve a poner la app anterior. Por último guarda la sesión y vuelve a abrir
-  Rusty con sus ventanas y pestañas, aunque «Restaurar sesión anterior» esté desactivado. Si algo falla, la app instalada no
+  Cefiro Terminal con sus ventanas y pestañas, aunque «Restaurar sesión anterior» esté desactivado. Si algo falla, la app instalada no
   cambia y la hoja vuelve a abrirse para decir por qué, con **Reintentar** y **Mostrar el DMG
-  en el Finder** para instalarla a mano. Si la versión nueva ya está instalada pero Rusty no
-  consigue volver a abrirse, la hoja lo dice y ofrece **Salir de Rusty**: al abrirlo de nuevo
+  en el Finder** para instalarla a mano. Si la versión nueva ya está instalada pero Cefiro Terminal no
+  consigue volver a abrirse, la hoja lo dice y ofrece **Salir de Cefiro Terminal**: al abrirlo de nuevo
   se restauran sus ventanas y pestañas.
-- **Cuándo no puede instalarse sola**: si Rusty se ejecuta desde el propio DMG o desde una
+- **Cuándo no puede instalarse sola**: si Cefiro Terminal se ejecuta desde el propio DMG o desde una
   carpeta sin permiso de escritura (en Aplicaciones, cuando hace falta una cuenta de
   administrador), si macOS la ha trasladado a una ubicación temporal (*App Translocation*, al
   abrirla con cuarentena sin moverla a Aplicaciones) o en una compilación de desarrollo
@@ -83,7 +89,7 @@ Rusty se actualiza solo desde las [releases de GitHub](https://github.com/Cefiro
   `settings.toml`).
 - **Privacidad**: solo se contacta con GitHub (la API de releases y sus descargas), por HTTPS
   con `/usr/bin/curl` (sin leer su configuración ni otras CA) y un User-Agent genérico
-  (`Rusty/<versión>`), sin datos del usuario.
+  (`Cefiro Terminal/<versión>`), sin datos del usuario.
 
 ## Atajos
 
@@ -108,7 +114,7 @@ Rusty se actualiza solo desde las [releases de GitHub](https://github.com/Cefiro
 | ⌘+ / ⌘- / ⌘0 | Aumentar / reducir / restablecer el tamaño de letra del panel |
 | ⇧⌘L | Activar / desactivar el modo solo lectura del panel; en un escritorio remoto, alternar Control remoto / Solo ver |
 | ⌘, | Ajustes |
-| ⌘M / ⌘H / ⌥⌘H | Minimizar / ocultar Rusty / ocultar las demás apps |
+| ⌘M / ⌘H / ⌥⌘H | Minimizar / ocultar Cefiro Terminal / ocultar las demás apps |
 | ⌘C / ⌘V / ⌘A / ⌘K | Copiar / pegar / seleccionar todo / limpiar |
 | ⇧⌘B | Enviar BREAK por el puerto serie |
 | ⌘ + clic | Abrir enlace (URLs y enlaces OSC 8) |
@@ -165,7 +171,7 @@ Rusty se actualiza solo desde las [releases de GitHub](https://github.com/Cefiro
   buscar y hacer scroll. Si intentas pegar, un aviso breve lo explica («Solo lectura: pegado
   bloqueado»). Con la barra de estado oculta, el panel muestra una píldora «Solo lectura».
 - **Pegado seguro**: antes de pegar varias líneas, comandos con salto de línea sin *bracketed
-  paste* o texto con secuencias de escape peligrosas (`\e[201~`), Rusty muestra una vista previa
+  paste* o texto con secuencias de escape peligrosas (`\e[201~`), Cefiro Terminal muestra una vista previa
   con el destino (el panel y su dirección, con la ruta de gateways, o «Este Mac» y el shell) y
   el número de líneas, para confirmar (**Intro**) o cancelar (**Esc**). **⋯ › Pegado seguro…**
   pega pasando siempre por esa vista previa.
@@ -183,12 +189,12 @@ Rusty se actualiza solo desde las [releases de GitHub](https://github.com/Cefiro
   seleccionar la salida de un comando (**⇧⌘O** o clic derecho) y recibir una notificación
   nativa de macOS al terminar comandos largos en pestañas sin foco.
 - **Entrada segura automática**: al escribir contraseñas en un PTY local (`sudo`, `ssh`,
-  `passwd`…) o en los prompts de Rusty (SSH, VNC, RDP, VPN), se activa automáticamente el
+  `passwd`…) o en los prompts de Cefiro Terminal (SSH, VNC, RDP, VPN), se activa automáticamente el
   *Secure Keyboard Input* de macOS (`EnableSecureEventInput`) y se libera al salir o perder foco.
   Mientras está activa, el panel muestra la píldora «Entrada segura».
-- Al reabrir Rusty vuelven las ventanas (con su posición y tamaño), pestañas, divisiones y
+- Al reabrir Cefiro Terminal vuelven las ventanas (con su posición y tamaño), pestañas, divisiones y
   **el contenido de la pantalla e historial** (snapshots binarios de `libghostty-vt` en
-  `~/.config/rusty/snapshots/`, los shells locales en su carpeta y las SSH reconectadas). Se
+  `~/.config/cefiro-terminal/snapshots/`, los shells locales en su carpeta y las SSH reconectadas). Se
   desactiva en Ajustes.
 - Si una conexión SSH, Telnet, serie, RDP, VNC, Proxmox o TrueNAS se cae (o no llega a conectar), el
   panel no se cierra: una banda al pie explica el motivo y la ruta de gateways, y avisa si la
@@ -198,12 +204,12 @@ Rusty se actualiza solo desde las [releases de GitHub](https://github.com/Cefiro
   ofrece **Cancelar**, y en un puerto serie que espera a que vuelva el dispositivo, **Dejar de
   esperar**. Mientras está caída no se pega nada («Sin conexión: pegado bloqueado») y el menú
   contextual ofrece **Reconectar**.
-- Antes de cerrar un panel, pestaña o ventana, o de salir, Rusty pregunta si hay un programa
+- Antes de cerrar un panel, pestaña o ventana, o de salir, Cefiro Terminal pregunta si hay un programa
   en marcha en un shell local o una conexión abierta. Se desactiva en Ajustes → Comportamiento.
 
 ## Ajustes (⌘,)
 
-34 temas: 14 de color fijo (Rusty, Obsidian, Catppuccin Mocha/Latte, Dracula, Nord,
+34 temas: 14 de color fijo (Cefiro Terminal, Obsidian, Catppuccin Mocha/Latte, Dracula, Nord,
 Gruvbox, Solarized, One Dark, Tokyo Night…) y 20 con fondo de gradiente animado, con modo
 automático **Claro/Oscuro siguiendo macOS** (eligiendo un tema distinto para cada modo).
 Además: **contraste mínimo WCAG** (3:1, AA 4.5:1, AAA 7:1), fuente, tamaño, interlineado,
@@ -211,7 +217,7 @@ cursor, opacidad con desenfoque, copiar al seleccionar, **ocultar puntero al esc
 clic derecho, reabrir sesión con historial, historial, integración automática de shell,
 avisos tras comandos largos, confirmar antes de cerrar y **Option como tecla Meta** (⌥B,
 ⌥F… envían Esc + tecla, útil en bash, zsh y emacs). Se aplican al momento y se guardan en
-`~/.config/rusty/settings.toml`.
+`~/.config/cefiro-terminal/settings.toml`.
 
 Apariencia y Tipografía comparten una vista previa del terminal, siempre visible sobre la
 página: el tema que eliges (con su gradiente; en modo automático, el del modo Claro u Oscuro
@@ -275,7 +281,7 @@ La barra lateral muestra tus perfiles en carpetas (que pueden anidarse) y, apart
 | Proxmox VE | host, puerto (`8006`), token API o usuario+contraseña (2FA), nodo, recurso (QEMU/LXC/Nodo), VMID, consola (`noVNC` o `Terminal`) y botón **Detectar VMs compatibles…** |
 | TrueNAS | modo (Servidor o Máquina), servidor vinculado, host, puerto (`443`), clave API o usuario+contraseña (2FA), destino (VM, contenedor, app o shell del sistema) con su nombre (y el contenedor de una app), consola de la VM (`Auto`, `VNC` o `Serie`), arranque automático y botón **Elegir del servidor…** |
 
-Se guardan en `~/.config/rusty/profiles.toml`; los hosts del antiguo `config.toml` se
+Se guardan en `~/.config/cefiro-terminal/profiles.toml`; los hosts del antiguo `config.toml` se
 importan la primera vez.
 
 ### Gateways
@@ -315,7 +321,7 @@ para SFTP), Telnet, VNC, RDP, Proxmox VE y TrueNAS.
   perfil pasa a colgar de ese gateway, y el gateway ocupa el lugar del primero que se mueve.
 - Las claves de los servidores alcanzados por un gateway se guardan aparte, porque la misma
   dirección puede ser otra máquina en la red de cada gateway: SSH en
-  `~/.config/rusty/known_hosts.d/<id>`, y RDP, Proxmox y TrueNAS en `rdp_known_hosts`,
+  `~/.config/cefiro-terminal/known_hosts.d/<id>`, y RDP, Proxmox y TrueNAS en `rdp_known_hosts`,
   `proxmox_known_hosts` y `truenas_known_hosts` con el prefijo `gw/<id>/`. La primera conexión por un gateway vuelve a preguntar por la huella aunque el
   servidor ya estuviera en `~/.ssh/known_hosts`. Las CA (`@cert-authority`) y las claves
   revocadas de `~/.ssh/known_hosts` siguen valiendo.
@@ -325,7 +331,7 @@ para SFTP), Telnet, VNC, RDP, Proxmox VE y TrueNAS.
 #### Gateways VPN
 
 Un gateway también puede ser una **VPN** (WireGuard, OpenVPN, Cisco AnyConnect,
-GlobalProtect, Ivanti/Pulse, Fortinet, F5, Array o IPsec IKEv2/IKEv1) que Rusty conecta dentro
+GlobalProtect, Ivanti/Pulse, Fortinet, F5, Array o IPsec IKEv2/IKEv1) que Cefiro Terminal conecta dentro
 de una pequeña máquina virtual Linux propia (Virtualization.framework, solo Mac con Apple
 silicon). Así puedes tener a la vez las VPN de varios clientes, aunque usen las mismas
 subredes, y ninguna toca la red del Mac: ni rutas, ni DNS, ni interfaces nuevas.
@@ -350,7 +356,7 @@ páginas de cada tipo, con lo que permite el cliente oficial:
 - *Cisco · GlobalProtect · Ivanti…* (openconnect): **Servidor** con el protocolo (Cisco
   AnyConnect, GlobalProtect, Ivanti/Pulse, Juniper, Fortinet, F5 o Array), el grupo y el
   grupo de usuario (*portal* o *gateway* en GlobalProtect). **Autenticación**: usuario y
-  contraseña o SAML, **token OTP** (con la semilla TOTP/HOTP, Rusty genera los códigos
+  contraseña o SAML, **token OTP** (con la semilla TOTP/HOTP, Cefiro Terminal genera los códigos
   como el autenticador del móvil) y **certificado de cliente** (`.p12`, `.pfx` o `.pem`).
   **Seguridad**: huella del certificado del servidor (`pin-sha256:…`) y cifrados antiguos.
   **Avanzado**: sistema operativo y versión que se comunican al servidor (para políticas
@@ -363,7 +369,7 @@ páginas de cada tipo, con lo que permite el cliente oficial:
   de OpenSSL y protocolos antiguos para FortiOS viejos.
 - **SAML (navegador)**: en *FortiGate* y en *Cisco AnyConnect*, elige *SAML (navegador)*
   si la VPN inicia sesión con el proveedor de identidad de la empresa (Entra ID, Okta…).
-  Al conectar, Rusty abre la página de inicio de sesión en tu navegador y, al terminar,
+  Al conectar, Cefiro Terminal abre la página de inicio de sesión en tu navegador y, al terminar,
   recoge la sesión y conecta la VPN dentro de la VM; tienes 3 minutos. El FortiGate debe
   redirigir a `127.0.0.1:8020` (su `saml-redirect-port` por defecto) y el Cisco ASA o FTD
   debe tener `saml external-browser` en el grupo. Los puertos 8020 y
@@ -380,7 +386,7 @@ páginas de cada tipo, con lo que permite el cliente oficial:
   protocolos), *FortiGate*, *IPsec* y *OpenVPN*, **Elegir del Llavero…** lista los
   certificados con clave privada instalados en el Mac (FNMT, el de la empresa…) y usa el
   que elijas; también se puede importar un archivo (`.p12`, `.pfx` o `.pem`). macOS pide
-  permiso para exportarlo una vez: Rusty lo guarda en su entrada del Llavero, porque la
+  permiso para exportarlo una vez: Cefiro Terminal lo guarda en su entrada del Llavero, porque la
   VPN corre en la VM y no ve el Llavero. Se combina con usuario y contraseña cuando el
   servidor pide ambos (en IPsec, método *Certificado + usuario*). Al renovar el
   certificado, vuelve a elegirlo. Los certificados en tarjeta (DNIe) o instalados como no
@@ -408,7 +414,7 @@ páginas de cada tipo, con lo que permite el cliente oficial:
   túnel cae, fallan en vez de salir por tu red normal. Los nombres se resuelven con el DNS
   que da la VPN.
 - La VM arranca en menos de un segundo, usa unos 60 MB de memoria con varias VPN y sigue
-  en marcha al cerrar Rusty mientras haya VPN conectadas; sin ellas se apaga sola a los
+  en marcha al cerrar Cefiro Terminal mientras haya VPN conectadas; sin ellas se apaga sola a los
   diez minutos. **Ajustes › Gateways VPN** muestra su estado, permite reiniciarla (así
   toma los procesadores y la memoria nuevos; los gateways que estaban conectados se vuelven a
   conectar solos y, si alguno pide un código o una aprobación, se abre su pestaña para
@@ -418,14 +424,14 @@ páginas de cada tipo, con lo que permite el cliente oficial:
   gráficas en tiempo real (el último minuto, una muestra por segundo) el uso de CPU y de
   memoria dentro de la VM. Los registros de una VPN concreta se abren también desde su menú
   contextual o en la página Registros de su editor.
-- La primera vez Rusty descarga la imagen de la VM (unos 39 MB) de las *releases* del
+- La primera vez Cefiro Terminal descarga la imagen de la VM (unos 39 MB) de las *releases* del
   repositorio y comprueba su SHA-256. Mientras el repositorio sea privado necesita un
   token: el de `gh auth login` o la variable `GITHUB_TOKEN`. También necesita `gvproxy`,
   que ya trae podman (`brew install podman`).
-- Al ejecutar con `cargo run`, la primera vez Rusty se copia a
-  `~/Library/Application Support/Rusty/bin/rusty-vmd` y se firma con el permiso de
+- Al ejecutar con `cargo run`, la primera vez Cefiro Terminal se copia a
+  `~/Library/Application Support/Cefiro Terminal/bin/cefiro-terminal-vmd` y se firma con el permiso de
   virtualización; `scripts/bundle.sh` firma la app con ese permiso directamente.
-- Registros, sockets e imágenes: `~/Library/Application Support/Rusty/vm/`.
+- Registros, sockets e imágenes: `~/Library/Application Support/Cefiro Terminal/vm/`.
 
 ### Local
 
@@ -443,18 +449,18 @@ páginas de cada tipo, con lo que permite el cliente oficial:
 - **Historial** propio (líneas guardadas por encima de la pantalla).
 - Borrar envía **^H** en vez de DEL, para equipos antiguos.
 - **Registro**: guarda lo que se ve en un archivo de texto sin colores, uno por pestaña,
-  en `~/Documents/Rusty/Registros` o la carpeta que elijas.
+  en `~/Documents/Cefiro Terminal/Registros` o la carpeta que elijas.
 
 ### SSH
 
 Autenticación «Automático»: ssh-agent → claves (pide frase de paso) → keyboard-interactive →
 contraseña. También se puede fijar a un solo método. Con «Guardar la contraseña en el
-Llavero» la contraseña se guarda en el Llavero de macOS (servicio «Rusty») tras el primer
+Llavero» la contraseña se guarda en el Llavero de macOS (servicio «Cefiro Terminal») tras el primer
 acceso correcto, y se borra sola si deja de funcionar. Las huellas de host se verifican
 contra `~/.ssh/known_hosts`.
 
 - **Certificados de host**: si `known_hosts` tiene una línea `@cert-authority` que cubre el
-  host, Rusty pide el certificado y lo acepta sin preguntar cuando lo firma esa CA, está en
+  host, Cefiro Terminal pide el certificado y lo acepta sin preguntar cuando lo firma esa CA, está en
   vigor y es para ese nombre. Si no, vuelve a la clave normal (y pregunta como siempre).
 - **Redirecciones de puertos** en el perfil o en vivo (clic derecho en el terminal o **⋯** →
   «Redirecciones de puertos…»):
@@ -495,7 +501,7 @@ consolas de servidores de terminales) y reconectar sola si se corta.
 
 ### Script de inicio de sesión
 
-En cualquier perfil: pares «espera → escribe». Rusty mira la salida (sin colores) y cuando
+En cualquier perfil: pares «espera → escribe». Cefiro Terminal mira la salida (sin colores) y cuando
 aparece el texto (o `/regex/` si va entre barras; vacío = en cuanto empiece) escribe la
 respuesta y pulsa Intro. Admite `\n \t \e`. Sirve para menús, `sudo -i`, `cd`, etc.
 Se guarda en texto plano en `profiles.toml`: para contraseñas mejor el Llavero.
@@ -509,7 +515,7 @@ solo ver), el puntero local de macOS se oculta para ver únicamente el del escri
 Las pestañas, divisiones y la restauración de sesión funcionan igual que con un terminal.
 
 - **RDP**: TLS + NLA (CredSSP/NTLM). La primera vez muestra la huella SHA-256 de la clave
-  del servidor y la recuerda en `~/.config/rusty/rdp_known_hosts`. En sus secciones del
+  del servidor y la recuerda en `~/.config/cefiro-terminal/rdp_known_hosts`. En sus secciones del
   perfil (cada una con **Restablecer esta sección**):
   - **Pantalla**: resolución ajustada a la ventana (y que la sigue al redimensionar) o fija
     (1280×720 … 3840×2160, o personalizada), optimizar para Retina, escala de Windows
@@ -534,7 +540,7 @@ Las pestañas, divisiones y la restauración de sesión funcionan igual que con 
   ⌃+tecla como teclas. ⌘V pega el portapapeles en el remoto; **⇧⌘V** teclea siempre el
   portapapeles carácter a carácter (cancelable con **Esc**); **⌥ + arrastrar** o **⇧⌘C**
   copia texto de la pantalla mediante **OCR nativo (Apple Vision)**; el resto de atajos con ⌘
-  siguen siendo de Rusty. Una barra sobre la imagen (sin taparla) ofrece **Copiar texto**
+  siguen siendo de Cefiro Terminal. Una barra sobre la imagen (sin taparla) ofrece **Copiar texto**
   (OCR, ⇧⌘C), **Pegar** (⇧⌘V; mientras teclea pasa a **Detener pegado** y un aviso indica en
   qué escritorio está tecleando), **Ctrl+Alt+Supr** y, si el panel se abrió desde un perfil,
   un botón para editar la conexión (mientras el perfil siga guardado).
@@ -576,7 +582,7 @@ compatibles con gateways (VPN, salto SSH, proxy), en **dos modos**:
     máquina para mostrar solo las configuraciones compatibles junto con su formato de vídeo
     detectado (las plantillas o VMs con `vga: none` sin `serial0` quedan filtradas con un
     selector opcional para inspeccionar el motivo).
-  - **Migración HA y arranque automático**: si una VM migró a otro nodo del clúster, Rusty
+  - **Migración HA y arranque automático**: si una VM migró a otro nodo del clúster, Cefiro Terminal
     localiza el nodo actual automáticamente; si está apagada, pregunta para encenderla (o la
     enciende sola con la opción *«Encender automáticamente si está apagada»*).
 - **Autodetección automática de vídeo y consola (`Auto`)**:
@@ -592,7 +598,7 @@ compatibles con gateways (VPN, salto SSH, proxy), en **dos modos**:
 - **Autenticación y TLS (TOFU)**: **Token API** (`PVEAPIToken=usuario@realm!tokenid=secreto`,
   recomendado) o **Usuario y contraseña** con **2FA / TOTP** interactivo, guardando secretos en
   el Llavero de macOS y fijando certificados autofirmados por gateway en
-  `~/.config/rusty/proxmox_known_hosts` antes de enviar credenciales. Si el Dashboard pide el
+  `~/.config/cefiro-terminal/proxmox_known_hosts` antes de enviar credenciales. Si el Dashboard pide el
   secreto, **Guardar en el Llavero de macOS** lo guarda en cuanto inicia sesión, y el perfil del
   servidor (y las máquinas vinculadas) lo usan desde entonces.
 
@@ -625,26 +631,26 @@ Perfiles de tipo **TrueNAS** que hablan con la API de TrueNAS por WebSocket sobr
 - **Consolas**:
   - **VM**: en `Auto`, la pantalla **VNC** si la VM tiene una (TrueNAS 25.10 y posteriores;
     antes solo había SPICE) y si no, la **consola serie** (`virsh console`, sale con `Ctrl+]`).
-    El VNC se abre con el visor de Rusty (portapapeles, solo ver, OCR, pegado tecleado)
+    El VNC se abre con el visor de Cefiro Terminal (portapapeles, solo ver, OCR, pegado tecleado)
     directamente en el puerto que da TrueNAS; si la pantalla escucha solo en `127.0.0.1` (lo
-    que TrueNAS pone por defecto), Rusty lo explica y en `Auto` abre la consola serie. Si el
-    usuario no puede ver la contraseña VNC, Rusty la pide.
+    que TrueNAS pone por defecto), Cefiro Terminal lo explica y en `Auto` abre la consola serie. Si el
+    usuario no puede ver la contraseña VNC, Cefiro Terminal la pide.
   - **Contenedores** (Incus en 25.04/25.10, LXC desde 27), **apps** (Docker; un contenedor
     concreto con *Contenedor (servicio)*, o el primero en marcha) y el **shell del sistema**:
     un terminal nativo por el shell web de TrueNAS (`/websocket/shell`), con token de un solo
     uso y el tamaño de la ventana sincronizado.
-- **Autenticación y TLS (TOFU)**: **clave API** (con su usuario; Rusty solo la envía por
+- **Autenticación y TLS (TOFU)**: **clave API** (con su usuario; Cefiro Terminal solo la envía por
   HTTPS, porque TrueNAS revoca las claves usadas sin cifrar) o **usuario y contraseña** con el
   **código de un solo uso (2FA)** pedido al conectar. El Dashboard necesita una clave API o un
   usuario sin 2FA. Los secretos van al Llavero y los certificados autofirmados se fijan por
-  gateway en `~/.config/rusty/truenas_known_hosts` antes de enviar credenciales. Si el
+  gateway en `~/.config/cefiro-terminal/truenas_known_hosts` antes de enviar credenciales. Si el
   Dashboard pide el secreto, **Guardar en el Llavero de macOS** lo guarda en cuanto inicia
   sesión, y el perfil del servidor (y las máquinas vinculadas) lo usan desde entonces. En
   TrueNAS 24.10 una sesión con clave API no puede abrir shells (usa contraseña).
 
 ### Zmodem
 
-Si en el servidor ejecutas `sz archivo`, Rusty lo recibe en Descargas; con `rz`, te pide los
+Si en el servidor ejecutas `sz archivo`, Cefiro Terminal lo recibe en Descargas; con `rz`, te pide los
 archivos y los envía. El progreso sale en el propio terminal; ⌃C cancela.
 
 ## SFTP
@@ -677,7 +683,7 @@ espera.
   saltar o solo si es más nuevo), conservar fecha y permisos, y cuántos archivos copiar a
   la vez dentro de una carpeta.
 
-Para que Rusty sepa la carpeta del shell remoto, el título debe ser «user@host: ruta»
+Para que Cefiro Terminal sepa la carpeta del shell remoto, el título debe ser «user@host: ruta»
 (lo normal en Debian/Ubuntu) o el shell debe enviar OSC 7. En bash, por ejemplo:
 
 ```bash
@@ -695,33 +701,33 @@ un servidor local y Serie contra un pseudoterminal. SSH, Telnet y VNC se prueban
 través de un gateway SOCKS5 en localhost (el de RDP va en su test opcional). Tests opcionales contra un OpenSSH real:
 
 ```bash
-RUSTY_SSHD_PORT=2222 RUSTY_SSHD_KEY=~/.ssh/clave_de_prueba RUSTY_SSHD_CA=ca.pub cargo test real_openssh -- --ignored
+CEFIRO_TERMINAL_SSHD_PORT=2222 CEFIRO_TERMINAL_SSHD_KEY=~/.ssh/clave_de_prueba CEFIRO_TERMINAL_SSHD_CA=ca.pub cargo test real_openssh -- --ignored
 ```
 
-(`RUSTY_SSHD_CA` es la CA que firmó el `HostCertificate` del servidor.) Y contra `rz`/`sz`
+(`CEFIRO_TERMINAL_SSHD_CA` es la CA que firmó el `HostCertificate` del servidor.) Y contra `rz`/`sz`
 reales (`cargo install rzsz`):
 
 ```bash
-RUSTY_RZSZ_BIN=~/.cargo/bin cargo test with_rzsz -- --ignored
+CEFIRO_TERMINAL_RZSZ_BIN=~/.cargo/bin cargo test with_rzsz -- --ignored
 ```
 
 VNC se prueba siempre contra `rustvncserver`. RDP, contra el servidor de IronRDP compilado
 aparte (con NLA y un certificado autofirmado):
 
 ```bash
-RUSTY_RDP_SERVER="ruta/al/servidor cert.pem key.pem" cargo test against_ironrdp_server -- --ignored
+CEFIRO_TERMINAL_RDP_SERVER="ruta/al/servidor cert.pem key.pem" cargo test against_ironrdp_server -- --ignored
 ```
 
 ## Licencia
 
-Rusty se distribuye bajo la [Licencia Apache 2.0](../LICENSE).
+Cefiro Terminal se distribuye bajo la [Licencia Apache 2.0](../LICENSE).
 
-`Rusty.app` incluye en `Contents/Resources/licenses/` los avisos de licencia de terceros:
+`Cefiro Terminal.app` incluye en `Contents/Resources/licenses/` los avisos de licencia de terceros:
 los crates enlazados en el binario (`THIRD_PARTY_LICENSES.txt`, generado por
 `scripts/third-party-licenses.py`), los módulos Go de `gvproxy`
 (`gvproxy/THIRD_PARTY_LICENSES.txt`, generado por `scripts/go-licenses.py` a partir del
 propio binario) y los componentes de la micro-VM de los gateways. Esta
 lleva el kernel Linux (GPL-2.0) y paquetes de Ubuntu con sus propias licencias (OpenVPN,
 strongSwan, iproute2, BusyBox, glibc…); su código fuente completo se publica en cada
-release como `Rusty-<versión>-vm-sources.tar`, y la imagen se compila desde
+release como `Cefiro-Terminal-<versión>-vm-sources.tar`, y la imagen se compila desde
 [`vm/image/`](../vm/image/).

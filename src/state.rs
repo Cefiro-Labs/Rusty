@@ -1,4 +1,4 @@
-//! Open windows, tabs and splits, saved to ~/.config/rusty/session.toml so
+//! Open windows, tabs and splits, saved to ~/.config/cefiro-terminal/session.toml so
 //! they come back on the next launch (or only on the next one, after
 //! [`mark_restore_once`]: restarting to install an update).
 
@@ -60,7 +60,7 @@ pub enum SavedPane {
         script: Vec<crate::script::Step>,
         #[serde(default, skip_serializing_if = "crate::term_options::TermOptions::is_default")]
         terminal: crate::term_options::TermOptions,
-        /// Optional snapshot id under `~/.config/rusty/snapshots/<id>.bin`.
+        /// Optional snapshot id under `~/.config/cefiro-terminal/snapshots/<id>.bin`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         snapshot: Option<String>,
         /// Id of the saved profile the pane was opened from.
@@ -77,7 +77,7 @@ pub enum SavedPane {
 }
 
 pub fn path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".config/rusty/session.toml"))
+    dirs::home_dir().map(|h| h.join(".config/cefiro-terminal/session.toml"))
 }
 
 /// Marker next to `session.toml`: restore the session on the next launch
@@ -119,7 +119,7 @@ fn take_at(path: &Path) -> bool {
 }
 
 pub fn snapshots_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".config/rusty/snapshots"))
+    dirs::home_dir().map(|h| h.join(".config/cefiro-terminal/snapshots"))
 }
 
 fn is_valid_snapshot_id(id: &str) -> bool {
@@ -148,7 +148,7 @@ fn atomic_write_bytes_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> 
     std::fs::rename(&tmp, path)
 }
 
-/// Persist a binary terminal snapshot under `~/.config/rusty/snapshots/<id>.bin`.
+/// Persist a binary terminal snapshot under `~/.config/cefiro-terminal/snapshots/<id>.bin`.
 pub fn write_snapshot(id: &str, bytes: &[u8]) -> Option<String> {
     if bytes.is_empty() || bytes.len() > MAX_SNAPSHOT_BYTES || !is_valid_snapshot_id(id) {
         return None;
@@ -324,9 +324,9 @@ mod tests {
 
     #[test]
     fn restore_once_counts_once() {
-        let dir = std::env::temp_dir().join(format!("rusty-restore-once-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-restore-once-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let marker = dir.join("rusty/restore-once");
+        let marker = dir.join("cefiro-terminal/restore-once");
         assert!(!take_at(&marker), "no mark yet");
         mark_at(&marker).unwrap();
         mark_at(&marker).unwrap();

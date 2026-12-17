@@ -1,26 +1,26 @@
-//! In-app updates from the GitHub releases of Rusty.
+//! In-app updates from the GitHub releases of Cefiro Terminal.
 //!
 //! Everything runs off the UI thread, in this order:
 //!
 //! 1. **Check** ([`check`]): `/usr/bin/curl` fetches the release list from the
 //!    GitHub API and [`pick_release`] chooses the newest version above the
 //!    running one that has a disk image for this Mac
-//!    (`Rusty-<version>-<arch>.dmg`). Drafts are ignored, and prereleases too
+//!    (`Cefiro-Terminal-<version>-<arch>.dmg`). Drafts are ignored, and prereleases too
 //!    unless `settings.update_prereleases` is on. [`start`] checks ~5 s after
 //!    launch and every 6 h while `settings.check_updates` is on; the UI can
 //!    also check on demand.
 //! 2. **Download** ([`download`], started by an automatic check itself when
 //!    `settings.download_updates` is on, and only in a copy that
 //!    [`install_target`] allows to install): the image goes to
-//!    `$TMPDIR/rusty-update` (per user, 0700) as a `.part` file, with
+//!    `$TMPDIR/cefiro-terminal-update` (per user, 0700) as a `.part` file, with
 //!    progress, resumed after a dropped connection, and can be cancelled
 //!    ([`cancel`]). A copy that can't install (`cargo run`) never touches
 //!    that folder.
 //! 3. **Verify and stage**: the size and the SHA-256 must match the digest the
 //!    API publishes and the release's `.sha256` asset (whichever exist, at
-//!    least one). The image is mounted read-only, `Rusty.app` is copied out
-//!    with `ditto` to `Rusty-<version>.app`, and that copy must pass
-//!    `codesign --verify --deep --strict`, have Rusty's bundle id, version and
+//!    least one). The image is mounted read-only, `Cefiro Terminal.app` is copied out
+//!    with `ditto` to `Cefiro-Terminal-<version>.app`, and that copy must pass
+//!    `codesign --verify --deep --strict`, have Cefiro Terminal's bundle id, version and
 //!    executable and the virtualization entitlement the gateway VM needs,
 //!    and, when the running app is signed with a Team ID, satisfy a code
 //!    requirement anchored at Apple's CA with that team (an ad hoc signature
@@ -32,8 +32,8 @@
 //!    at once (`renamex_np(RENAME_SWAP)`, or two renames with rollback).
 //!    Nothing is overwritten in place, so the running app keeps its open
 //!    files, and the bundle path is never left empty. Only once swapped does
-//!    it stop the gateway VM daemon (`rusty --vmd` outlives the app and would
-//!    keep running the old binary and image; no new one starts until Rusty
+//!    it stop the gateway VM daemon (`cefiro-terminal --vmd` outlives the app and would
+//!    keep running the old binary and image; no new one starts until Cefiro Terminal
 //!    reopens), so a swap macOS refuses never cuts the tunnels; if the VM
 //!    can't be stopped, the old bundle goes back. It also leaves the marker
 //!    that restores the open tabs once
@@ -44,7 +44,7 @@
 //!
 //! One operation runs at a time. A request while another runs is not lost:
 //! the latest one waits and runs next ([`busy`] says whether one runs).
-//! Quitting Rusty stops a download at once ([`start`] registers it).
+//! Quitting Cefiro Terminal stops a download at once ([`start`] registers it).
 //!
 //! The UI reads [`state`] and polls [`generation`], which changes with every
 //! change of the state and of [`busy`]. What each [`Phase`] offers:
@@ -56,11 +56,11 @@
 //! - `Verifying`: checksum, disk image and signature (no progress).
 //! - `Ready`: restart to update (ask first; [`crate::vmd::live_tunnel_count`]
 //!   says how many VPN tunnels it closes).
-//! - `Installing`: [`install_blocking`] runs, or it installed and Rusty is
+//! - `Installing`: [`install_blocking`] runs, or it installed and Cefiro Terminal is
 //!   about to reopen ([`State::installed`]).
 //! - `Failed`: [`State::error`]; retry with [`download`] when
 //!   [`State::release`] is known, otherwise with [`check`]. With
-//!   [`State::installed`] set, the update is installed but Rusty couldn't
+//!   [`State::installed`] set, the update is installed but Cefiro Terminal couldn't
 //!   reopen itself: the only way on is to quit and open it again.
 //! - `UpToDate`: [`State::no_build`] names a newer version that has no build
 //!   for this Mac, if there is one.
@@ -83,9 +83,9 @@ use std::time::{Duration, SystemTime};
 use serde_json::Value;
 
 /// The release list: the 20 newest are plenty to find the latest one.
-const RELEASES_URL: &str = "https://api.github.com/repos/Cefiro-Labs/Rusty/releases?per_page=20";
-const BUNDLE_ID: &str = "dev.rusty.terminal";
-const EXECUTABLE: &str = "rusty";
+const RELEASES_URL: &str = "https://api.github.com/repos/Cefiro-Labs/cefiro-terminal/releases?per_page=20";
+const BUNDLE_ID: &str = "io.cefiro.terminal";
+const EXECUTABLE: &str = "cefiro-terminal";
 /// The gateway micro-VM can't start without it (see `scripts/bundle.sh`).
 const VIRTUALIZATION: &str = "com.apple.security.virtualization";
 
@@ -229,7 +229,7 @@ impl PartialOrd for Version {
 /// The disk image of a release for this Mac.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Asset {
-    /// `Rusty-<version>-<arch>.dmg`.
+    /// `Cefiro-Terminal-<version>-<arch>.dmg`.
     pub name: String,
     pub url: String,
     /// Bytes.
@@ -269,7 +269,7 @@ pub struct Pick {
 }
 
 /// Chooses the update from the GitHub release list (`json`): the highest
-/// version strictly above `current` with an asset `Rusty-<version>-<arch>.dmg`.
+/// version strictly above `current` with an asset `Cefiro-Terminal-<version>-<arch>.dmg`.
 /// Drafts and tags that are not versions are skipped, and prereleases (the
 /// flag or a `-` in the tag) unless `include_prereleases`.
 pub fn pick_release(json: &str, current: &str, arch: &str, include_prereleases: bool) -> Result<Pick, String> {
@@ -330,7 +330,7 @@ pub fn pick_release(json: &str, current: &str, arch: &str, include_prereleases: 
 
 fn find_asset(release: &Value, version: &str, arch: &str) -> Option<Asset> {
     let assets = release["assets"].as_array()?;
-    let name = format!("Rusty-{version}-{arch}.dmg");
+    let name = format!("Cefiro-Terminal-{version}-{arch}.dmg");
     let sum_name = format!("{name}.sha256");
     let url_of = |a: &Value| {
         a["browser_download_url"]
@@ -363,7 +363,7 @@ fn valid_sha256(s: &str) -> Option<String> {
     (s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())).then(|| s.to_ascii_lowercase())
 }
 
-/// The hash in a `shasum -a 256` line: `<hex>  Rusty-x.y.z-arm64.dmg`.
+/// The hash in a `shasum -a 256` line: `<hex>  Cefiro-Terminal-x.y.z-arm64.dmg`.
 fn parse_sha256_file(bytes: &[u8]) -> Option<String> {
     valid_sha256(std::str::from_utf8(bytes).ok()?.split_whitespace().next()?)
 }
@@ -435,7 +435,7 @@ impl Endpoint {
         cmd.args(self.protocols())
             .args(["--connect-timeout", "15", "-w", "%{http_code}"])
             // Generic: never anything about the user.
-            .args(["-A", &format!("Rusty/{}", current_version())])
+            .args(["-A", &format!("Cefiro-Terminal/{}", current_version())])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -686,7 +686,7 @@ fn expected_sha256(ep: &Endpoint, asset: &Asset) -> Result<String, String> {
 /// Size and hash of a downloaded image; a bad file is deleted.
 fn verify_download(path: &Path, size: u64, sha256: &str) -> Result<(), String> {
     let ok = std::fs::metadata(path).is_ok_and(|m| m.len() == size)
-        && rusty_vmm::image::sha256_file(path).is_ok_and(|h| h == sha256);
+        && cefiro_terminal_vmm::image::sha256_file(path).is_ok_and(|h| h == sha256);
     if ok {
         Ok(())
     } else {
@@ -806,12 +806,12 @@ fn mount_point(dir: &Path) -> PathBuf {
     dir.join(format!("mnt-{}", std::process::id()))
 }
 
-/// Copies `Rusty.app` out of the image to `staged`.
+/// Copies `Cefiro Terminal.app` out of the image to `staged`.
 fn stage(dmg: &Path, dir: &Path, staged: &Path) -> Result<(), String> {
     let mount = Mounted::attach(dmg, mount_point(dir))?;
-    let app = mount.point.join("Rusty.app");
+    let app = mount.point.join("Cefiro Terminal.app");
     if !std::fs::symlink_metadata(&app).is_ok_and(|m| m.is_dir()) {
-        return Err(tr!("The disk image doesn't contain Rusty.app.").into());
+        return Err(tr!("The disk image doesn't contain Cefiro Terminal.app.").into());
     }
     remove_path(staged);
     ditto(&app, staged)
@@ -867,7 +867,7 @@ fn valid_team(team: &str) -> bool {
 }
 
 /// What an update of a copy signed by `team` must satisfy: a certificate
-/// chain up to Apple's CA, issued to that team, and Rusty's identifier.
+/// chain up to Apple's CA, issued to that team, and Cefiro Terminal's identifier.
 fn team_requirement(team: &str) -> String {
     format!("anchor apple generic and identifier \"{BUNDLE_ID}\" and certificate leaf[subject.OU] = \"{team}\"")
 }
@@ -890,7 +890,7 @@ fn plist_string(plist: &Path, key: &str) -> Option<String> {
 /// (`None`: it is ad hoc signed, so there is none to compare with). Fails
 /// when it has a certificate but no Team ID can be read from it.
 fn running_team(app: &Path) -> Result<Option<String>, String> {
-    let unreadable = || tr!("Can't read the signature of the installed Rusty.").to_string();
+    let unreadable = || tr!("Can't read the signature of the installed Cefiro Terminal.").to_string();
     let out = Command::new(CODESIGN)
         .args(["-dv", "--verbose=2"])
         .arg(app)
@@ -946,9 +946,9 @@ fn verify_bundle(app: &Path, version: &str, team: Option<&str>) -> Result<(), St
     };
     codesign_verify(app, requirement.as_deref())?;
     let plist = app.join("Contents/Info.plist");
-    let not_rusty = || Err(tr!("The update isn't a Rusty app.").to_string());
+    let not_cefiro_terminal = || Err(tr!("The update isn't a Cefiro Terminal app.").to_string());
     if plist_string(&plist, "CFBundleIdentifier").as_deref() != Some(BUNDLE_ID) {
-        return not_rusty();
+        return not_cefiro_terminal();
     }
     let found = plist_string(&plist, "CFBundleShortVersionString").unwrap_or_default();
     if found != version {
@@ -961,7 +961,7 @@ fn verify_bundle(app: &Path, version: &str, team: Option<&str>) -> Result<(), St
     if plist_string(&plist, "CFBundleExecutable").as_deref() != Some(EXECUTABLE)
         || !app.join("Contents/MacOS").join(EXECUTABLE).is_file()
     {
-        return not_rusty();
+        return not_cefiro_terminal();
     }
     if !has_entitlement(app, VIRTUALIZATION) {
         return Err(tr!("The update lacks the virtualization entitlement the gateway VM needs.").into());
@@ -973,19 +973,19 @@ fn verify_bundle(app: &Path, version: &str, team: Option<&str>) -> Result<(), St
 // The update folder
 // ---------------------------------------------------------------------------
 
-/// Downloads and staged copies: `$TMPDIR/rusty-update` (per-user, 0700).
+/// Downloads and staged copies: `$TMPDIR/cefiro-terminal-update` (per-user, 0700).
 pub fn update_dir() -> PathBuf {
-    std::env::temp_dir().join("rusty-update")
+    std::env::temp_dir().join("cefiro-terminal-update")
 }
 
 fn staged_path(dir: &Path, version: &str) -> PathBuf {
-    dir.join(format!("Rusty-{version}.app"))
+    dir.join(format!("Cefiro-Terminal-{version}.app"))
 }
 
-/// The version an entry of the update folder is for: `Rusty-<v>.app`,
-/// `Rusty-<v>-<arch>.dmg` or `Rusty-<v>-<arch>.dmg.part`.
+/// The version an entry of the update folder is for: `Cefiro-Terminal-<v>.app`,
+/// `Cefiro-Terminal-<v>-<arch>.dmg` or `Cefiro-Terminal-<v>-<arch>.dmg.part`.
 fn entry_version(name: &str) -> Option<String> {
-    let rest = name.strip_prefix("Rusty-")?;
+    let rest = name.strip_prefix("Cefiro-Terminal-")?;
     let version = match rest.strip_suffix(".app") {
         Some(v) => v,
         None => {
@@ -1032,9 +1032,9 @@ fn clean_update_dir(dir: &Path, current: &str) {
 }
 
 /// Names [`install_into`] leaves next to the app if it can't finish:
-/// `.Rusty-<version>.incoming.app` and `.Rusty-<version>.old.app`.
+/// `.Cefiro-Terminal-<version>.incoming.app` and `.Cefiro-Terminal-<version>.old.app`.
 fn is_leftover_bundle(name: &str) -> bool {
-    let Some(rest) = name.strip_prefix(".Rusty-") else {
+    let Some(rest) = name.strip_prefix(".Cefiro-Terminal-") else {
         return false;
     };
     let version = rest
@@ -1072,7 +1072,7 @@ fn own_update_dir() -> Option<PathBuf> {
 }
 
 /// [`own_update_dir`], only for a copy that can install updates: the
-/// folder is shared by every Rusty of this user, and a development build
+/// folder is shared by every Cefiro Terminal of this user, and a development build
 /// (`cargo run`) must not delete what the installed app downloaded.
 fn installable_update_dir() -> Option<PathBuf> {
     install_target().ok().and_then(|_| own_update_dir())
@@ -1110,7 +1110,7 @@ fn prepare(
     cancel: &AtomicBool,
     phase: &dyn Fn(Phase),
 ) -> Result<Prepared, String> {
-    rusty_vmm::daemon::ensure_private_dir(dir).map_err(|e| {
+    cefiro_terminal_vmm::daemon::ensure_private_dir(dir).map_err(|e| {
         tr!(
             "Can't prepare the update folder: {e}",
             e = crate::vm_text::translate(&e)
@@ -1159,10 +1159,10 @@ fn prepare(
 // Install
 // ---------------------------------------------------------------------------
 
-/// Why this copy of Rusty can't replace itself.
+/// Why this copy of Cefiro Terminal can't replace itself.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Blocker {
-    /// Not running from a `Rusty.app` bundle (`cargo run`, a dev build).
+    /// Not running from a `Cefiro Terminal.app` bundle (`cargo run`, a dev build).
     NotBundled,
     /// Run straight from a quarantined download: macOS moved it to a
     /// random read-only path (App Translocation).
@@ -1178,19 +1178,19 @@ impl Blocker {
     pub fn message(&self) -> String {
         match self {
             Blocker::NotBundled => {
-                tr!("Updates can only be installed in Rusty.app (this is a development build).").into()
+                tr!("Updates can only be installed in Cefiro Terminal.app (this is a development build).").into()
             }
             Blocker::Translocated => tr!(
-                "macOS is running Rusty from a temporary location. Move it to the Applications folder and open it again to install updates."
+                "macOS is running Cefiro Terminal from a temporary location. Move it to the Applications folder and open it again to install updates."
             )
             .into(),
             // Already there: only an administrator can write in it.
             Blocker::ReadOnly(dir) if is_applications(dir) => tr!(
-                "Replacing Rusty in {} needs an administrator account. Install the update manually from its disk image.",
+                "Replacing Cefiro Terminal in {} needs an administrator account. Install the update manually from its disk image.",
                 dir.display()
             ),
             Blocker::ReadOnly(dir) => tr!(
-                "Rusty can't replace itself in {}. Move it to the Applications folder or install the update manually.",
+                "Cefiro Terminal can't replace itself in {}. Move it to the Applications folder or install the update manually.",
                 dir.display()
             ),
             Blocker::NoBuild => tr!("This version has no build for this Mac yet.").into(),
@@ -1203,7 +1203,7 @@ fn is_applications(dir: &Path) -> bool {
     dir == Path::new("/Applications") || dirs::home_dir().is_some_and(|h| dir == h.join("Applications"))
 }
 
-/// The running `Rusty.app` an update would replace, or why it can't be.
+/// The running `Cefiro Terminal.app` an update would replace, or why it can't be.
 pub fn install_target() -> Result<PathBuf, Blocker> {
     let exe = std::env::current_exe()
         .and_then(std::fs::canonicalize)
@@ -1212,7 +1212,7 @@ pub fn install_target() -> Result<PathBuf, Blocker> {
 }
 
 /// The bundle of executable `exe` (`<X>.app/Contents/MacOS/<exe>`), if it is
-/// Rusty's and its folder can take the new copy.
+/// Cefiro Terminal's and its folder can take the new copy.
 fn bundle_of(exe: &Path) -> Result<PathBuf, Blocker> {
     fn named<'a>(p: Option<&'a Path>, name: &str) -> Option<&'a Path> {
         p.filter(|p| p.file_name().is_some_and(|n| n == name))
@@ -1259,7 +1259,7 @@ fn swap_dirs(a: &Path, b: &Path) -> std::io::Result<()> {
 fn install_error(e: &std::io::Error) -> String {
     match e.raw_os_error() {
         Some(libc::EPERM | libc::EACCES) => tr!(
-            "macOS blocked replacing the app. Allow Rusty in System Settings › Privacy & Security › App Management, or install the downloaded update manually."
+            "macOS blocked replacing the app. Allow Cefiro Terminal in System Settings › Privacy & Security › App Management, or install the downloaded update manually."
         )
         .into(),
         _ => tr!("Couldn't replace the app: {e}", e = e),
@@ -1297,7 +1297,7 @@ fn check_newer(new: &str, running: &str) -> Result<(), String> {
     match (Version::parse(new), Version::parse(running)) {
         (Some(n), Some(r)) if n > r => Ok(()),
         _ => Err(tr!(
-            "Rusty {new} isn't newer than the running version ({running}).",
+            "Cefiro Terminal {new} isn't newer than the running version ({running}).",
             new = new,
             running = running
         )),
@@ -1315,7 +1315,7 @@ fn check_target(target: &Path, running: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(tr!(
-            "Rusty changed on disk since it started (now “{found}”). Quit and reopen Rusty to check for updates again.",
+            "Cefiro Terminal changed on disk since it started (now “{found}”). Quit and reopen Cefiro Terminal to check for updates again.",
             found = found
         ))
     }
@@ -1330,7 +1330,7 @@ fn check_incoming(incoming: &Path, version: &str, team: Option<&str>) -> Result<
     verify_bundle(incoming, version, team)
 }
 
-/// Puts the staged copy next to the app as `.Rusty-<new>.incoming.app`,
+/// Puts the staged copy next to the app as `.Cefiro-Terminal-<new>.incoming.app`,
 /// moved when on the same volume (else copied), and verifies it there.
 /// Returns its path and whether it was moved.
 fn place_incoming(
@@ -1342,7 +1342,7 @@ fn place_incoming(
     if !is_real_dir(staged) {
         return Err(tr!("The downloaded update is gone. Download it again.").into());
     }
-    let incoming = parent.join(format!(".Rusty-{new_version}.incoming.app"));
+    let incoming = parent.join(format!(".Cefiro-Terminal-{new_version}.incoming.app"));
     match std::fs::symlink_metadata(&incoming) {
         Ok(m) if m.is_dir() => std::fs::remove_dir_all(&incoming).map_err(|e| install_error(&e))?,
         Ok(_) => std::fs::remove_file(&incoming).map_err(|e| install_error(&e))?,
@@ -1440,7 +1440,7 @@ fn install_into(
         put_back();
         return Err(e);
     }
-    let aside = parent.join(format!(".Rusty-{old_version}.old.app"));
+    let aside = parent.join(format!(".Cefiro-Terminal-{old_version}.old.app"));
     let old = match replace_bundle(&incoming, target, &aside, fs.swap, fs.rename) {
         Ok(old) => old,
         Err(e) => {
@@ -1474,7 +1474,7 @@ fn relaunch_command(pid: u32, app: &Path) -> Command {
 
 /// After [`install_blocking`], before quitting: starts what opens `app`
 /// ([`State::installed`]) again once this process has exited. Quit only on
-/// `Ok`. On `Err` the update is installed all the same, but Rusty must be
+/// `Ok`. On `Err` the update is installed all the same, but Cefiro Terminal must be
 /// reopened by hand: the state is `Failed`, says so, and keeps
 /// [`State::installed`]; nothing else runs until then.
 pub fn relaunch(app: &Path) -> Result<(), String> {
@@ -1483,7 +1483,7 @@ pub fn relaunch(app: &Path) -> Result<(), String> {
         Ok(_) => Ok(()),
         Err(e) => {
             let msg = tr!(
-                "The update is installed, but Rusty couldn't reopen itself ({e}). Quit Rusty and open it again.",
+                "The update is installed, but Cefiro Terminal couldn't reopen itself ({e}). Quit Cefiro Terminal and open it again.",
                 e = e
             );
             set(|s| {
@@ -1523,7 +1523,7 @@ pub enum Phase {
     /// Staged and verified: restart to install it.
     Ready,
     /// [`install_blocking`] runs, or has installed ([`State::installed`])
-    /// and Rusty is about to reopen.
+    /// and Cefiro Terminal is about to reopen.
     Installing,
     /// See [`State::error`] (and [`State::installed`]).
     Failed,
@@ -1543,7 +1543,7 @@ pub struct State {
     pub error: Option<String>,
     /// A newer version without a build for this Mac.
     pub no_build: Option<String>,
-    /// The verified copy of the new `Rusty.app`, when `Ready`.
+    /// The verified copy of the new `Cefiro Terminal.app`, when `Ready`.
     pub staged: Option<PathBuf>,
     /// The downloaded disk image (to install by hand if replacing fails).
     pub dmg: Option<PathBuf>,
@@ -1553,7 +1553,7 @@ pub struct State {
     pub blocker: Option<Blocker>,
     /// A check the user asked for is running (whatever the phase).
     pub checking: bool,
-    /// The bundle the update was installed into: Rusty must reopen it
+    /// The bundle the update was installed into: Cefiro Terminal must reopen it
     /// ([`relaunch`]). Nothing else runs from then on.
     pub installed: Option<PathBuf>,
 }
@@ -1903,7 +1903,7 @@ fn check_now(manual: bool) {
                     s.checking = false;
                 });
             } else {
-                eprintln!("rusty: update check: {e}");
+                eprintln!("cefiro-terminal: update check: {e}");
             }
             return;
         }
@@ -2140,7 +2140,7 @@ fn check_due(last: Option<(SystemTime, bool)>, now: SystemTime) -> bool {
     now.duration_since(at).map_or(true, |d| d >= every)
 }
 
-/// Quitting: a download stops now (curl would go on without Rusty) and the
+/// Quitting: a download stops now (curl would go on without Cefiro Terminal) and the
 /// disk image this process mounted is detached.
 fn on_quit() {
     CANCEL.store(true, Ordering::Relaxed);
@@ -2151,10 +2151,10 @@ fn on_quit() {
     detach(&mount_point(&update_dir()));
 }
 
-/// Called once at launch (never from `rusty --vmd`): cleans what earlier
+/// Called once at launch (never from `cefiro-terminal --vmd`): cleans what earlier
 /// updates left behind, then checks ~5 s later and every 6 h while
 /// `settings.check_updates` is on (read again each minute), and stops a
-/// download when Rusty quits.
+/// download when Cefiro Terminal quits.
 pub fn start(cx: &mut gpui::App) {
     request(Op::Cleanup);
     cx.on_app_quit(|_| {
@@ -2192,7 +2192,7 @@ mod tests {
         fn new(name: &str) -> TempDir {
             static N: AtomicUsize = AtomicUsize::new(0);
             let n = N.fetch_add(1, Ordering::Relaxed);
-            let p = std::env::temp_dir().join(format!("rusty-upd-{name}-{}-{n}", std::process::id()));
+            let p = std::env::temp_dir().join(format!("cefiro-terminal-upd-{name}-{}-{n}", std::process::id()));
             let _ = std::fs::remove_dir_all(&p);
             std::fs::create_dir_all(&p).unwrap();
             // Canonical (/private/var/…), like the paths the code computes.
@@ -2293,7 +2293,7 @@ mod tests {
         let mut a = serde_json::json!({
             "name": name,
             "size": 1234,
-            "browser_download_url": format!("https://github.com/Cefiro-Labs/Rusty/releases/download/x/{name}"),
+            "browser_download_url": format!("https://github.com/Cefiro-Labs/cefiro-terminal/releases/download/x/{name}"),
         });
         if let Some(d) = digest {
             a["digest"] = d.into();
@@ -2304,9 +2304,9 @@ mod tests {
     fn release_json(tag: &str, draft: bool, prerelease: bool, assets: Vec<Value>) -> Value {
         serde_json::json!({
             "tag_name": tag,
-            "name": format!("Rusty {tag}"),
+            "name": format!("Cefiro Terminal {tag}"),
             "body": format!("Notas de {tag}"),
-            "html_url": format!("https://github.com/Cefiro-Labs/Rusty/releases/tag/{tag}"),
+            "html_url": format!("https://github.com/Cefiro-Labs/cefiro-terminal/releases/tag/{tag}"),
             "draft": draft,
             "prerelease": prerelease,
             "published_at": "2026-12-01T10:00:00Z",
@@ -2317,7 +2317,7 @@ mod tests {
     fn dmg(tag: &str, arch: &str) -> Value {
         let ver = tag.trim_start_matches('v');
         asset_json(
-            &format!("Rusty-{ver}-{arch}.dmg"),
+            &format!("Cefiro-Terminal-{ver}-{arch}.dmg"),
             Some(&format!("sha256:{}", SHA_A.to_uppercase())),
         )
     }
@@ -2341,12 +2341,15 @@ mod tests {
         let p = pick(&list, "0.2.0", false);
         let r = p.release.unwrap();
         assert_eq!((r.version.as_str(), r.tag.as_str()), ("0.3.1", "v0.3.1"));
-        assert_eq!(r.name, "Rusty v0.3.1");
+        assert_eq!(r.name, "Cefiro Terminal v0.3.1");
         assert_eq!(r.notes, "Notas de v0.3.1");
-        assert_eq!(r.html_url, "https://github.com/Cefiro-Labs/Rusty/releases/tag/v0.3.1");
+        assert_eq!(
+            r.html_url,
+            "https://github.com/Cefiro-Labs/cefiro-terminal/releases/tag/v0.3.1"
+        );
         assert_eq!(r.published_at, "2026-12-01T10:00:00Z");
         assert!(!r.prerelease);
-        assert_eq!(r.asset.name, "Rusty-0.3.1-arm64.dmg");
+        assert_eq!(r.asset.name, "Cefiro-Terminal-0.3.1-arm64.dmg");
         assert_eq!(r.asset.size, 1234);
         assert_eq!(r.asset.sha256.as_deref(), Some(SHA_A));
         assert_eq!(r.asset.sha256_url, None);
@@ -2379,10 +2382,11 @@ mod tests {
                 false,
                 vec![
                     dmg("v0.4.0", "x86_64"),
-                    asset_json("Rusty-0.4.0-arm64.dmg.sha256", None),
-                    asset_json("Rusty-0.4.0-vm-sources.tar", None),
-                    asset_json("rusty-0.4.0-arm64.dmg", None),
-                    asset_json("Rusty-0.4.0-arm64.zip", None),
+                    asset_json("Cefiro-Terminal-0.4.0-arm64.dmg.sha256", None),
+                    asset_json("Cefiro-Terminal-0.4.0-vm-sources.tar", None),
+                    asset_json("cefiro-terminal-0.4.0-arm64.dmg", None),
+                    asset_json("Rusty-0.4.0-arm64.dmg", None),
+                    asset_json("Cefiro-Terminal-0.4.0-arm64.zip", None),
                 ],
             ),
         ];
@@ -2407,7 +2411,7 @@ mod tests {
 
     #[test]
     fn reads_checksums_of_the_asset() {
-        let sums = asset_json("Rusty-0.3.0-arm64.dmg.sha256", None);
+        let sums = asset_json("Cefiro-Terminal-0.3.0-arm64.dmg.sha256", None);
         let cases = [
             (Some(format!("sha256:{SHA_A}")), Some(SHA_A)),
             (Some(format!("sha256:{}", &SHA_A[1..])), None),
@@ -2416,17 +2420,19 @@ mod tests {
             (None, None),
         ];
         for (digest, want) in cases {
-            let dmg = asset_json("Rusty-0.3.0-arm64.dmg", digest.as_deref());
+            let dmg = asset_json("Cefiro-Terminal-0.3.0-arm64.dmg", digest.as_deref());
             let list = [release_json("v0.3.0", false, false, vec![dmg, sums.clone()])];
             let a = pick(&list, "0.2.0", false).release.unwrap().asset;
             assert_eq!(a.sha256.as_deref(), want, "{digest:?}");
             assert_eq!(
                 a.sha256_url.as_deref(),
-                Some("https://github.com/Cefiro-Labs/Rusty/releases/download/x/Rusty-0.3.0-arm64.dmg.sha256")
+                Some(
+                    "https://github.com/Cefiro-Labs/cefiro-terminal/releases/download/x/Cefiro-Terminal-0.3.0-arm64.dmg.sha256"
+                )
             );
         }
         // An asset with no size or no URL is not a build.
-        let mut empty = asset_json("Rusty-0.3.0-arm64.dmg", None);
+        let mut empty = asset_json("Cefiro-Terminal-0.3.0-arm64.dmg", None);
         empty["size"] = 0.into();
         let p = pick(&[release_json("v0.3.0", false, false, vec![empty])], "0.2.0", false);
         assert_eq!(p.no_build.as_deref(), Some("0.3.0"));
@@ -2447,7 +2453,7 @@ mod tests {
 
     #[test]
     fn checksum_files_and_their_agreement() {
-        let line = format!("{}  Rusty-0.3.0-arm64.dmg\n", SHA_A.to_uppercase());
+        let line = format!("{}  Cefiro-Terminal-0.3.0-arm64.dmg\n", SHA_A.to_uppercase());
         assert_eq!(parse_sha256_file(line.as_bytes()).as_deref(), Some(SHA_A));
         assert_eq!(parse_sha256_file(b""), None);
         assert_eq!(parse_sha256_file(b"abc  file"), None);
@@ -2521,7 +2527,7 @@ mod tests {
 
     #[test]
     fn reads_codesign_output() {
-        let adhoc = "Executable=/x\nIdentifier=dev.rusty.terminal\nSignature=adhoc\nTeamIdentifier=not set\n";
+        let adhoc = "Executable=/x\nIdentifier=io.cefiro.terminal\nSignature=adhoc\nTeamIdentifier=not set\n";
         assert_eq!(team_pin(adhoc), Some(None));
         // An ad hoc signature can claim any team: no pin from it.
         let claimed = "Signature=adhoc\nTeamIdentifier=ABCDE12345\n";
@@ -2551,7 +2557,7 @@ mod tests {
         }
         assert_eq!(
             team_requirement("ABCDE12345"),
-            "anchor apple generic and identifier \"dev.rusty.terminal\" and certificate leaf[subject.OU] = \"ABCDE12345\""
+            "anchor apple generic and identifier \"io.cefiro.terminal\" and certificate leaf[subject.OU] = \"ABCDE12345\""
         );
 
         let key = VIRTUALIZATION;
@@ -2580,32 +2586,38 @@ mod tests {
 
     #[test]
     fn names_in_the_update_folder() {
-        assert_eq!(entry_version("Rusty-0.3.0.app").as_deref(), Some("0.3.0"));
-        assert_eq!(entry_version("Rusty-0.3.0-arm64.dmg").as_deref(), Some("0.3.0"));
+        assert_eq!(entry_version("Cefiro-Terminal-0.3.0.app").as_deref(), Some("0.3.0"));
         assert_eq!(
-            entry_version("Rusty-1.0.0-beta.1-arm64.dmg.part").as_deref(),
+            entry_version("Cefiro-Terminal-0.3.0-arm64.dmg").as_deref(),
+            Some("0.3.0")
+        );
+        assert_eq!(
+            entry_version("Cefiro-Terminal-1.0.0-beta.1-arm64.dmg.part").as_deref(),
             Some("1.0.0-beta.1")
         );
-        assert_eq!(entry_version("Rusty-1.0.0-rc.1.app").as_deref(), Some("1.0.0-rc.1"));
+        assert_eq!(
+            entry_version("Cefiro-Terminal-1.0.0-rc.1.app").as_deref(),
+            Some("1.0.0-rc.1")
+        );
         for other in [
-            "Rusty.app",
-            "Rusty-x.app",
-            "Rusty-0.3.0.dmg",
+            "Cefiro Terminal.app",
+            "Cefiro-Terminal-x.app",
+            "Cefiro-Terminal-0.3.0.dmg",
             "notes.txt",
-            "Rusty-v0.3.0.app",
+            "Cefiro-Terminal-v0.3.0.app",
             "mnt-12",
         ] {
             assert_eq!(entry_version(other), None, "{other}");
         }
-        assert!(is_leftover_bundle(".Rusty-0.3.0.incoming.app"));
-        assert!(is_leftover_bundle(".Rusty-0.2.0.old.app"));
-        assert!(is_leftover_bundle(".Rusty-1.0.0-beta.1.old.app"));
+        assert!(is_leftover_bundle(".Cefiro-Terminal-0.3.0.incoming.app"));
+        assert!(is_leftover_bundle(".Cefiro-Terminal-0.2.0.old.app"));
+        assert!(is_leftover_bundle(".Cefiro-Terminal-1.0.0-beta.1.old.app"));
         for other in [
-            "Rusty.app",
-            ".Rusty.app",
-            ".Rusty-x.old.app",
-            ".Rusty-0.3.0.app",
-            "Rusty-0.3.0.old.app",
+            "Cefiro Terminal.app",
+            ".Cefiro Terminal.app",
+            ".Cefiro-Terminal-x.old.app",
+            ".Cefiro-Terminal-0.3.0.app",
+            "Cefiro-Terminal-0.3.0.old.app",
         ] {
             assert!(!is_leftover_bundle(other), "{other}");
         }
@@ -2631,23 +2643,26 @@ mod tests {
     fn cleans_the_update_folder() {
         let dir = TempDir::new("clean");
         let fill = || {
-            touch(&dir.join("Rusty-0.1.0-arm64.dmg"));
-            touch(&dir.join("Rusty-0.1.0.app/Contents/Info.plist"));
-            touch(&dir.join("Rusty-0.3.0-arm64.dmg.part"));
-            touch(&dir.join("Rusty-0.4.0-arm64.dmg"));
-            touch(&dir.join("Rusty-0.4.0.app/Contents/Info.plist"));
+            touch(&dir.join("Cefiro-Terminal-0.1.0-arm64.dmg"));
+            touch(&dir.join("Cefiro-Terminal-0.1.0.app/Contents/Info.plist"));
+            touch(&dir.join("Cefiro-Terminal-0.3.0-arm64.dmg.part"));
+            touch(&dir.join("Cefiro-Terminal-0.4.0-arm64.dmg"));
+            touch(&dir.join("Cefiro-Terminal-0.4.0.app/Contents/Info.plist"));
             touch(&dir.join("stray.txt"));
             std::fs::create_dir_all(dir.join("mnt-1")).unwrap();
         };
         fill();
         clean_update_dir(&dir, "0.2.0");
-        assert_eq!(names(&dir), ["Rusty-0.4.0-arm64.dmg", "Rusty-0.4.0.app"]);
+        assert_eq!(
+            names(&dir),
+            ["Cefiro-Terminal-0.4.0-arm64.dmg", "Cefiro-Terminal-0.4.0.app"]
+        );
         fill();
         clean_update_dir(&dir, "0.4.0");
         assert!(names(&dir).is_empty(), "{:?}", names(&dir));
         fill();
         retain_version(&dir, Some("0.3.0"));
-        assert_eq!(names(&dir), ["Rusty-0.3.0-arm64.dmg.part"]);
+        assert_eq!(names(&dir), ["Cefiro-Terminal-0.3.0-arm64.dmg.part"]);
         // A missing folder is fine.
         clean_update_dir(&dir.join("missing"), "0.2.0");
     }
@@ -2664,22 +2679,27 @@ mod tests {
     fn cleans_leftovers_next_to_the_app() {
         let apps = TempDir::new("leftovers");
         for d in [
-            "Rusty.app/Contents",
-            ".Rusty-0.3.0.incoming.app/Contents",
-            ".Rusty-0.2.0.old.app/Contents",
-            ".Rusty-notes.old.app",
+            "Cefiro Terminal.app/Contents",
+            ".Cefiro-Terminal-0.3.0.incoming.app/Contents",
+            ".Cefiro-Terminal-0.2.0.old.app/Contents",
+            ".Cefiro-Terminal-notes.old.app",
             "Other.app",
         ] {
             std::fs::create_dir_all(apps.join(d)).unwrap();
         }
-        touch(&apps.join(".Rusty-0.1.0.old.app"));
+        touch(&apps.join(".Cefiro-Terminal-0.1.0.old.app"));
         // Running from a leftover (an install that couldn't finish): it stays.
-        clean_leftovers(&apps, &apps.join(".Rusty-0.2.0.old.app"));
+        clean_leftovers(&apps, &apps.join(".Cefiro-Terminal-0.2.0.old.app"));
         assert_eq!(names(&apps).len(), 6, "{:?}", names(&apps));
-        clean_leftovers(&apps, &apps.join("Rusty.app"));
+        clean_leftovers(&apps, &apps.join("Cefiro Terminal.app"));
         assert_eq!(
             names(&apps),
-            [".Rusty-0.1.0.old.app", ".Rusty-notes.old.app", "Other.app", "Rusty.app"]
+            [
+                ".Cefiro-Terminal-0.1.0.old.app",
+                ".Cefiro-Terminal-notes.old.app",
+                "Cefiro Terminal.app",
+                "Other.app"
+            ]
         );
     }
 
@@ -2687,9 +2707,9 @@ mod tests {
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>Rusty</string>
+  <key>CFBundleName</key><string>Cefiro Terminal</string>
   <key>CFBundleIdentifier</key><string>ID</string>
-  <key>CFBundleExecutable</key><string>rusty</string>
+  <key>CFBundleExecutable</key><string>cefiro-terminal</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>VERSION</string>
   <key>CFBundleVersion</key><string>VERSION</string>
@@ -2706,14 +2726,14 @@ mod tests {
 </plist>
 "#;
 
-    /// A minimal `Rusty.app` at `app`; with `sign`, ad hoc signed like
+    /// A minimal `Cefiro Terminal.app` at `app`; with `sign`, ad hoc signed like
     /// `scripts/bundle.sh` does (entitlements need a Mach-O executable, so
     /// it is a copy of `/usr/bin/true`).
     fn fake_app(app: &Path, version: &str, id: &str, sign: Option<bool>) {
         std::fs::create_dir_all(app.join("Contents/MacOS")).unwrap();
         let plist = PLIST.replace("VERSION", version).replace(">ID<", &format!(">{id}<"));
         std::fs::write(app.join("Contents/Info.plist"), plist).unwrap();
-        let exe = app.join("Contents/MacOS/rusty");
+        let exe = app.join("Contents/MacOS/cefiro-terminal");
         let Some(entitled) = sign else {
             std::fs::write(&exe, "#!/bin/sh\nexit 0\n").unwrap();
             return;
@@ -2758,38 +2778,44 @@ mod tests {
     #[test]
     fn finds_the_bundle_to_replace() {
         let tmp = TempDir::new("target");
-        let app = tmp.join("Applications/Rusty.app");
+        let app = tmp.join("Applications/Cefiro Terminal.app");
         fake_app(&app, "0.2.0", BUNDLE_ID, None);
-        let exe = app.join("Contents/MacOS/rusty");
+        let exe = app.join("Contents/MacOS/cefiro-terminal");
         assert_eq!(bundle_of(&exe), Ok(app.clone()));
 
         // Not a bundle, or someone else's.
-        assert_eq!(bundle_of(&tmp.join("target/release/rusty")), Err(Blocker::NotBundled));
         assert_eq!(
-            bundle_of(&app.join("Contents/Resources/rusty")),
+            bundle_of(&tmp.join("target/release/cefiro-terminal")),
+            Err(Blocker::NotBundled)
+        );
+        assert_eq!(
+            bundle_of(&app.join("Contents/Resources/cefiro-terminal")),
             Err(Blocker::NotBundled)
         );
         let other = tmp.join("Applications/Other.app");
         fake_app(&other, "1.0.0", "com.example.other", None);
-        assert_eq!(bundle_of(&other.join("Contents/MacOS/rusty")), Err(Blocker::NotBundled));
-        let plain = tmp.join("Applications/Rusty/Contents/MacOS/rusty");
+        assert_eq!(
+            bundle_of(&other.join("Contents/MacOS/cefiro-terminal")),
+            Err(Blocker::NotBundled)
+        );
+        let plain = tmp.join("Applications/Cefiro Terminal/Contents/MacOS/cefiro-terminal");
         assert_eq!(bundle_of(&plain), Err(Blocker::NotBundled));
 
-        let moved = tmp.join("AppTranslocation/ABC/d/Rusty.app");
+        let moved = tmp.join("AppTranslocation/ABC/d/Cefiro Terminal.app");
         fake_app(&moved, "0.2.0", BUNDLE_ID, None);
         assert_eq!(
-            bundle_of(&moved.join("Contents/MacOS/rusty")),
+            bundle_of(&moved.join("Contents/MacOS/cefiro-terminal")),
             Err(Blocker::Translocated)
         );
 
         let ro = tmp.join("ro");
-        fake_app(&ro.join("Rusty.app"), "0.2.0", BUNDLE_ID, None);
+        fake_app(&ro.join("Cefiro Terminal.app"), "0.2.0", BUNDLE_ID, None);
         let perms = |mode| {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(mode)).unwrap();
         };
         perms(0o555);
-        let res = bundle_of(&ro.join("Rusty.app/Contents/MacOS/rusty"));
+        let res = bundle_of(&ro.join("Cefiro Terminal.app/Contents/MacOS/cefiro-terminal"));
         perms(0o755);
         // root can write anywhere.
         if unsafe { libc::geteuid() } != 0 {
@@ -2807,10 +2833,10 @@ mod tests {
         // Already in /Applications: moving it there is no advice.
         let apps = Blocker::ReadOnly(PathBuf::from("/Applications")).message();
         assert!(apps.contains("/Applications"));
-        let generic = Blocker::ReadOnly(PathBuf::from("/Volumes/Rusty")).message();
+        let generic = Blocker::ReadOnly(PathBuf::from("/Volumes/Cefiro Terminal")).message();
         assert_ne!(
             apps.replace("/Applications", "X"),
-            generic.replace("/Volumes/Rusty", "X")
+            generic.replace("/Volumes/Cefiro Terminal", "X")
         );
         assert!(is_applications(Path::new("/Applications")) && !is_applications(&ro));
     }
@@ -2828,7 +2854,7 @@ mod tests {
             assert!(check_newer(new, running).is_err(), "{new} over {running}");
         }
         let tmp = TempDir::new("check-target");
-        let app = tmp.join("Rusty.app");
+        let app = tmp.join("Cefiro Terminal.app");
         fake_app(&app, "0.2.0", BUNDLE_ID, None);
         assert!(check_target(&app, "0.2.0").is_ok());
         assert!(check_target(&app, "0.1.0").is_err(), "replaced by another version");
@@ -2840,7 +2866,7 @@ mod tests {
 
     #[test]
     fn reopens_the_app_once_this_process_is_gone() {
-        let cmd = relaunch_command(4242, Path::new("/Applications/Rusty.app"));
+        let cmd = relaunch_command(4242, Path::new("/Applications/Cefiro Terminal.app"));
         assert_eq!(cmd.get_program(), "/bin/bash");
         let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
         assert_eq!(args.len(), 4, "{args:?}");
@@ -2849,7 +2875,7 @@ mod tests {
         assert!(args[1].ends_with(r#"exec /usr/bin/open "$1""#), "{}", args[1]);
         assert_eq!(
             (args[2].as_str(), args[3].as_str()),
-            ("4242", "/Applications/Rusty.app")
+            ("4242", "/Applications/Cefiro Terminal.app")
         );
     }
 
@@ -2943,7 +2969,7 @@ mod tests {
             published_at: String::new(),
             prerelease,
             asset: Asset {
-                name: format!("Rusty-{version}-arm64.dmg"),
+                name: format!("Cefiro-Terminal-{version}-arm64.dmg"),
                 url: String::new(),
                 size: 1,
                 sha256: None,
@@ -3040,9 +3066,9 @@ mod tests {
     fn swaps_the_bundle_atomically() {
         let apps = TempDir::new("swap");
         let (incoming, target, aside) = (
-            apps.join(".Rusty-0.3.0.incoming.app"),
-            apps.join("Rusty.app"),
-            apps.join(".Rusty-0.2.0.old.app"),
+            apps.join(".Cefiro-Terminal-0.3.0.incoming.app"),
+            apps.join("Cefiro Terminal.app"),
+            apps.join(".Cefiro-Terminal-0.2.0.old.app"),
         );
         bundle_with(&target, "old");
         bundle_with(&incoming, "new");
@@ -3056,9 +3082,9 @@ mod tests {
     fn falls_back_to_two_renames() {
         let apps = TempDir::new("fallback");
         let (incoming, target, aside) = (
-            apps.join(".Rusty-0.3.0.incoming.app"),
-            apps.join("Rusty.app"),
-            apps.join(".Rusty-0.2.0.old.app"),
+            apps.join(".Cefiro-Terminal-0.3.0.incoming.app"),
+            apps.join("Cefiro Terminal.app"),
+            apps.join(".Cefiro-Terminal-0.2.0.old.app"),
         );
         for errno in [libc::ENOTSUP, libc::EOPNOTSUPP, libc::EINVAL] {
             let _ = std::fs::remove_dir_all(&target);
@@ -3079,15 +3105,15 @@ mod tests {
     fn rolls_back_when_the_second_rename_fails() {
         let apps = TempDir::new("rollback");
         let (incoming, target, aside) = (
-            apps.join(".Rusty-0.3.0.incoming.app"),
-            apps.join("Rusty.app"),
-            apps.join(".Rusty-0.2.0.old.app"),
+            apps.join(".Cefiro-Terminal-0.3.0.incoming.app"),
+            apps.join("Cefiro Terminal.app"),
+            apps.join(".Cefiro-Terminal-0.2.0.old.app"),
         );
         bundle_with(&target, "old");
         bundle_with(&incoming, "new");
         let no_swap = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(libc::ENOTSUP));
         let failing = |a: &Path, b: &Path| {
-            if a.ends_with(".Rusty-0.3.0.incoming.app") {
+            if a.ends_with(".Cefiro-Terminal-0.3.0.incoming.app") {
                 Err(std::io::Error::from_raw_os_error(libc::EIO))
             } else {
                 std::fs::rename(a, b)
@@ -3110,9 +3136,9 @@ mod tests {
     fn puts_the_old_bundle_back() {
         let apps = TempDir::new("restore");
         let (incoming, target, aside) = (
-            apps.join(".Rusty-0.3.0.incoming.app"),
-            apps.join("Rusty.app"),
-            apps.join(".Rusty-0.2.0.old.app"),
+            apps.join(".Cefiro-Terminal-0.3.0.incoming.app"),
+            apps.join("Cefiro Terminal.app"),
+            apps.join(".Cefiro-Terminal-0.2.0.old.app"),
         );
         // Swapped: swapped back.
         bundle_with(&target, "new");
@@ -3136,7 +3162,7 @@ mod tests {
         bundle_with(&target, "new");
         bundle_with(&aside, "old");
         let failing = |a: &Path, b: &Path| {
-            if a.ends_with(".Rusty-0.2.0.old.app") {
+            if a.ends_with(".Cefiro-Terminal-0.2.0.old.app") {
                 Err(std::io::Error::from_raw_os_error(libc::EIO))
             } else {
                 std::fs::rename(a, b)
@@ -3226,11 +3252,11 @@ mod tests {
         );
         let tmp = TempDir::new("e2e");
         let arch = arch();
-        let dmg_name = format!("Rusty-9.9.9-{arch}.dmg");
+        let dmg_name = format!("Cefiro-Terminal-9.9.9-{arch}.dmg");
 
-        // The release: a signed Rusty.app 9.9.9 in a disk image like scripts/dmg.sh makes.
+        // The release: a signed Cefiro Terminal.app 9.9.9 in a disk image like scripts/dmg.sh makes.
         let src = tmp.join("dmg-src");
-        fake_app(&src.join("Rusty.app"), "9.9.9", BUNDLE_ID, Some(true));
+        fake_app(&src.join("Cefiro Terminal.app"), "9.9.9", BUNDLE_ID, Some(true));
         std::os::unix::fs::symlink("/Applications", src.join("Applications")).unwrap();
         let served = tmp.join("served");
         std::fs::create_dir_all(&served).unwrap();
@@ -3242,7 +3268,7 @@ mod tests {
                 "-format",
                 "UDZO",
                 "-volname",
-                "Rusty 9.9.9",
+                "Cefiro Terminal 9.9.9",
                 "-srcfolder",
             ])
             .arg(&src)
@@ -3255,7 +3281,7 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
         let dmg_bytes = std::fs::read(&dmg_file).unwrap();
-        let sha = rusty_vmm::image::sha256_file(&dmg_file).unwrap();
+        let sha = cefiro_terminal_vmm::image::sha256_file(&dmg_file).unwrap();
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let base = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
@@ -3269,12 +3295,12 @@ mod tests {
         };
         let releases = serde_json::json!([
             {"tag_name": "v10.0.0", "draft": true, "prerelease": false, "assets": [asset(&dmg_name, 1, None)]},
-            {"tag_name": "v9.9.9", "name": "Rusty 9.9.9", "body": "Novedades", "draft": false, "prerelease": false,
+            {"tag_name": "v9.9.9", "name": "Cefiro Terminal 9.9.9", "body": "Novedades", "draft": false, "prerelease": false,
              "html_url": format!("{base}/tag/v9.9.9"), "published_at": "2026-12-16T00:00:00Z",
              "assets": [
                 asset(&dmg_name, dmg_bytes.len(), Some(&format!("sha256:{sha}"))),
                 asset(&format!("{dmg_name}.sha256"), 90, None),
-                asset("Rusty-9.9.9-vm-sources.tar", 10, None),
+                asset("Cefiro-Terminal-9.9.9-vm-sources.tar", 10, None),
              ]},
             {"tag_name": "v0.1.0", "draft": false, "prerelease": false, "assets": []},
         ]);
@@ -3338,7 +3364,7 @@ mod tests {
         assert!(prepare(&ep, &both, &dir, None, &never, &no_phase).is_err());
 
         // Download, verify, stage.
-        let dir = tmp.join("rusty-update");
+        let dir = tmp.join("cefiro-terminal-update");
         let phases = Mutex::new(Vec::new());
         let prepared = prepare(&ep, &release, &dir, None, &never, &|p| phases.lock().unwrap().push(p)).unwrap();
         let phases = phases.into_inner().unwrap();
@@ -3361,7 +3387,7 @@ mod tests {
         );
         assert_eq!(
             names(&dir),
-            [dmg_name.clone(), "Rusty-9.9.9.app".into()],
+            [dmg_name.clone(), "Cefiro-Terminal-9.9.9.app".into()],
             "detached and clean"
         );
         // Staged already: reused after checking it again, without downloading.
@@ -3376,14 +3402,20 @@ mod tests {
             "other team"
         );
         assert!(verify_bundle(&prepared.staged, "9.9.9", Some("not a team")).is_err());
-        let unentitled = tmp.join("unentitled/Rusty.app");
+        let unentitled = tmp.join("unentitled/Cefiro Terminal.app");
         fake_app(&unentitled, "9.9.9", BUNDLE_ID, Some(false));
         assert!(verify_bundle(&unentitled, "9.9.9", None).is_err(), "no virtualization");
-        let foreign = tmp.join("foreign/Rusty.app");
+        let legacy = tmp.join("legacy/Cefiro Terminal.app");
+        fake_app(&legacy, "9.9.9", "dev.rusty.terminal", Some(true));
+        assert!(
+            verify_bundle(&legacy, "9.9.9", None).is_err(),
+            "previous Cefiro Terminal identity"
+        );
+        let foreign = tmp.join("foreign/Cefiro Terminal.app");
         fake_app(&foreign, "9.9.9", "com.example.other", Some(true));
         assert!(verify_bundle(&foreign, "9.9.9", None).is_err(), "other bundle id");
         // Ad hoc, claiming the running app's Team ID: only the pin rejects it.
-        let claims = tmp.join("claims/Rusty.app");
+        let claims = tmp.join("claims/Cefiro Terminal.app");
         fake_app(&claims, "9.9.9", BUNDLE_ID, Some(true));
         sign_app(&claims, true, Some("ABCDE12345"));
         assert_eq!(team_pin(&codesign_dv(&claims)), Some(None), "ad hoc all the same");
@@ -3394,7 +3426,7 @@ mod tests {
         );
 
         // A symlink where the staged copy goes is never reused.
-        let evil = tmp.join("evil/Rusty.app");
+        let evil = tmp.join("evil/Cefiro Terminal.app");
         fake_app(&evil, "9.9.9", BUNDLE_ID, Some(true));
         assert!(verify_bundle(&evil, "9.9.9", None).is_ok(), "a valid bundle elsewhere");
         remove_path(&prepared.staged);
@@ -3403,16 +3435,19 @@ mod tests {
         assert!(is_real_dir(&restaged.staged), "staged again from the image");
         assert!(evil.exists());
 
-        // Install over an older Rusty.app.
+        // Install over an older Cefiro Terminal.app.
         let apps = tmp.join("Applications");
-        let target = apps.join("Rusty.app");
+        let target = apps.join("Cefiro Terminal.app");
         fake_app(&target, "0.2.0", BUNDLE_ID, Some(true));
-        assert_eq!(bundle_of(&target.join("Contents/MacOS/rusty")), Ok(target.clone()));
+        assert_eq!(
+            bundle_of(&target.join("Contents/MacOS/cefiro-terminal")),
+            Ok(target.clone())
+        );
         let version_at = |p: &Path| plist_string(&p.join("Contents/Info.plist"), "CFBundleShortVersionString");
         let ok = || Ok(());
         let untouched = |why: &str| {
             assert_eq!(version_at(&target).as_deref(), Some("0.2.0"), "{why}");
-            assert_eq!(names(&apps), ["Rusty.app"], "{why}");
+            assert_eq!(names(&apps), ["Cefiro Terminal.app"], "{why}");
         };
         let real = REAL_FS;
         // Never a downgrade, nor over a bundle that isn't the running version.
@@ -3466,7 +3501,7 @@ mod tests {
         assert!(is_real_dir(&prepared.staged), "back in the update folder");
 
         // The VM won't stop once swapped: the old bundle goes back.
-        let incoming = apps.join(".Rusty-9.9.9.incoming.app");
+        let incoming = apps.join(".Cefiro-Terminal-9.9.9.incoming.app");
         let vm_refuses = || {
             assert_eq!(version_at(&target).as_deref(), Some("9.9.9"), "swapped first");
             assert_eq!(version_at(&incoming).as_deref(), Some("0.2.0"));
@@ -3480,7 +3515,7 @@ mod tests {
         assert!(is_real_dir(&prepared.staged), "back in the update folder");
         assert!(verify_bundle(&prepared.staged, "9.9.9", None).is_ok());
         // Also where the volume can't swap (two renames).
-        let aside = apps.join(".Rusty-0.2.0.old.app");
+        let aside = apps.join(".Cefiro-Terminal-0.2.0.old.app");
         let no_swap = |_: &Path, _: &Path| Err(std::io::Error::from_raw_os_error(libc::ENOTSUP));
         let renames = Fs {
             swap: &no_swap,
@@ -3507,7 +3542,7 @@ mod tests {
         assert_eq!(stopped.load(Ordering::Relaxed), 1);
         assert_eq!(version_at(&target).as_deref(), Some("9.9.9"));
         assert!(codesign_verify(&target, None).is_ok());
-        assert_eq!(names(&apps), ["Rusty.app"], "no leftovers next to the app");
+        assert_eq!(names(&apps), ["Cefiro Terminal.app"], "no leftovers next to the app");
         assert!(!prepared.staged.exists(), "moved, not copied");
 
         // Once installed, the next launch empties the update folder.

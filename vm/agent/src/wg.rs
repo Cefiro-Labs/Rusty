@@ -62,7 +62,8 @@ pub fn parse(text: &str, resolve: impl Fn(&str) -> Result<SocketAddr, String>) -
                       peer_host_ep: &mut Option<String>| {
         if section == "peer" {
             if !*peer_has_keepalive {
-                cfg.setconf.push_str(&format!("PersistentKeepalive = {DEFAULT_KEEPALIVE}\n"));
+                cfg.setconf
+                    .push_str(&format!("PersistentKeepalive = {DEFAULT_KEEPALIVE}\n"));
             }
             if let Some(ep) = peer_host_ep.take()
                 && !peer_pubkey.is_empty()

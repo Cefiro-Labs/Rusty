@@ -4,12 +4,12 @@
 //! YubiKeys and the browser's saved sessions work there), and its last step
 //! is a redirect to a fixed port on `127.0.0.1` that the VPN server chooses:
 //!
-//! - FortiGate: `http://127.0.0.1:8020/?id=<session id>`. Rusty takes the id
+//! - FortiGate: `http://127.0.0.1:8020/?id=<session id>`. Cefiro Terminal takes the id
 //!   and exchanges it with the FortiGate for an `SVPNCOOKIE`
 //!   (`/remote/saml/auth_id?id=…`), which openfortivpn uses in the VM.
 //! - Cisco AnyConnect "external browser":
 //!   `http://localhost:29786/api/sso/<token>`. openconnect, running in the
-//!   VM, waits for it on that port inside its gateway; Rusty relays the
+//!   VM, waits for it on that port inside its gateway; Cefiro Terminal relays the
 //!   browser's request there and the answer back.
 //!
 //! [`Waiter`] listens on the Mac for that one redirect: only on loopback, for
@@ -154,7 +154,7 @@ impl Waiter {
             let _ = reply(
                 &mut stream,
                 "404 Not Found",
-                "No es la respuesta del inicio de sesión que espera Rusty.",
+                "No es la respuesta del inicio de sesión que espera Cefiro Terminal.",
             );
         }
     }
@@ -183,7 +183,7 @@ fn read_head(stream: &mut TcpStream) -> io::Result<Vec<u8>> {
 /// Answers the browser with a short page and closes the connection.
 pub fn reply(stream: &mut TcpStream, status: &str, message: &str) -> io::Result<()> {
     let body = format!(
-        "<!doctype html><meta charset=\"utf-8\"><title>Rusty</title>\
+        "<!doctype html><meta charset=\"utf-8\"><title>Cefiro Terminal</title>\
          <body style=\"font:15px -apple-system,sans-serif;margin:3em\"><p>{}</p></body>",
         html_escape(message)
     );

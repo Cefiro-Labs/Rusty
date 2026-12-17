@@ -1,5 +1,5 @@
 # Builds and tests the gateway micro-VM image (vm/) in CI when vm/ changes.
-# Production images are built and bundled directly inside Rusty.app by
+# Production images are built and bundled directly inside Cefiro Terminal.app by
 # `.github/workflows/release.yml` (no separate vm-v* GitHub releases).
 name: VM de gateways
 
@@ -28,19 +28,19 @@ jobs:
           sudo apt-get install -y -qq gcc-aarch64-linux-gnu make flex bison bc libssl-dev \
             erofs-utils busybox-static qemu-system-arm linux-source-6.8.0
           rustup target add aarch64-unknown-linux-musl
-      - name: Tests del agente y de rusty-vmm
+      - name: Tests del agente y de cefiro-terminal-vmm
         run: cargo test
       - name: Construir la imagen
         run: image/build-all.sh
       - name: Imagen de prueba con los servidores VPN (ocserv)
         run: |
-          AGENT=target/aarch64-unknown-linux-musl/release/rusty-agent OUT=out NAME=rootfs-test.erofs \
+          AGENT=target/aarch64-unknown-linux-musl/release/cefiro-terminal-vm-agent OUT=out NAME=rootfs-test.erofs \
             EXTRA_PACKAGES=ocserv image/build-rootfs.sh
       - name: Prueba e2e en QEMU (WireGuard, openconnect con OTP, IPsec, kill switch, varios gateways)
         run: OUT=out image/test-e2e.py
       - uses: actions/upload-artifact@v5
         with:
-          name: rusty-vm-image
+          name: cefiro-terminal-vm-image
           path: |
             vm/out/Image
             vm/out/rootfs.erofs

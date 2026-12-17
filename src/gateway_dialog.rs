@@ -30,9 +30,11 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use cefiro_terminal_vmm::vpn::{
+    FortivpnOptions, IpsecOptions, OpenconnectOptions, OpenvpnOptions, VpnSecrets, WgDoc, WgPeer,
+};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use rusty_vmm::vpn::{FortivpnOptions, IpsecOptions, OpenconnectOptions, OpenvpnOptions, VpnSecrets, WgDoc, WgPeer};
 
 use crate::gateway::{DIRECT, Gateway, GatewayKind};
 use crate::profile_editor::{FolderPicker, folder_selector_control, render_folder_picker};
@@ -667,7 +669,7 @@ impl GatewayDialog {
                 authgroup,
                 ..
             } => (
-                rusty_vmm::vpn::OPENCONNECT_PROTOCOLS
+                cefiro_terminal_vmm::vpn::OPENCONNECT_PROTOCOLS
                     .iter()
                     .find(|(p, _)| p == protocol)
                     .map_or("anyconnect", |(p, _)| *p),
@@ -770,7 +772,7 @@ impl GatewayDialog {
                         if orig_kind == Kind::Wireguard {
                             d.set_wireguard(WgDoc::parse(&c), window, cx);
                         }
-                        d.saved_config = Some((orig_kind, rusty_vmm::vpn::summary(&c)));
+                        d.saved_config = Some((orig_kind, cefiro_terminal_vmm::vpn::summary(&c)));
                     }
                     d.has_password = has_pw;
                     if d.ipsec_files.ca.is_empty() && d.ipsec_files.p12.is_empty() {
@@ -1347,9 +1349,9 @@ impl GatewayDialog {
                                 .ok_or_else(|| tr!("Import the VPN configuration (file or clipboard).").to_string())?,
                         };
                         if let GatewayKind::Openvpn { options, .. } = &gw.kind {
-                            let clean = rusty_vmm::vpn::sanitize_ovpn(&config, false)?;
-                            rusty_vmm::vpn::apply_openvpn_options(&clean, options)?;
-                            if rusty_vmm::vpn::ovpn_needs_password(&config)
+                            let clean = cefiro_terminal_vmm::vpn::sanitize_ovpn(&config, false)?;
+                            cefiro_terminal_vmm::vpn::apply_openvpn_options(&clean, options)?;
+                            if cefiro_terminal_vmm::vpn::ovpn_needs_password(&config)
                                 && (value.is_empty() || (password.is_empty() && !effective_has_pw))
                             {
                                 return Err(tr!("This OpenVPN server asks for a user and password.").into());
@@ -1410,7 +1412,7 @@ impl GatewayDialog {
 
     /// What is missing or wrong in a VPN, and the page to show for it.
     fn check_vpn(&self, server: &str, password: &str, v: &VpnFields) -> Option<(Page, String)> {
-        use rusty_vmm::vpn;
+        use cefiro_terminal_vmm::vpn;
         let has_password = !password.is_empty() || self.effective_has_password();
         let pw_or_saved = if password.is_empty() && has_password {
             "x"
@@ -1755,12 +1757,12 @@ impl GatewayDialog {
     ) {
         let wg = self.kind == Kind::Wireguard;
         if wg {
-            match rusty_vmm::vpn::validate(&text, true) {
+            match cefiro_terminal_vmm::vpn::validate(&text, true) {
                 Ok(()) => {
                     self.set_wireguard(WgDoc::parse(&text), window, cx);
                     self.notice = Some(tr!(
                         "Imported: {}. Check the interface and peers, and save.",
-                        rusty_vmm::vpn::summary(&text)
+                        cefiro_terminal_vmm::vpn::summary(&text)
                     ));
                     self.error = None;
                 }
@@ -1769,9 +1771,9 @@ impl GatewayDialog {
             cx.notify();
             return;
         }
-        let result = rusty_vmm::vpn::validate(&text, false).and_then(|()| {
-            let (inlined, creds) = rusty_vmm::vpn::inline_ovpn(&text, dir)?;
-            let clean = rusty_vmm::vpn::sanitize_ovpn(&inlined, false)?;
+        let result = cefiro_terminal_vmm::vpn::validate(&text, false).and_then(|()| {
+            let (inlined, creds) = cefiro_terminal_vmm::vpn::inline_ovpn(&text, dir)?;
+            let clean = cefiro_terminal_vmm::vpn::sanitize_ovpn(&inlined, false)?;
             Ok((clean, creds))
         });
         match result {
@@ -2577,7 +2579,7 @@ impl GatewayDialog {
                 None => (tr!("Import a file or fill in the fields below.").to_string(), false),
             }
         } else if let Some((_, c)) = imported {
-            (tr!("Imported: {}", rusty_vmm::vpn::summary(c)), true)
+            (tr!("Imported: {}", cefiro_terminal_vmm::vpn::summary(c)), true)
         } else if let Some((_, s)) = saved {
             (tr!("Saved: {s}", s = s), true)
         } else {
@@ -2676,7 +2678,7 @@ impl GatewayDialog {
 
     fn page_wg_interface(&mut self, cx: &mut Context<Self>) -> Div {
         let t = theme();
-        let public = rusty_vmm::vpn::wg_public_key(self.inputs["wg_private"].read(cx).text());
+        let public = cefiro_terminal_vmm::vpn::wg_public_key(self.inputs["wg_private"].read(cx).text());
         let key_row = div()
             .flex()
             .items_center()
@@ -2685,17 +2687,19 @@ impl GatewayDialog {
             .child(
                 crate::ui::btn("wg-genkey", tr!("Generate"), crate::ui::ButtonKind::Secondary)
                     .tooltip(crate::ui::tooltip(tr!("Creates a new key pair, like wg genkey")))
-                    .on_click(cx.listener(|d, _, _, cx| match rusty_vmm::vpn::wg_generate_key() {
-                        Ok(k) => {
-                            d.copied_pub = false;
-                            d.set_input("wg_private", &k, cx);
-                            cx.notify();
-                        }
-                        Err(e) => {
-                            d.error = Some(e);
-                            cx.notify();
-                        }
-                    })),
+                    .on_click(
+                        cx.listener(|d, _, _, cx| match cefiro_terminal_vmm::vpn::wg_generate_key() {
+                            Ok(k) => {
+                                d.copied_pub = false;
+                                d.set_input("wg_private", &k, cx);
+                                cx.notify();
+                            }
+                            Err(e) => {
+                                d.error = Some(e);
+                                cx.notify();
+                            }
+                        }),
+                    ),
             );
         let copied = self.copied_pub;
         let public_row = div()
@@ -2967,20 +2971,20 @@ impl GatewayDialog {
     // -- openconnect
 
     fn page_oc_server(&mut self, cx: &mut Context<Self>) -> Div {
-        let protocols =
-            rusty_vmm::vpn::OPENCONNECT_PROTOCOLS
-                .iter()
-                .fold(div().flex().flex_wrap().gap(px(6.)), |d, (p, label)| {
-                    let p: &'static str = p;
-                    d.child(
-                        crate::ui::chip(SharedString::from(format!("gwp-{p}")), *label, self.protocol == p).on_click(
-                            cx.listener(move |d, _, _, cx| {
-                                d.protocol = p;
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                });
+        let protocols = cefiro_terminal_vmm::vpn::OPENCONNECT_PROTOCOLS.iter().fold(
+            div().flex().flex_wrap().gap(px(6.)),
+            |d, (p, label)| {
+                let p: &'static str = p;
+                d.child(
+                    crate::ui::chip(SharedString::from(format!("gwp-{p}")), *label, self.protocol == p).on_click(
+                        cx.listener(move |d, _, _, cx| {
+                            d.protocol = p;
+                            cx.notify();
+                        }),
+                    ),
+                )
+            },
+        );
         section(
             tr!("SERVER"),
             div()
@@ -3029,7 +3033,7 @@ impl GatewayDialog {
         let mut otp = div().child(field_hint(
             tr!("One-time codes"),
             token_mode,
-            tr!("With the token seed, Rusty generates the codes like your phone's authenticator. Without it, codes and push approvals are asked in the tab when connecting."),
+            tr!("With the token seed, Cefiro Terminal generates the codes like your phone's authenticator. Without it, codes and push approvals are asked in the tab when connecting."),
         ));
         if !self.oc.token.is_empty() {
             otp = otp.child(field(tr!("Token seed"), self.input("token")));
@@ -3099,7 +3103,7 @@ impl GatewayDialog {
     fn page_oc_advanced(&mut self, cx: &mut Context<Self>) -> Div {
         let mut os_choices: Vec<(&'static str, &'static str)> = vec![("", tr!("Linux (default)"))];
         os_choices.extend(
-            rusty_vmm::vpn::OPENCONNECT_OS
+            cefiro_terminal_vmm::vpn::OPENCONNECT_OS
                 .iter()
                 .filter(|(o, _)| *o != "linux-64")
                 .copied(),

@@ -76,7 +76,7 @@ fn icon_bytes(path: &str) -> Option<&'static [u8]> {
         "icons/split-down.svg" => svg_icon!(r#"<rect x="1.5" y="2" width="13" height="12" rx="2"/><line x1="1.5" y1="8" x2="14.5" y2="8"/>"#),
         "icons/equalize.svg" => svg_icon!(r#"<rect x="1.5" y="2" width="13" height="12" rx="2"/><line x1="6" y1="2" x2="6" y2="14"/><line x1="10" y1="2" x2="10" y2="14"/>"#),
         "icons/arrow-right.svg" => svg_icon!(r#"<line x1="3.5" y1="8" x2="12.5" y2="8"/><polyline points="8.5 4 12.5 8 8.5 12"/>"#),
-        "icons/rusty.svg" => include_bytes!("../assets/icon.svg"),
+        "icons/cefiro-terminal.svg" => include_bytes!("../assets/icon.svg"),
         _ => return None,
     })
 }

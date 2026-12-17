@@ -16,7 +16,11 @@ use std::sync::OnceLock;
 use crate::i18n::{self, Lang};
 
 /// What starts a log line before its message: the program that wrote it.
-const WRITERS: [&str; 3] = ["rusty-agent: ", "rusty-vmm: ", "rusty --vmd: "];
+const WRITERS: [&str; 3] = [
+    "cefiro-terminal-vm-agent: ",
+    "cefiro-terminal-vmm: ",
+    "cefiro-terminal --vmd: ",
+];
 
 /// How deep messages nest inside one another.
 const MAX_DEPTH: u8 = 4;
@@ -100,7 +104,7 @@ pub fn translate(text: &str) -> String {
 }
 
 /// A line of a VM log in the interface language. What starts it (the time
-/// `[12:00:01] `, a gateway `[id] `, the program `rusty-agent: `) stays.
+/// `[12:00:01] `, a gateway `[id] `, the program `cefiro-terminal-vm-agent: `) stays.
 pub fn translate_line(line: &str) -> String {
     match catalog(i18n::current()) {
         Some(c) => c.translate_line(line),
@@ -322,10 +326,13 @@ mod tests {
     fn keeps_what_starts_a_line() {
         assert_eq!(split_lead("[13:52:02] VM ready"), ("[13:52:02] ", "VM ready"));
         assert_eq!(
-            split_lead("rusty-agent: shutting down"),
-            ("rusty-agent: ", "shutting down")
+            split_lead("cefiro-terminal-vm-agent: shutting down"),
+            ("cefiro-terminal-vm-agent: ", "shutting down")
         );
-        assert_eq!(split_lead("[gw.ab12] rusty-agent: x"), ("[gw.ab12] rusty-agent: ", "x"));
+        assert_eq!(
+            split_lead("[gw.ab12] cefiro-terminal-vm-agent: x"),
+            ("[gw.ab12] cefiro-terminal-vm-agent: ", "x")
+        );
         assert_eq!(split_lead("[not a prefix] x"), ("", "[not a prefix] x"));
         assert_eq!(split_lead("[] x"), ("", "[] x"));
         assert_eq!(split_lead("plain"), ("", "plain"));
@@ -345,12 +352,12 @@ mod tests {
                 "[14:16:34] la red del Mac ha cambiado (sin red): hora puesta y 0 túneles renovados",
             ),
             (
-                "rusty-agent: network ready (192.168.127.2/24 via 192.168.127.1)",
-                "rusty-agent: red lista (192.168.127.2/24 vía 192.168.127.1)",
+                "cefiro-terminal-vm-agent: network ready (192.168.127.2/24 via 192.168.127.1)",
+                "cefiro-terminal-vm-agent: red lista (192.168.127.2/24 vía 192.168.127.1)",
             ),
             (
-                "rusty-agent: tunnel up, DNS: none",
-                "rusty-agent: túnel activo, DNS: ninguno",
+                "cefiro-terminal-vm-agent: tunnel up, DNS: none",
+                "cefiro-terminal-vm-agent: túnel activo, DNS: ninguno",
             ),
             (
                 "[probe2.x] the WireGuard configuration has no [Peer]",

@@ -102,9 +102,7 @@ pub fn parse_resolv_conf(resolv_conf: &str) -> DnsConfig {
         let mut words = line.split_whitespace();
         match words.next() {
             Some("nameserver") => {
-                if let Some(ip) = words
-                    .next()
-                    .and_then(|w| w.split('%').next()?.parse::<IpAddr>().ok())
+                if let Some(ip) = words.next().and_then(|w| w.split('%').next()?.parse::<IpAddr>().ok())
                     && !cfg.servers.contains(&ip)
                 {
                     cfg.servers.push(ip);
@@ -271,8 +269,7 @@ mod tests {
 
     #[test]
     fn reads_resolv_conf() {
-        let s =
-            "# x\nnameserver 10.0.0.1\nsearch corp sub.corp\ndomain alt.corp\nnameserver fe80::1%eth0\n nameserver  9.9.9.9   # by strongSwan\n";
+        let s = "# x\nnameserver 10.0.0.1\nsearch corp sub.corp\ndomain alt.corp\nnameserver fe80::1%eth0\n nameserver  9.9.9.9   # by strongSwan\n";
         let cfg = parse_resolv_conf(s);
         assert_eq!(
             cfg.servers,

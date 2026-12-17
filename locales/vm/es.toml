@@ -1,7 +1,7 @@
 # Spanish translations of the gateway VM's messages: "English text" = "Spanish text".
 # Every text wrapped in msg!("…") in vm/agent/src and vm/vmm/src needs a line
 # here, and only those (see the test i18n::tests::every_vm_message_is_translated).
-# Rusty translates them when it shows them (src/vm_text.rs).
+# Cefiro Terminal translates them when it shows them (src/vm_text.rs).
 
 "(waiting for an answer) {}" = "(esperando respuesta) {}"
 "`include` directive not allowed in swanctl.conf" = "directiva `include` no permitida en swanctl.conf"
@@ -44,7 +44,7 @@
 "gvproxy didn't create its socket (see gvproxy.log)" = "gvproxy no ha creado su socket (mira gvproxy.log)"
 "gvproxy ended unexpectedly ({status}; see gvproxy.log)" = "gvproxy terminó inesperadamente ({status}; mira gvproxy.log)"
 "gvproxy ended unexpectedly; stopping the VM" = "gvproxy ha terminado inesperadamente; deteniendo la VM"
-"gvproxy is missing: install podman (`brew install podman`) or set RUSTY_GVPROXY" = "falta gvproxy: instala podman (`brew install podman`) o define RUSTY_GVPROXY"
+"gvproxy is missing: install podman (`brew install podman`) or set CEFIRO_TERMINAL_GVPROXY" = "falta gvproxy: instala podman (`brew install podman`) o define CEFIRO_TERMINAL_GVPROXY"
 "HOME isn't set" = "HOME no está definido"
 "internal error while connecting" = "error interno al conectar"
 "invalid address: {listen} (vsock:PORT or tcp:ADDR:PORT)" = "dirección no válida: {listen} (vsock:PUERTO o tcp:DIR:PUERTO)"
@@ -81,7 +81,7 @@
 "PrivateKey is missing in [Interface]" = "falta PrivateKey en [Interface]"
 "request too long" = "petición demasiado larga"
 "reserved file not allowed: {name}" = "archivo reservado no permitido: {name}"
-"RUSTY_VM_IMAGE_DIR ({}) doesn't hold Image and rootfs.erofs" = "RUSTY_VM_IMAGE_DIR ({}) no contiene Image y rootfs.erofs"
+"CEFIRO_TERMINAL_VM_IMAGE_DIR ({}) doesn't hold Image and rootfs.erofs" = "CEFIRO_TERMINAL_VM_IMAGE_DIR ({}) no contiene Image y rootfs.erofs"
 "SAML login in the Mac's browser" = "inicio de sesión SAML en el navegador del Mac"
 "shutting down" = "apagando"
 "shutting down the VM" = "apagando la VM"
@@ -102,7 +102,7 @@
 "the DNS server {server} doesn't answer" = "el servidor DNS {server} no responde"
 "the downloaded gvproxy isn't the expected one; it won't be used" = "el gvproxy descargado no coincide con el esperado; no se usará"
 "the endpoint {hostport} has no addresses" = "el endpoint {hostport} no tiene direcciones"
-"the gateway VM's image (Image and rootfs.erofs) isn't inside Rusty.app; run the bundled app or set RUSTY_VM_IMAGE_DIR" = "no se encontró la imagen de la VM de gateways (Image y rootfs.erofs) dentro de Rusty.app; ejecuta la app empaquetada o define RUSTY_VM_IMAGE_DIR"
+"the gateway VM's image (Image and rootfs.erofs) isn't inside Cefiro Terminal.app; run the bundled app or set CEFIRO_TERMINAL_VM_IMAGE_DIR" = "no se encontró la imagen de la VM de gateways (Image y rootfs.erofs) dentro de Cefiro Terminal.app; ejecuta la app empaquetada o define CEFIRO_TERMINAL_VM_IMAGE_DIR"
 "the gateway {id} doesn't exist" = "el gateway {id} no existe"
 "the gateway {id} is already up" = "el gateway {id} ya está activo"
 "the gateway {id} is still being created" = "el gateway {id} aún se está creando"

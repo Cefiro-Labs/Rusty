@@ -1,9 +1,9 @@
 [package]
-name = "rusty-vmm"
+name = "cefiro-terminal-vmm"
 version = "0.2.0"
 edition = "2024"
 license = "Apache-2.0"
-description = "Runs the Rusty gateway micro-VM with Virtualization.framework (macOS, Apple silicon)"
+description = "Runs the Cefiro Terminal gateway micro-VM with Virtualization.framework (macOS, Apple silicon)"
 
 [dependencies]
 libc = "0.2"

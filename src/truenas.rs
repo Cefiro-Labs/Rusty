@@ -11,9 +11,9 @@
 //! TrueNAS opens for them, and SPICE displays only through TrueNAS's web
 //! client, in the browser. Signs in
 //! with an API key or a user and password (with a one-time code when 2FA is
-//! on), goes through Rusty gateways (VPN, SSH jump, proxy), and pins
+//! on), goes through Cefiro Terminal gateways (VPN, SSH jump, proxy), and pins
 //! self-signed certificates Trust-On-First-Use per gateway in
-//! `~/.config/rusty/truenas_known_hosts`.
+//! `~/.config/cefiro-terminal/truenas_known_hosts`.
 
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -34,7 +34,7 @@ use crate::web::{
     verify_tofu_non_interactive,
 };
 
-/// Certificates of TrueNAS servers are pinned in `~/.config/rusty/truenas_known_hosts`.
+/// Certificates of TrueNAS servers are pinned in `~/.config/cefiro-terminal/truenas_known_hosts`.
 pub const SERVICE: Service = Service {
     name: "TrueNAS",
     known_hosts: "truenas_known_hosts",
@@ -343,7 +343,7 @@ pub struct AppContainer {
     pub state: String,
 }
 
-/// A console Rusty opens itself.
+/// A console Cefiro Terminal opens itself.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResolvedConsole {
     /// The VNC display.
@@ -459,7 +459,7 @@ impl TrueNasResource {
             .or_else(|| self.containers.first())
     }
 
-    /// What Rusty can open on it.
+    /// What Cefiro Terminal can open on it.
     pub fn probe(&self) -> ConsoleProbe {
         let text = |badge: &'static str, detail: String| ConsoleProbe {
             compatible: true,

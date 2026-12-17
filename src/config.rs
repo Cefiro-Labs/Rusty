@@ -1,4 +1,4 @@
-//! Legacy ~/.config/rusty/config.toml ([[hosts]]), imported once into
+//! Legacy ~/.config/cefiro-terminal/config.toml ([[hosts]]), imported once into
 //! profiles.toml on first run.
 
 use std::path::PathBuf;
@@ -23,7 +23,9 @@ pub struct HostEntry {
 }
 
 pub fn path() -> PathBuf {
-    dirs::home_dir().unwrap_or_default().join(".config/rusty/config.toml")
+    dirs::home_dir()
+        .unwrap_or_default()
+        .join(".config/cefiro-terminal/config.toml")
 }
 
 pub fn load() -> Result<Config, String> {

@@ -48,7 +48,7 @@ pub fn monospace_fonts(window: &Window) -> Vec<String> {
     CACHED
         .get_or_init(|| {
             let ts = window.text_system();
-            let fallback = ts.resolve_font(&font("Rusty-no-such-font"));
+            let fallback = ts.resolve_font(&font("Cefiro-Terminal-no-such-font"));
             let mut v: Vec<String> = ts
                 .all_font_names()
                 .into_iter()
@@ -1558,7 +1558,7 @@ impl SettingsDialog {
                                     "confirm-close",
                                     st.confirm_close,
                                     tr!("Confirm before closing"),
-                                    Some(tr!("Asks before closing a tab, window or Rusty with connections or programs running")),
+                                    Some(tr!("Asks before closing a tab, window or Cefiro Terminal with connections or programs running")),
                                 )
                                 .on_click(|_, _, cx| change(|s| s.confirm_close = !s.confirm_close, cx)),
                             ),
@@ -1626,7 +1626,7 @@ impl SettingsDialog {
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .child(ui::rusty_icon(40.))
+                    .child(ui::cefiro_terminal_icon(40.))
                     .child(
                         div()
                             .flex_1()
@@ -1639,7 +1639,7 @@ impl SettingsDialog {
                                     .text_size(px(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(to_hsla(t.foreground))
-                                    .child(format!("Rusty {}", crate::updater::current_version())),
+                                    .child(format!("Cefiro Terminal {}", crate::updater::current_version())),
                             )
                             .child(
                                 div()
@@ -1818,11 +1818,11 @@ impl SettingsDialog {
         let detail = match (restart, active_count) {
             (true, 0) => tr!("No VPN gateway is connected, so no connection is lost.").to_string(),
             (true, 1) => tr!(
-                "The connected VPN gateway loses its connection, and so does every connection that uses it. Rusty then tries to connect it again."
+                "The connected VPN gateway loses its connection, and so does every connection that uses it. Cefiro Terminal then tries to connect it again."
             )
             .to_string(),
             (true, n) => tr!(
-                "The {active_count} connected VPN gateways lose their connection, and so does every connection that uses them. Rusty then tries to connect them again.",
+                "The {active_count} connected VPN gateways lose their connection, and so does every connection that uses them. Cefiro Terminal then tries to connect them again.",
                 active_count = n
             ),
             (false, 0) => {
@@ -2239,13 +2239,13 @@ impl Render for SettingsDialog {
                                     .flex()
                                     .items_center()
                                     .gap(px(7.))
-                                    .child(ui::rusty_icon(22.))
+                                    .child(ui::cefiro_terminal_icon(22.))
                                     .child(
                                         div()
                                             .font_family(crate::theme::mono_font())
                                             .text_size(px(11.))
                                             .text_color(to_hsla(t.muted))
-                                            .child(format!("Rusty {}", env!("CARGO_PKG_VERSION"))),
+                                            .child(format!("Cefiro Terminal {}", env!("CARGO_PKG_VERSION"))),
                                     ),
                             ),
                     )
@@ -2307,7 +2307,7 @@ fn can_check(up: &crate::updater::State, restarting: bool) -> bool {
         ))
 }
 
-/// Settings › Updates › Check Now, which Rusty › Check for Updates… also
+/// Settings › Updates › Check Now, which Cefiro Terminal › Check for Updates… also
 /// presses ([`crate::workspace::Workspace::open_updates_page`]): a check the
 /// user asked for, when one can start ([`can_check`]).
 pub fn check_now() {
@@ -2376,7 +2376,7 @@ mod tests {
         };
         assert!(!can_check(&checking, false));
         let installed = State {
-            installed: Some("/Applications/Rusty.app".into()),
+            installed: Some("/Applications/Cefiro Terminal.app".into()),
             ..with(Phase::Failed)
         };
         assert!(!can_check(&installed, false));

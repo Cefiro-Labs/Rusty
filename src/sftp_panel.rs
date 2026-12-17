@@ -440,7 +440,7 @@ pub async fn upload_file(
     let replaceable = existing
         .as_ref()
         .is_none_or(|m| m.permissions.is_none() || m.is_regular());
-    let tmp = format!("{remote}.rusty-part-{:08x}", upload_nonce());
+    let tmp = format!("{remote}.cefiro-terminal-part-{:08x}", upload_nonce());
     let staged = if replaceable {
         sftp.create(tmp.clone()).await.ok()
     } else {
@@ -1179,7 +1179,7 @@ impl SftpPanel {
         }
         .filter(|d| std::fs::create_dir_all(d).is_ok())
         .unwrap_or_else(|| {
-            let d = std::env::temp_dir().join("rusty-downloads");
+            let d = std::env::temp_dir().join("cefiro-terminal-downloads");
             let _ = std::fs::create_dir_all(&d);
             d
         });
@@ -1516,7 +1516,7 @@ impl SftpPanel {
         }
         let dir = dirs::cache_dir()
             .unwrap_or_else(std::env::temp_dir)
-            .join("Rusty/edit")
+            .join("Cefiro Terminal/edit")
             .join(crate::profiles::new_id("e"));
         let _ = std::fs::create_dir_all(&dir);
         #[cfg(unix)]

@@ -377,11 +377,11 @@ fn send_inner(initial: &[u8], io: &mut Io, files: &[PathBuf]) -> Result<Vec<u8>,
 
 /// Where received files go (never falls back to $HOME or CWD).
 pub fn download_dir() -> PathBuf {
-    std::env::var_os("RUSTY_ZMODEM_DIR")
+    std::env::var_os("CEFIRO_TERMINAL_ZMODEM_DIR")
         .map(PathBuf::from)
         .or_else(dirs::download_dir)
         .unwrap_or_else(|| {
-            let d = std::env::temp_dir().join("rusty-zmodem");
+            let d = std::env::temp_dir().join("cefiro-terminal-zmodem");
             let _ = std::fs::create_dir_all(&d);
             d
         })
@@ -404,7 +404,7 @@ mod tests {
 }
 
 /// Against real rsz/rrz (`cargo install rzsz`), through a local shell.
-/// RUSTY_RZSZ_BIN = folder with rsz and rrz.
+/// CEFIRO_TERMINAL_RZSZ_BIN = folder with rsz and rrz.
 #[cfg(test)]
 mod real {
     use std::time::{Duration, Instant};
@@ -440,18 +440,18 @@ mod real {
     #[test]
     #[ignore]
     fn with_rzsz() {
-        let bin = std::env::var("RUSTY_RZSZ_BIN").unwrap();
-        let base = std::env::temp_dir().join(format!("rusty-zmodem-{}", std::process::id()));
+        let bin = std::env::var("CEFIRO_TERMINAL_RZSZ_BIN").unwrap();
+        let base = std::env::temp_dir().join(format!("cefiro-terminal-zmodem-{}", std::process::id()));
         let (remote, local) = (base.join("remoto"), base.join("local"));
         std::fs::create_dir_all(&remote).unwrap();
         std::fs::create_dir_all(&local).unwrap();
-        unsafe { std::env::set_var("RUSTY_ZMODEM_DIR", &local) };
+        unsafe { std::env::set_var("CEFIRO_TERMINAL_ZMODEM_DIR", &local) };
         let data: Vec<u8> = (0..1_500_000u32)
             .map(|i| (i.wrapping_mul(2654435761) >> 13) as u8)
             .collect();
         std::fs::write(remote.join("datos ñ.bin"), &data).unwrap();
 
-        // Remote `sz`: Rusty receives into RUSTY_ZMODEM_DIR.
+        // Remote `sz`: Cefiro Terminal receives into CEFIRO_TERMINAL_ZMODEM_DIR.
         let s = run(&format!(
             "cd '{}' && '{bin}/rsz' 'datos ñ.bin'; echo FIN-SZ; sleep 5",
             remote.display()
@@ -459,12 +459,12 @@ mod real {
         wait(&s, "Return to accept");
         s.write(vec![b'\r']);
         wait(&s, "FIN-SZ");
-        assert!(screen(&s).contains("Zmodem: recibido"), "{}", screen(&s));
+        assert!(screen(&s).contains("Zmodem: received in"), "{}", screen(&s));
         assert_eq!(std::fs::read(local.join("datos ñ.bin")).unwrap(), data);
 
-        // Remote `rz`: Rusty asks for files, then sends them.
+        // Remote `rz`: Cefiro Terminal asks for files, then sends them.
         let up = base.join("subir.txt");
-        std::fs::write(&up, "hola desde Rusty\n".repeat(5000)).unwrap();
+        std::fs::write(&up, "hola desde Cefiro Terminal\n".repeat(5000)).unwrap();
         let s = run(&format!(
             "cd '{}' && '{bin}/rrz'; echo FIN-RZ; sleep 5",
             remote.display()

@@ -72,7 +72,10 @@ fn spawn_conn(conn: Box<dyn Conn>) {
         })
         .is_err()
     {
-        eprintln!("rusty-agent: {}", msg!("couldn't create a connection thread"));
+        eprintln!(
+            "cefiro-terminal-vm-agent: {}",
+            msg!("couldn't create a connection thread")
+        );
     }
 }
 
@@ -82,13 +85,13 @@ pub fn serve(listen: &str) -> Result<(), String> {
         let port: u32 = port.parse().map_err(|_| msg!("invalid vsock port: {port}"))?;
         let l = vsock::VsockListener::bind_with_cid_port(libc::VMADDR_CID_ANY, port)
             .map_err(|e| format!("vsock {port}: {e}"))?;
-        println!("rusty-agent: {}", msg!("listening on vsock:{port}"));
+        println!("cefiro-terminal-vm-agent: {}", msg!("listening on vsock:{port}"));
         for c in l.incoming().flatten() {
             spawn_conn(Box::new(c));
         }
     } else if let Some(addr) = listen.strip_prefix("tcp:") {
         let l = std::net::TcpListener::bind(addr).map_err(|e| format!("tcp {addr}: {e}"))?;
-        println!("rusty-agent: {}", msg!("listening on tcp:{addr}"));
+        println!("cefiro-terminal-vm-agent: {}", msg!("listening on tcp:{addr}"));
         for c in l.incoming().flatten() {
             spawn_conn(Box::new(c));
         }
@@ -164,7 +167,7 @@ fn dispatch(req: Request) -> String {
             }
         }
         Request::Poweroff => {
-            println!("rusty-agent: {}", msg!("shutting down"));
+            println!("cefiro-terminal-vm-agent: {}", msg!("shutting down"));
             gateway::down_all();
             unsafe {
                 libc::sync();

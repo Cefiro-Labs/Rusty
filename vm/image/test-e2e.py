@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """End-to-end test of the gateway VM under QEMU (Linux host, no Mac needed).
 
-Boots vm/out/{Image,rootfs.erofs} with run-qemu.sh and drives rusty-agent over
+Boots vm/out/{Image,rootfs.erofs} with run-qemu.sh and drives cefiro-terminal-vm-agent over
 its control protocol. Inside the VM it builds a fake "internet" namespace with
 a WireGuard server and two web servers, then checks:
 
@@ -87,7 +87,7 @@ def make_certs():
         subprocess.run(["openssl", *args], cwd=d, check=True, capture_output=True)
 
     ossl("req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem",
-         "-days", "2", "-subj", "/CN=Rusty test CA")
+         "-days", "2", "-subj", "/CN=Cefiro Terminal test CA")
     ossl("req", "-newkey", "rsa:2048", "-nodes", "-keyout", "server.key", "-out", "server.csr",
          "-subj", "/CN=vpn.test")
     with open(os.path.join(d, "ext"), "w") as f:
@@ -198,9 +198,9 @@ secrets {
 }
 """
 
-# What Rusty generates for an IKEv2 + EAP gateway (ipsec_request in vm/vmm/src/vpn.rs).
+# What Cefiro Terminal generates for an IKEv2 + EAP gateway (ipsec_request in vm/vmm/src/vpn.rs).
 SWANCTL_CLIENT = """connections {
-  rusty {
+  cefiro-terminal {
     version = 2
     remote_addrs = "203.0.113.2"
     vips = 0.0.0.0
@@ -216,12 +216,12 @@ SWANCTL_CLIENT = """connections {
       id = "vpn.test"
     }
     children {
-      rusty {
+      cefiro-terminal {
         remote_ts = 0.0.0.0/0
         if_id_in = 82
         if_id_out = 82
         set_mark_out = 0/0x1
-        updown = /usr/sbin/rusty-agent ipsec-updown
+        updown = /usr/sbin/cefiro-terminal-vm-agent ipsec-updown
         start_action = start
         dpd_action = restart
       }
@@ -229,7 +229,7 @@ SWANCTL_CLIENT = """connections {
   }
 }
 secrets {
-  eap-rusty {
+  eap-cefiro-terminal {
     id = "bob"
     secret = "clave-ipsec"
   }
@@ -273,8 +273,8 @@ echo internet-directo > www-pub/index.html
 ip netns exec inet httpd -p 10.66.0.1:80 -h /tmp/www-priv
 ip netns exec inet httpd -p 203.0.113.2:80 -h /tmp/www-pub
 # let gateways reach the fake internet like they reach the uplink
-nft insert rule ip rusty forward iifname "rgw*" oifname tnet0 accept
-nft add rule ip rusty postrouting ip saddr 198.18.0.0/15 oifname tnet0 masquerade
+nft insert rule ip cefiro_terminal forward iifname "rgw*" oifname tnet0 accept
+nft add rule ip cefiro_terminal postrouting ip saddr 198.18.0.0/15 oifname tnet0 masquerade
 cat s.pub; cat c.key
 """
 
@@ -286,7 +286,7 @@ def main():
     if with_ocserv:
         env["ROOTFS"] = test_rootfs
     qemu = subprocess.Popen([os.path.join(HERE, "run-qemu.sh")], env=env, stdin=subprocess.DEVNULL,
-                            stdout=open("/tmp/rusty-vm-console.log", "w"), stderr=subprocess.STDOUT)
+                            stdout=open("/tmp/cefiro-terminal-vm-console.log", "w"), stderr=subprocess.STDOUT)
     failures = []
 
     def check(name, cond, detail=""):
@@ -306,7 +306,7 @@ def main():
                 agent = None
                 time.sleep(1)
         if agent is None:
-            raise RuntimeError("the VM did not answer (see /tmp/rusty-vm-console.log)")
+            raise RuntimeError("the VM did not answer (see /tmp/cefiro-terminal-vm-console.log)")
         print(f"VM lista en {time.time() - start:.1f} s")
         agent.ok("set_time", unix_ms=int(time.time() * 1000))
 
@@ -404,7 +404,7 @@ PersistentKeepalive = 5
         put(agent, "/tmp/ss/swanctl/swanctl.conf", SWANCTL_SERVER)
         put(agent, "/tmp/ss/swanctl/x509/server.pem", certs["server.pem"])
         put(agent, "/tmp/ss/swanctl/private/server.key", certs["server.key"])
-        agent.sh("STRONGSWAN_CONF=/tmp/ss/strongswan.conf busybox start-stop-daemon -S -b -m -p /tmp/ss/nsrun.pid -x /usr/sbin/rusty-agent "
+        agent.sh("STRONGSWAN_CONF=/tmp/ss/strongswan.conf busybox start-stop-daemon -S -b -m -p /tmp/ss/nsrun.pid -x /usr/sbin/cefiro-terminal-vm-agent "
                  "-- nsrun /run/netns/inet -- /usr/lib/ipsec/charon; "
                  "for i in $(seq 50); do [ -S /tmp/ss/charon.vici ] && break; sleep 0.2; done; "
                  "SWANCTL_DIR=/tmp/ss/swanctl STRONGSWAN_CONF=/tmp/ss/strongswan.conf "

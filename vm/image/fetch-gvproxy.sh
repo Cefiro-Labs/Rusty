@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Downloads gvproxy (gvisor-tap-vsock, Apache-2.0) for macOS into vm/out,
-# checking its SHA-256. rusty-vmm also finds the one installed with podman.
+# checking its SHA-256. cefiro-terminal-vmm also finds the one installed with podman.
 # scripts/bundle.sh writes the notices of the Go modules it links
 # (scripts/go-licenses.py), so a new version needs no license bookkeeping here.
 set -euo pipefail

@@ -1,9 +1,9 @@
 //! The files the VM needs on the Mac: kernel, root filesystem and gvproxy.
 //!
-//! Packaged `Rusty.app` bundles ship the Linux kernel and root filesystem in
+//! Packaged `Cefiro Terminal.app` bundles ship the Linux kernel and root filesystem in
 //! `Contents/Resources/vm/` (and `gvproxy` in `Contents/MacOS/gvproxy`), so
 //! gateways work offline without downloading a VM image. For local development
-//! (`cargo run`), set `RUSTY_VM_IMAGE_DIR` to a directory containing `Image`
+//! (`cargo run`), set `CEFIRO_TERMINAL_VM_IMAGE_DIR` to a directory containing `Image`
 //! and `rootfs.erofs`.
 
 use sha2::{Digest, Sha256};
@@ -70,7 +70,7 @@ fn curl(args: &[&str], url: &str) -> Result<Vec<u8>, String> {
 }
 
 /// Directory inside a macOS `.app` bundle where `Image` and `rootfs.erofs`
-/// are shipped (`Rusty.app/Contents/Resources/vm`), if present.
+/// are shipped (`Cefiro Terminal.app/Contents/Resources/vm`), if present.
 fn bundled_vm_dir() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let contents = exe.parent()?.parent()?;
@@ -92,13 +92,17 @@ fn image_pair_in(dir: &Path) -> Option<(PathBuf, PathBuf)> {
     (kernel.is_file() && rootfs.is_file()).then_some((kernel, rootfs))
 }
 
-/// Kernel and root filesystem bundled inside `Rusty.app/Contents/Resources/vm/`,
-/// or pointed to by `RUSTY_VM_IMAGE_DIR` during development.
+/// Kernel and root filesystem bundled inside `Cefiro Terminal.app/Contents/Resources/vm/`,
+/// or pointed to by `CEFIRO_TERMINAL_VM_IMAGE_DIR` during development.
 pub fn ensure_image(log: &dyn Fn(&str)) -> Result<(PathBuf, PathBuf), String> {
-    if let Some(dir) = std::env::var_os("RUSTY_VM_IMAGE_DIR") {
+    if let Some(dir) = std::env::var_os("CEFIRO_TERMINAL_VM_IMAGE_DIR") {
         let dir = PathBuf::from(dir);
-        let pair = image_pair_in(&dir)
-            .ok_or_else(|| msg!("RUSTY_VM_IMAGE_DIR ({}) doesn't hold Image and rootfs.erofs", dir.display()))?;
+        let pair = image_pair_in(&dir).ok_or_else(|| {
+            msg!(
+                "CEFIRO_TERMINAL_VM_IMAGE_DIR ({}) doesn't hold Image and rootfs.erofs",
+                dir.display()
+            )
+        })?;
         log(&msg!("using the local image in {}", dir.display()));
         return Ok(pair);
     }
@@ -109,16 +113,16 @@ pub fn ensure_image(log: &dyn Fn(&str)) -> Result<(PathBuf, PathBuf), String> {
         return Ok(pair);
     }
     Err(msg!(
-        "the gateway VM's image (Image and rootfs.erofs) isn't inside Rusty.app; run the bundled app or set \
-         RUSTY_VM_IMAGE_DIR"
+        "the gateway VM's image (Image and rootfs.erofs) isn't inside Cefiro Terminal.app; run the bundled app or set \
+         CEFIRO_TERMINAL_VM_IMAGE_DIR"
     ))
 }
 
-/// gvproxy: `RUSTY_GVPROXY`, the copy bundled inside `Rusty.app`, our
+/// gvproxy: `CEFIRO_TERMINAL_GVPROXY`, the copy bundled inside `Cefiro Terminal.app`, our
 /// SHA-256-verified copy in `base`, a known system installation (podman), or
 /// the pinned release downloaded into `base`.
 pub fn ensure_gvproxy(base: &Path, log: &dyn Fn(&str)) -> Result<PathBuf, String> {
-    if let Some(p) = std::env::var_os("RUSTY_GVPROXY") {
+    if let Some(p) = std::env::var_os("CEFIRO_TERMINAL_GVPROXY") {
         return Ok(PathBuf::from(p));
     }
     if let Some(bundled) = bundled_gvproxy() {
@@ -141,7 +145,9 @@ pub fn ensure_gvproxy(base: &Path, log: &dyn Fn(&str)) -> Result<PathBuf, String
         return Ok(found);
     }
     if GVPROXY_SHA256.is_empty() {
-        return Err(msg!("gvproxy is missing: install podman (`brew install podman`) or set RUSTY_GVPROXY"));
+        return Err(msg!(
+            "gvproxy is missing: install podman (`brew install podman`) or set CEFIRO_TERMINAL_GVPROXY"
+        ));
     }
     log(&msg!("downloading gvproxy {version}…", version = GVPROXY_VERSION));
     let url =
@@ -170,7 +176,7 @@ mod tests {
 
     #[test]
     fn hashes_and_image_pair_lookup() {
-        let dir = std::env::temp_dir().join(format!("rusty-img-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-img-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         assert!(image_pair_in(&dir).is_none());
         let k = dir.join("Image");

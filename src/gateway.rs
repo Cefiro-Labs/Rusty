@@ -16,7 +16,7 @@
 //! A profile that names a gateway never falls back to a direct connection: a
 //! gateway that no longer exists refuses to connect.
 
-use rusty_vmm::vpn::{FortivpnOptions, IpsecOptions, OpenconnectOptions, OpenvpnOptions};
+use cefiro_terminal_vmm::vpn::{FortivpnOptions, IpsecOptions, OpenconnectOptions, OpenvpnOptions};
 use serde::{Deserialize, Serialize};
 
 use crate::proxy::{Proxy, ProxyKind, Stream};
@@ -164,7 +164,7 @@ impl GatewayKind {
             GatewayKind::Ssh { .. } => "SSH",
             GatewayKind::Wireguard {} => "WireGuard",
             GatewayKind::Openvpn { .. } => "OpenVPN",
-            GatewayKind::Openconnect { protocol, .. } => rusty_vmm::vpn::OPENCONNECT_PROTOCOLS
+            GatewayKind::Openconnect { protocol, .. } => cefiro_terminal_vmm::vpn::OPENCONNECT_PROTOCOLS
                 .iter()
                 .find(|(p, _)| p == protocol)
                 .map_or("openconnect", |(_, l)| l),
@@ -293,7 +293,9 @@ impl Gateway {
     }
 
     fn known_hosts_dir() -> std::path::PathBuf {
-        dirs::home_dir().unwrap_or_default().join(".config/rusty/known_hosts.d")
+        dirs::home_dir()
+            .unwrap_or_default()
+            .join(".config/cefiro-terminal/known_hosts.d")
     }
 
     /// SSH `known_hosts` for the hosts reached through this gateway. The
@@ -758,7 +760,7 @@ mod tests {
     /// Keys trusted under the file name of earlier versions carry over.
     #[test]
     fn known_hosts_migrate_from_legacy_name() {
-        let dir = std::env::temp_dir().join(format!("rusty-kh-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-kh-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let gw = Gateway {
             id: "corp.a".into(),

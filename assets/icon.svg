@@ -1,26 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 1024 1024">
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
   <defs>
-    <linearGradient id="bg" x1="0.35" y1="0" x2="0.6" y2="1">
-      <stop stop-color="#47254F"/>
-      <stop offset="0.55" stop-color="#2C1737"/>
-      <stop offset="1" stop-color="#180F26"/>
+    <linearGradient id="coral" x1="0.35" y1="0" x2="0.62" y2="1">
+      <stop stop-color="#FFB075"/>
+      <stop offset=".54" stop-color="#FF7951"/>
+      <stop offset="1" stop-color="#FA5546"/>
     </linearGradient>
     <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
-      <stop stop-color="#FFFFFF" stop-opacity=".42"/>
-      <stop offset=".46" stop-color="#FFFFFF" stop-opacity=".06"/>
-      <stop offset="1" stop-color="#000000" stop-opacity=".19"/>
-    </linearGradient>
-    <linearGradient id="shell" x1="0" y1="0" x2="0" y2="1">
-      <stop stop-color="#FFB573"/>
-      <stop offset="1" stop-color="#FF564F"/>
+      <stop stop-color="#FFF" stop-opacity=".66"/>
+      <stop offset=".55" stop-color="#FFF" stop-opacity=".08"/>
+      <stop offset="1" stop-color="#9B271E" stop-opacity=".35"/>
     </linearGradient>
   </defs>
-  <path fill="url(#bg)" stroke="url(#rim)" stroke-width="6" d="M389 100H635C734 100 785 109 835 144C864 164 884 189 900 222C920 265 924 311 924 389V635C924 734 915 785 880 835C860 864 835 884 802 900C759 920 713 924 635 924H389C290 924 239 915 189 880C160 860 140 835 124 802C104 759 100 713 100 635V389C100 290 109 239 144 189C164 160 189 140 222 124C265 104 311 100 389 100Z"/>
-  <path d="M307 554Q217 554 217 650M329 639Q266 669 266 733M717 554Q807 554 807 650M695 639Q758 669 758 733" stroke="#FF6D56" stroke-width="56" stroke-linecap="round" fill="none"/>
-  <g fill="url(#shell)">
-    <path d="M318 489C246 489 191 439 191 371C191 339 204 307 231 284L305 356L367 277C396 301 410 331 410 367C410 419 377 459 342 476Z"/>
-    <path d="M706 489C778 489 833 439 833 371C833 339 820 307 793 284L719 356L657 277C628 301 614 331 614 367C614 419 647 459 682 476Z"/>
-    <path d="M281 644C281 500 377 421 512 421C647 421 743 500 743 644C743 684 711 716 671 716H353C313 716 281 684 281 644Z"/>
+  <path fill="url(#coral)" stroke="url(#rim)" stroke-width="8" d="M389 100H635C734 100 785 109 835 144C864 164 884 189 900 222C920 265 924 311 924 389V635C924 734 915 785 880 835C860 864 835 884 802 900C759 920 713 924 635 924H389C290 924 239 915 189 880C160 860 140 835 124 802C104 759 100 713 100 635V389C100 290 109 239 144 189C164 160 189 140 222 124C265 104 311 100 389 100Z"/>
+  <g fill="none" stroke="#301924" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M677 345a233 233 0 1 0 0 334" stroke-width="98"/>
+    <path d="m435 445 73 67-73 67m152-10h132" stroke-width="66"/>
   </g>
-  <path d="M410 529L478 585L410 641M539 637H627" stroke="#2B1534" stroke-width="50" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
 </svg>

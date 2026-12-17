@@ -1,5 +1,5 @@
 //! End-to-end test: a real SSH server (russh) on localhost with a shell that
-//! echoes input and an SFTP subsystem. Exercises Rusty's connect flow through
+//! echoes input and an SFTP subsystem. Exercises Cefiro Terminal's connect flow through
 //! the terminal: host-key prompt, known_hosts, password prompt, PTY, SFTP.
 
 use std::collections::HashMap;
@@ -191,7 +191,7 @@ fn wait_for(s: &Session, needle: &str) {
 #[test]
 fn ssh_end_to_end() {
     // Isolate from the real ~/.ssh: temp HOME (known_hosts, default keys) and no agent.
-    let home = std::env::temp_dir().join(format!("rusty-test-{}", std::process::id()));
+    let home = std::env::temp_dir().join(format!("cefiro-terminal-test-{}", std::process::id()));
     std::fs::create_dir_all(home.join(".ssh")).unwrap();
     unsafe {
         std::env::set_var("HOME", &home);
@@ -343,7 +343,7 @@ fn ssh_end_to_end() {
 
 /// Keep the real ~/.ssh/known_hosts untouched.
 fn isolated_home(tag: &str) {
-    let home = std::env::temp_dir().join(format!("rusty-{tag}-{}", std::process::id()));
+    let home = std::env::temp_dir().join(format!("cefiro-terminal-{tag}-{}", std::process::id()));
     std::fs::create_dir_all(home.join(".ssh")).unwrap();
     unsafe {
         std::env::set_var("HOME", &home);
@@ -351,13 +351,13 @@ fn isolated_home(tag: &str) {
     }
 }
 
-/// Against a real OpenSSH: RUSTY_SSHD_PORT, RUSTY_SSHD_KEY must be set.
+/// Against a real OpenSSH: CEFIRO_TERMINAL_SSHD_PORT, CEFIRO_TERMINAL_SSHD_KEY must be set.
 #[test]
 #[ignore]
 fn real_openssh_sftp() {
     isolated_home("sftp");
-    let port: u16 = std::env::var("RUSTY_SSHD_PORT").unwrap().parse().unwrap();
-    let key = std::env::var("RUSTY_SSHD_KEY").unwrap();
+    let port: u16 = std::env::var("CEFIRO_TERMINAL_SSHD_PORT").unwrap().parse().unwrap();
+    let key = std::env::var("CEFIRO_TERMINAL_SSHD_KEY").unwrap();
     let target = SshTarget {
         alias: None,
         host: "127.0.0.1".into(),
@@ -412,8 +412,8 @@ fn real_openssh_sftp() {
 fn real_openssh_transfers() {
     isolated_home("xfer");
     use crate::sftp_panel::{download_file, upload_file};
-    let port: u16 = std::env::var("RUSTY_SSHD_PORT").unwrap().parse().unwrap();
-    let key = std::env::var("RUSTY_SSHD_KEY").unwrap();
+    let port: u16 = std::env::var("CEFIRO_TERMINAL_SSHD_PORT").unwrap().parse().unwrap();
+    let key = std::env::var("CEFIRO_TERMINAL_SSHD_KEY").unwrap();
     let target = SshTarget {
         alias: None,
         host: "127.0.0.1".into(),
@@ -439,7 +439,7 @@ fn real_openssh_transfers() {
         assert!(start.elapsed() < Duration::from_secs(10), "{}", screen(&s));
         std::thread::sleep(Duration::from_millis(50));
     };
-    let dir = std::env::temp_dir().join(format!("rusty-xfer-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("cefiro-terminal-xfer-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let data: Vec<u8> = (0..3_000_000u32).map(|i| (i * 7 % 251) as u8).collect();
     std::fs::write(dir.join("src.bin"), &data).unwrap();
@@ -556,7 +556,7 @@ fn real_openssh_transfers() {
 }
 
 /// Forwards (L/R/D, added live too), agent forwarding, ProxyCommand and a host
-/// certificate, against a real OpenSSH. Also needs RUSTY_SSHD_CA (CA public key
+/// certificate, against a real OpenSSH. Also needs CEFIRO_TERMINAL_SSHD_CA (CA public key
 /// that signed the server's HostCertificate).
 #[test]
 #[ignore]
@@ -564,9 +564,9 @@ fn real_openssh_extras() {
     use crate::forward::{Forward, ForwardKind, Status};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    let port: u16 = std::env::var("RUSTY_SSHD_PORT").unwrap().parse().unwrap();
-    let key = std::env::var("RUSTY_SSHD_KEY").unwrap();
-    let ca = std::fs::read_to_string(std::env::var("RUSTY_SSHD_CA").unwrap()).unwrap();
+    let port: u16 = std::env::var("CEFIRO_TERMINAL_SSHD_PORT").unwrap().parse().unwrap();
+    let key = std::env::var("CEFIRO_TERMINAL_SSHD_KEY").unwrap();
+    let ca = std::fs::read_to_string(std::env::var("CEFIRO_TERMINAL_SSHD_CA").unwrap()).unwrap();
     isolated_home("extras");
     let home = std::path::PathBuf::from(std::env::var("HOME").unwrap());
     // Only the CA is trusted: no plain key in known_hosts.
@@ -706,7 +706,7 @@ fn real_openssh_extras() {
         host: "127.0.0.1".into(),
         port,
         user: std::env::var("USER").unwrap(),
-        identity_files: vec![std::env::var("RUSTY_SSHD_KEY").unwrap().into()],
+        identity_files: vec![std::env::var("CEFIRO_TERMINAL_SSHD_KEY").unwrap().into()],
         ..Default::default()
     });
     wait_for(&s, "(yes/no)");

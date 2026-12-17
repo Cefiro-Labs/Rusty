@@ -2451,7 +2451,7 @@ mod tests {
 
     #[test]
     fn watch_signature_detects_changes() {
-        let p = std::env::temp_dir().join(format!("rusty-watch-sig-{}.toml", std::process::id()));
+        let p = std::env::temp_dir().join(format!("cefiro-terminal-watch-sig-{}.toml", std::process::id()));
         let _ = std::fs::remove_file(&p);
         let missing = watch_signature(std::slice::from_ref(&p));
         std::fs::write(&p, "a = 1\n").unwrap();

@@ -1444,7 +1444,7 @@ impl TerminalView {
             return;
         }
         // Only watching: nothing else goes to the desktop, and ⌘ shortcuts
-        // stay Rusty's.
+        // stay Cefiro Terminal's.
         if r.view_only.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
@@ -1453,7 +1453,7 @@ impl TerminalView {
             cx.stop_propagation();
             return;
         }
-        if m.platform && r.cmd_as_ctrl.load(std::sync::atomic::Ordering::Relaxed) && !rusty_shortcut(k) {
+        if m.platform && r.cmd_as_ctrl.load(std::sync::atomic::Ordering::Relaxed) && !cefiro_terminal_shortcut(k) {
             if k.key == "v"
                 && r.offer_clipboard.load(std::sync::atomic::Ordering::Relaxed)
                 && let Some(t) = cx.read_from_clipboard().and_then(|c| c.text())
@@ -4322,8 +4322,8 @@ fn paste_address(launch: Option<&Launch>) -> String {
     }
 }
 
-/// ⌘ keys Rusty keeps for itself even when ⌘ goes to the remote desktop as Ctrl.
-fn rusty_shortcut(k: &Keystroke) -> bool {
+/// ⌘ keys Cefiro Terminal keeps for itself even when ⌘ goes to the remote desktop as Ctrl.
+fn cefiro_terminal_shortcut(k: &Keystroke) -> bool {
     let m = k.modifiers;
     m.shift
         || m.alt
@@ -4835,7 +4835,10 @@ mod tests {
         let home = std::path::Path::new("/Users/ana");
         assert_eq!(abbreviate_home("/Users/ana", Some(home)), "~");
         assert_eq!(abbreviate_home("/Users/ana/", Some(home)), "~");
-        assert_eq!(abbreviate_home("/Users/ana/src/rusty", Some(home)), "~/src/rusty");
+        assert_eq!(
+            abbreviate_home("/Users/ana/src/cefiro-terminal", Some(home)),
+            "~/src/cefiro-terminal"
+        );
         assert_eq!(abbreviate_home("/Users/anabel", Some(home)), "/Users/anabel");
         assert_eq!(abbreviate_home("/tmp", Some(home)), "/tmp");
         assert_eq!(abbreviate_home("/tmp", None), "/tmp");

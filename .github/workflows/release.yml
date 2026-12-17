@@ -1,4 +1,4 @@
-# Builds Rusty.app, packages a macOS .dmg (with optional Developer ID signing
+# Builds Cefiro Terminal.app, packages a macOS .dmg (with optional Developer ID signing
 # and Apple notarization), generates release notes and publishes a GitHub Release.
 #
 # Triggered automatically when pushing a version tag `vX.Y.Z` (never `vm-v*`),
@@ -58,7 +58,7 @@ jobs:
             erofs-utils busybox-static qemu-system-arm linux-source-6.8.0
           rustup target add aarch64-unknown-linux-musl
 
-      - name: Tests del agente y de rusty-vmm
+      - name: Tests del agente y de cefiro-terminal-vmm
         run: cargo test
 
       - name: Construir kernel y rootfs
@@ -70,14 +70,14 @@ jobs:
 
       - name: Imagen de prueba (ocserv) y test e2e en QEMU
         run: |
-          AGENT=target/aarch64-unknown-linux-musl/release/rusty-agent OUT=out NAME=rootfs-test.erofs \
+          AGENT=target/aarch64-unknown-linux-musl/release/cefiro-terminal-vm-agent OUT=out NAME=rootfs-test.erofs \
             EXTRA_PACKAGES=ocserv image/build-rootfs.sh
           OUT=out image/test-e2e.py
 
       - name: Subir imagen de la VM para empaquetar en macOS
         uses: actions/upload-artifact@v5
         with:
-          name: rusty-vm-image
+          name: cefiro-terminal-vm-image
           retention-days: 1
           path: |
             vm/out/Image
@@ -90,18 +90,18 @@ jobs:
             vm/out/rootfs-sources.txt
 
       - name: Empaquetar fuentes de la VM
-        run: tar -cf out/rusty-vm-sources.tar -C out sources
+        run: tar -cf out/cefiro-terminal-vm-sources.tar -C out sources
 
       - name: Subir fuentes de la VM
         uses: actions/upload-artifact@v5
         with:
-          name: rusty-vm-sources
+          name: cefiro-terminal-vm-sources
           retention-days: 1
           compression-level: 0
-          path: vm/out/rusty-vm-sources.tar
+          path: vm/out/cefiro-terminal-vm-sources.tar
 
   release:
-    name: Compilar Rusty.app y generar DMG
+    name: Compilar Cefiro Terminal.app y generar DMG
     needs: [vm-image]
     runs-on: macos-15
     timeout-minutes: 45
@@ -138,8 +138,12 @@ jobs:
             DRAFT="${{ inputs.draft }}"
           fi
 
+          if [ "$TAG" != "v$CARGO_VERSION" ]; then
+            echo "::error::La etiqueta debe coincidir con la versión de Cargo."
+            exit 1
+          fi
           ARCH=$(uname -m)
-          DMG_PATH="dist/Rusty-${VERSION}-${ARCH}.dmg"
+          DMG_PATH="dist/Cefiro-Terminal-${VERSION}-${ARCH}.dmg"
           {
             echo "tag=$TAG"
             echo "version=$VERSION"
@@ -159,7 +163,7 @@ jobs:
       - name: Caché de libghostty-vt
         uses: actions/cache@v4
         with:
-          path: ~/Library/Caches/Rusty
+          path: ~/Library/Caches/Cefiro Terminal
           key: libghostty-vt-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.rs') }}
 
       - name: Configurar certificado Apple Developer ID (opcional)
@@ -199,19 +203,19 @@ jobs:
       - name: Descargar artefacto de la VM
         uses: actions/download-artifact@v5
         with:
-          name: rusty-vm-image
+          name: cefiro-terminal-vm-image
           path: vm/out
 
       - name: Descargar fuentes de la VM
         uses: actions/download-artifact@v5
         with:
-          name: rusty-vm-sources
+          name: cefiro-terminal-vm-sources
           path: dist
 
       - name: Descargar gvproxy verificado
         run: OUT=vm/out vm/image/fetch-gvproxy.sh
 
-      - name: Compilar Rusty.app y generar DMG
+      - name: Compilar Cefiro Terminal.app y generar DMG
         env:
           APP_VERSION: ${{ steps.meta.outputs.version }}
           APP_ARCH: ${{ steps.meta.outputs.arch }}
@@ -221,6 +225,19 @@ jobs:
         run: |
           chmod +x scripts/bundle.sh scripts/dmg.sh scripts/release-notes.sh
           scripts/dmg.sh
+          test "$GITHUB_REPOSITORY" = "Cefiro-Labs/cefiro-terminal"
+          grep -Fq "https://api.github.com/repos/$GITHUB_REPOSITORY/releases?" src/updater.rs
+          APP="dist/Cefiro Terminal.app"
+          PLIST="$APP/Contents/Info.plist"
+          EXPECTED_ID=$(sed -n 's/^const BUNDLE_ID: .* = "\(.*\)";/\1/p' src/updater.rs)
+          test "$EXPECTED_ID" = io.cefiro.terminal
+          test "$(plutil -extract CFBundleIdentifier raw "$PLIST")" = "$EXPECTED_ID"
+          test "$(plutil -extract CFBundleExecutable raw "$PLIST")" = cefiro-terminal
+          test "$(plutil -extract CFBundleShortVersionString raw "$PLIST")" = "$APP_VERSION"
+          codesign -dv "$APP" 2>&1 | grep -Fx "Identifier=$EXPECTED_ID"
+          test -x "$APP/Contents/MacOS/cefiro-terminal"
+          test -s "$APP/Contents/Resources/CefiroTerminal.icns"
+          test -s "dist/Cefiro-Terminal-$APP_VERSION-$APP_ARCH.dmg"
 
       - name: Notarizar DMG con Apple (opcional)
         id: notarize
@@ -268,7 +285,7 @@ jobs:
       - name: Subir artefactos del workflow
         uses: actions/upload-artifact@v5
         with:
-          name: rusty-macos-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.arch }}
+          name: cefiro-terminal-macos-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.arch }}
           path: |
             ${{ steps.meta.outputs.dmg_path }}
             ${{ steps.meta.outputs.dmg_path }}.sha256
@@ -284,16 +301,20 @@ jobs:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           # Corresponding source of the GPL/LGPL software in the VM image.
-          SOURCES="dist/Rusty-${VERSION}-vm-sources.tar"
-          mv dist/rusty-vm-sources.tar "$SOURCES"
+          SOURCES="dist/Cefiro-Terminal-${VERSION}-vm-sources.tar"
+          mv dist/cefiro-terminal-vm-sources.tar "$SOURCES"
           if gh release view "$TAG" >/dev/null 2>&1; then
+            if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != true ]; then
+              echo "::error::La versión $TAG ya está publicada."
+              exit 1
+            fi
             gh release upload "$TAG" "$DMG_PATH" "${DMG_PATH}.sha256" "$SOURCES" --clobber
             EDIT_FLAGS=""
             if [ "$PRERELEASE" != "true" ] && [ "$DRAFT" != "true" ]; then
               EDIT_FLAGS="--latest"
             fi
             # shellcheck disable=SC2086
-            gh release edit "$TAG" --title "Rusty $TAG" --notes-file dist/RELEASE_NOTES.md $EDIT_FLAGS
+            gh release edit "$TAG" --title "Cefiro Terminal $TAG" --notes-file dist/RELEASE_NOTES.md $EDIT_FLAGS
           else
             FLAGS=""
             if [ "$PRERELEASE" = "true" ]; then
@@ -307,7 +328,7 @@ jobs:
             # shellcheck disable=SC2086
             gh release create "$TAG" "$DMG_PATH" "${DMG_PATH}.sha256" "$SOURCES" \
               --target "$GITHUB_SHA" \
-              --title "Rusty $TAG" \
+              --title "Cefiro Terminal $TAG" \
               --notes-file dist/RELEASE_NOTES.md \
               $FLAGS
           fi

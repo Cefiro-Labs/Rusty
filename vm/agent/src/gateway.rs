@@ -122,7 +122,7 @@ struct Gateway {
     search: Vec<String>,
     /// WireGuard peers whose Endpoint was specified by hostname (for `kick`).
     wg_endpoints: Vec<(String, String)>,
-    /// The VPN client (`rusty-agent nsrun`).
+    /// The VPN client (`cefiro-terminal-vm-agent nsrun`).
     client: Option<Arc<ClientHandle>>,
     running: Arc<Mutex<bool>>,
     up: bool,
@@ -153,7 +153,7 @@ fn read_client_dns(pid: u32) -> dns::DnsConfig {
     dns::DnsConfig::default()
 }
 
-/// The single sign-on URL openconnect handed to `rusty-agent` as its browser.
+/// The single sign-on URL openconnect handed to `cefiro-terminal-vm-agent` as its browser.
 fn client_saml_url(pid: u32) -> Option<String> {
     let url = std::fs::read_to_string(format!("/proc/{pid}/root{}", clients::SAML_URL_FILE)).ok()?;
     let url = url.trim();
@@ -162,7 +162,7 @@ fn client_saml_url(pid: u32) -> Option<String> {
 
 fn client_marker_exists(pid: u32) -> bool {
     std::path::Path::new(&format!("/proc/{pid}/root{UP_MARKER}")).exists()
-        || std::path::Path::new(&format!("/proc/{pid}/root/etc/rusty-vpn-up")).exists()
+        || std::path::Path::new(&format!("/proc/{pid}/root/etc/cefiro-terminal-vpn-up")).exists()
 }
 
 impl Gateway {
@@ -213,7 +213,7 @@ fn ns_path(index: u32) -> String {
 }
 
 fn state_dir_path(index: u32) -> String {
-    format!("/var/lib/rusty/gw{index}")
+    format!("/var/lib/cefiro-terminal/gw{index}")
 }
 
 fn push_log(log: &Log, line: impl Into<String>) {
@@ -231,7 +231,7 @@ pub fn setup_root() -> Result<(), String> {
     std::fs::write("/proc/sys/net/ipv4/ip_forward", "1").map_err(|e| format!("ip_forward: {e}"))?;
     let up = uplink();
     let rules = format!(
-        "table ip rusty {{
+        "table ip cefiro_terminal {{
   chain postrouting {{ type nat hook postrouting priority srcnat; policy accept;
     ip saddr 198.18.0.0/15 oifname \"{up}\" masquerade
   }}
@@ -244,7 +244,7 @@ pub fn setup_root() -> Result<(), String> {
     iifname \"rgw*\" drop
   }}
 }}
-table ip6 rusty6 {{
+table ip6 cefiro_terminal6 {{
   chain forward {{ type filter hook forward priority filter; policy drop;
   }}
   chain input {{ type filter hook input priority filter; policy accept;
@@ -326,7 +326,7 @@ fn create_ns(index: u32) -> Result<(), String> {
 
 fn kill_switch(index: u32) -> Result<(), String> {
     let rules = format!(
-        "table inet rusty {{
+        "table inet cefiro_terminal {{
   chain output {{ type filter hook output priority filter; policy accept;
     meta mark & {MARK:#x} == {MARK:#x} oifname \"eth0\" counter reject with icmpx type admin-prohibited
   }}
@@ -465,7 +465,7 @@ impl Output {
     }
 }
 
-/// Starts `argv` inside the gateway through `rusty-agent nsrun`, collecting
+/// Starts `argv` inside the gateway through `cefiro-terminal-vm-agent nsrun`, collecting
 /// its output in the gateway's log and noticing when it waits for input.
 /// `first_input` is written to its stdin right away (a password).
 fn spawn_client(
@@ -584,7 +584,7 @@ fn client_dir(index: u32) -> Result<String, String> {
 }
 
 /// OpenVPN directives that execute commands, load plugins, read arbitrary
-/// files, drop privileges before `--up`, or override Rusty's hooks.
+/// files, drop privileges before `--up`, or override Cefiro Terminal's hooks.
 const FORBIDDEN_OVPN_DIRECTIVES: &[&str] = &[
     "script-security",
     "up",
@@ -1204,7 +1204,7 @@ mod tests {
         assert!(validate_openvpn_conf("remote vpn 1194\n--up /bin/sh\n").is_err());
         assert!(validate_openvpn_conf("remote vpn 1194\nPLUGIN /tmp/evil.so\n").is_err());
         assert!(validate_openvpn_conf("remote vpn 1194\n<pkcs12>\nTUlJ\n</pkcs12>\n").is_ok());
-        assert!(validate_openvpn_conf("remote vpn 1194\npkcs12 /var/lib/rusty/gw1/x.p12\n").is_err());
+        assert!(validate_openvpn_conf("remote vpn 1194\npkcs12 /var/lib/cefiro-terminal/gw1/x.p12\n").is_err());
         assert!(validate_openvpn_conf("remote vpn 1194\nauth-user-pass /etc/shadow\n").is_err());
         assert!(validate_openvpn_conf("<connection>\ntls-verify /bin/sh\n</connection>\n").is_err());
     }

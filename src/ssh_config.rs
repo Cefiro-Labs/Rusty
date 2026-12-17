@@ -1,5 +1,5 @@
 //! Minimal ~/.ssh/config reader: Host blocks, wildcards, Include, and the
-//! options Rusty uses (HostName, User, Port, IdentityFile, ProxyJump).
+//! options Cefiro Terminal uses (HostName, User, Port, IdentityFile, ProxyJump).
 
 use std::path::{Path, PathBuf};
 
@@ -334,7 +334,7 @@ Host *
 
     #[test]
     fn options_after_include_stay_in_their_block() {
-        let base = std::env::temp_dir().join(format!("rusty-ssh-include-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("cefiro-terminal-ssh-include-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
         std::fs::write(base.join("extra"), "Host other\n    HostName 10.0.0.9\n").unwrap();
@@ -365,7 +365,7 @@ Host *
 
     #[test]
     fn tracks_include_watch_paths() {
-        let base = std::env::temp_dir().join(format!("rusty-ssh-watch-{}", std::process::id()));
+        let base = std::env::temp_dir().join(format!("cefiro-terminal-ssh-watch-{}", std::process::id()));
         let conf_d = base.join("config.d");
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&conf_d).unwrap();
