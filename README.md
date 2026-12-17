@@ -1,70 +1,70 @@
 <h1 align="center">
-  <img src="assets/icon.svg" alt="Icono de Cefiro Terminal" width="128" height="128">
+  <img src="assets/icon.svg" alt="Cefiro Terminal icon" width="128" height="128">
   <br>Cefiro Terminal
 </h1>
 <p align="center">
-  El terminal para macOS con el que administras todos tus equipos desde una sola ventana.
+  The macOS terminal for managing all your machines from a single window.
   <br />
-  <a href="#acerca-de">Acerca de</a>
+  <a href="#about">About</a>
   ·
-  <a href="https://github.com/Cefiro-Labs/cefiro-terminal/releases/latest">Descargar</a>
+  <a href="https://github.com/Cefiro-Labs/cefiro-terminal/releases/latest">Download</a>
   ·
   <a href="docs/manual.md">Manual</a>
   ·
-  <a href="#compilar">Compilar</a>
+  <a href="#building">Building</a>
 </p>
 
 <p align="center">
-  <img src="docs/images/cefiro-terminal.png" alt="Cefiro Terminal con una sesión SSH en web-01 a través de un bastión y la barra lateral de conexiones" width="900">
+  <img src="docs/images/cefiro-terminal.png" alt="Cefiro Terminal with an SSH session on web-01 through a bastion, and the connections sidebar" width="900">
 </p>
 
-## Acerca de
+## About
 
-Cefiro Terminal es un terminal nativo para macOS escrito en Rust. Reúne el shell local, SSH, el
-escritorio remoto y tus servidores Proxmox y TrueNAS en pestañas de la misma ventana, con
-cada conexión guardada en tu barra lateral.
+Cefiro Terminal is a native macOS terminal written in Rust. It brings the local shell, SSH,
+remote desktop and your Proxmox and TrueNAS servers together as tabs in one window, with
+every connection saved in your sidebar.
 
-Cada conexión puede salir por un **gateway**: un proxy, un salto SSH o una **VPN que corre
-aislada en una micro-VM** Linux. Puedes tener abiertas las VPN de varios clientes a la vez,
-aunque compartan subredes, sin tocar la red del Mac.
+Each connection can go out through a **gateway**: a proxy, an SSH jump host, or a **VPN that
+runs isolated in a Linux micro-VM**. You can keep several clients' VPNs open at once, even
+when their subnets overlap, without touching the Mac's network.
 
-## Qué incluye
+## Features
 
 |  |  |
 |---|---|
-| **Terminal** | Pestañas, divisiones y ventanas, 34 temas (20 con fondo animado), búsqueda, enlaces, imágenes Kitty e integración con zsh, bash y fish. |
-| **SSH y SFTP** | Claves, agente, certificados, ProxyJump, redirecciones y X11, con un panel SFTP sobre la misma conexión. |
-| **Escritorio remoto** | RDP y VNC en una pestaña más, con portapapeles y, en RDP, sonido y unidades compartidas. |
-| **Proxmox VE y TrueNAS** | Un panel con tus máquinas virtuales y contenedores (y las apps de TrueNAS), con sus consolas y acciones de encendido. |
-| **Gateways y VPN** | WireGuard, OpenVPN, AnyConnect, GlobalProtect, Fortinet, IPsec y más, cada una aislada en la micro-VM. |
-| **Y además** | Telnet, puerto serie, Zmodem, scripts de inicio, contraseñas en el Llavero y actualizaciones automáticas. |
+| **Terminal** | Tabs, splits and windows, 34 themes (20 with animated backgrounds), search, links, Kitty images and zsh, bash and fish integration. |
+| **SSH and SFTP** | Keys, agent, certificates, ProxyJump, port forwarding and X11, with an SFTP panel over the same connection. |
+| **Remote desktop** | RDP and VNC in another tab, with clipboard and, over RDP, sound and shared drives. |
+| **Proxmox VE and TrueNAS** | A dashboard of your virtual machines and containers (and TrueNAS apps), with their consoles and power actions. |
+| **Gateways and VPNs** | WireGuard, OpenVPN, AnyConnect, GlobalProtect, Fortinet, IPsec and more, each isolated in the micro-VM. |
+| **And also** | Telnet, serial port, Zmodem, startup scripts, passwords in the Keychain and automatic updates. |
 
-## Descargar
+## Download
 
-Descarga el `.dmg` de la [última versión](https://github.com/Cefiro-Labs/cefiro-terminal/releases/latest)
-y arrastra **Cefiro Terminal.app** a Aplicaciones. Requiere macOS 13 o posterior y Apple silicon.
-La aplicación comprueba las actualizaciones desde GitHub.
+Download the `.dmg` from the [latest release](https://github.com/Cefiro-Labs/cefiro-terminal/releases/latest)
+and drag **Cefiro Terminal.app** to Applications. Requires macOS 13 or later on Apple silicon.
+The app checks GitHub for updates.
 
-Si probaste Rusty, instala Cefiro Terminal por separado. Tus perfiles y contraseñas de Rusty permanecen en su ubicación original. [Detalles del cambio](docs/releases/v0.4.0.md).
+If you tried Rusty, install Cefiro Terminal separately. Your Rusty profiles and passwords stay where they were. [Details of the change](docs/releases/v0.4.0.md) (in Spanish).
 
 ## Manual
 
-El [manual](docs/manual.md) explica cada función con detalle: atajos, perfiles y carpetas,
-gateways y VPN, cada protocolo, SFTP y ajustes.
+The [manual](docs/manual.md) (in Spanish) covers every feature in detail: shortcuts, profiles
+and folders, gateways and VPNs, each protocol, SFTP and settings.
 
-## Compilar
+## Building
 
 ```bash
-cargo run --release   # ejecutar
+cargo run --release   # run
 cargo test            # tests
-scripts/bundle.sh     # crear dist/Cefiro Terminal.app
+scripts/bundle.sh     # build dist/Cefiro Terminal.app
 ```
 
-La arquitectura y las convenciones del código están en [AGENTS.md](AGENTS.md); la micro-VM
-de los gateways, en [vm/README.md](vm/README.md).
+The code's architecture and conventions are in [AGENTS.md](AGENTS.md); the gateways'
+micro-VM is described in [vm/README.md](vm/README.md).
 
-## Licencia
+## License
 
-Cefiro Terminal se distribuye bajo la [Licencia Apache 2.0](LICENSE). La micro-VM incluye software con
-otras licencias (kernel Linux GPL-2.0 y paquetes de Ubuntu); su código fuente se publica en
-cada release. Más detalles en el [manual](docs/manual.md#licencia).
+Cefiro Terminal is distributed under the [Apache License 2.0](LICENSE). The micro-VM includes
+software under other licenses (the GPL-2.0 Linux kernel and Ubuntu packages); its source code
+is published with each release. More details in the [manual](docs/manual.md#licencia).
