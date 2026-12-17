@@ -33,7 +33,7 @@ fn has_entitlement(exe: &Path) -> bool {
 }
 
 fn signed_copy_dir() -> Result<PathBuf, String> {
-    let home = std::env::var_os("HOME").ok_or("HOME no está definido")?;
+    let home = std::env::var_os("HOME").ok_or_else(|| msg!("HOME isn't set"))?;
     Ok(PathBuf::from(home).join("Library/Application Support/Rusty/bin"))
 }
 
@@ -45,7 +45,7 @@ pub fn ensure_entitled(name: &str) -> Result<(), String> {
         return Ok(());
     }
     if std::env::var_os("RUSTY_VM_RESIGNED").is_some() {
-        return Err("la copia firmada sigue sin el permiso de virtualización".into());
+        return Err(msg!("the signed copy still lacks the virtualization entitlement"));
     }
     let dir = signed_copy_dir()?;
     crate::daemon::ensure_private_dir(&dir)?;
@@ -72,10 +72,7 @@ pub fn ensure_entitled(name: &str) -> Result<(), String> {
                 .output()
                 .map_err(|e| format!("codesign: {e}"))?;
             if !out.status.success() {
-                return Err(format!(
-                    "codesign falló: {}",
-                    String::from_utf8_lossy(&out.stderr).trim()
-                ));
+                return Err(msg!("codesign failed: {}", String::from_utf8_lossy(&out.stderr).trim()));
             }
             std::fs::rename(&tmp, &copy).map_err(|e| e.to_string())?;
             std::fs::write(&stamp_tmp, format!("{exe_sha}\n")).map_err(|e| e.to_string())?;
@@ -86,14 +83,12 @@ pub fn ensure_entitled(name: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&tmp);
         let _ = std::fs::remove_file(&stamp_tmp);
         sign_res?;
-        eprintln!(
-            "rusty-vmm: firmado con el permiso de virtualización en {}",
-            copy.display()
-        );
+        let signed = msg!("signed with the virtualization entitlement in {}", copy.display());
+        eprintln!("rusty-vmm: {signed}");
     }
     let err = Command::new(&copy)
         .args(std::env::args_os().skip(1))
         .env("RUSTY_VM_RESIGNED", "1")
         .exec();
-    Err(format!("no se puede ejecutar {}: {err}", copy.display()))
+    Err(msg!("can't run {}: {err}", copy.display()))
 }

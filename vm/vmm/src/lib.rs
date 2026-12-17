@@ -15,6 +15,19 @@
 // Off macOS only the protocol pieces and their tests are built.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
+/// A message for the user, in English. Rusty shows it in the language of its
+/// interface: each text in `msg!` has its translations in Rusty's
+/// `locales/vm/`, and the app finds them in the logs and answers it shows
+/// (`src/vm_text.rs`), so a log follows a change of language. Like `format!`,
+/// but placeholders are plain `{}` or `{name}` (format a value first, never
+/// with `{:?}` or `{:.1}`), and the text needs words besides them: join
+/// pieces such as `"{}: {}"` with `format!`.
+macro_rules! msg {
+    ($($arg:tt)+) => {
+        format!($($arg)+)
+    };
+}
+
 pub mod bridge;
 pub mod daemon;
 pub mod image;

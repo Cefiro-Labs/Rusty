@@ -47,6 +47,8 @@ mod truenas_view;
 mod ui;
 mod update_dialog;
 mod updater;
+mod vm_monitor;
+mod vm_text;
 mod vmd;
 mod vnc_client;
 mod vt;

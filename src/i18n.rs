@@ -3,9 +3,13 @@
 //! `locales/<code>.toml` (`"English text" = "Translation"`). A text with no
 //! translation shows in English, so a missing line never breaks anything.
 //!
-//! To add a language: add a variant to [`Lang`], its file under `locales/`,
-//! and a line to [`Lang::table`]. The test `every_text_is_translated` lists
-//! the texts of `src/` that a language file is missing.
+//! To add a language: add a variant to [`Lang`], its files under `locales/`
+//! and `locales/vm/`, and a line to [`Lang::table`] and [`Lang::vm_table`].
+//! The test `every_text_is_translated` lists the texts of `src/` that a
+//! language file is missing.
+//!
+//! The gateway VM's own messages (`msg!` in `vm/`) are translated apart, in
+//! `locales/vm/<code>.toml` ([`Lang::vm_table`], see `vm_text.rs`).
 //!
 //! Declared first in `main.rs` with `#[macro_use]`, so `tr!` works in every
 //! module.
@@ -58,6 +62,15 @@ impl Lang {
         match self {
             Lang::English => None,
             Lang::Spanish => Some(ES.get_or_init(|| parse(include_str!("../locales/es.toml")))),
+        }
+    }
+
+    /// The translations of the gateway VM's messages, `None` for English.
+    pub fn vm_table(self) -> Option<&'static HashMap<String, &'static str>> {
+        static ES: OnceLock<HashMap<String, &'static str>> = OnceLock::new();
+        match self {
+            Lang::English => None,
+            Lang::Spanish => Some(ES.get_or_init(|| parse(include_str!("../locales/vm/es.toml")))),
         }
     }
 }
@@ -186,6 +199,8 @@ mod tests {
     fn finds_texts_in_source() {
         let src = "a(tr!(\"One\")); b(tr!(\n    \"Two {}\",\n    x\n)); tr!(not_a_text); tr!(\"say \\\"hi\\\"\")";
         assert_eq!(tr_literals(src), ["One", "Two {}", "say \"hi\""]);
+        let vm = "Err(msg!(\"no {x}\")); emsg!(\"not this\"); log(&msg!(\n  \"VM ready\"))";
+        assert_eq!(literals(vm, "msg!("), ["no {x}", "VM ready"]);
     }
 
     #[test]
@@ -237,6 +252,58 @@ mod tests {
         }
     }
 
+    /// Every `msg!("…")` text of the gateway VM (`vm/agent`, `vm/vmm`) has
+    /// its line in each language's `locales/vm/` file, and only those, with
+    /// the same placeholders; each has words besides them, and plain
+    /// placeholders, so `vm_text` can find it in a log line.
+    #[test]
+    fn every_vm_message_is_translated() {
+        let vm = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("vm");
+        let mut texts = std::collections::BTreeSet::new();
+        for dir in ["agent/src", "vmm/src"] {
+            for entry in std::fs::read_dir(vm.join(dir)).unwrap() {
+                let path = entry.unwrap().path();
+                if path.extension().is_some_and(|e| e == "rs") {
+                    let src = std::fs::read_to_string(&path).unwrap();
+                    texts.extend(literals(&src, "msg!("));
+                }
+            }
+        }
+        assert!(texts.len() > 50, "found only {} messages", texts.len());
+        for t in &texts {
+            assert!(
+                placeholders(t).iter().all(|p| !p.contains(':')),
+                "«{t}»: format the value first, the placeholder must be plain"
+            );
+            let words: String = t.split('{').map(|p| p.split_once('}').map_or(p, |(_, w)| w)).collect();
+            assert!(words.contains(char::is_alphabetic), "«{t}» has no words: use format!");
+        }
+        for lang in Lang::ALL {
+            let Some(table) = lang.vm_table() else { continue };
+            let missing: Vec<&String> = texts.iter().filter(|t| !table.contains_key(*t)).collect();
+            assert!(
+                missing.is_empty(),
+                "{} lacks {} VM messages: {missing:#?}",
+                lang.name(),
+                missing.len()
+            );
+            let stale: Vec<&String> = table.keys().filter(|k| !texts.contains(*k)).collect();
+            assert!(
+                stale.is_empty(),
+                "{} has VM messages nobody writes: {stale:#?}",
+                lang.name()
+            );
+            for (en, tr) in table.iter() {
+                assert_eq!(
+                    placeholders(en),
+                    placeholders(tr),
+                    "{}: placeholders of «{en}»",
+                    lang.name()
+                );
+            }
+        }
+    }
+
     /// The `{…}` of a template, sorted (named ones may move; unnamed keep
     /// their order, which the test cannot check).
     fn placeholders(t: &str) -> Vec<String> {
@@ -252,11 +319,22 @@ mod tests {
 
     /// The texts of the `tr!("…")` calls in some source, unescaped.
     fn tr_literals(src: &str) -> Vec<String> {
+        literals(src, "tr!(")
+    }
+
+    /// The texts that open the calls of a macro (`marker` is `"tr!("`, say)
+    /// in some source, unescaped.
+    fn literals(src: &str, marker: &str) -> Vec<String> {
         let mut out = Vec::new();
         let mut rest = src;
-        while let Some(i) = rest.find("tr!(") {
+        while let Some(i) = rest.find(marker) {
+            // A word that ends like the macro (`str!(`) is not a call of it.
+            let call = !rest[..i].ends_with(|c: char| c.is_alphanumeric() || c == '_');
             // rustfmt may leave a long text on the line after `tr!(`.
-            rest = rest[i + 4..].trim_start();
+            rest = rest[i + marker.len()..].trim_start();
+            if !call {
+                continue;
+            }
             let Some(text) = rest.strip_prefix('"') else { continue };
             rest = text;
             let mut s = String::new();

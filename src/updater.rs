@@ -1110,7 +1110,12 @@ fn prepare(
     cancel: &AtomicBool,
     phase: &dyn Fn(Phase),
 ) -> Result<Prepared, String> {
-    rusty_vmm::daemon::ensure_private_dir(dir).map_err(|e| tr!("Can't prepare the update folder: {e}", e = e))?;
+    rusty_vmm::daemon::ensure_private_dir(dir).map_err(|e| {
+        tr!(
+            "Can't prepare the update folder: {e}",
+            e = crate::vm_text::translate(&e)
+        )
+    })?;
     let asset = &release.asset;
     let staged = staged_path(dir, &release.version);
     let dmg = dir.join(&asset.name);

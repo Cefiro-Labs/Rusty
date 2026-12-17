@@ -11,6 +11,19 @@
 //! - `vpnc-script`, `ipsec-run DIR`, `ipsec-updown`: openconnect's script and
 //!   strongSwan's runner and updown hook (`clients`).
 
+/// A message for the user, in English. Rusty shows it in the language of its
+/// interface: each text in `msg!` has its translations in Rusty's
+/// `locales/vm/`, and the app finds them in the logs and answers it shows
+/// (`src/vm_text.rs`), so a log follows a change of language. Like `format!`,
+/// but placeholders are plain `{}` or `{name}` (format a value first, never
+/// with `{:?}` or `{:.1}`), and the text needs words besides them: join
+/// pieces such as `"{}: {}"` with `format!`.
+macro_rules! msg {
+    ($($arg:tt)+) => {
+        format!($($arg)+)
+    };
+}
+
 #[cfg(target_os = "linux")]
 mod clients;
 #[cfg(target_os = "linux")]
@@ -25,6 +38,8 @@ mod nsrun;
 mod proto;
 #[cfg(target_os = "linux")]
 mod server;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod stats;
 #[cfg(target_os = "linux")]
 mod util;
 #[cfg(target_os = "linux")]
@@ -34,7 +49,7 @@ use std::process::ExitCode;
 
 #[cfg(not(target_os = "linux"))]
 fn main() -> ExitCode {
-    eprintln!("rusty-agent solo funciona dentro de la VM (Linux)");
+    eprintln!("rusty-agent only runs inside the VM (Linux)");
     ExitCode::FAILURE
 }
 
@@ -59,7 +74,7 @@ fn main() -> ExitCode {
             Ok(())
         }
         _ if std::process::id() == 1 => init::run_as_init(),
-        _ => Err("uso: rusty-agent serve --listen tcp:ADDR|vsock:PUERTO | nsrun NETNS -- ORDEN…".into()),
+        _ => Err("usage: rusty-agent serve --listen tcp:ADDR|vsock:PORT | nsrun NETNS -- COMMAND…".into()),
     };
     match result {
         Ok(()) => ExitCode::SUCCESS,
@@ -79,12 +94,12 @@ fn serve(args: &[String]) -> Result<(), String> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--listen" => listen = it.next().cloned(),
-            "--uplink" => uplink = it.next().cloned().ok_or("falta --uplink")?,
+            "--uplink" => uplink = it.next().cloned().ok_or("--uplink needs a value")?,
             "--allow-exec" => allow_exec = true,
-            other => return Err(format!("argumento desconocido: {other}")),
+            other => return Err(format!("unknown argument: {other}")),
         }
     }
-    let listen = listen.ok_or("falta --listen")?;
+    let listen = listen.ok_or("--listen is missing")?;
     gateway::set_uplink(&uplink);
     server::set_allow_exec(allow_exec);
     server::serve(&listen)

@@ -81,7 +81,7 @@ pub fn read_line_unbuffered(s: &mut impl Read) -> io::Result<String> {
             Ok(0) => {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
-                    "el agente cerró la conexión",
+                    msg!("the agent closed the connection"),
                 ));
             }
             Ok(_) => {}
@@ -89,11 +89,11 @@ pub fn read_line_unbuffered(s: &mut impl Read) -> io::Result<String> {
             Err(e) => return Err(e),
         }
         if b[0] == b'\n' {
-            return String::from_utf8(line).map_err(|_| io::Error::other("respuesta no UTF-8"));
+            return String::from_utf8(line).map_err(|_| io::Error::other(msg!("answer isn't UTF-8")));
         }
         line.push(b[0]);
         if line.len() > MAX_LINE_BYTES {
-            return Err(io::Error::other("respuesta demasiado larga"));
+            return Err(io::Error::other(msg!("answer too long")));
         }
     }
 }
@@ -110,7 +110,7 @@ pub fn request_timeout(dial: &Dial, req: &Value, timeout: Duration) -> io::Resul
         Ok(reply)
     } else {
         Err(io::Error::other(
-            reply["error"].as_str().unwrap_or("error desconocido").to_string(),
+            reply["error"].as_str().map_or_else(|| msg!("unknown error"), str::to_string),
         ))
     }
 }
@@ -225,12 +225,12 @@ pub fn serve_control(listener: UnixListener, dial: Dial) {
                 let _guard = guard;
                 match dial() {
                     Ok(agent) => pipe(agent, client),
-                    Err(e) => eprintln!("rusty-vmm: no se puede conectar con el agente: {e}"),
+                    Err(e) => eprintln!("rusty-vmm: can't connect to the agent: {e}"),
                 }
             })
             .is_err()
         {
-            eprintln!("rusty-vmm: no se pudo crear hilo de control");
+            eprintln!("rusty-vmm: couldn't create a control thread");
         }
     }
 }
@@ -263,23 +263,23 @@ pub fn socks_handshake(s: &mut (impl Read + Write)) -> io::Result<(String, u16)>
     let mut head = [0u8; 2];
     s.read_exact(&mut head)?;
     if head[0] != 5 {
-        return Err(io::Error::other("no es SOCKS5"));
+        return Err(io::Error::other("not SOCKS5"));
     }
     let mut methods = vec![0u8; head[1] as usize];
     s.read_exact(&mut methods)?;
     if !methods.contains(&0) {
         s.write_all(&[5, 0xFF])?;
-        return Err(io::Error::other("el cliente exige autenticación"));
+        return Err(io::Error::other("the client requires authentication"));
     }
     s.write_all(&[5, 0])?;
     let mut req = [0u8; 4];
     s.read_exact(&mut req)?;
     if req[0] != 5 {
-        return Err(io::Error::other("versión SOCKS5 no válida"));
+        return Err(io::Error::other("invalid SOCKS5 version"));
     }
     if req[1] != 1 {
         s.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0])?;
-        return Err(io::Error::other("solo se admite CONNECT"));
+        return Err(io::Error::other("only CONNECT is supported"));
     }
     let host = match req[3] {
         1 => {
@@ -291,11 +291,11 @@ pub fn socks_handshake(s: &mut (impl Read + Write)) -> io::Result<(String, u16)>
             let mut len = [0u8; 1];
             s.read_exact(&mut len)?;
             if len[0] == 0 {
-                return Err(io::Error::other("nombre de destino vacío"));
+                return Err(io::Error::other("empty destination name"));
             }
             let mut name = vec![0u8; len[0] as usize];
             s.read_exact(&mut name)?;
-            String::from_utf8(name).map_err(|_| io::Error::other("nombre no válido"))?
+            String::from_utf8(name).map_err(|_| io::Error::other("invalid name"))?
         }
         4 => {
             let mut a = [0u8; 16];
@@ -304,14 +304,14 @@ pub fn socks_handshake(s: &mut (impl Read + Write)) -> io::Result<(String, u16)>
         }
         _ => {
             let _ = s.write_all(&[5, 8, 0, 1, 0, 0, 0, 0, 0, 0]);
-            return Err(io::Error::other("tipo de dirección desconocido"));
+            return Err(io::Error::other("unknown address type"));
         }
     };
     let mut port = [0u8; 2];
     s.read_exact(&mut port)?;
     let port = u16::from_be_bytes(port);
     if port == 0 {
-        return Err(io::Error::other("puerto 0 no válido"));
+        return Err(io::Error::other("invalid port 0"));
     }
     Ok((host, port))
 }
@@ -328,7 +328,7 @@ fn socks_client(mut client: TcpStream, gw: &str, dial: &Dial) -> io::Result<()> 
     let reply: Value = serde_json::from_str(&read_line_unbuffered(&mut agent)?).map_err(io::Error::other)?;
     if reply["ok"] != true {
         let _ = client.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]); // host unreachable
-        let err = reply["error"].as_str().unwrap_or("error desconocido");
+        let err = reply["error"].as_str().unwrap_or("unknown error");
         return Err(io::Error::other(format!("{host}:{port}: {err}")));
     }
     client.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0])?;
@@ -350,7 +350,7 @@ pub fn ctl(path: &str, line: &str) -> io::Result<String> {
     let mut reply = String::new();
     let n = BufReader::new(s).take((MAX_LINE_BYTES + 1) as u64).read_line(&mut reply)?;
     if n > MAX_LINE_BYTES {
-        return Err(io::Error::other("respuesta demasiado larga"));
+        return Err(io::Error::other("answer too long"));
     }
     Ok(reply)
 }
@@ -373,12 +373,8 @@ mod tests {
                     let mut w = s.try_clone().unwrap();
                     let _ = io::copy(&mut s, &mut w);
                 } else {
-                    writeln!(
-                        s,
-                        r#"{{"ok":false,"error":"el gateway {} no existe"}}"#,
-                        v["gw"].as_str().unwrap_or("")
-                    )
-                    .unwrap();
+                    let error = format!("gateway {} doesn't exist", v["gw"].as_str().unwrap_or(""));
+                    writeln!(s, "{}", serde_json::json!({ "ok": false, "error": error })).unwrap();
                 }
             });
             Ok(ours)
@@ -430,7 +426,7 @@ mod tests {
     fn request_errors() {
         let dial = fake_agent();
         let e = request(&dial, &serde_json::json!({"op":"connect","gw":"x"})).unwrap_err();
-        assert!(e.to_string().contains("no existe"));
+        assert!(e.to_string().contains("doesn't exist"));
     }
 
     #[test]
@@ -442,7 +438,7 @@ mod tests {
         let l = UnixListener::bind(&path).unwrap();
         std::thread::spawn(move || serve_control(l, fake_agent()));
         let reply = ctl(path.to_str().unwrap(), r#"{"op":"connect","gw":"otro"}"#).unwrap();
-        assert!(reply.contains("no existe"), "{reply}");
+        assert!(reply.contains("doesn't exist"), "{reply}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

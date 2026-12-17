@@ -41,11 +41,11 @@ pub fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let meta = std::fs::symlink_metadata(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     if !meta.file_type().is_dir() {
-        return Err(format!("{}: no es un directorio seguro", dir.display()));
+        return Err(msg!("{}: isn't a safe directory", dir.display()));
     }
     let me = unsafe { libc::geteuid() };
     if meta.uid() != me {
-        return Err(format!("{}: el directorio pertenece a otro usuario", dir.display()));
+        return Err(msg!("{}: the directory belongs to another user", dir.display()));
     }
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
         .map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -150,8 +150,8 @@ pub fn serve(
             };
             let req = serde_json::from_str::<serde_json::Value>(&line).unwrap_or_default();
             let op = req["op"].as_str().map(String::from);
-            // Status polling must not keep an idle VM alive.
-            if !matches!(op.as_deref(), Some("vmd_status" | "gw_list" | "gw_log" | "ping")) {
+            // Status polling (and Settings' Monitoring charts) must not keep an idle VM alive.
+            if !matches!(op.as_deref(), Some("vmd_status" | "gw_list" | "gw_log" | "ping" | "stats")) {
                 LAST_USE.store(now_secs(), Ordering::Relaxed);
             }
             // Clear stale idle bookkeeping whenever a gateway is created or torn down.
@@ -191,7 +191,7 @@ pub fn serve(
                         let _ = writeln!(
                             client,
                             "{}",
-                            serde_json::json!({"ok": false, "error": format!("la VM no responde: {e}")})
+                            serde_json::json!({"ok": false, "error": msg!("the VM doesn't answer: {e}")})
                         );
                     }
                 },
@@ -328,12 +328,10 @@ impl Watch {
             .saturating_sub(mono.duration_since(self.mono));
         let net = network_signature();
         let why = if slept > Duration::from_secs(10) {
-            Some(format!("el Mac ha dormido {} s", slept.as_secs()))
+            Some(msg!("the Mac slept {} s", slept.as_secs()))
         } else if net != self.net {
-            Some(format!(
-                "la red del Mac ha cambiado ({})",
-                if net.is_empty() { "sin red" } else { &net }
-            ))
+            let now = if net.is_empty() { msg!("no network") } else { net.clone() };
+            Some(msg!("the Mac's network changed ({now})"))
         } else {
             None
         };
@@ -365,7 +363,7 @@ fn expire_idle_gateways(dial: &Dial) {
             let mut u = uses();
             if u.get(&id).is_some_and(|e| e.active == 0) {
                 let mins = u.remove(&id).map_or(0, |e| e.idle_s / 60);
-                log(&format!("{id}: {mins} min sin conexiones, desconectado"));
+                log(&msg!("{id}: {mins} min without connections, disconnected"));
             }
         }
     }
@@ -378,13 +376,10 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
     crate::sign::ensure_entitled("rusty-vmd")?;
     ensure_private_dir(&cfg.base)?;
     let Some(_lock) = lock(&cfg.base)? else {
-        log("ya hay otra VM de gateways en marcha");
+        log(&msg!("another gateway VM is already running"));
         return Ok(());
     };
-    log(&format!(
-        "arrancando la VM de gateways ({} CPU, {} MiB)",
-        cfg.cpus, cfg.memory_mib
-    ));
+    log(&msg!("starting the gateway VM ({} CPU, {} MiB)", cfg.cpus, cfg.memory_mib));
     let (kernel, rootfs) = crate::image::ensure_image(&|m| log(m))?;
     let gvproxy = crate::image::ensure_gvproxy(&cfg.base, &|m| log(m))?;
     let opts = crate::vm::Options {
@@ -412,12 +407,10 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
         .map(|r| r["version"].as_str().unwrap_or("?").to_string());
     let Some(agent_version) = agent_version else {
         machine.stop();
-        return Err("el agente de la VM no responde (mira console.log)".into());
+        return Err(msg!("the VM's agent doesn't answer (see console.log)"));
     };
-    log(&format!(
-        "VM lista en {:.1} s (agente {agent_version})",
-        started.elapsed().as_secs_f32()
-    ));
+    let secs = format!("{:.1}", started.elapsed().as_secs_f32());
+    log(&msg!("VM ready in {secs} s (agent {agent_version})"));
     let set_time = |dial: &Dial| {
         let ms = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_millis() as u64);
         let _ = bridge::request_timeout(
@@ -470,7 +463,7 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
     while !STOP.load(Ordering::Relaxed) && machine.is_running() {
         std::thread::sleep(Duration::from_secs(2));
         if !machine.gvproxy_alive() {
-            log("gvproxy ha terminado inesperadamente; deteniendo la VM");
+            log(&msg!("gvproxy ended unexpectedly; stopping the VM"));
             break;
         }
         if let Some(why) = watch.check() {
@@ -485,7 +478,7 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
             )
             .map(|r| r["kicked"].as_array().map_or(0, Vec::len))
             .unwrap_or(0);
-            log(&format!("{why}: hora puesta y {kicked} túneles renovados"));
+            log(&msg!("{why}: clock set and {kicked} tunnels renewed"));
         }
         // After the Mac sleeps the guest clock is behind: TLS and TOTP need it right.
         if last_tick.elapsed() > Duration::from_secs(60) {
@@ -506,7 +499,7 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
             .and_then(|r| r["gateways"].as_array().map(Vec::len));
             let idle = now_secs().saturating_sub(LAST_USE.load(Ordering::Relaxed));
             if gateways == Some(0) && !any_active && idle > cfg.idle_exit.as_secs() {
-                log(&format!("sin gateways ni conexiones durante {idle} s: apagando"));
+                log(&msg!("no gateways or connections for {idle} s: shutting down"));
                 break;
             }
         }
@@ -515,7 +508,7 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
     // rather than connecting to a shutting-down VM.
     let _ = std::fs::remove_file(&control);
     if machine.is_running() {
-        log("apagando la VM");
+        log(&msg!("shutting down the VM"));
         let _ = bridge::request_timeout(
             &dial,
             &serde_json::json!({ "op": "poweroff" }),
@@ -528,7 +521,7 @@ pub fn run(cfg: DaemonConfig) -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(100));
         }
     } else {
-        log("la VM se ha detenido");
+        log(&msg!("the VM has stopped"));
     }
     machine.stop();
     for f in ["control.sock", "gvproxy.sock", "net.sock"] {
@@ -549,9 +542,9 @@ mod tests {
         assert!(!network_signature().contains("lo="));
         assert_eq!(w.check(), None);
         w.net = "en0=10.9.9.9".into();
-        assert!(w.check().unwrap().contains("red del Mac"));
+        assert!(w.check().unwrap().contains("Mac's network"));
         w.wall -= Duration::from_secs(3600);
-        assert!(w.check().unwrap().contains("dormido"));
+        assert!(w.check().unwrap().contains("slept"));
     }
 
     #[test]

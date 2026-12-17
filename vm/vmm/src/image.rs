@@ -97,25 +97,21 @@ fn image_pair_in(dir: &Path) -> Option<(PathBuf, PathBuf)> {
 pub fn ensure_image(log: &dyn Fn(&str)) -> Result<(PathBuf, PathBuf), String> {
     if let Some(dir) = std::env::var_os("RUSTY_VM_IMAGE_DIR") {
         let dir = PathBuf::from(dir);
-        let pair = image_pair_in(&dir).ok_or_else(|| {
-            format!(
-                "RUSTY_VM_IMAGE_DIR ({}) no contiene Image y rootfs.erofs",
-                dir.display()
-            )
-        })?;
-        log(&format!("usando la imagen local de {}", dir.display()));
+        let pair = image_pair_in(&dir)
+            .ok_or_else(|| msg!("RUSTY_VM_IMAGE_DIR ({}) doesn't hold Image and rootfs.erofs", dir.display()))?;
+        log(&msg!("using the local image in {}", dir.display()));
         return Ok(pair);
     }
     if let Some(dir) = bundled_vm_dir()
         && let Some(pair) = image_pair_in(&dir)
     {
-        log(&format!("usando la imagen incluida en la app ({})", dir.display()));
+        log(&msg!("using the image bundled in the app ({})", dir.display()));
         return Ok(pair);
     }
-    Err(
-        "no se encontró la imagen de la VM de gateways (Image y rootfs.erofs) dentro de Rusty.app; ejecuta la app empaquetada o define RUSTY_VM_IMAGE_DIR"
-            .into(),
-    )
+    Err(msg!(
+        "the gateway VM's image (Image and rootfs.erofs) isn't inside Rusty.app; run the bundled app or set \
+         RUSTY_VM_IMAGE_DIR"
+    ))
 }
 
 /// gvproxy: `RUSTY_GVPROXY`, the copy bundled inside `Rusty.app`, our
@@ -145,20 +141,20 @@ pub fn ensure_gvproxy(base: &Path, log: &dyn Fn(&str)) -> Result<PathBuf, String
         return Ok(found);
     }
     if GVPROXY_SHA256.is_empty() {
-        return Err("falta gvproxy: instala podman (`brew install podman`) o define RUSTY_GVPROXY".into());
+        return Err(msg!("gvproxy is missing: install podman (`brew install podman`) or set RUSTY_GVPROXY"));
     }
-    log(&format!("descargando gvproxy {GVPROXY_VERSION}…"));
+    log(&msg!("downloading gvproxy {version}…", version = GVPROXY_VERSION));
     let url =
         format!("https://github.com/containers/gvisor-tap-vsock/releases/download/{GVPROXY_VERSION}/gvproxy-darwin");
     let part = base.join(format!("gvproxy.part.{}", std::process::id()));
     let part_s = part.to_string_lossy().to_string();
     if let Err(e) = curl(&["-o", &part_s], &url) {
         let _ = std::fs::remove_file(&part);
-        return Err(format!("descargando gvproxy: {e}"));
+        return Err(msg!("downloading gvproxy: {e}"));
     }
     if !matches(&part, GVPROXY_SHA256) {
         let _ = std::fs::remove_file(&part);
-        return Err("el gvproxy descargado no coincide con el esperado; no se usará".into());
+        return Err(msg!("the downloaded gvproxy isn't the expected one; it won't be used"));
     }
     std::fs::set_permissions(&part, std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(|e| e.to_string())?;
     std::fs::rename(&part, &ours).map_err(|e| {

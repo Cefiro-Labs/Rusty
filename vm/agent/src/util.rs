@@ -29,8 +29,8 @@ pub fn run_input(argv: &[&str], stdin: Option<&str>) -> Result<String, String> {
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
-        Err(format!(
-            "`{}` falló: {}",
+        Err(msg!(
+            "`{}` failed: {}",
             argv.join(" "),
             String::from_utf8_lossy(&out.stderr).trim()
         ))

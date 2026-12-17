@@ -218,7 +218,10 @@ conexión; la búsqueda sigue mostrando la dirección).
 [Actualizaciones](#actualizaciones).
 
 **Idioma**: la interfaz está en inglés por defecto; en Ajustes › Behavior › Language se cambia
-a español (los menús de la barra se actualizan en un par de segundos).
+a español (los menús de la barra se actualizan en un par de segundos). Los mensajes de la VM de
+gateways (sus registros, errores y estados de los túneles) siguen también el idioma elegido, sin
+reiniciarla; lo que escriben otros programas (los clientes VPN y `gvproxy`, en el registro de la
+red) sale tal cual, en inglés.
 
 ## Perfiles y carpetas
 
@@ -398,10 +401,15 @@ páginas de cada tipo, con lo que permite el cliente oficial:
   que da la VPN.
 - La VM arranca en menos de un segundo, usa unos 60 MB de memoria con varias VPN y sigue
   en marcha al cerrar Rusty mientras haya VPN conectadas; sin ellas se apaga sola a los
-  diez minutos. **Ajustes › Gateways VPN** muestra su estado, permite apagarla, ver los
-  registros (uno por cada túnel de la VM, con su estado, además de los de la VM, la consola y
-  la red) y cambiar procesadores y memoria. Los de una VPN concreta se abren también desde su
-  menú contextual o en la página Registros de su editor.
+  diez minutos. **Ajustes › Gateways VPN** muestra su estado, permite reiniciarla (así
+  toma los procesadores y la memoria nuevos; los gateways que estaban conectados se vuelven a
+  conectar solos y, si alguno pide un código o una aprobación, se abre su pestaña para
+  responder) o apagarla, ver los registros (uno por cada
+  túnel de la VM, con su estado, además de los de la VM, la consola y la red) y cambiar
+  procesadores y memoria. Mientras está en marcha, **Monitorización** dibuja en dos
+  gráficas en tiempo real (el último minuto, una muestra por segundo) el uso de CPU y de
+  memoria dentro de la VM. Los registros de una VPN concreta se abren también desde su menú
+  contextual o en la página Registros de su editor.
 - La primera vez Rusty descarga la imagen de la VM (unos 39 MB) de las *releases* del
   repositorio y comprueba su SHA-256. Mientras el repositorio sea privado necesita un
   token: el de `gh auth login` o la variable `GITHUB_TOKEN`. También necesita `gvproxy`,

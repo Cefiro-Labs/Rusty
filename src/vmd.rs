@@ -12,6 +12,10 @@
 //! - [`console_session`]: the tab of "Conectar" in the Gateways menu.
 //! - [`states`]: tunnel states for the sidebar, polled in the background
 //!   while the daemon runs (never starts it).
+//! - [`restart`] and [`reconnect_quietly`]: Settings' Restart VM (also to
+//!   apply new resources), which connects again the gateways that were up.
+//! - [`stats`]: the VM's load, for Settings' Monitoring charts
+//!   ([`crate::vm_monitor`]).
 //! - [`run_daemon`]: entry point of `rusty --vmd`.
 //! - [`stop_for_update`]: stops the daemon for good once an update has
 //!   swapped in the new app (the new app must not keep talking to the old
@@ -104,8 +108,13 @@ const FAST_TIMEOUT: Duration = Duration::from_secs(5);
 const CMD_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// One request on a fresh control connection with an explicit timeout;
-/// `{"ok":false}` is an error.
+/// `{"ok":false}` is an error, in the interface language.
 pub fn request_timeout(req: &Value, timeout: Duration) -> Result<Value, String> {
+    request_raw(req, timeout).map_err(|e| crate::vm_text::translate(&e))
+}
+
+/// [`request_timeout`] with the VM's error as it wrote it, in English.
+fn request_raw(req: &Value, timeout: Duration) -> Result<Value, String> {
     let mut s = UnixStream::connect(control()).map_err(|e| tr!("the gateway VM isn't running ({e})", e = e))?;
     s.set_read_timeout(Some(timeout)).ok();
     s.set_write_timeout(Some(timeout)).ok();
@@ -153,7 +162,7 @@ fn last_log_line_since(offset: u64) -> Option<String> {
     text.lines()
         .rev()
         .find(|l| !l.trim().is_empty())
-        .map(sanitize_server_text)
+        .map(|l| crate::vm_text::translate_line(&sanitize_server_text(l)))
 }
 
 /// Set while an update replaces the app ([`stop_for_update`]): no daemon may
@@ -551,13 +560,13 @@ impl Question {
         let secret = ["password", "passcode", "contraseña", "pin"]
             .iter()
             .any(|w| lower.contains(w));
-        // The last few log lines that are not the client echoing old answers.
+        // The last few log lines that are not the agent noting old answers.
         let context = log
             .iter()
             .rev()
-            .filter(|l| !l.ends_with("(respondido)") && !l.trim().is_empty())
+            .filter(|l| !l.ends_with("(answered)") && !l.trim().is_empty())
             .take(2)
-            .map(|l| sanitize_server_text(l))
+            .map(|l| crate::vm_text::translate_line(&sanitize_server_text(l)))
             .collect::<Vec<_>>()
             .into_iter()
             .rev()
@@ -570,6 +579,8 @@ impl Question {
     }
 }
 
+/// What gateway `id` logged in the VM, as it wrote it (show it through
+/// `vm_text::translate_line`).
 fn gateway_log(id: &str) -> Vec<String> {
     request_timeout(&json!({ "op": "gw_log", "id": id }), FAST_TIMEOUT)
         .ok()
@@ -752,7 +763,7 @@ fn gateway_up_leader(
         let state = g
             .as_ref()
             .and_then(|g| g["state"].as_str().map(str::to_string))
-            .unwrap_or_else(|| "down (missing)".into());
+            .unwrap_or_else(|| format!("down ({})", tr!("the tunnel is no longer in the VM")));
         if state == "up" {
             // The daemon brings it down after this long without streams.
             let idle_s = u64::from(gw.idle_minutes) * 60;
@@ -817,9 +828,14 @@ fn gateway_up_leader(
         }
         if state.starts_with("down") || start.elapsed() > TUNNEL_TIMEOUT {
             let log = gateway_log(&id);
-            let tail: Vec<&str> = log.iter().rev().take(4).map(String::as_str).collect();
+            let tail: Vec<String> = log
+                .iter()
+                .rev()
+                .take(4)
+                .map(|l| crate::vm_text::translate_line(l))
+                .collect();
             let why = if state.starts_with("down") {
-                sanitize_server_text(&state)
+                crate::vm_text::down_reason(&sanitize_server_text(&state))
             } else {
                 // Clean up a stuck tunnel so retries work and the VM can still idle-exit.
                 let _ = request(&json!({ "op": "gw_down", "id": id }));
@@ -973,10 +989,13 @@ pub fn open_stream(vm_id: &str, host: &str, port: u16) -> Result<UnixStream, Str
         json!({ "op": "connect", "gw": vm_id, "host": host, "port": port })
     )
     .map_err(|e| e.to_string())?;
-    let line = rusty_vmm::bridge::read_line_unbuffered(&mut s).map_err(|e| e.to_string())?;
+    let line =
+        rusty_vmm::bridge::read_line_unbuffered(&mut s).map_err(|e| crate::vm_text::translate(&e.to_string()))?;
     let v: Value = serde_json::from_str(&line).map_err(|_| tr!("invalid answer from the VM").to_string())?;
     if v["ok"] != true {
-        return Err(v["error"].as_str().unwrap_or(tr!("unknown error")).to_string());
+        return Err(v["error"]
+            .as_str()
+            .map_or_else(|| tr!("unknown error").to_string(), crate::vm_text::translate));
     }
     s.set_read_timeout(None).ok();
     s.set_write_timeout(None).ok();
@@ -1002,6 +1021,7 @@ pub enum TunnelState {
     Off,
     Connecting,
     Up,
+    /// Why, in the interface language.
     Down(String),
 }
 
@@ -1034,7 +1054,7 @@ fn poll_once() -> HashMap<String, TunnelState> {
             let st = match human_state(state) {
                 "connected" => TunnelState::Up,
                 "connecting" => TunnelState::Connecting,
-                _ => TunnelState::Down(sanitize_server_text(state)),
+                _ => TunnelState::Down(crate::vm_text::down_reason(&sanitize_server_text(state))),
             };
             Some((id, st))
         })
@@ -1083,6 +1103,50 @@ pub fn status() -> Option<Value> {
     request_timeout(&json!({ "op": "vmd_status" }), FAST_TIMEOUT).ok()
 }
 
+/// One sample of the VM's load (the agent's `stats`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VmStats {
+    /// CPU time of every core since boot, in clock ticks.
+    pub cpu_total: u64,
+    /// The part of `cpu_total` spent idle or waiting for I/O.
+    pub cpu_idle: u64,
+    pub mem_total_kib: u64,
+    /// Memory that can be used without swapping.
+    pub mem_available_kib: u64,
+}
+
+/// Why [`stats`] has no sample.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatsError {
+    /// The daemon isn't running, or didn't answer in time.
+    Unavailable,
+    /// The VM's agent predates `stats` (an older image).
+    Unsupported,
+}
+
+/// The VM's load for Settings' Monitoring charts. Never starts the daemon,
+/// and doesn't keep an idle VM alive.
+pub fn stats() -> Result<VmStats, StatsError> {
+    if !control().exists() {
+        return Err(StatsError::Unavailable);
+    }
+    match request_raw(&json!({ "op": "stats" }), Duration::from_secs(2)) {
+        Ok(v) => parse_stats(&v).ok_or(StatsError::Unavailable),
+        // How the agent refuses a request it doesn't know (serde's message).
+        Err(e) if e.contains("unknown variant") => Err(StatsError::Unsupported),
+        Err(_) => Err(StatsError::Unavailable),
+    }
+}
+
+fn parse_stats(v: &Value) -> Option<VmStats> {
+    Some(VmStats {
+        cpu_total: v["cpu_total"].as_u64()?,
+        cpu_idle: v["cpu_idle"].as_u64()?,
+        mem_total_kib: v["mem_total_kib"].as_u64()?,
+        mem_available_kib: v["mem_available_kib"].as_u64()?,
+    })
+}
+
 /// Active tunnels inside the VM (`(gw_id, state)`), for the settings sheet.
 pub fn active_tunnels() -> Vec<(String, String)> {
     if !control().exists() {
@@ -1104,6 +1168,43 @@ pub fn stop() -> Result<(), String> {
     let res = request_timeout(&json!({ "op": "vmd_stop" }), FAST_TIMEOUT).map(drop);
     refresh_states();
     res
+}
+
+/// Restarts the VM, with the resources in Settings: stops it, waits until its
+/// daemon is gone (as [`stop_for_update`] does) and starts it again. Returns
+/// the gateways whose tunnels were up or coming up, to connect them again
+/// ([`reconnect_quietly`]); the connections through them drop meanwhile.
+pub fn restart() -> Result<Vec<String>, String> {
+    if updating() {
+        return Err(updating_error());
+    }
+    let live = live_gateways(&active_tunnels());
+    let stopped = stop_daemon(&base(), Duration::from_secs(10), &ask_to_stop, &spawned_daemon);
+    refresh_states();
+    stopped?;
+    let started = ensure_running_cancelable(&|_| {}, &|| false);
+    refresh_states();
+    started.map(|()| live)
+}
+
+/// The gateways of `tunnels` (`(gw_id, state)`) that are up or coming up,
+/// once each.
+fn live_gateways(tunnels: &[(String, String)]) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for (id, state) in tunnels {
+        if human_state(state) != "down" && !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
+    ids
+}
+
+/// Connects `gw` again after [`restart`], with nobody to ask: `Err` when it
+/// fails or its VPN asks something (an OTP code, a push approval), and then
+/// it is left down for its tab ([`console_session`]) to connect it. A SAML
+/// login still opens the browser. Blocking: not from an async task.
+pub fn reconnect_quietly(gw: &Gateway) -> Result<(), String> {
+    gateway_up_cancelable(gw, &|_| {}, &|_| None, &|| false).map(drop)
 }
 
 /// Tunnels in the VM that are up or coming up, i.e. what stopping the VM
@@ -1228,8 +1329,9 @@ pub fn log_tail(file: &str, max_lines: usize) -> Option<Vec<String>> {
     Some(lines[lines.len().saturating_sub(max_lines)..].to_vec())
 }
 
-/// What the VPN client of gateway `gw_id` has logged in the VM, or `None`
-/// when the VM is off or the tunnel is not there.
+/// What the VPN client of gateway `gw_id` has logged in the VM (the VM's
+/// own lines in the interface language), or `None` when the VM is off or the
+/// tunnel is not there.
 pub fn tunnel_log(gw_id: &str) -> Option<Vec<String>> {
     if !control().exists() {
         return None;
@@ -1238,12 +1340,46 @@ pub fn tunnel_log(gw_id: &str) -> Option<Vec<String>> {
         .into_iter()
         .filter_map(|g| g["id"].as_str().map(str::to_string))
         .find(|gid| vm_id_matches(gid, gw_id))?;
-    Some(gateway_log(&id))
+    Some(
+        gateway_log(&id)
+            .iter()
+            .map(|l| crate::vm_text::translate_line(l))
+            .collect(),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gateways_to_reconnect() {
+        let t = |id: &str, state: &str| (id.to_string(), state.to_string());
+        let tunnels = [
+            t("a", "up"),
+            t("b", "down (exit 1)"),
+            t("c", "connecting"),
+            t("a", "starting"),
+            t("d", "down"),
+        ];
+        assert_eq!(live_gateways(&tunnels), ["a", "c"]);
+        assert!(live_gateways(&[]).is_empty());
+    }
+
+    #[test]
+    fn stats_answer() {
+        let v = json!({ "ok": true, "cpu_total": 468, "cpu_idle": 405, "mem_total_kib": 503452, "mem_available_kib": 452100 });
+        assert_eq!(
+            parse_stats(&v),
+            Some(VmStats {
+                cpu_total: 468,
+                cpu_idle: 405,
+                mem_total_kib: 503452,
+                mem_available_kib: 452100,
+            })
+        );
+        assert_eq!(parse_stats(&json!({ "ok": true, "cpu_total": 1 })), None);
+    }
 
     /// A folder under `$TMPDIR` removed at the end of the test.
     struct TempDir(PathBuf);

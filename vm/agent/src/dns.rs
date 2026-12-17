@@ -18,7 +18,7 @@ pub fn build_query(id: u16, name: &str, qtype: u16) -> Result<Vec<u8>, String> {
     q.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]); // RD, 1 question
     for label in name.trim_end_matches('.').split('.') {
         if label.is_empty() || label.len() > 63 {
-            return Err(format!("nombre no válido: {name}"));
+            return Err(msg!("invalid name: {name}"));
         }
         q.push(label.len() as u8);
         q.extend_from_slice(label.as_bytes());
@@ -46,17 +46,22 @@ fn u16_at(msg: &[u8], pos: usize) -> Option<u16> {
     Some(u16::from_be_bytes([*msg.get(pos)?, *msg.get(pos + 1)?]))
 }
 
+/// Whether `msg` is a reply to query `id`, not a stray packet.
+fn is_reply_to(id: u16, msg: &[u8]) -> bool {
+    msg.len() >= 12 && u16_at(msg, 0) == Some(id) && msg[2] & 0x80 != 0
+}
+
 /// Parses a reply to query `id`: the addresses it carries, or the DNS error.
 pub fn parse_reply(id: u16, msg: &[u8]) -> Result<Vec<IpAddr>, String> {
-    if msg.len() < 12 || u16_at(msg, 0) != Some(id) || msg[2] & 0x80 == 0 {
-        return Err("respuesta DNS no válida".into());
+    if !is_reply_to(id, msg) {
+        return Err(msg!("invalid DNS answer"));
     }
     match msg[3] & 0x0F {
         0 => {}
-        3 => return Err("el nombre no existe (NXDOMAIN)".into()),
-        rcode => return Err(format!("error DNS (rcode {rcode})")),
+        3 => return Err(msg!("the name doesn't exist (NXDOMAIN)")),
+        rcode => return Err(msg!("DNS error (rcode {rcode})")),
     }
-    let bad = || "respuesta DNS truncada".to_string();
+    let bad = || msg!("truncated DNS answer");
     let qd = u16_at(msg, 4).ok_or_else(bad)?;
     let an = u16_at(msg, 6).ok_or_else(bad)?;
     let mut pos = 12;
@@ -169,7 +174,7 @@ pub fn resolve_with_search(
         return Ok(vec![ip]);
     }
     if servers.is_empty() {
-        return Err(format!("no se puede resolver {host}: la VPN no ha dado servidores DNS"));
+        return Err(msg!("can't resolve {host}: the VPN gave no DNS servers"));
     }
     let names = candidates(host, search);
     let mut last = String::new();
@@ -181,12 +186,13 @@ pub fn resolve_with_search(
                     break;
                 }
                 match query(name, server, qtype, mark) {
-                    Ok(addrs) if !addrs.is_empty() => return Ok(addrs),
-                    Ok(_) => last = format!("{name} no tiene direcciones"),
+                    Ok(Some(addrs)) if !addrs.is_empty() => return Ok(addrs),
+                    Ok(Some(_)) => last = msg!("{name} has no addresses"),
+                    Ok(None) => {
+                        server_dead = true;
+                        last = msg!("the DNS server {server} doesn't answer");
+                    }
                     Err(e) => {
-                        if e.contains("no responde") {
-                            server_dead = true;
-                        }
                         last = e;
                         // On NXDOMAIN from this server, skip AAAA on the same server
                         // but still try the remaining DNS servers (split-DNS).
@@ -198,10 +204,12 @@ pub fn resolve_with_search(
             }
         }
     }
-    Err(format!("no se puede resolver {host}: {last}"))
+    Err(msg!("can't resolve {host}: {last}"))
 }
 
-fn query(host: &str, server: IpAddr, qtype: u16, mark: u32) -> Result<Vec<IpAddr>, String> {
+/// Asks `server` for `host`: the addresses, `None` when it never answers, or
+/// the error.
+fn query(host: &str, server: IpAddr, qtype: u16, mark: u32) -> Result<Option<Vec<IpAddr>>, String> {
     use socket2::{Domain, Socket, Type};
     let addr = SocketAddr::new(server, 53);
     let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, None).map_err(|e| e.to_string())?;
@@ -216,16 +224,14 @@ fn query(host: &str, server: IpAddr, qtype: u16, mark: u32) -> Result<Vec<IpAddr
         sock.send(&q).map_err(|e| format!("DNS {server}: {e}"))?;
         loop {
             match sock.recv(&mut buf) {
-                Ok(n) => match parse_reply(id, &buf[..n]) {
-                    Err(e) if e == "respuesta DNS no válida" => continue,
-                    r => return r,
-                },
+                Ok(n) if !is_reply_to(id, &buf[..n]) => continue,
+                Ok(n) => return parse_reply(id, &buf[..n]).map(Some),
                 Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => break,
                 Err(e) => return Err(format!("DNS {server}: {e}")),
             }
         }
     }
-    Err(format!("el servidor DNS {server} no responde"))
+    Ok(None)
 }
 
 #[cfg(test)]
