@@ -1696,19 +1696,7 @@ impl SettingsDialog {
                     .w_full()
                     .min_w_0()
                     .child(ui::section_heading(tr!("AUTOMATIC UPDATES")))
-                    .child(prefs_card)
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .px(px(2.))
-                            .pt(px(10.))
-                            .text_size(px(11.5))
-                            .text_color(to_hsla(t.muted))
-                            .child(tr!(
-                                "Updates come from GitHub Releases (Cefiro-Labs/Rusty) and are verified (SHA-256 checksum and code signature) before they are installed. They are downloaded to a temporary folder; only GitHub is contacted."
-                            )),
-                    ),
+                    .child(prefs_card),
             )
     }
 }
@@ -2179,12 +2167,6 @@ impl Render for SettingsDialog {
                             .on_click(cx.listener(|d, _, window, cx| d.reset(window, cx))),
                     )
                     .child(div().flex_1())
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(to_hsla(t.muted))
-                            .child(tr!("Changes apply instantly")),
-                    )
                     .child(
                         ui::btn("close", tr!("Done"), ButtonKind::Primary)
                             .on_click(|_, window, cx| ui::close_active_modal(window, cx)),
