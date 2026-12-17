@@ -2245,7 +2245,7 @@ impl Render for SettingsDialog {
                                             .font_family(crate::theme::mono_font())
                                             .text_size(px(11.))
                                             .text_color(to_hsla(t.muted))
-                                            .child(format!("Cefiro Terminal {}", env!("CARGO_PKG_VERSION"))),
+                                            .child(env!("CARGO_PKG_VERSION")),
                                     ),
                             ),
                     )

@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="824" height="824" viewBox="100 100 824 824">
+  <!-- Glyph of assets/icon.svg, one colour: the app draws it with svg() over a gradient tile (ui::cefiro_terminal_icon). -->
+  <g fill="none" stroke="#000" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M677 345a233 233 0 1 0 0 334" stroke-width="98"/>
+    <path d="m435 445 73 67-73 67m152-10h132" stroke-width="66"/>
+  </g>
+</svg>

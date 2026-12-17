@@ -5,13 +5,8 @@
       <stop offset=".54" stop-color="#FF7951"/>
       <stop offset="1" stop-color="#FA5546"/>
     </linearGradient>
-    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
-      <stop stop-color="#FFF" stop-opacity=".66"/>
-      <stop offset=".55" stop-color="#FFF" stop-opacity=".08"/>
-      <stop offset="1" stop-color="#9B271E" stop-opacity=".35"/>
-    </linearGradient>
   </defs>
-  <path fill="url(#coral)" stroke="url(#rim)" stroke-width="8" d="M389 100H635C734 100 785 109 835 144C864 164 884 189 900 222C920 265 924 311 924 389V635C924 734 915 785 880 835C860 864 835 884 802 900C759 920 713 924 635 924H389C290 924 239 915 189 880C160 860 140 835 124 802C104 759 100 713 100 635V389C100 290 109 239 144 189C164 160 189 140 222 124C265 104 311 100 389 100Z"/>
+  <path fill="url(#coral)" d="M389 100H635C734 100 785 109 835 144C864 164 884 189 900 222C920 265 924 311 924 389V635C924 734 915 785 880 835C860 864 835 884 802 900C759 920 713 924 635 924H389C290 924 239 915 189 880C160 860 140 835 124 802C104 759 100 713 100 635V389C100 290 109 239 144 189C164 160 189 140 222 124C265 104 311 100 389 100Z"/>
   <g fill="none" stroke="#301924" stroke-linecap="round" stroke-linejoin="round">
     <path d="M677 345a233 233 0 1 0 0 334" stroke-width="98"/>
     <path d="m435 445 73 67-73 67m152-10h132" stroke-width="66"/>
