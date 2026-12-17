@@ -91,14 +91,14 @@ pub fn parse(text: &str, resolve: impl Fn(&str) -> Result<SocketAddr, String>) -
             if section == "peer" {
                 peers += 1;
             } else if section != "interface" {
-                return Err(format!("sección desconocida en la configuración WireGuard: {line}"));
+                return Err(msg!("unknown section in the WireGuard configuration: {line}"));
             }
             cfg.setconf.push_str(line);
             cfg.setconf.push('\n');
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
-            return Err(format!("línea no válida en la configuración WireGuard: {line}"));
+            return Err(msg!("invalid line in the WireGuard configuration: {line}"));
         };
         let (key, value) = (key.trim().to_ascii_lowercase(), value.trim());
         let list = || value.split(',').map(str::trim).filter(|s| !s.is_empty());
@@ -116,7 +116,7 @@ pub fn parse(text: &str, resolve: impl Fn(&str) -> Result<SocketAddr, String>) -
                     }
                 }
             }
-            ("interface", "mtu") => cfg.mtu = Some(value.parse().map_err(|_| format!("MTU no válida: {value}"))?),
+            ("interface", "mtu") => cfg.mtu = Some(value.parse().map_err(|_| msg!("invalid MTU: {value}"))?),
             ("interface", k) if QUICK_ONLY.contains(&k) => {}
             ("interface", "privatekey") => {
                 has_key = true;
@@ -144,13 +144,13 @@ pub fn parse(text: &str, resolve: impl Fn(&str) -> Result<SocketAddr, String>) -
             ("peer", "persistentkeepalive") => {
                 let secs: u16 = value
                     .parse()
-                    .map_err(|_| format!("PersistentKeepalive no válido: {value}"))?;
+                    .map_err(|_| msg!("invalid PersistentKeepalive: {value}"))?;
                 if secs > 0 {
                     peer_has_keepalive = true;
                     cfg.setconf.push_str(&format!("PersistentKeepalive = {secs}\n"));
                 }
             }
-            ("", _) => return Err("falta la sección [Interface]".into()),
+            ("", _) => return Err(msg!("the [Interface] section is missing")),
             (_, _) => cfg.setconf.push_str(&format!("{line}\n")),
         }
     }
@@ -162,13 +162,13 @@ pub fn parse(text: &str, resolve: impl Fn(&str) -> Result<SocketAddr, String>) -
         &mut peer_host_ep,
     );
     if !has_key {
-        return Err("falta PrivateKey en [Interface]".into());
+        return Err(msg!("PrivateKey is missing in [Interface]"));
     }
     if peers == 0 {
-        return Err("la configuración WireGuard no tiene ningún [Peer]".into());
+        return Err(msg!("the WireGuard configuration has no [Peer]"));
     }
     if cfg.addresses.is_empty() {
-        return Err("falta Address en [Interface]".into());
+        return Err(msg!("Address is missing in [Interface]"));
     }
     Ok(cfg)
 }
@@ -187,9 +187,9 @@ fn with_prefix(addr: &str) -> String {
 pub fn resolve_endpoint(hostport: &str) -> Result<SocketAddr, String> {
     hostport
         .to_socket_addrs()
-        .map_err(|e| format!("no se puede resolver el endpoint {hostport}: {e}"))?
+        .map_err(|e| msg!("can't resolve the endpoint {hostport}: {e}"))?
         .min_by_key(|a| a.is_ipv6()) // prefer IPv4: the uplink may lack IPv6
-        .ok_or_else(|| format!("el endpoint {hostport} no tiene direcciones"))
+        .ok_or_else(|| msg!("the endpoint {hostport} has no addresses"))
 }
 
 #[cfg(test)]
@@ -252,6 +252,6 @@ PersistentKeepalive = 25
         assert!(parse(no_addr, |_| unreachable!()).unwrap_err().contains("Address"));
         assert!(parse("PrivateKey = a", |_| unreachable!()).is_err());
         let ep = "[Interface]\nPrivateKey = a\nAddress = 10.0.0.2\n[Peer]\nEndpoint = nope:1\n";
-        assert!(parse(ep, |_| Err("sin DNS".into())).unwrap_err().contains("sin DNS"));
+        assert!(parse(ep, |_| Err("no DNS".into())).unwrap_err().contains("no DNS"));
     }
 }

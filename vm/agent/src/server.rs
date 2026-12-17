@@ -62,7 +62,7 @@ impl Conn for vsock::VsockStream {
 fn spawn_conn(conn: Box<dyn Conn>) {
     let Some(guard) = ConnGuard::acquire() else {
         let mut conn = conn;
-        let _ = writeln!(conn, "{}", proto::err("demasiadas conexiones simultáneas"));
+        let _ = writeln!(conn, "{}", proto::err(msg!("too many simultaneous connections")));
         return;
     };
     if std::thread::Builder::new()
@@ -72,30 +72,30 @@ fn spawn_conn(conn: Box<dyn Conn>) {
         })
         .is_err()
     {
-        eprintln!("rusty-agent: no se pudo crear hilo de conexión");
+        eprintln!("rusty-agent: {}", msg!("couldn't create a connection thread"));
     }
 }
 
 /// Serves `listen`: `vsock:PORT` or `tcp:ADDR:PORT`. Never returns on success.
 pub fn serve(listen: &str) -> Result<(), String> {
     if let Some(port) = listen.strip_prefix("vsock:") {
-        let port: u32 = port.parse().map_err(|_| format!("puerto vsock no válido: {port}"))?;
+        let port: u32 = port.parse().map_err(|_| msg!("invalid vsock port: {port}"))?;
         let l = vsock::VsockListener::bind_with_cid_port(libc::VMADDR_CID_ANY, port)
             .map_err(|e| format!("vsock {port}: {e}"))?;
-        println!("rusty-agent: escuchando en vsock:{port}");
+        println!("rusty-agent: {}", msg!("listening on vsock:{port}"));
         for c in l.incoming().flatten() {
             spawn_conn(Box::new(c));
         }
     } else if let Some(addr) = listen.strip_prefix("tcp:") {
         let l = std::net::TcpListener::bind(addr).map_err(|e| format!("tcp {addr}: {e}"))?;
-        println!("rusty-agent: escuchando en tcp:{addr}");
+        println!("rusty-agent: {}", msg!("listening on tcp:{addr}"));
         for c in l.incoming().flatten() {
             spawn_conn(Box::new(c));
         }
     } else {
-        return Err(format!("dirección no válida: {listen} (vsock:PUERTO o tcp:DIR:PUERTO)"));
+        return Err(msg!("invalid address: {listen} (vsock:PORT or tcp:ADDR:PORT)"));
     }
-    Err("el servidor de control terminó".into())
+    Err(msg!("the control server exited"))
 }
 
 fn handle(conn: Box<dyn Conn>) {
@@ -110,14 +110,14 @@ fn handle(conn: Box<dyn Conn>) {
             Ok(n) => n,
         };
         if n as u64 > MAX_REQUEST_BYTES {
-            let _ = writeln!(writer, "{}", proto::err("petición demasiado larga"));
+            let _ = writeln!(writer, "{}", proto::err(msg!("request too long")));
             return;
         }
         if line.trim().is_empty() {
             continue;
         }
         let reply = match serde_json::from_str::<Request>(&line) {
-            Err(e) => proto::err(format!("petición no válida: {e}")),
+            Err(e) => proto::err(msg!("invalid request: {e}")),
             Ok(Request::Connect { gw, host, port }) => match gateway::connect(&gw, &host, port) {
                 Ok(target) => {
                     if writeln!(writer, "{}", proto::ok(serde_json::json!({}))).is_ok() {
@@ -148,21 +148,29 @@ fn dispatch(req: Request) -> String {
         }
         Request::GwInput { id, text } => done(gateway::input(&id, &text)),
         Request::GwKick => proto::ok(serde_json::json!({ "kicked": gateway::kick() })),
+        Request::Stats => crate::stats::read().map_or_else(proto::err, |s| {
+            proto::ok(serde_json::json!({
+                "cpu_total": s.cpu_total,
+                "cpu_idle": s.cpu_idle,
+                "mem_total_kib": s.mem_total_kib,
+                "mem_available_kib": s.mem_available_kib,
+            }))
+        }),
         Request::Exec { argv } => {
             if !ALLOW_EXEC.load(Ordering::Relaxed) {
-                proto::err("exec deshabilitado")
+                proto::err(msg!("exec is disabled"))
             } else {
                 exec(&argv)
             }
         }
         Request::Poweroff => {
-            println!("rusty-agent: apagando");
+            println!("rusty-agent: {}", msg!("shutting down"));
             gateway::down_all();
             unsafe {
                 libc::sync();
                 libc::reboot(libc::RB_POWER_OFF);
             }
-            proto::err("no se pudo apagar")
+            proto::err(msg!("couldn't power off"))
         }
         Request::Connect { .. } => unreachable!("handled by the caller"),
     }
@@ -181,7 +189,7 @@ fn set_time(unix_ms: u64) -> Result<(), String> {
 
 fn exec(argv: &[String]) -> String {
     let Some((cmd, args)) = argv.split_first() else {
-        return proto::err("orden vacía");
+        return proto::err(msg!("empty command"));
     };
     match std::process::Command::new(cmd)
         .args(args)
@@ -246,7 +254,7 @@ mod tests {
         assert_eq!((r["status"].as_i64(), r["stdout"].as_str()), (Some(3), Some("hola\n")));
         let r = request(&mut s, r#"{"op":"connect","gw":"nada","host":"x","port":1}"#);
         assert_eq!(r["ok"], false);
-        assert!(r["error"].as_str().unwrap().contains("no existe"));
+        assert!(r["error"].as_str().unwrap().contains("doesn't exist"));
         assert_eq!(request(&mut s, "basura")["ok"], false);
         assert_eq!(
             request(&mut s, r#"{"op":"gw_list"}"#)["gateways"],

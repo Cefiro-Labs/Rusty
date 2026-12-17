@@ -77,9 +77,11 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
 | `forward.rs` / `forwards_dialog.rs` | Redirecciones -L/-R/-D (cada una sabe si viene de la conexión o se añadió en la pestaña) y su diálogo en vivo |
 | `proxy.rs` | SOCKS5, HTTP CONNECT y ProxyCommand |
 | `gateway.rs` / `gateway_dialog.rs` | Gateways (proxy, salto SSH o VPN en la micro-VM) por los que salen perfiles y carpetas; `connect()` da el flujo a cada backend; `hops()`/`route_label()` dan la ruta («VPN → Bastión»); known_hosts por gateway; editor con páginas, ruta y, en una VPN guardada, sus registros |
-| `vmd.rs` | Gateways VPN: arranca el daemon `rusty --vmd` (crate `vm/vmm`), levanta el túnel con la configuración del Llavero y abre flujos dentro; estados para la barra lateral |
+| `vmd.rs` | Gateways VPN: arranca el daemon `rusty --vmd` (crate `vm/vmm`), levanta el túnel con la configuración del Llavero y abre flujos dentro; estados para la barra lateral; reiniciar la VM (`restart`) y su carga (`stats`) |
+| `vm_monitor.rs` | Sección Monitorización de Ajustes › Gateways VPN: CPU y memoria de la VM en el último minuto (`VmMonitor`) y sus dos gráficas, solo con la VM en marcha |
 | `saml.rs` | Inicio de sesión SAML de los gateways VPN en el navegador del Mac (FortiGate, Cisco AnyConnect) |
-| `logs_dialog.rs` | Registros de la VM de gateways: uno por túnel con su estado, y los del daemon, la consola y la red |
+| `logs_dialog.rs` | Registros de la VM de gateways: uno por túnel con su estado, y los del daemon, la consola y la red, en el idioma de la interfaz |
+| `vm_text.rs` | Traduce los mensajes de la VM (`msg!` del agente y del daemon, en inglés) al mostrarlos: líneas de registro, errores y motivo de un túnel caído |
 | `x11.rs` | Reenvío X11 hacia XQuartz |
 | `sftp_panel.rs` | Panel SFTP lateral que reutiliza la conexión SSH de la pestaña: cabecera con cierre, ruta, acciones, barra de selección y transferencias fijas al pie con su host |
 | `telnet.rs` | Cliente Telnet (ECHO, SGA, NAWS, TERMINAL-TYPE) |
@@ -96,7 +98,7 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
 | `profiles.rs` | Perfiles, carpetas y gateways en `~/.config/rusty/profiles.toml`; carpetas y gateways son contenedores del árbol, y una conexión sale por la cadena de gateways que tiene encima (`gateway_chain`) |
 | `profile_editor.rs` | Editor modal de perfiles (el archivo más grande): rail de secciones según el protocolo, selector de protocolo, ruta heredada, validación que salta al campo; también el diálogo de carpetas |
 | `sidebar.rs` | Barra lateral de perfiles y hosts de `~/.ssh/config`: filas compactas o detalladas (`sidebar_compact`), marcas de sesión abierta/activa de su ventana (`OpenSessions`), conexión rápida en la búsqueda y pie con botón de creación y Ajustes |
-| `settings.rs` / `settings_dialog.rs` | Ajustes globales (`settings.toml`) y su hoja ⌘, (con vista previa del terminal en Apariencia y Tipografía, y la página Actualizaciones) |
+| `settings.rs` / `settings_dialog.rs` | Ajustes globales (`settings.toml`) y su hoja ⌘, (con vista previa del terminal en Apariencia y Tipografía, la página Actualizaciones y, en Gateways VPN, reiniciar o apagar la VM y su monitorización) |
 | `state.rs` | Ventanas/pestañas abiertas en `~/.config/rusty/session.toml`; marca `restore-once` para restaurarlas tras actualizar |
 | `updater.rs` | Actualizaciones desde las releases de GitHub: comprobar (`/usr/bin/curl` sin su configuración), descargar a `$TMPDIR/rusty-update` (se reanuda y se corta al salir; nunca en una compilación de desarrollo), verificar (SHA-256 de la API y/o del `.sha256`, `codesign` con requisito anclado al Team ID de la instalada, entitlement de virtualización), preparar la copia y, al instalar (`install_blocking`), comprobarla otra vez, sustituir el bundle con `renamex_np(RENAME_SWAP)` y solo entonces parar la VM (`vmd::stop_for_update`; si no para, se deshace el cambio); reabrir con `relaunch`. Una tarea a la vez, con la última petición en cola (`busy()`); `prereleases_changed()` al cambiar ese ajuste; estado global (`state()`/`generation()`) para la UI |
 | `update_dialog.rs` | Hoja «Actualización de software»: versión nueva, fecha en el idioma de la interfaz, notas de la release (Markdown simplificado como lo lee GitHub), progreso, Descargar / Cancelar / Reiniciar para actualizar (desactivados mientras corre otra tarea), Salir de Rusty si no pudo reabrirse, bloqueos (instalar a mano desde GitHub); cerrarla no detiene nada. También lo que muestran el botón «Actualizar» de la barra superior (`offer`) y Ajustes (`status`, `last_checked`) |
@@ -105,7 +107,7 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
 | `cert_store.rs` | Certificados de cliente del Llavero de macOS (FNMT…) exportados para las VPN de la VM |
 | `theme.rs` / `gradients.rs` | Temas de color y fondos de gradiente animados; tokens de la interfaz (`chrome_bg`, `surface_elevated`, `hairline`, `accent_text`, `on_accent`…) |
 | `ui.rs`, `menu.rs`, `text_input.rs`, `icons.rs` | Primitivas de UI (botones, hojas con `sheet_title_bar`/`nav_rail`/`error_bar`/`sheet_footer`, `status_dot`…), menús contextuales (iconos, marcas, rótulos; `context_menu_at` los ancla a un botón), campo de texto (con icono opcional y hueco para controles superpuestos), iconos SVG |
-| `i18n.rs` | Idioma de la interfaz: macro `tr!`, traducciones de `locales/*.toml` |
+| `i18n.rs` | Idioma de la interfaz: macro `tr!`, traducciones de `locales/*.toml` (y las de la VM en `locales/vm/`) |
 | `ssh_tests.rs` | Test e2e con un servidor SSH/SFTP russh en localhost (`#[cfg(test)]`) |
 
 ### Archivos del usuario
@@ -128,7 +130,8 @@ La VM de gateways y los scripts de integración de shell se guardan en
   `every_text_is_translated` falla si falta alguna. Un texto en una `const` se escribe en
   inglés y se traduce donde se muestra con `crate::i18n::tr(TEXTO)`. Nunca compares texto
   traducido (usa claves en inglés o enums). Al añadir un idioma: variante en `Lang`, su
-  archivo en `locales/` y su línea en `Lang::table`. El README sigue en español; los
+  archivo en `locales/` y en `locales/vm/`, y su línea en `Lang::table` y en `Lang::vm_table`.
+  El README sigue en español; los
   comentarios y la documentación del código (`//!`, `///`) van en **inglés**.
 - Cada módulo empieza con un comentario `//!` que explica su propósito; mantenlo al día.
 - **Compatibilidad de configuración**: los campos nuevos en estructuras serializadas
@@ -207,4 +210,10 @@ vm/image/test-e2e.py                   # e2e en QEMU
   módulos Go de `gvproxy`: `scripts/go-licenses.py`, que falla si alguno no trae licencia) y la release publica el código fuente de la
   parte GPL de la VM (`Rusty-<versión>-vm-sources.tar`); ver «Licencias» en `vm/README.md`. Un
   paquete nuevo en el rootfs o una dependencia con otra licencia deben seguir cubiertos.
-- Los mensajes al usuario del agente y del daemon aún van en español (la app los muestra tal cual).
+- Los mensajes al usuario del agente y del daemon se escriben en inglés dentro de `msg!("…")`
+  (es `format!`, pero con `{}` o `{nombre}` sin especificadores y con palabras además de los
+  huecos; uniones como `"{}: {}"` van con `format!`) y su traducción va en
+  `locales/vm/es.toml`. La app los traduce al mostrarlos (`vm_text.rs`), así que los registros
+  siguen el idioma sin reiniciar la VM ni regenerar la imagen; el test
+  `every_vm_message_is_translated` falla si falta o sobra alguno. Los de `vpn.rs` y `saml.rs`
+  (editor de gateways, inicio de sesión SAML) aún van en español.

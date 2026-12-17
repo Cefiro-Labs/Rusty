@@ -33,6 +33,8 @@ pub enum Request {
     /// The Mac woke up or changed networks: make every tunnel check itself
     /// now instead of waiting for its timeouts.
     GwKick,
+    /// The guest's load (CPU time and memory), for the host's charts.
+    Stats,
     /// Answer the pending prompt of a gateway's VPN client (OTP, push…).
     GwInput {
         id: String,

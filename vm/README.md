@@ -71,6 +71,7 @@ una respuesta `{"ok":true,…}` o `{"ok":false,"error":"…"}`:
 | `{"op":"gw_down","id":"a"}` | Lo elimina |
 | `{"op":"gw_kick"}` | Tras dormir o cambiar de red el Mac: WireGuard cambia de puerto de origen, openconnect y OpenVPN reconectan |
 | `{"op":"gw_list"}` / `{"op":"gw_log","id":"a"}` | Estado y registro |
+| `{"op":"stats"}` | Carga de la VM para las gráficas de Ajustes: tiempo de CPU acumulado (`cpu_total`, `cpu_idle`, en *ticks*) y memoria (`mem_total_kib`, `mem_available_kib`) |
 | `{"op":"connect","gw":"a","host":"srv","port":22}` | Abre una conexión TCP desde el gateway; tras el `ok` la conexión pasa a ser una tubería de bytes |
 | `{"op":"exec","argv":[…]}` | Diagnóstico |
 | `{"op":"poweroff"}` | Apaga la VM |

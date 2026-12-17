@@ -35,10 +35,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         _ => (None, args),
     };
     let [netns, dashdash, argv @ ..] = rest else {
-        return Err("uso: rusty-agent nsrun [--dir DIR] NETNS -- ORDEN…".into());
+        return Err("usage: rusty-agent nsrun [--dir DIR] NETNS -- COMMAND…".into());
     };
     if dashdash != "--" || argv.is_empty() {
-        return Err("uso: rusty-agent nsrun [--dir DIR] NETNS -- ORDEN…".into());
+        return Err("usage: rusty-agent nsrun [--dir DIR] NETNS -- COMMAND…".into());
     }
     util::enter_netns(netns)?;
     check(
@@ -226,21 +226,19 @@ pub fn ovpn_up() -> Result<(), String> {
     }
     std::fs::write(DNS_FILE, body).map_err(|e| format!("{DNS_FILE}: {e}"))?;
     std::fs::write(UP_MARKER, "").map_err(|e| format!("{UP_MARKER}: {e}"))?;
-    println!(
-        "rusty-agent: túnel activo, DNS: {}",
-        if servers.is_empty() {
-            "ninguno".into()
-        } else {
-            servers.join(", ")
-        }
-    );
+    let dns = if servers.is_empty() {
+        msg!("none")
+    } else {
+        servers.join(", ")
+    };
+    println!("rusty-agent: {}", msg!("tunnel up, DNS: {dns}"));
     Ok(())
 }
 
 pub fn ovpn_down() -> Result<(), String> {
     let _ = std::fs::remove_file(UP_MARKER);
     let _ = std::fs::remove_file(DNS_FILE);
-    println!("rusty-agent: túnel OpenVPN cerrado");
+    println!("rusty-agent: {}", msg!("OpenVPN tunnel closed"));
     Ok(())
 }
 

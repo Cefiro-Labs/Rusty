@@ -78,6 +78,13 @@ pub fn monospace_fonts(window: &Window) -> Vec<String> {
         .clone()
 }
 
+/// What the VPN gateways page is doing with the VM.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VmTask {
+    Stopping,
+    Restarting,
+}
+
 #[derive(Clone, PartialEq)]
 enum VmState {
     Loading,
@@ -99,8 +106,11 @@ pub struct SettingsDialog {
     font_error: Option<String>,
     /// Gateway VM status; starts as `Loading` to avoid flashing "Apagada".
     vm: VmState,
-    vm_busy: bool,
+    /// Shutting down or restarting the VM: its buttons wait.
+    vm_task: Option<VmTask>,
     vm_error: Option<String>,
+    /// The VM's load over the last minute, for the Monitoring charts.
+    vm_monitor: crate::vm_monitor::VmMonitor,
     /// Saved connections with a theme of their own (read when the sheet opens).
     profile_themes: usize,
     /// The updater's state last drawn ([`crate::updater::generation`]), and
@@ -351,6 +361,31 @@ fn terminal_preview(th: &'static Theme, st: &Settings) -> Div {
         )
 }
 
+/// Connects a gateway again after Restart VM: quietly, or in its own tab
+/// (Gateways › Connect) when its VPN asks something (OTP, push) or it fails,
+/// so it can be answered there or the reason shows. Also once Settings closes.
+fn reconnect_gateway(id: String, cx: &mut AsyncApp) {
+    cx.spawn(async move |cx| {
+        let quiet = cx
+            .background_executor()
+            .spawn({
+                let id = id.clone();
+                async move {
+                    let gw = crate::profiles::Store::load()
+                        .ok()
+                        .and_then(|s| s.gateways.into_iter().find(|g| g.id == id))?;
+                    Some(crate::vmd::reconnect_quietly(&gw).is_ok())
+                }
+            })
+            .await;
+        // `None`: deleted meanwhile, nothing to connect.
+        if quiet == Some(false) {
+            let _ = cx.update(|cx| cx.dispatch_action(&crate::workspace::ConnectGateway { id }));
+        }
+    })
+    .detach();
+}
+
 fn query_vm_state() -> VmState {
     let Some(st) = crate::vmd::status() else {
         return VmState::Off;
@@ -464,6 +499,32 @@ impl SettingsDialog {
                         break;
                     }
                 }
+                // The VM's load every second, for the Monitoring charts.
+                if on_gateways && tick.is_multiple_of(2) {
+                    let Ok(running) = this.read_with(cx, |d, _| matches!(d.vm, VmState::Running { .. })) else {
+                        break;
+                    };
+                    let sample = if running {
+                        Some(cx.background_executor().spawn(async { crate::vmd::stats() }).await)
+                    } else {
+                        None
+                    };
+                    let updated = this.update(cx, |d, cx| match sample {
+                        Some(s) => {
+                            d.vm_monitor.record(s);
+                            cx.notify();
+                        }
+                        // Stopped: the next start is another history.
+                        None if !d.vm_monitor.is_empty() => {
+                            d.vm_monitor.clear();
+                            cx.notify();
+                        }
+                        None => {}
+                    });
+                    if updated.is_err() {
+                        break;
+                    }
+                }
                 // Updates as soon as they change.
                 if this.update(cx, |d, cx| d.sync_updates(tick, cx)).is_err() {
                     break;
@@ -502,8 +563,9 @@ impl SettingsDialog {
             shells,
             font_error: None,
             vm: VmState::Loading,
-            vm_busy: false,
+            vm_task: None,
             vm_error: None,
+            vm_monitor: Default::default(),
             profile_themes: 0,
             updates_seen: crate::updater::generation(),
             update_offered: crate::update_dialog::offer(&crate::updater::state()).is_some(),
@@ -1760,28 +1822,46 @@ impl SettingsDialog {
         .detach();
     }
 
-    fn stop_vm(&mut self, active_count: usize, window: &mut Window, cx: &mut Context<Self>) {
-        if self.vm_busy {
+    /// Shuts the VM down or restarts it, after asking: both cut the VPN
+    /// gateways and every connection that uses them (a restart then connects
+    /// the gateways again).
+    fn vm_action(&mut self, task: VmTask, active_count: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if self.vm_task.is_some() {
             return;
         }
-        let detail = if active_count > 0 {
-            if active_count == 1 {
-                tr!("There is 1 active VPN tunnel in the VM. Shutting it down will close those connections.")
+        let restart = task == VmTask::Restarting;
+        let detail = match (restart, active_count) {
+            (true, 0) => tr!("No VPN gateway is connected, so no connection is lost.").to_string(),
+            (true, 1) => tr!(
+                "The connected VPN gateway loses its connection, and so does every connection that uses it. Rusty then tries to connect it again."
+            )
+            .to_string(),
+            (true, n) => tr!(
+                "The {active_count} connected VPN gateways lose their connection, and so does every connection that uses them. Rusty then tries to connect them again.",
+                active_count = n
+            ),
+            (false, 0) => {
+                tr!("No VPN gateway is connected. The micro-VM starts again by itself when a connection needs a VPN.")
                     .to_string()
-            } else {
-                tr!(
-                    "There are {active_count} active VPN tunnels in the VM. Shutting it down will close those connections.",
-                    active_count = active_count
-                )
             }
+            (false, 1) => {
+                tr!("The connected VPN gateway is disconnected, and so is every connection that uses it.").to_string()
+            }
+            (false, n) => tr!(
+                "The {active_count} connected VPN gateways are disconnected, and so is every connection that uses them.",
+                active_count = n
+            ),
+        };
+        let (title, confirm) = if restart {
+            (tr!("Restart the gateway micro-VM?"), tr!("Restart VM"))
         } else {
-            tr!("The micro-VM starts again automatically when you open a connection that uses a VPN.").to_string()
+            (tr!("Shut down the gateway micro-VM?"), tr!("Shut down VM"))
         };
         let answer = window.prompt(
             PromptLevel::Warning,
-            tr!("Shut down the gateway micro-VM?"),
+            title,
             Some(&detail),
-            &[tr!("Shut down VM"), tr!("Cancel")],
+            &[confirm, tr!("Cancel")],
             cx,
         );
         cx.spawn(async move |this, cx| {
@@ -1789,27 +1869,36 @@ impl SettingsDialog {
                 return;
             }
             let _ = this.update(cx, |d, cx| {
-                d.vm_busy = true;
+                d.vm_task = Some(task);
                 d.vm_error = None;
                 cx.notify();
             });
             let res = cx
                 .background_executor()
-                .spawn(async {
-                    let r = crate::vmd::stop();
-                    if r.is_ok() {
-                        crate::vmd::wait_stopped(std::time::Duration::from_secs(5));
-                    }
-                    let next = query_vm_state();
-                    (r, next)
+                .spawn(async move {
+                    let r = if restart {
+                        crate::vmd::restart()
+                    } else {
+                        let r = crate::vmd::stop();
+                        if r.is_ok() {
+                            crate::vmd::wait_stopped(std::time::Duration::from_secs(5));
+                        }
+                        r.map(|()| Vec::new())
+                    };
+                    (r, query_vm_state())
                 })
                 .await;
+            let (result, next) = res;
+            let reconnect = result.clone().unwrap_or_default();
             let _ = this.update(cx, |d, cx| {
-                d.vm_busy = false;
-                d.vm = res.1;
-                d.vm_error = res.0.err();
+                d.vm_task = None;
+                d.vm = next;
+                d.vm_error = result.err();
                 cx.notify();
             });
+            for id in reconnect {
+                reconnect_gateway(id, cx);
+            }
         })
         .detach();
     }
@@ -1825,8 +1914,7 @@ impl SettingsDialog {
                 false,
             ),
             VmState::Off => (
-                tr!("Off. It starts by itself when you connect through a VPN gateway (WireGuard, OpenVPN, openconnect, FortiGate or IPsec).")
-                    .to_string(),
+                tr!("Off. It starts by itself when you connect through a VPN gateway.").to_string(),
                 ui::status_dot(None, 8.),
                 false,
                 Vec::new(),
@@ -1837,18 +1925,32 @@ impl SettingsDialog {
                 let up = format_uptime(v["uptime_s"].as_u64().unwrap_or(0));
                 let cur_cpus = v["cpus"].as_u64().unwrap_or(st.vm_cpus as u64) as usize;
                 let cur_mem = v["memory_mib"].as_u64().unwrap_or(st.vm_memory_mib);
-                let image = v["image"].as_str().unwrap_or("?");
                 let text = if n == 1 {
-                    tr!("Running for {up} · 1 tunnel · image {image} · {cur_cpus} CPU · {cur_mem} MiB", up = up, image = image, cur_cpus = cur_cpus, cur_mem = cur_mem)
+                    tr!(
+                        "Running for {up} · 1 tunnel · {cur_cpus} CPU · {cur_mem} MiB",
+                        up = up,
+                        cur_cpus = cur_cpus,
+                        cur_mem = cur_mem
+                    )
                 } else {
-                    tr!("Running for {up} · {n} tunnels · image {image} · {cur_cpus} CPU · {cur_mem} MiB", up = up, n = n, image = image, cur_cpus = cur_cpus, cur_mem = cur_mem)
+                    tr!(
+                        "Running for {up} · {n} tunnels · {cur_cpus} CPU · {cur_mem} MiB",
+                        up = up,
+                        n = n,
+                        cur_cpus = cur_cpus,
+                        cur_mem = cur_mem
+                    )
                 };
-                let dot = ui::status_dot(Some(to_hsla(if self.vm_busy { t.ansi[3] } else { t.ansi[2] })), 8.);
+                let dot = ui::status_dot(
+                    Some(to_hsla(if self.vm_task.is_some() { t.ansi[3] } else { t.ansi[2] })),
+                    8.,
+                );
                 let changed = cur_cpus != st.vm_cpus || cur_mem != st.vm_memory_mib;
                 (text, dot, true, tunnels.clone(), changed)
             }
         };
         let active_count = active_tunnels.len();
+        let task = self.vm_task;
         let cpus = stepper(
             "vm-cpus",
             st.vm_cpus.to_string(),
@@ -1869,18 +1971,37 @@ impl SettingsDialog {
             .gap(px(8.))
             .px(px(14.))
             .py(px(11.))
-            .when(running, |d| {
+            // Also while restarting, when the VM is off for a moment.
+            .when(running || task.is_some(), |d| {
                 d.child(
                     ui::btn(
+                        "vm-restart",
+                        if task == Some(VmTask::Restarting) {
+                            tr!("Restarting…")
+                        } else {
+                            tr!("Restart VM")
+                        },
+                        ButtonKind::Secondary,
+                    )
+                    .when(task.is_some(), |b| b.opacity(0.55).cursor_default())
+                    .on_click(
+                        cx.listener(move |d, _, window, cx| d.vm_action(VmTask::Restarting, active_count, window, cx)),
+                    ),
+                )
+                .child(
+                    ui::btn(
                         "vm-stop",
-                        if self.vm_busy {
+                        if task == Some(VmTask::Stopping) {
                             tr!("Shutting down…")
                         } else {
                             tr!("Shut down VM")
                         },
                         ButtonKind::Danger,
                     )
-                    .on_click(cx.listener(move |d, _, window, cx| d.stop_vm(active_count, window, cx))),
+                    .when(task.is_some(), |b| b.opacity(0.55).cursor_default())
+                    .on_click(
+                        cx.listener(move |d, _, window, cx| d.vm_action(VmTask::Stopping, active_count, window, cx)),
+                    ),
                 )
             })
             .child(
@@ -1904,10 +2025,10 @@ impl SettingsDialog {
                             .text_size(px(13.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(to_hsla(t.foreground))
-                            .child(if self.vm_busy {
-                                tr!("Shutting down…")
-                            } else {
-                                tr!("Status")
+                            .child(match self.vm_task {
+                                Some(VmTask::Stopping) => tr!("Shutting down…"),
+                                Some(VmTask::Restarting) => tr!("Restarting…"),
+                                None => tr!("Status"),
                             }),
                     ),
                 )
@@ -1970,9 +2091,9 @@ impl SettingsDialog {
                             .h(px(24.))
                             .px(px(8.))
                             .text_size(px(11.5))
-                            .when(self.vm_busy, |b| b.opacity(0.55).cursor_default())
+                            .when(self.vm_task.is_some(), |b| b.opacity(0.55).cursor_default())
                             .on_click(cx.listener(move |d, _, _, cx| {
-                                if d.vm_busy {
+                                if d.vm_task.is_some() {
                                     return;
                                 }
                                 let id = gid.clone();
@@ -2020,17 +2141,17 @@ impl SettingsDialog {
                     .child(vm_card),
             )
             .child(
-                div().w_full().min_w_0().child(ui::section_heading(tr!("RESOURCES"))).child(
-                    ui::card()
-                        .child(setting_row(tr!("Processors"), Some(tr!("Applies the next time the VM starts")), cpus))
-                        .child(ui::divider())
-                        .child(setting_row(
-                            tr!("Memory"),
-                            Some(tr!("512 MiB is enough for several VPNs; applies on the next start")),
-                            memory,
-                        ))
-                        .when(resources_changed, |d| {
-                            d.child(ui::divider()).child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .child(ui::section_heading(tr!("RESOURCES")))
+                    .child(
+                        ui::card()
+                            .child(setting_row(tr!("Processors"), None, cpus))
+                            .child(ui::divider())
+                            .child(setting_row(tr!("Memory"), None, memory))
+                            .when(resources_changed, |d| {
+                                d.child(ui::divider()).child(
                                 div()
                                     .w_full()
                                     .min_w_0()
@@ -2038,11 +2159,14 @@ impl SettingsDialog {
                                     .py(px(9.))
                                     .text_size(px(11.5))
                                     .text_color(to_hsla(t.ansi[3]))
-                                    .child(tr!("The resources differ from the running VM. Shut it down to apply the new values.")),
+                                    .child(tr!(
+                                        "The resources differ from the running VM. Restart it to apply the new values."
+                                    )),
                             )
-                        }),
-                ),
+                            }),
+                    ),
             )
+            .children(crate::vm_monitor::section(&self.vm_monitor, running))
     }
 }
 

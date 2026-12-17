@@ -44,7 +44,7 @@ fn agent() -> Result<String, String> {
 
 fn no_ctrl(what: &str, v: &str) -> Result<(), String> {
     if v.contains(['\n', '\r', '\0']) {
-        Err(format!("{what} contiene caracteres de control no válidos"))
+        Err(msg!("{what} contains invalid control characters"))
     } else {
         Ok(())
     }
@@ -58,7 +58,7 @@ pub fn write_private(dir: &str, name: &str, body: &[u8]) -> Result<(), String> {
         || name.contains('\0')
         || name.split('/').any(|c| c.is_empty() || c.starts_with('.'))
     {
-        return Err(format!("nombre de archivo no válido: {name}"));
+        return Err(msg!("invalid file name: {name}"));
     }
     let path = Path::new(dir).join(name);
     if let Some(parent) = path.parent() {
@@ -132,25 +132,25 @@ fn b64_file(what: &str, v: &str) -> Result<Vec<u8>, String> {
     use base64::Engine;
     base64::engine::general_purpose::STANDARD
         .decode(v.trim())
-        .map_err(|e| format!("{what}: base64 no válido: {e}"))
+        .map_err(|e| msg!("{what}: invalid base64: {e}"))
 }
 
 /// The openconnect options beyond the login, writing the files they need in `dir`.
 fn openconnect_extra(o: &crate::proto::OpenconnectOptions, dir: &str) -> Result<Vec<String>, String> {
     for (what, val) in [
-        ("el sistema operativo", &o.os),
-        ("el User-Agent", &o.useragent),
-        ("la versión", &o.version_string),
-        ("el nombre del equipo", &o.local_hostname),
-        ("el token", &o.token_secret),
-        ("la contraseña del certificado", &o.cert_password),
+        (msg!("the operating system"), &o.os),
+        (msg!("the User-Agent"), &o.useragent),
+        (msg!("the version"), &o.version_string),
+        (msg!("the computer name"), &o.local_hostname),
+        (msg!("the token"), &o.token_secret),
+        (msg!("the certificate password"), &o.cert_password),
     ] {
-        no_ctrl(what, val)?;
+        no_ctrl(&what, val)?;
     }
     let mut argv = Vec::new();
     if !o.os.is_empty() {
         if !OPENCONNECT_OS.contains(&o.os.as_str()) {
-            return Err(format!("sistema operativo no válido: {}", o.os));
+            return Err(msg!("invalid operating system: {}", o.os));
         }
         argv.push(format!("--os={}", o.os));
     }
@@ -177,14 +177,14 @@ fn openconnect_extra(o: &crate::proto::OpenconnectOptions, dir: &str) -> Result<
     }
     let needs_dir = !o.token_mode.is_empty() || !o.cert.is_empty();
     if needs_dir && dir.is_empty() {
-        return Err("falta la carpeta del cliente".into());
+        return Err(msg!("the client folder is missing"));
     }
     if !o.token_mode.is_empty() {
         if !matches!(o.token_mode.as_str(), "totp" | "hotp") {
-            return Err(format!("tipo de token no válido: {}", o.token_mode));
+            return Err(msg!("invalid token type: {}", o.token_mode));
         }
         if o.token_secret.trim().is_empty() {
-            return Err("falta la semilla del token".into());
+            return Err(msg!("the token seed is missing"));
         }
         // In a file, so the seed never shows in the process list; openconnect
         // also keeps the HOTP counter there.
@@ -193,7 +193,7 @@ fn openconnect_extra(o: &crate::proto::OpenconnectOptions, dir: &str) -> Result<
         argv.push(format!("--token-secret=@{dir}/token-secret"));
     }
     if !o.cert.is_empty() {
-        write_private(dir, "client-cert", &b64_file("el certificado", &o.cert)?)?;
+        write_private(dir, "client-cert", &b64_file(&msg!("the certificate"), &o.cert)?)?;
         argv.push(format!("--certificate={dir}/client-cert"));
         if !o.cert_password.is_empty() {
             argv.push(format!("--key-password={}", o.cert_password));
@@ -211,32 +211,32 @@ pub const SAML_URL_FILE: &str = "/run/rusty-saml-url";
 /// Mac (see `gateway::list`).
 pub fn saml_browser(url: &str) -> Result<(), String> {
     if !url.starts_with("https://") || url.contains(['\n', '\r', '\0']) || url.len() > 8192 {
-        return Err("URL de inicio de sesión no válida".into());
+        return Err(msg!("invalid login URL"));
     }
     write_private("/run", "rusty-saml-url", url.as_bytes())?;
-    println!("rusty-agent: inicio de sesión SAML en el navegador del Mac");
+    println!("rusty-agent: {}", msg!("SAML login in the Mac's browser"));
     Ok(())
 }
 
 /// The openconnect command line and what to write first on its stdin.
 pub fn openconnect_argv(o: &Openconnect) -> Result<(Vec<String>, Option<String>), String> {
     if !OPENCONNECT_PROTOCOLS.contains(&o.protocol) {
-        return Err(format!("protocolo de openconnect desconocido: {}", o.protocol));
+        return Err(msg!("unknown openconnect protocol: {}", o.protocol));
     }
     for (what, val) in [
-        ("el servidor", o.server),
-        ("el usuario", o.user),
-        ("la contraseña", o.password),
-        ("el grupo", o.authgroup),
-        ("el usergroup", o.usergroup),
-        ("servercert", o.servercert),
-        ("la cookie", o.cookie),
+        (msg!("the server"), o.server),
+        (msg!("the user"), o.user),
+        (msg!("the password"), o.password),
+        (msg!("the group"), o.authgroup),
+        (msg!("the usergroup"), o.usergroup),
+        ("servercert".to_string(), o.servercert),
+        (msg!("the cookie"), o.cookie),
     ] {
-        no_ctrl(what, val)?;
+        no_ctrl(&what, val)?;
     }
     let server = o.server.trim();
     if server.is_empty() || server.starts_with('-') {
-        return Err("falta el servidor de la VPN".into());
+        return Err(msg!("the VPN server is missing"));
     }
     let agent = agent()?;
     let mut argv = vec![
@@ -322,15 +322,19 @@ pub fn openfortivpn_argv(
     let server = server.trim();
     let (host, port) = split_host_port(server, "443");
     if host.is_empty() || host.starts_with('-') {
-        return Err("falta el servidor de la VPN".into());
+        return Err(msg!("the VPN server is missing"));
     }
-    for (what, val) in [("el servidor", host), ("el usuario", user), ("la contraseña", password)] {
-        no_ctrl(what, val)?;
+    for (what, val) in [
+        (msg!("the server"), host),
+        (msg!("the user"), user),
+        (msg!("the password"), password),
+    ] {
+        no_ctrl(&what, val)?;
     }
     for c in trusted_cert {
         no_ctrl("trusted_cert", c)?;
     }
-    no_ctrl("la cookie", cookie)?;
+    no_ctrl(&msg!("the cookie"), cookie)?;
     let mut conf = format!("host = {host}\nport = {port}\nset-dns = 1\nset-routes = 1\npppd-use-peerdns = 0\n");
     // With a session cookie (SAML) there is no user nor password to send.
     if cookie.is_empty() && !user.is_empty() {
@@ -346,28 +350,28 @@ pub fn openfortivpn_argv(
         }
     }
     let o = options;
-    no_ctrl("el realm", &o.realm)?;
+    no_ctrl(&msg!("the realm"), &o.realm)?;
     if !o.realm.is_empty() {
         if !o
             .realm
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
         {
-            return Err(format!("realm no válido: {}", o.realm));
+            return Err(msg!("invalid realm: {}", o.realm));
         }
         conf += &format!("realm = {}\n", o.realm);
     }
     if !o.user_cert.is_empty() || !o.user_key.is_empty() {
         if o.user_cert.is_empty() || o.user_key.is_empty() {
-            return Err("el certificado de cliente necesita también su clave privada".into());
+            return Err(msg!("the client certificate needs its private key too"));
         }
-        write_private(dir, "user-cert.pem", &b64_file("el certificado", &o.user_cert)?)?;
-        write_private(dir, "user-key.pem", &b64_file("la clave privada", &o.user_key)?)?;
+        write_private(dir, "user-cert.pem", &b64_file(&msg!("the certificate"), &o.user_cert)?)?;
+        write_private(dir, "user-key.pem", &b64_file(&msg!("the private key"), &o.user_key)?)?;
         conf += &format!("user-cert = {dir}/user-cert.pem\nuser-key = {dir}/user-key.pem\n");
     }
     if !o.min_tls.is_empty() {
         if !matches!(o.min_tls.as_str(), "1.0" | "1.1" | "1.2" | "1.3") {
-            return Err(format!("versión de TLS no válida: {}", o.min_tls));
+            return Err(msg!("invalid TLS version: {}", o.min_tls));
         }
         conf += &format!("min-tls = {}\n", o.min_tls);
     }
@@ -419,7 +423,7 @@ pub fn ppp_up() -> Result<(), String> {
         std::thread::sleep(std::time::Duration::from_millis(200));
     }
     marker(true);
-    println!("rusty-agent: túnel FortiGate activo");
+    println!("rusty-agent: {}", msg!("FortiGate tunnel up"));
     Ok(())
 }
 
@@ -435,7 +439,7 @@ fn has_tunnel_routes(routes: &str) -> bool {
 pub fn ppp_down() -> Result<(), String> {
     marker(false);
     let _ = std::fs::remove_file(DNS_FILE);
-    println!("rusty-agent: túnel FortiGate cerrado");
+    println!("rusty-agent: {}", msg!("FortiGate tunnel closed"));
     Ok(())
 }
 
@@ -449,14 +453,14 @@ fn validate_swanctl_conf(config: &str, allowed_updown: &str) -> Result<(), Strin
         }
         let lower = line.to_ascii_lowercase();
         if lower == "include" || lower.starts_with("include ") || lower.starts_with("include\t") {
-            return Err("directiva `include` no permitida en swanctl.conf".into());
+            return Err(msg!("`include` directive not allowed in swanctl.conf"));
         }
         if let Some((k, v)) = line.split_once('=')
             && k.trim().eq_ignore_ascii_case("updown")
         {
             let val = v.trim().trim_matches('"');
             if val != allowed_updown && val != "/usr/sbin/rusty-agent ipsec-updown" {
-                return Err("directiva `updown` no permitida en swanctl.conf".into());
+                return Err(msg!("`updown` directive not allowed in swanctl.conf"));
             }
         }
     }
@@ -472,11 +476,11 @@ pub fn ipsec_argv(dir: &str, config: &str, files: &BTreeMap<String, String>) -> 
     write_private(&swanctl, "swanctl.conf", config.as_bytes())?;
     for (name, b64) in files {
         if name == "swanctl.conf" || name.ends_with("/swanctl.conf") {
-            return Err(format!("archivo reservado no permitido: {name}"));
+            return Err(msg!("reserved file not allowed: {name}"));
         }
         let body = base64::engine::general_purpose::STANDARD
             .decode(b64.trim())
-            .map_err(|e| format!("{name}: base64 no válido: {e}"))?;
+            .map_err(|e| msg!("{what}: invalid base64: {e}", what = name))?;
         write_private(&swanctl, name, &body)?;
     }
     // Without a CA of its own, trust the system ones (like a browser would).
@@ -527,7 +531,7 @@ fn uplink_gateway() -> Result<Ipv4Addr, String> {
         .skip_while(|w| *w != "inet")
         .nth(1)
         .and_then(|a| a.split('/').next()?.parse::<Ipv4Addr>().ok())
-        .ok_or("eth0 no tiene dirección")?;
+        .ok_or_else(|| msg!("eth0 has no address"))?;
     Ok(Ipv4Addr::from(u32::from(addr) - 1))
 }
 
@@ -689,15 +693,17 @@ pub fn vpnc_script() -> Result<(), String> {
             }
             if !split_routes(&env, "CISCO_SPLIT_EXC").is_empty() {
                 println!(
-                    "rusty-agent: las exclusiones del túnel (split-exclude) se ignoran: el kill switch las bloquea"
+                    "rusty-agent: {}",
+                    msg!("the tunnel's exclusions (split-exclude) are ignored: the kill switch blocks them")
                 );
             }
             marker(true);
-            println!(
-                "rusty-agent: túnel activo: {} en {}",
+            let tunnel = msg!(
+                "tunnel up: {} on {}",
                 env.get("INTERNAL_IP4_ADDRESS").map_or("-", String::as_str),
                 env.get("TUNDEV").map_or("-", String::as_str)
             );
+            println!("rusty-agent: {tunnel}");
         }
         "reconnect" => {
             if let Some(gw) = env.get("VPNGATEWAY") {
@@ -748,7 +754,7 @@ extern "C" fn ipsec_on_rekey(_sig: libc::c_int) {
 /// `rusty-agent ipsec-run DIR`: PID 1 of an IPsec gateway (inside `nsrun`).
 pub fn ipsec_run(args: &[String]) -> Result<(), String> {
     let [dir] = args else {
-        return Err("uso: rusty-agent ipsec-run DIR".into());
+        return Err("usage: rusty-agent ipsec-run DIR".into());
     };
     let id = IPSEC_IF_ID.to_string();
     run(&[
@@ -758,7 +764,7 @@ pub fn ipsec_run(args: &[String]) -> Result<(), String> {
     let charon = ["/usr/lib/ipsec/charon", "/usr/libexec/ipsec/charon"]
         .into_iter()
         .find(|p| Path::new(p).exists())
-        .ok_or("no encuentro charon en la imagen")?;
+        .ok_or_else(|| msg!("charon isn't in the image"))?;
     let mut daemon = std::process::Command::new(charon)
         .env("STRONGSWAN_CONF", format!("{dir}/strongswan.conf"))
         .spawn()
@@ -776,7 +782,7 @@ pub fn ipsec_run(args: &[String]) -> Result<(), String> {
         if start.elapsed() > std::time::Duration::from_secs(15) || daemon.try_wait().ok().flatten().is_some() {
             let _ = daemon.kill();
             let _ = daemon.wait();
-            return Err("charon no arrancó".into());
+            return Err(msg!("charon didn't start"));
         }
         std::thread::sleep(std::time::Duration::from_millis(100));
     }
@@ -798,7 +804,7 @@ pub fn ipsec_run(args: &[String]) -> Result<(), String> {
     if !load.success() {
         let _ = daemon.kill();
         let _ = daemon.wait();
-        return Err("swanctl no pudo cargar la configuración".into());
+        return Err(msg!("swanctl couldn't load the configuration"));
     }
     // Reap all children (we are PID 1 of the gateway's PID namespace) until charon exits.
     loop {
@@ -818,7 +824,7 @@ pub fn ipsec_run(args: &[String]) -> Result<(), String> {
             if libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0 {
                 return Ok(());
             }
-            return Err(format!("charon terminó ({status})"));
+            return Err(msg!("charon exited ({status})"));
         }
         if r < 0 {
             let err = std::io::Error::last_os_error();
@@ -826,7 +832,7 @@ pub fn ipsec_run(args: &[String]) -> Result<(), String> {
                 continue;
             }
             if err.raw_os_error() == Some(libc::ECHILD) {
-                return Err("charon terminó".into());
+                return Err(msg!("charon exited"));
             }
         }
     }
@@ -865,7 +871,10 @@ pub fn ipsec_updown() -> Result<(), String> {
             run(&argv)?;
             let _ = std::fs::write(&sa_file, &route_sig);
             marker(true);
-            println!("rusty-agent: túnel IPsec activo: {peer_client} por ipsec0 ({src})");
+            println!(
+                "rusty-agent: {}",
+                msg!("IPsec tunnel up: {peer_client} through ipsec0 ({src})")
+            );
         }
         v if v.starts_with("down-client") || v.starts_with("down-host") => {
             let _ = std::fs::remove_file(&sa_file);

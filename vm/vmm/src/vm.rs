@@ -76,19 +76,17 @@ fn start_network(opts: &Options) -> io::Result<(Child, UnixDatagram)> {
         .map_err(|e| {
             io::Error::new(
                 e.kind(),
-                format!("no se puede lanzar gvproxy ({}): {e}", opts.gvproxy.display()),
+                msg!("can't launch gvproxy ({}): {e}", opts.gvproxy.display()),
             )
         })?;
     let setup = (|| -> io::Result<UnixDatagram> {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !gv_sock.exists() {
             if let Ok(Some(status)) = child.try_wait() {
-                return Err(io::Error::other(format!(
-                    "gvproxy terminó inesperadamente ({status}; mira gvproxy.log)"
-                )));
+                return Err(io::Error::other(msg!("gvproxy ended unexpectedly ({status}; see gvproxy.log)")));
             }
             if Instant::now() > deadline {
-                return Err(io::Error::other("gvproxy no ha creado su socket (mira gvproxy.log)"));
+                return Err(io::Error::other(msg!("gvproxy didn't create its socket (see gvproxy.log)")));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -107,10 +105,8 @@ fn start_network(opts: &Options) -> io::Result<(Child, UnixDatagram)> {
                 )
             };
             if rc != 0 {
-                eprintln!(
-                    "rusty-vmm: aviso setsockopt({opt}, {size}): {}",
-                    io::Error::last_os_error()
-                );
+                let e = io::Error::last_os_error();
+                eprintln!("rusty-vmm: {}", msg!("warning: setsockopt({opt}, {size}): {e}"));
             }
         }
         // vfkit's greeting: lets gvproxy learn our address before the first frame.
@@ -208,7 +204,7 @@ fn configuration(opts: &Options, net: UnixDatagram) -> Result<Retained<VZVirtual
         cfg.setNetworkDevices(&NSArray::from_slice(&[nic]));
 
         cfg.validateWithError()
-            .map_err(|e| format!("configuración de la VM no válida: {}", ns_err(&e)))?;
+            .map_err(|e| msg!("invalid VM configuration: {}", ns_err(&e)))?;
         Ok(cfg)
     }
 }
@@ -216,7 +212,7 @@ fn configuration(opts: &Options, net: UnixDatagram) -> Result<Retained<VZVirtual
 impl Vm {
     pub fn start(opts: &Options) -> Result<Vm, String> {
         if !unsafe { VZVirtualMachine::isSupported() } {
-            return Err("este Mac no admite Virtualization.framework".into());
+            return Err(msg!("this Mac doesn't support Virtualization.framework"));
         }
         let (gvproxy, net) = start_network(opts).map_err(|e| e.to_string())?;
         let mut gv = Some(gvproxy);
@@ -255,11 +251,11 @@ impl Vm {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 cleanup(&mut gv);
-                return Err(format!("la VM no arranca: {e}"));
+                return Err(msg!("the VM doesn't start: {e}"));
             }
             Err(_) => {
                 cleanup(&mut gv);
-                return Err("la VM no arranca (sin respuesta)".into());
+                return Err(msg!("the VM doesn't start (no answer)"));
             }
         }
         Ok(Vm {
@@ -290,7 +286,7 @@ impl Vm {
                             }
                         }
                         (None, Some(e)) => Err(io::Error::other(ns_err(e))),
-                        (None, None) => Err(io::Error::other("vsock: sin conexión")),
+                        (None, None) => Err(io::Error::other(msg!("vsock: no connection"))),
                     };
                     if let Some(tx) = tx.lock().unwrap_or_else(|e| e.into_inner()).take() {
                         let _ = tx.send(r);
@@ -307,7 +303,7 @@ impl Vm {
                 }
             });
             rx.recv_timeout(Duration::from_secs(10))
-                .map_err(|_| io::Error::other("vsock: sin respuesta"))?
+                .map_err(|_| io::Error::other(msg!("vsock: no answer")))?
         })
     }
 

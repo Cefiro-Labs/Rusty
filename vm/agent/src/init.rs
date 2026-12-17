@@ -19,7 +19,10 @@ pub fn run_as_init() -> Result<(), String> {
     unsafe { std::env::set_var("PATH", "/usr/sbin:/usr/bin:/sbin:/bin") };
     if let Err(e) = setup() {
         // Fail closed: never expose the control server without root firewall rules.
-        println!("rusty-agent: error fatal al iniciar: {e}; apagando");
+        println!(
+            "rusty-agent: {}",
+            msg!("fatal error while starting: {e}; shutting down")
+        );
         std::thread::sleep(Duration::from_secs(1));
         unsafe {
             libc::sync();
@@ -39,12 +42,13 @@ pub fn run_as_init() -> Result<(), String> {
 
     let pid = unsafe { libc::fork() };
     if pid < 0 {
-        println!("rusty-agent: fork falló: {}; apagando", std::io::Error::last_os_error());
+        let e = std::io::Error::last_os_error();
+        println!("rusty-agent: {}", msg!("fork failed: {e}; shutting down"));
         unsafe {
             libc::sync();
             libc::reboot(libc::RB_POWER_OFF);
         }
-        return Err("fork falló".into());
+        return Err(msg!("fork failed"));
     }
     if pid == 0 {
         if let Err(e) = crate::server::serve(&listen) {
@@ -57,7 +61,7 @@ pub fn run_as_init() -> Result<(), String> {
         let mut status = 0;
         let r = unsafe { libc::waitpid(-1, &mut status, 0) };
         if r == pid {
-            println!("rusty-agent: el servidor de control terminó; apagando");
+            println!("rusty-agent: {}", msg!("the control server exited; shutting down"));
             std::thread::sleep(Duration::from_secs(1));
             unsafe {
                 libc::sync();
@@ -128,7 +132,7 @@ fn setup() -> Result<(), String> {
     run(&["ip", "route", "add", "default", "via", &gw])?;
     gateway::set_uplink("eth0");
     gateway::setup_root()?;
-    println!("rusty-agent: red lista ({ip} vía {gw})");
+    println!("rusty-agent: {}", msg!("network ready ({ip} via {gw})"));
     Ok(())
 }
 

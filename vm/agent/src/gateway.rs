@@ -181,7 +181,7 @@ impl Gateway {
 /// handshake with every peer is recent (they renew every 2 minutes).
 fn wireguard_state(index: u32) -> String {
     let Ok(out) = run_in(index, &["wg", "show", "wg0", "latest-handshakes"], None) else {
-        return "down (no hay wg0)".into();
+        return format!("down ({})", msg!("no wg0"));
     };
     let now = std::time::UNIX_EPOCH.elapsed().map_or(0, |d| d.as_secs());
     handshake_state(&out, now)
@@ -193,8 +193,8 @@ fn handshake_state(latest_handshakes: &str, now: u64) -> String {
         .filter_map(|l| l.split_whitespace().nth(1)?.parse().ok())
         .collect();
     match times.iter().min() {
-        None | Some(0) => "connecting (sin handshake)".into(),
-        Some(&t) if now.saturating_sub(t) > 180 => format!("down (último handshake hace {} s)", now - t),
+        None | Some(0) => format!("connecting ({})", msg!("no handshake")),
+        Some(&t) if now.saturating_sub(t) > 180 => format!("down ({})", msg!("last handshake {} s ago", now - t)),
         Some(_) => "up".into(),
     }
 }
@@ -289,8 +289,8 @@ fn run_in(index: u32, argv: &[&str], stdin: Option<&str>) -> Result<String, Stri
     if out.status.success() {
         Ok(String::from_utf8_lossy(&out.stdout).into_owned())
     } else {
-        Err(format!(
-            "`{}` falló: {}",
+        Err(msg!(
+            "`{}` failed: {}",
             argv.join(" "),
             String::from_utf8_lossy(&out.stderr).trim()
         ))
@@ -379,7 +379,7 @@ fn wireguard_up(index: u32, config: &str, log: &Log) -> Result<WgSetup, String> 
     for ep in &cfg.endpoints {
         match ep {
             IpAddr::V4(v4) => ip(&["route", "replace", &format!("{v4}/32"), "via", &a1, "dev", "eth0"])?,
-            IpAddr::V6(_) => return Err(format!("endpoint IPv6 {ep}: la VM aún no tiene salida IPv6")),
+            IpAddr::V6(_) => return Err(msg!("IPv6 endpoint {ep}: the VM has no IPv6 uplink yet")),
         };
     }
     for net in &cfg.allowed {
@@ -394,9 +394,14 @@ fn wireguard_up(index: u32, config: &str, log: &Log) -> Result<WgSetup, String> 
         let fam = if is_v6 { "-6" } else { "-4" };
         ip(&[fam, "route", "replace", dest, "dev", "wg0"])?;
     }
+    let endpoints: Vec<String> = cfg.endpoints.iter().map(IpAddr::to_string).collect();
     push_log(
         log,
-        format!("WireGuard activo: {} vía {:?}", cfg.addresses.join(", "), cfg.endpoints),
+        msg!(
+            "WireGuard up: {} via {}",
+            cfg.addresses.join(", "),
+            endpoints.join(", ")
+        ),
     );
     Ok(WgSetup {
         dns: cfg.dns,
@@ -483,7 +488,7 @@ fn spawn_client(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|e| format!("no se puede lanzar {}: {e}", argv[0]))?;
+        .map_err(|e| msg!("can't launch {}: {e}", argv[0]))?;
     let handle = Arc::new(ClientHandle::open(child.id()));
     *running.lock().unwrap() = true;
     let mut stdin = child.stdin.take();
@@ -532,7 +537,10 @@ fn spawn_client(
                     let mut p = prompt2.lock().unwrap();
                     if pending.is_some() && p.text != pending {
                         p.id = p.id.wrapping_add(1);
-                        println!("[{id2}] (esperando respuesta) {}", pending.as_deref().unwrap_or(""));
+                        println!(
+                            "[{id2}] {}",
+                            msg!("(waiting for an answer) {}", pending.as_deref().unwrap_or(""))
+                        );
                         p.text = pending;
                     } else if pending.is_none() {
                         p.text = None;
@@ -556,8 +564,8 @@ fn spawn_client(
         *running.lock().unwrap() = false;
         *stdin_slot.lock().unwrap() = None;
         *output_tx_slot.lock().unwrap() = None;
-        let msg = format!(
-            "el cliente VPN terminó: {}",
+        let msg = msg!(
+            "the VPN client exited: {}",
             status.map_or_else(|e| e.to_string(), |s| s.to_string())
         );
         println!("[{id}] {msg}");
@@ -662,7 +670,7 @@ fn validate_openvpn_conf(config: &str) -> Result<(), String> {
             continue;
         }
         if FORBIDDEN_OVPN_DIRECTIVES.contains(&directive.as_str()) {
-            return Err(format!("directiva OpenVPN no permitida por seguridad: {directive}"));
+            return Err(msg!("OpenVPN directive not allowed for security: {directive}"));
         }
         if directive == "auth-user-pass"
             && let Some(arg) = parts.next()
@@ -670,7 +678,7 @@ fn validate_openvpn_conf(config: &str) -> Result<(), String> {
             && !arg.starts_with(';')
             && arg != "auth.txt"
         {
-            return Err(format!("auth-user-pass con ruta externa no permitida: {arg}"));
+            return Err(msg!("auth-user-pass with an outside path isn't allowed: {arg}"));
         }
         if matches!(directive.as_str(), "crl-verify" | "pkcs12")
             && let Some(arg) = parts.next()
@@ -678,7 +686,7 @@ fn validate_openvpn_conf(config: &str) -> Result<(), String> {
             && !arg.starts_with(';')
             && arg != "[inline]"
         {
-            return Err(format!("{directive} con ruta externa no permitida"));
+            return Err(msg!("{directive} with an outside path isn't allowed"));
         }
     }
     Ok(())
@@ -694,7 +702,7 @@ fn openvpn_argv(
     clients::write_private(&dir, "client.conf", config.as_bytes())?;
     for (name, body) in files {
         if name == "client.conf" || name.contains('/') {
-            return Err(format!("nombre de archivo no válido: {name}"));
+            return Err(msg!("invalid file name: {name}"));
         }
         clients::write_private(&dir, name, body.as_bytes())?;
     }
@@ -722,7 +730,7 @@ fn openvpn_argv(
 
 pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
     if id.is_empty() || id.len() > 64 {
-        return Err("id de gateway no válido".into());
+        return Err(msg!("invalid gateway id"));
     }
     let log: Log = Default::default();
     let running = Arc::new(Mutex::new(false));
@@ -733,11 +741,11 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
     let (index, seq) = {
         let mut st = gateways();
         if st.map.contains_key(id) {
-            return Err(format!("el gateway {id} ya está activo"));
+            return Err(msg!("the gateway {id} is already up"));
         }
         let index = (0..MAX_GATEWAYS)
             .find(|i| !st.reserved.contains(i) && st.map.values().all(|g| g.index != *i))
-            .ok_or("no quedan direcciones para más gateways")?;
+            .ok_or_else(|| msg!("no addresses left for more gateways"))?;
         st.next_gen = st.next_gen.wrapping_add(1);
         let seq = st.next_gen;
         st.reserved.insert(index);
@@ -761,7 +769,7 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
     };
     push_log(
         &log,
-        format!("creando el gateway {id} ({}) en {}", vpn.kind(), ns_name(index)),
+        msg!("creating the gateway {id} ({}) in {}", vpn.kind(), ns_name(index)),
     );
     let result = (|| -> Result<UpOutcome, String> {
         delete_ns(index); // leftovers of a crashed agent
@@ -841,7 +849,7 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
                 let argv = clients::ipsec_argv(&client_dir(index)?, config, files)?;
                 Ok(client_only(spawn_client(index, id, &argv, None, client)?))
             }
-            Vpn::Command { argv } if argv.is_empty() => Err("la orden de la VPN está vacía".into()),
+            Vpn::Command { argv } if argv.is_empty() => Err(msg!("the VPN command is empty")),
             Vpn::Command { argv } => Ok(client_only(spawn_client(index, id, argv, None, client)?)),
             Vpn::None => {
                 let resolv = std::fs::read_to_string("/etc/resolv.conf").unwrap_or_default();
@@ -877,7 +885,7 @@ pub fn up(id: &str, vpn: Vpn) -> Result<(), String> {
                 delete_ns(index);
                 remove_client_dir(index);
                 gateways().reserved.remove(&index);
-                Err(format!("el gateway {id} se canceló durante el arranque"))
+                Err(msg!("the gateway {id} was cancelled while starting"))
             }
         }
         Err(e) => {
@@ -898,10 +906,10 @@ pub fn down(id: &str) -> Result<(), String> {
     let gw = gateways()
         .map
         .remove(id)
-        .ok_or_else(|| format!("el gateway {id} no existe"))?;
+        .ok_or_else(|| msg!("the gateway {id} doesn't exist"))?;
     if !gw.up {
         // `up()` still owns `index` in `reserved` and will clean it up when it finishes.
-        println!("[{id}] gateway cancelado durante el arranque");
+        println!("[{id}] {}", msg!("gateway cancelled while starting"));
         return Ok(());
     }
     if let Some(c) = &gw.client {
@@ -909,7 +917,7 @@ pub fn down(id: &str) -> Result<(), String> {
     }
     delete_ns(gw.index);
     remove_client_dir(gw.index);
-    println!("[{id}] gateway eliminado");
+    println!("[{id}] {}", msg!("gateway removed"));
     Ok(())
 }
 
@@ -964,7 +972,7 @@ pub fn list() -> Vec<GatewayInfo> {
         .map(|s| {
             let state = match s.client_pid {
                 _ if !s.up => "starting".into(),
-                Some(pid) if !s.running => format!("down (pid {pid} terminó)"),
+                Some(pid) if !s.running => format!("down ({})", msg!("pid {pid} exited")),
                 Some(pid) if s.vpn != "command" && !client_marker_exists(pid) => "starting".into(),
                 None if s.vpn == "wireguard" => wireguard_state(s.index),
                 _ => "up".into(),
@@ -998,7 +1006,7 @@ pub fn list() -> Vec<GatewayInfo> {
 
 pub fn log(id: &str) -> Result<Vec<String>, String> {
     let st = gateways();
-    let gw = st.map.get(id).ok_or_else(|| format!("el gateway {id} no existe"))?;
+    let gw = st.map.get(id).ok_or_else(|| msg!("the gateway {id} doesn't exist"))?;
     Ok(gw.log.lock().unwrap().iter().cloned().collect())
 }
 
@@ -1074,9 +1082,10 @@ pub fn kick() -> Vec<String> {
             _ => false,
         };
         if ok {
-            println!("[{id}] red del Mac cambiada o tras el reposo: túnel renovado");
+            let note = msg!("the Mac's network changed or it woke from sleep: tunnel renewed");
+            println!("[{id}] {note}");
             if let Some(g) = gateways().map.get(&id) {
-                push_log(&g.log, "red del Mac cambiada o tras el reposo: túnel renovado");
+                push_log(&g.log, note);
             }
             done.push(id);
         }
@@ -1088,7 +1097,7 @@ pub fn kick() -> Vec<String> {
 pub fn input(id: &str, text: &str) -> Result<(), String> {
     let (stdin, prompt, output_tx, log) = {
         let st = gateways();
-        let gw = st.map.get(id).ok_or_else(|| format!("el gateway {id} no existe"))?;
+        let gw = st.map.get(id).ok_or_else(|| msg!("the gateway {id} doesn't exist"))?;
         (
             gw.stdin.clone(),
             gw.prompt.clone(),
@@ -1097,16 +1106,18 @@ pub fn input(id: &str, text: &str) -> Result<(), String> {
         )
     };
     if text.contains(['\n', '\r', '\0']) {
-        return Err("la respuesta no puede tener saltos de línea".into());
+        return Err(msg!("the answer can't have line breaks"));
     }
     let mut stdin = stdin.lock().unwrap();
-    let pipe = stdin.as_mut().ok_or("el cliente VPN no espera nada")?;
-    writeln!(pipe, "{text}").map_err(|e| format!("no se pudo responder al cliente VPN: {e}"))?;
+    let pipe = stdin
+        .as_mut()
+        .ok_or_else(|| msg!("the VPN client isn't waiting for anything"))?;
+    writeln!(pipe, "{text}").map_err(|e| msg!("couldn't answer the VPN client: {e}"))?;
     let asked = prompt.lock().unwrap().text.take();
     if let Some(tx) = output_tx.lock().unwrap().as_ref() {
         let _ = tx.send(OutputMsg::Answered);
     }
-    push_log(&log, format!("{} (respondido)", asked.unwrap_or_default()));
+    push_log(&log, msg!("{} (answered)", asked.unwrap_or_default()));
     Ok(())
 }
 
@@ -1114,9 +1125,9 @@ pub fn input(id: &str, text: &str) -> Result<(), String> {
 pub fn connect(id: &str, host: &str, port: u16) -> Result<TcpStream, String> {
     let (index, dns_cfg, log) = {
         let st = gateways();
-        let gw = st.map.get(id).ok_or_else(|| format!("el gateway {id} no existe"))?;
+        let gw = st.map.get(id).ok_or_else(|| msg!("the gateway {id} doesn't exist"))?;
         if !gw.up {
-            return Err(format!("el gateway {id} aún se está creando"));
+            return Err(msg!("the gateway {id} is still being created"));
         }
         (gw.index, gw.dns_config(), gw.log.clone())
     };
@@ -1134,10 +1145,10 @@ pub fn connect(id: &str, host: &str, port: u16) -> Result<TcpStream, String> {
                 Err(e) => last = format!("{addr}: {e}"),
             }
         }
-        Err(format!("no se puede conectar con {host}:{port}: {last}"))
+        Err(msg!("can't connect to {host}:{port}: {last}"))
     })
     .join()
-    .map_err(|_| "error interno al conectar".to_string())?;
+    .map_err(|_| msg!("internal error while connecting"))?;
     if let Err(e) = &result {
         push_log(&log, e.clone());
     }
@@ -1164,10 +1175,10 @@ mod tests {
 
     #[test]
     fn handshake_states() {
-        assert_eq!(handshake_state("pk1\t0\n", 1000), "connecting (sin handshake)");
+        assert_eq!(handshake_state("pk1\t0\n", 1000), "connecting (no handshake)");
         assert_eq!(handshake_state("pk1\t990\npk2\t950\n", 1000), "up");
         assert!(handshake_state("pk1\t500\n", 1000).starts_with("down"));
-        assert_eq!(handshake_state("", 1000), "connecting (sin handshake)");
+        assert_eq!(handshake_state("", 1000), "connecting (no handshake)");
     }
 
     #[test]

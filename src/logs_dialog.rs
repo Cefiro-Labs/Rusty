@@ -1,7 +1,9 @@
 //! Logs of the gateway micro-VM shown inside the app: what the VPN client of
 //! each tunnel in the VM logged (one source per tunnel, with its live state),
 //! the daemon that runs the VM, the VM's console and its network helper.
-//! Refreshed every two seconds while open.
+//! Refreshed every two seconds while open. The VM's own messages show in the
+//! interface language (`vm_text`), so they follow a change of language; the
+//! VPN clients' and gvproxy's lines show as they wrote them.
 
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -38,10 +40,12 @@ impl Source {
 
     /// Read in the background: the VM answers over a socket.
     fn read(&self) -> Option<Vec<String>> {
+        let translated = |lines: Vec<String>| lines.iter().map(|l| crate::vm_text::translate_line(l)).collect();
         match self {
             Source::Tunnel(id, _) => crate::vmd::tunnel_log(id),
-            Source::Daemon => crate::vmd::log_tail("vmd.log", MAX_LINES),
-            Source::Console => crate::vmd::log_tail("console.log", MAX_LINES),
+            Source::Daemon => crate::vmd::log_tail("vmd.log", MAX_LINES).map(translated),
+            Source::Console => crate::vmd::log_tail("console.log", MAX_LINES).map(translated),
+            // gvproxy's own lines.
             Source::Network => crate::vmd::log_tail("gvproxy.log", MAX_LINES),
         }
     }
@@ -97,7 +101,8 @@ fn tunnel_dot(state: &TunnelState, t: &Theme) -> (Option<Hsla>, String) {
 }
 
 pub struct LogsDialog {
-    title: SharedString,
+    /// The gateway the logs were opened for, if any: the title names it.
+    gateway: Option<String>,
     sources: Vec<Source>,
     current: usize,
     /// `None` until the first read, then `Some(None)` when there is no log.
@@ -123,10 +128,7 @@ pub fn open(gateway: Option<(String, String)>, window: &mut Window, cx: &mut App
         return;
     };
     let dialog = cx.new(|cx| {
-        let title: SharedString = match &gateway {
-            Some((_, name)) => tr!("Logs · {}", name).into(),
-            None => tr!("Logs").into(),
-        };
+        let gateway_name = gateway.as_ref().map(|(_, name)| name.clone());
         let mut sources: Vec<Source> = gateway.map(|(id, name)| Source::Tunnel(id, name)).into_iter().collect();
         sources.extend([Source::Daemon, Source::Console, Source::Network]);
         let poll = cx.spawn(async move |this, cx| {
@@ -157,7 +159,7 @@ pub fn open(gateway: Option<(String, String)>, window: &mut Window, cx: &mut App
         let focus = cx.focus_handle();
         window.focus(&focus);
         LogsDialog {
-            title,
+            gateway: gateway_name,
             sources,
             current: 0,
             lines: None,
@@ -328,7 +330,10 @@ impl Render for LogsDialog {
             })
             .child(crate::ui::sheet_title_bar(
                 "gateway",
-                self.title.clone(),
+                match &self.gateway {
+                    Some(name) => SharedString::from(tr!("Logs · {}", name)),
+                    None => tr!("Logs").into(),
+                },
                 crate::ui::sheet_close_btn("log-x").on_click(|_, window, cx| crate::ui::close_active_modal(window, cx)),
             ))
             .child(chips)
