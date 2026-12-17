@@ -429,6 +429,15 @@ fn format_uptime(secs: u64) -> String {
 }
 
 impl SettingsDialog {
+    /// Shows `tab`, as its item in the rail does.
+    pub fn show_tab(&mut self, tab: Tab, cx: &mut Context<Self>) {
+        self.tab = tab;
+        if tab == Tab::Gateways {
+            self.refresh_vm(cx);
+        }
+        cx.notify();
+    }
+
     fn refresh_vm(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             let vm = cx.background_executor().spawn(async { query_vm_state() }).await;
@@ -1596,15 +1605,7 @@ impl SettingsDialog {
         };
         // When failed, the status line already is the error.
         let error = up.error.clone().filter(|_| up.phase != Phase::Failed);
-        // Another update task runs (an automatic check, the download…), or
-        // the update is being installed: checking waits.
-        let busy = crate::updater::busy()
-            || crate::workspace::restart_pending()
-            || up.installed.is_some()
-            || matches!(
-                up.phase,
-                Phase::Checking | Phase::Downloading { .. } | Phase::Verifying | Phase::Installing
-            );
+        let can_check = can_check(&up, crate::workspace::restart_pending());
         let offered = crate::update_dialog::offer(&up).is_some();
         let muted = |text: String| {
             div()
@@ -1672,17 +1673,9 @@ impl SettingsDialog {
                             if checking { tr!("Checking…") } else { tr!("Check Now") },
                             ButtonKind::Secondary,
                         )
-                        // Nothing to do while another update task runs.
-                        .when(busy, |b| b.opacity(0.55).cursor_default())
-                        // Like Rusty › Check for Updates…: the Software
-                        // Update sheet takes Settings' place and shows what
-                        // the check finds.
-                        .on_click(move |_, window, cx| {
-                            if !busy {
-                                crate::updater::check(true);
-                                window.defer(cx, crate::update_dialog::open);
-                            }
-                        }),
+                        // What the check finds shows on this page.
+                        .when(!can_check, |b| b.opacity(0.55).cursor_default())
+                        .on_click(|_, _, _| check_now()),
                     )
                     .when(offered, |d| {
                         d.child(
@@ -1906,7 +1899,7 @@ impl SettingsDialog {
                 false,
             ),
             VmState::Off => (
-                tr!("Off. It starts by itself when you connect through a VPN gateway.").to_string(),
+                tr!("Starts by itself when you connect through a VPN gateway.").to_string(),
                 ui::status_dot(None, 8.),
                 false,
                 Vec::new(),
@@ -2205,13 +2198,8 @@ impl Render for SettingsDialog {
         let nav_item = |id: &'static str, tab: Tab, icon_name: &'static str, label: &'static str| {
             // Updates: a badge while one is on offer.
             let count = (tab == Tab::Updates && self.update_offered).then_some(1);
-            ui::nav_item(id, icon_name, label, self.tab == tab, count).on_click(cx.listener(move |d, _, _, cx| {
-                d.tab = tab;
-                if tab == Tab::Gateways {
-                    d.refresh_vm(cx);
-                }
-                cx.notify();
-            }))
+            ui::nav_item(id, icon_name, label, self.tab == tab, count)
+                .on_click(cx.listener(move |d, _, _, cx| d.show_tab(tab, cx)))
         };
 
         ui::sheet_frame(740.)
@@ -2303,9 +2291,34 @@ impl Render for SettingsDialog {
     }
 }
 
+/// Whether Check Now starts a check: not while one the user asked for runs,
+/// nor while an update downloads, is verified or installs (the page shows
+/// it), nor once a restart to update is under way. Another task (the
+/// cleanup at launch, an automatic check) doesn't stop it: the check waits
+/// its turn.
+fn can_check(up: &crate::updater::State, restarting: bool) -> bool {
+    use crate::updater::Phase;
+    !(restarting
+        || up.checking
+        || up.installed.is_some()
+        || matches!(
+            up.phase,
+            Phase::Checking | Phase::Downloading { .. } | Phase::Verifying | Phase::Installing
+        ))
+}
+
+/// Settings › Updates › Check Now, which Rusty › Check for Updates… also
+/// presses ([`crate::workspace::Workspace::open_updates_page`]): a check the
+/// user asked for, when one can start ([`can_check`]).
+pub fn check_now() {
+    if can_check(&crate::updater::state(), crate::workspace::restart_pending()) {
+        crate::updater::check(true);
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ThemeSlot, edited_theme};
+    use super::{ThemeSlot, can_check, edited_theme};
     use crate::settings::Settings;
     use crate::theme::theme;
 
@@ -2325,5 +2338,48 @@ mod tests {
         // A name that is no longer a theme falls back to the app's.
         st.dark_theme = "Gone".into();
         assert_eq!(edited_theme(&st, ThemeSlot::Dark).name, theme().name);
+    }
+
+    /// Check Now is off only while a check would be pointless: one the user
+    /// asked for runs, or an update downloads, is verified or installs. An
+    /// automatic check or the cleanup at launch doesn't turn it off.
+    #[test]
+    fn check_now_waits_only_for_a_check_or_an_update_in_progress() {
+        use crate::updater::{Phase, State};
+        let with = |phase: Phase| State {
+            phase,
+            checking: false,
+            installed: None,
+            ..crate::updater::state()
+        };
+        for phase in [
+            Phase::Idle,
+            Phase::UpToDate,
+            Phase::Available,
+            Phase::Ready,
+            Phase::Failed,
+        ] {
+            assert!(can_check(&with(phase), false), "{phase:?}");
+        }
+        for phase in [
+            Phase::Checking,
+            Phase::Downloading { done: 1, total: 2 },
+            Phase::Verifying,
+            Phase::Installing,
+        ] {
+            assert!(!can_check(&with(phase), false), "{phase:?}");
+        }
+        // A check the user asked for while an update is on offer.
+        let checking = State {
+            checking: true,
+            ..with(Phase::Available)
+        };
+        assert!(!can_check(&checking, false));
+        let installed = State {
+            installed: Some("/Applications/Rusty.app".into()),
+            ..with(Phase::Failed)
+        };
+        assert!(!can_check(&installed, false));
+        assert!(!can_check(&with(Phase::Ready), true), "restarting to update");
     }
 }

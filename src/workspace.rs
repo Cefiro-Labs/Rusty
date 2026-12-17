@@ -2,8 +2,8 @@
 //! and their menus, and the Update button while an update is on offer),
 //! split panes with their title rows, the status bar of the focused pane,
 //! side panels, the welcome screen and modals, among them the Software
-//! Update sheet (`open_update_sheet`, which waits for an open editor to
-//! close). Also the list of open windows, session save/restore (restored
+//! Update sheet and Settings › Updates (`open_update_sheet`,
+//! `open_updates_page`, which wait for an open editor to close). Also the list of open windows, session save/restore (restored
 //! once after an update even with `restore_session` off), restarting to
 //! install an update (`restart_to_update`), and the map of the sessions open
 //! in each window that the sidebar marks (`OpenSessions`).
@@ -424,7 +424,10 @@ pub fn open_window(initial: Initial, cx: &mut App) {
 }
 
 /// Runs `f` on the active window's `Workspace`, opening a new window first if
-/// none is open (standard macOS menu bar behavior).
+/// none is open (standard macOS menu bar behavior). On an open window, once
+/// the current update ends: a global action handler runs while the window
+/// that dispatched the action is being updated, and that window can't be
+/// updated again until then.
 pub fn with_active_or_new_window(
     cx: &mut App,
     f: impl FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + 'static,
@@ -432,9 +435,11 @@ pub fn with_active_or_new_window(
     if let Some(handle) = cx.active_window().or_else(|| cx.windows().into_iter().next())
         && let Some(ws_handle) = handle.downcast::<Workspace>()
     {
-        let _ = ws_handle.update(cx, |ws, window, cx| {
-            window.activate_window();
-            f(ws, window, cx);
+        cx.defer(move |cx| {
+            let _ = ws_handle.update(cx, |ws, window, cx| {
+                window.activate_window();
+                f(ws, window, cx);
+            });
         });
         return;
     }
@@ -1244,6 +1249,15 @@ fn on_ws(
     }
 }
 
+/// A sheet that waits for an open editor to close ([`Workspace::close_modal`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingSheet {
+    /// The Software Update sheet ([`Workspace::open_update_sheet`]).
+    Update,
+    /// Settings › Updates ([`Workspace::open_updates_page`]).
+    UpdatesPage,
+}
+
 pub struct Workspace {
     pub tabs: Vec<Tab>,
     pub active: usize,
@@ -1288,9 +1302,9 @@ pub struct Workspace {
     _appearance_sub: Option<Subscription>,
     /// The update the header's button offers ([`crate::update_dialog::offer`]).
     update_offer: Option<crate::update_dialog::Offer>,
-    /// The Software Update sheet was asked for while an editor was open: it
-    /// opens once that closes ([`Self::open_update_sheet`]).
-    update_sheet_pending: bool,
+    /// A sheet asked for while an editor was open: it opens once that
+    /// closes ([`Self::close_modal`]).
+    pending_sheet: Option<PendingSheet>,
     /// Redraws the tab badges when a VPN tunnel changes state, and the
     /// header's update button when the update state does.
     _tunnels: Option<Task<()>>,
@@ -1329,7 +1343,7 @@ impl Workspace {
             _bounds_sub: None,
             _appearance_sub: None,
             update_offer: crate::update_dialog::offer(&crate::updater::state()),
-            update_sheet_pending: false,
+            pending_sheet: None,
             _tunnels: None,
             open_sessions_sent: OpenSessions::default(),
         };
@@ -1986,12 +2000,12 @@ impl Workspace {
             self.focus_active(window, cx);
             cx.notify();
             // Deferred: whoever closed it may open another sheet right away
-            // (then the update sheet waits for that one too).
-            if self.update_sheet_pending {
-                cx.defer_in(window, |ws, window, cx| {
-                    if ws.update_sheet_pending {
-                        ws.open_update_sheet(window, cx);
-                    }
+            // (then the pending one waits for that one too).
+            if self.pending_sheet.is_some() {
+                cx.defer_in(window, |ws, window, cx| match ws.pending_sheet {
+                    Some(PendingSheet::Update) => ws.open_update_sheet(window, cx),
+                    Some(PendingSheet::UpdatesPage) => ws.open_updates_page(window, cx),
+                    None => {}
                 });
             }
         }
@@ -2126,27 +2140,52 @@ impl Workspace {
         self.open_modal(d.into(), cx);
     }
 
-    /// The Software Update sheet. It takes the place of a sheet that only
-    /// shows things (Settings, the VM's logs, session details), never of an
-    /// editor with changes to lose: then it opens as soon as that editor
-    /// closes ([`Self::close_modal`]). Already open, it stays as it is.
-    pub fn open_update_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// No sheet is open, or the open one only shows things (Settings, the
+    /// VM's logs, session details, the Software Update sheet): another may
+    /// take its place. Not an editor, with changes to lose.
+    fn modal_replaceable(&self) -> bool {
         use std::any::TypeId;
-        let replaceable = [
-            TypeId::of::<crate::settings_dialog::SettingsDialog>(),
-            TypeId::of::<crate::logs_dialog::LogsDialog>(),
-            TypeId::of::<crate::session_details::SessionDetails>(),
-        ];
+        self.modal.as_ref().is_none_or(|m| {
+            [
+                TypeId::of::<crate::settings_dialog::SettingsDialog>(),
+                TypeId::of::<crate::logs_dialog::LogsDialog>(),
+                TypeId::of::<crate::session_details::SessionDetails>(),
+                TypeId::of::<crate::update_dialog::UpdateDialog>(),
+            ]
+            .contains(&m.entity_type())
+        })
+    }
+
+    /// The Software Update sheet. It takes the place of a sheet that only
+    /// shows things, never of an editor with changes to lose: then it opens
+    /// as soon as that editor closes ([`Self::close_modal`]). Already open,
+    /// it stays as it is.
+    pub fn open_update_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.pending_sheet = None;
         let current = self.modal.as_ref().map(|m| m.entity_type());
-        self.update_sheet_pending = false;
-        if current == Some(TypeId::of::<crate::update_dialog::UpdateDialog>()) {
+        if current == Some(std::any::TypeId::of::<crate::update_dialog::UpdateDialog>()) {
             return;
         }
-        if current.is_none_or(|m| replaceable.contains(&m)) {
+        if self.modal_replaceable() {
             let d = crate::update_dialog::build(window, cx);
             self.open_modal(d.into(), cx);
         } else {
-            self.update_sheet_pending = true;
+            self.pending_sheet = Some(PendingSheet::Update);
+        }
+    }
+
+    /// Settings › Updates, for Rusty › Check for Updates…: open Settings
+    /// moves to that page; otherwise Settings opens on it in place of a
+    /// sheet that only shows things, or as soon as an open editor closes.
+    pub fn open_updates_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        use crate::settings_dialog::{SettingsDialog, Tab};
+        self.pending_sheet = None;
+        if let Some(d) = self.modal.clone().and_then(|m| m.downcast::<SettingsDialog>().ok()) {
+            d.update(cx, |d, cx| d.show_tab(Tab::Updates, cx));
+        } else if self.modal_replaceable() {
+            self.open_settings_tab(Tab::Updates, window, cx);
+        } else {
+            self.pending_sheet = Some(PendingSheet::UpdatesPage);
         }
     }
 
@@ -4513,6 +4552,12 @@ impl Render for Workspace {
             }))
             .on_action(cx.listener(|ws, _: &OpenVmSettings, window, cx| {
                 ws.open_settings_tab(crate::settings_dialog::Tab::Gateways, window, cx);
+            }))
+            // Settings › Updates with its Check Now pressed (see main.rs for
+            // when no window is open).
+            .on_action(cx.listener(|ws, _: &CheckForUpdates, window, cx| {
+                crate::settings_dialog::check_now();
+                ws.open_updates_page(window, cx);
             }))
             .on_action(cx.listener(|ws, _: &QuickConnect, window, cx| {
                 if ws.modal.is_none() {

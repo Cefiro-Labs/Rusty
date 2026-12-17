@@ -274,11 +274,12 @@ fn main() {
                 ws.open_settings_tab(settings_dialog::Tab::Gateways, window, cx);
             });
         });
-        // A check the user asked for, shown in the Software Update sheet
-        // (right away, or once an open editor closes).
+        // Settings › Updates with its Check Now pressed: the page shows what
+        // the check finds (right away, or once an open editor closes). The
+        // active window handles it first; this, with no window to do it.
         cx.on_action(|_: &CheckForUpdates, cx| {
-            updater::check(true);
-            workspace::with_active_or_new_window(cx, |ws, window, cx| ws.open_update_sheet(window, cx));
+            settings_dialog::check_now();
+            workspace::with_active_or_new_window(cx, |ws, window, cx| ws.open_updates_page(window, cx));
         });
         cx.on_action(|_: &OpenSettings, cx| {
             workspace::with_active_or_new_window(cx, |ws, window, cx| {
