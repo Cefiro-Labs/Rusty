@@ -22,16 +22,16 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Tag de la release (ej. v0.1.0; vacío usa Cargo.toml)"
+        description: "Release tag (e.g. v0.1.0; empty uses Cargo.toml)"
         required: false
         type: string
       prerelease:
-        description: "Marcar como pre-release"
+        description: "Mark as pre-release"
         required: false
         default: false
         type: boolean
       draft:
-        description: "Crear como borrador (draft)"
+        description: "Create as draft"
         required: false
         default: false
         type: boolean
@@ -41,7 +41,7 @@ permissions:
 
 jobs:
   vm-image:
-    name: Compilar y probar micro-VM Linux
+    name: Build and test the Linux micro-VM
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     defaults:
@@ -51,30 +51,30 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Instalar dependencias de la VM
+      - name: Install VM dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq gcc-aarch64-linux-gnu make flex bison bc libssl-dev \
             erofs-utils busybox-static qemu-system-arm linux-source-6.8.0
           rustup target add aarch64-unknown-linux-musl
 
-      - name: Tests del agente y de cefiro-terminal-vmm
+      - name: Agent and cefiro-terminal-vmm tests
         run: cargo test
 
-      - name: Construir kernel y rootfs
+      - name: Build kernel and rootfs
         # SOURCES_DIR: the corresponding source (kernel tarball and Ubuntu source
         # packages) of everything in the image, published with the release.
         env:
           SOURCES_DIR: ${{ github.workspace }}/vm/out/sources
         run: image/build-all.sh
 
-      - name: Imagen de prueba (ocserv) y test e2e en QEMU
+      - name: Test image (ocserv) and e2e test on QEMU
         run: |
           AGENT=target/aarch64-unknown-linux-musl/release/cefiro-terminal-vm-agent OUT=out NAME=rootfs-test.erofs \
             EXTRA_PACKAGES=ocserv image/build-rootfs.sh
           OUT=out image/test-e2e.py
 
-      - name: Subir imagen de la VM para empaquetar en macOS
+      - name: Upload the VM image to bundle on macOS
         uses: actions/upload-artifact@v5
         with:
           name: cefiro-terminal-vm-image
@@ -89,10 +89,10 @@ jobs:
             vm/out/rootfs-packages.txt
             vm/out/rootfs-sources.txt
 
-      - name: Empaquetar fuentes de la VM
+      - name: Package the VM sources
         run: tar -cf out/cefiro-terminal-vm-sources.tar -C out sources
 
-      - name: Subir fuentes de la VM
+      - name: Upload the VM sources
         uses: actions/upload-artifact@v5
         with:
           name: cefiro-terminal-vm-sources
@@ -101,7 +101,7 @@ jobs:
           path: vm/out/cefiro-terminal-vm-sources.tar
 
   release:
-    name: Compilar Cefiro Terminal.app y generar DMG
+    name: Build Cefiro Terminal.app and generate DMG
     needs: [vm-image]
     runs-on: macos-15
     timeout-minutes: 45
@@ -111,7 +111,7 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Resolver versión y tag
+      - name: Resolve version and tag
         id: meta
         run: |
           CARGO_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
@@ -119,7 +119,7 @@ jobs:
             TAG="${GITHUB_REF_NAME}"
             VERSION="${TAG#v}"
             if [ "$VERSION" != "$CARGO_VERSION" ]; then
-              echo "::error::El tag $TAG no coincide con Cargo.toml ($CARGO_VERSION)."
+              echo "::error::Tag $TAG does not match Cargo.toml ($CARGO_VERSION)."
               exit 1
             fi
             if printf '%s' "$TAG" | grep -q '-'; then
@@ -139,7 +139,7 @@ jobs:
           fi
 
           if [ "$TAG" != "v$CARGO_VERSION" ]; then
-            echo "::error::La etiqueta debe coincidir con la versión de Cargo."
+            echo "::error::The tag must match the Cargo version."
             exit 1
           fi
           ARCH=$(uname -m)
@@ -154,19 +154,19 @@ jobs:
           } >> "$GITHUB_OUTPUT"
           echo "Release: $TAG (v$VERSION, $ARCH)"
 
-      - name: Instalar Rust stable
+      - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Caché de Cargo
+      - name: Cargo cache
         uses: Swatinem/rust-cache@v2
 
-      - name: Caché de libghostty-vt
+      - name: libghostty-vt cache
         uses: actions/cache@v4
         with:
           path: ~/Library/Caches/Cefiro Terminal
           key: libghostty-vt-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('build.rs') }}
 
-      - name: Configurar certificado Apple Developer ID (opcional)
+      - name: Set up Apple Developer ID certificate (optional)
         id: signing
         env:
           APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
@@ -189,33 +189,33 @@ jobs:
 
             echo "sign_identity=$APPLE_SIGNING_IDENTITY" >> "$GITHUB_OUTPUT"
             echo "signed=true" >> "$GITHUB_OUTPUT"
-            echo "Certificado Developer ID configurado."
+            echo "Developer ID certificate configured."
           else
             echo "sign_identity=-" >> "$GITHUB_OUTPUT"
             echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "Sin secrets de Developer ID: se usará firma ad-hoc."
+            echo "No Developer ID secrets: ad-hoc signing will be used."
           fi
 
-      - name: Descargar imagen de la VM y gvproxy
+      - name: Download the VM image and gvproxy
         run: |
           chmod +x vm/image/fetch-gvproxy.sh
 
-      - name: Descargar artefacto de la VM
+      - name: Download the VM artifact
         uses: actions/download-artifact@v5
         with:
           name: cefiro-terminal-vm-image
           path: vm/out
 
-      - name: Descargar fuentes de la VM
+      - name: Download the VM sources
         uses: actions/download-artifact@v5
         with:
           name: cefiro-terminal-vm-sources
           path: dist
 
-      - name: Descargar gvproxy verificado
+      - name: Download verified gvproxy
         run: OUT=vm/out vm/image/fetch-gvproxy.sh
 
-      - name: Compilar Cefiro Terminal.app y generar DMG
+      - name: Build Cefiro Terminal.app and generate DMG
         env:
           APP_VERSION: ${{ steps.meta.outputs.version }}
           APP_ARCH: ${{ steps.meta.outputs.arch }}
@@ -239,7 +239,7 @@ jobs:
           test -s "$APP/Contents/Resources/CefiroTerminal.icns"
           test -s "dist/Cefiro-Terminal-$APP_VERSION-$APP_ARCH.dmg"
 
-      - name: Notarizar DMG con Apple (opcional)
+      - name: Notarize DMG with Apple (optional)
         id: notarize
         env:
           SIGNED: ${{ steps.signing.outputs.signed }}
@@ -259,13 +259,13 @@ jobs:
             # Recompute SHA-256 after stapling modifies the DMG.
             (cd dist && shasum -a 256 "$(basename "$DMG_PATH")" > "$(basename "$DMG_PATH").sha256")
             echo "notarized=true" >> "$GITHUB_OUTPUT"
-            echo "DMG notarizado y grapado correctamente."
+            echo "DMG notarized and stapled successfully."
           else
             echo "notarized=false" >> "$GITHUB_OUTPUT"
-            echo "Notarización omitida (sin credenciales de Apple o firma ad-hoc)."
+            echo "Notarization skipped (no Apple credentials or ad-hoc signing)."
           fi
 
-      - name: Limpiar llavero temporal
+      - name: Clean up temporary keychain
         if: always()
         run: |
           rm -f "$RUNNER_TEMP/certificate.p12"
@@ -273,7 +273,7 @@ jobs:
             security delete-keychain "$RUNNER_TEMP/app-signing.keychain-db" || true
           fi
 
-      - name: Generar release notes
+      - name: Generate release notes
         env:
           DMG_PATH: ${{ steps.meta.outputs.dmg_path }}
           NOTARIZED: ${{ steps.notarize.outputs.notarized }}
@@ -282,7 +282,7 @@ jobs:
           scripts/release-notes.sh "${{ steps.meta.outputs.tag }}" > dist/RELEASE_NOTES.md
           cat dist/RELEASE_NOTES.md
 
-      - name: Subir artefactos del workflow
+      - name: Upload workflow artifacts
         uses: actions/upload-artifact@v5
         with:
           name: cefiro-terminal-macos-${{ steps.meta.outputs.version }}-${{ steps.meta.outputs.arch }}
@@ -291,7 +291,7 @@ jobs:
             ${{ steps.meta.outputs.dmg_path }}.sha256
             dist/RELEASE_NOTES.md
 
-      - name: Publicar GitHub Release
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ steps.meta.outputs.tag }}
@@ -305,7 +305,7 @@ jobs:
           mv dist/cefiro-terminal-vm-sources.tar "$SOURCES"
           if gh release view "$TAG" >/dev/null 2>&1; then
             if [ "$(gh release view "$TAG" --json isDraft --jq .isDraft)" != true ]; then
-              echo "::error::La versión $TAG ya está publicada."
+              echo "::error::Version $TAG is already published."
               exit 1
             fi
             gh release upload "$TAG" "$DMG_PATH" "${DMG_PATH}.sha256" "$SOURCES" --clobber

@@ -1,5 +1,5 @@
 # CLAUDE.md
 
-Las instrucciones de este repositorio están en AGENTS.md:
+The instructions for this repository are in AGENTS.md:
 
 @AGENTS.md

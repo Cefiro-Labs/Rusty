@@ -36,21 +36,21 @@ fi
 
 cat <<EOF
 
-### Descarga e instalación (macOS)
+### Download and install (macOS)
 
-1. Descarga **\`$(basename "$DMG_PATH")\`** desde la sección **Assets** de esta release y ábrelo.
-2. Arrastra **Cefiro Terminal.app** a **Aplicaciones**.
+1. Download **\`$(basename "$DMG_PATH")\`** from the **Assets** section of this release and open it.
+2. Drag **Cefiro Terminal.app** to **Applications**.
 
-> **Requisitos:** macOS 13 o posterior (Apple Silicon para los gateways VPN en micro-VM).
+> **Requirements:** macOS 13 or later (Apple Silicon for the VPN gateways in a micro-VM).
 EOF
 
 if [ "$NOTARIZED" = "true" ]; then
   cat <<'EOF'
-> **Firma:** Firmada y notarizada con Apple Developer ID.
+> **Signature:** Signed and notarized with Apple Developer ID.
 EOF
 else
   cat <<'EOF'
-> **Sin notarización de Apple.** Comprueba la procedencia y la suma SHA-256 del archivo antes de abrirlo.
+> **Not notarized by Apple.** Check the file's origin and its SHA-256 checksum before opening it.
 EOF
 fi
 
@@ -58,7 +58,7 @@ if [ -f "${DMG_PATH}.sha256" ]; then
   SHA_LINE=$(cat "${DMG_PATH}.sha256")
   cat <<EOF
 
-### Verificación (SHA-256)
+### Verification (SHA-256)
 
 \`\`\`
 ${SHA_LINE}
@@ -68,7 +68,7 @@ elif [ -f "$DMG_PATH" ]; then
   SHA_LINE=$(cd "$(dirname "$DMG_PATH")" && shasum -a 256 "$(basename "$DMG_PATH")")
   cat <<EOF
 
-### Verificación (SHA-256)
+### Verification (SHA-256)
 
 \`\`\`
 ${SHA_LINE}
@@ -79,13 +79,13 @@ fi
 if [ -n "$VM_VERSION" ]; then
   cat <<EOF
 
-- **Micro-VM de gateways incluida en la app:** \`v${VM_VERSION}\` (con \`gvproxy\`, lista para usar sin descargas adicionales)
+- **Gateway micro-VM included in the app:** \`v${VM_VERSION}\` (with \`gvproxy\`, ready to use with no extra downloads)
 EOF
 fi
 
 if [ ! -f "$CUSTOM_NOTES" ]; then
   echo ""
-  echo "### Cambios"
+  echo "### Changes"
   echo ""
 
   if [ -n "$PREV_TAG" ]; then
@@ -93,11 +93,11 @@ if [ ! -f "$CUSTOM_NOTES" ]; then
     if [ -n "$CHANGES" ]; then
       printf '%s\n' "$CHANGES"
     else
-      echo "- Sin cambios de código desde \`${PREV_TAG}\`."
+      echo "- No code changes since \`${PREV_TAG}\`."
     fi
     if [ -n "$REPO" ]; then
       echo ""
-      echo "**Comparación completa:** https://github.com/${REPO}/compare/${PREV_TAG}...${TAG}"
+      echo "**Full comparison:** https://github.com/${REPO}/compare/${PREV_TAG}...${TAG}"
     fi
   else
     TOTAL=$(git rev-list --count --no-merges HEAD)
@@ -105,7 +105,7 @@ if [ ! -f "$CUSTOM_NOTES" ]; then
     echo ""
     if [ "$TOTAL" -gt 40 ]; then
       echo ""
-      echo "_Mostrando los últimos 40 commits de ${TOTAL} en esta primera release._"
+      echo "_Showing the last 40 of ${TOTAL} commits in this first release._"
     fi
   fi
 fi

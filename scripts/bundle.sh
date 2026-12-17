@@ -49,7 +49,7 @@ if [ -f "$VM_DIR/Image" ] && [ -f "$VM_DIR/rootfs.erofs" ]; then
       if [ -f "$VM_DIR/$f" ]; then cp "$VM_DIR/$f" "$LICENSES/vm/"; fi
     done
   elif [ "${REQUIRE_VM_IMAGE:-0}" = "1" ]; then
-    echo "Error: faltan las licencias de la VM en $VM_DIR/licenses (REQUIRE_VM_IMAGE=1)" >&2
+    echo "Error: the VM licenses are missing from $VM_DIR/licenses (REQUIRE_VM_IMAGE=1)" >&2
     exit 1
   fi
 elif [ "${REQUIRE_VM_IMAGE:-0}" = "1" ]; then
@@ -157,7 +157,7 @@ fi
 
 codesign --verify --deep --strict "$APP"
 codesign -d --entitlements - --xml "$APP" 2>/dev/null | grep -q com.apple.security.virtualization || {
-  echo "Error: $APP no quedó firmada con com.apple.security.virtualization" >&2
+  echo "Error: $APP was not signed with com.apple.security.virtualization" >&2
   exit 1
 }
 echo "Listo: $APP (v$VERSION, firma: $SIGN_IDENTITY, vm incluida: $BUNDLED_VM, gvproxy: $BUNDLED_GVPROXY)"

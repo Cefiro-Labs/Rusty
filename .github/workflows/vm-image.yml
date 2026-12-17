@@ -1,7 +1,7 @@
 # Builds and tests the gateway micro-VM image (vm/) in CI when vm/ changes.
 # Production images are built and bundled directly inside Cefiro Terminal.app by
 # `.github/workflows/release.yml` (no separate vm-v* GitHub releases).
-name: VM de gateways
+name: Gateway VM
 
 on:
   push:
@@ -22,21 +22,21 @@ jobs:
         working-directory: vm
     steps:
       - uses: actions/checkout@v5
-      - name: Dependencias
+      - name: Dependencies
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq gcc-aarch64-linux-gnu make flex bison bc libssl-dev \
             erofs-utils busybox-static qemu-system-arm linux-source-6.8.0
           rustup target add aarch64-unknown-linux-musl
-      - name: Tests del agente y de cefiro-terminal-vmm
+      - name: Agent and cefiro-terminal-vmm tests
         run: cargo test
-      - name: Construir la imagen
+      - name: Build the image
         run: image/build-all.sh
-      - name: Imagen de prueba con los servidores VPN (ocserv)
+      - name: Test image with the VPN servers (ocserv)
         run: |
           AGENT=target/aarch64-unknown-linux-musl/release/cefiro-terminal-vm-agent OUT=out NAME=rootfs-test.erofs \
             EXTRA_PACKAGES=ocserv image/build-rootfs.sh
-      - name: Prueba e2e en QEMU (WireGuard, openconnect con OTP, IPsec, kill switch, varios gateways)
+      - name: e2e test on QEMU (WireGuard, openconnect with OTP, IPsec, kill switch, multiple gateways)
         run: OUT=out image/test-e2e.py
       - uses: actions/upload-artifact@v5
         with:
