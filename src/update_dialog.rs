@@ -1,5 +1,5 @@
-//! The Software Update sheet (Rusty › Check for Updates…, the header's
-//! Update button, Settings › Updates): what [`crate::updater`] found, with
+//! The Software Update sheet (the header's Update button, Settings ›
+//! Updates › View Update…): what [`crate::updater`] found, with
 //! its release notes, the download's progress and the way to install it:
 //! restart to update ([`crate::workspace::restart_to_update`]) or, when this
 //! copy can't replace itself, get it from GitHub; once installed, if Rusty

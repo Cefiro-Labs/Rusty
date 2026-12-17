@@ -18,9 +18,10 @@ Rusty se actualiza solo desde las [releases de GitHub](https://github.com/Cefiro
 
 - **Comprueba** si hay una versión nueva unos segundos después de abrirse y cada 6 horas (si
   falla, sin conexión o con GitHub limitando peticiones, lo reintenta a los 30 minutos), o
-  cuando se pide en **Rusty › Buscar actualizaciones…** o **Ajustes › Actualizaciones ›
-  Comprobar ahora**. Si al pedirlo hay abierto un editor (perfil, carpeta, gateway…), la hoja
-  de actualización se abre al cerrarlo. Solo se ofrecen versiones con imagen para la
+  cuando se pide con **Ajustes › Actualizaciones › Comprobar ahora**, que muestra el resultado
+  en esa misma página, o con **Rusty › Buscar actualizaciones…**, que abre esa página y pulsa
+  **Comprobar ahora** (si hay abierto un editor —perfil, carpeta, gateway…—, Ajustes se abre al
+  cerrarlo). Solo se ofrecen versiones con imagen para la
   arquitectura del Mac (`Rusty-<versión>-arm64.dmg` en Apple Silicon); las preliminares (betas,
   RC), solo si se activan. Al desactivarlas con una preliminar en oferta, se retira (se detiene
   su descarga) y se vuelve a buscar.
