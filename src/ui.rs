@@ -17,6 +17,11 @@ pub fn icon(name: &'static str, size_px: f32, color: Hsla) -> Svg {
         .text_color(color)
 }
 
+/// Full-color Rusty app icon, drawn as an image (not `svg()`) so GPUI keeps its colors and gradients.
+pub fn rusty_icon(size_px: f32) -> Img {
+    img("icons/rusty.svg").size(px(size_px)).flex_none()
+}
+
 /// Crisp monospace keycap badge (e.g. `⌘T`, `⌘P`).
 pub fn kbd(label: impl Into<SharedString>) -> Div {
     let t = theme();

@@ -1,5 +1,5 @@
-//! Embedded monochrome 16x16 vector icons (Lucide-inspired, 1.5px stroke),
-//! served via GPUI's `AssetSource` and tinted automatically by `text_color`.
+//! Embedded SVG assets for GPUI: the full-color app icon and monochrome
+//! 16x16 interface icons tinted by `text_color`.
 
 use std::borrow::Cow;
 
@@ -18,6 +18,7 @@ macro_rules! svg_icon {
     };
 }
 
+#[rustfmt::skip] // Keep the SVG table at one entry per line.
 fn icon_bytes(path: &str) -> Option<&'static [u8]> {
     Some(match path {
         "icons/sidebar.svg" => svg_icon!(r#"<rect x="2" y="2.5" width="12" height="11" rx="2"/><line x1="6" y1="2.5" x2="6" y2="13.5"/>"#),
@@ -75,7 +76,7 @@ fn icon_bytes(path: &str) -> Option<&'static [u8]> {
         "icons/split-down.svg" => svg_icon!(r#"<rect x="1.5" y="2" width="13" height="12" rx="2"/><line x1="1.5" y1="8" x2="14.5" y2="8"/>"#),
         "icons/equalize.svg" => svg_icon!(r#"<rect x="1.5" y="2" width="13" height="12" rx="2"/><line x1="6" y1="2" x2="6" y2="14"/><line x1="10" y1="2" x2="10" y2="14"/>"#),
         "icons/arrow-right.svg" => svg_icon!(r#"<line x1="3.5" y1="8" x2="12.5" y2="8"/><polyline points="8.5 4 12.5 8 8.5 12"/>"#),
-        "icons/rusty-mark.svg" => br#"<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none"><rect x="2.25" y="3.25" width="19.5" height="17.5" rx="3.5" stroke="black" stroke-width="1.75"/><path d="M7.2 8.7L11.4 12L7.2 15.3" stroke="black" stroke-width="2" stroke-linecap="square" stroke-linejoin="miter"/><rect x="12.6" y="13.8" width="4.7" height="2.1" rx="0.4" fill="black"/></svg>"#,
+        "icons/rusty.svg" => include_bytes!("../assets/icon.svg"),
         _ => return None,
     })
 }

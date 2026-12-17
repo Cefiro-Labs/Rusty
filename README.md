@@ -1,6 +1,5 @@
-<h1>
-<p align="center">
-  <img src="assets/icon.svg" alt="Logo de Rusty" width="128">
+<h1 align="center">
+  <img src="assets/icon.svg" alt="Cangrejo de Rusty con el símbolo del terminal" width="128" height="128">
   <br>Rusty
 </h1>
 <p align="center">

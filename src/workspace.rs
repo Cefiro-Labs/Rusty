@@ -4270,7 +4270,7 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .child(crate::ui::icon("rusty-mark", 26., to_hsla(t.accent)))
+                            .child(crate::ui::rusty_icon(40.))
                             .child(
                                 div()
                                     .text_size(px(17.))

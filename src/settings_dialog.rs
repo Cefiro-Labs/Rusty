@@ -1626,7 +1626,7 @@ impl SettingsDialog {
                     .flex()
                     .items_center()
                     .gap(px(12.))
-                    .child(ui::icon("rusty-mark", 26., to_hsla(t.accent)))
+                    .child(ui::rusty_icon(40.))
                     .child(
                         div()
                             .flex_1()
@@ -2239,7 +2239,7 @@ impl Render for SettingsDialog {
                                     .flex()
                                     .items_center()
                                     .gap(px(7.))
-                                    .child(ui::icon("rusty-mark", 14., to_hsla(t.accent)))
+                                    .child(ui::rusty_icon(22.))
                                     .child(
                                         div()
                                             .font_family(crate::theme::mono_font())
