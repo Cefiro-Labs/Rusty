@@ -45,11 +45,11 @@ Download the `.dmg` from the [latest release](https://github.com/Cefiro-Labs/cef
 and drag **Cefiro Terminal.app** to Applications. Requires macOS 13 or later on Apple silicon.
 The app checks GitHub for updates.
 
-If you tried Rusty, install Cefiro Terminal separately. Your Rusty profiles and passwords stay where they were. [Details of the change](docs/releases/v0.4.0.md) (in Spanish).
+If you tried Rusty, install Cefiro Terminal separately. Your Rusty profiles and passwords stay where they were. [Details of the change](docs/releases/v0.4.0.md).
 
 ## Manual
 
-The [manual](docs/manual.md) (in Spanish) covers every feature in detail: shortcuts, profiles
+The [manual](docs/manual.md) covers every feature in detail: shortcuts, profiles
 and folders, gateways and VPNs, each protocol, SFTP and settings.
 
 ## Building
@@ -67,4 +67,4 @@ micro-VM is described in [vm/README.md](vm/README.md).
 
 Cefiro Terminal is distributed under the [Apache License 2.0](LICENSE). The micro-VM includes
 software under other licenses (the GPL-2.0 Linux kernel and Ubuntu packages); its source code
-is published with each release. More details in the [manual](docs/manual.md#licencia).
+is published with each release. More details in the [manual](docs/manual.md#license).

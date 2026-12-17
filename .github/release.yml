@@ -3,14 +3,14 @@ changelog:
     labels:
       - ignore-for-release
   categories:
-    - title: Novedades
+    - title: "What's new"
       labels:
         - enhancement
         - feature
-    - title: Correcciones
+    - title: Fixes
       labels:
         - bug
         - fix
-    - title: Otros cambios
+    - title: Other changes
       labels:
         - "*"
