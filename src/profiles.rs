@@ -1,5 +1,6 @@
 //! Connection profiles, folders and gateways, stored in ~/.config/rusty/profiles.toml.
-//! Seven kinds: local shell, SSH, Telnet, serial port, VNC, RDP and Proxmox VE.
+//! Eight kinds: local shell, SSH, Telnet, serial port, VNC, RDP, Proxmox VE and
+//! TrueNAS.
 //!
 //! Folders and gateways are both containers: profiles, folders and gateways
 //! hang from either. A connection goes out through the nearest gateway above
@@ -200,6 +201,39 @@ pub enum ProfileKind {
         #[serde(default)]
         vnc_options: crate::vnc_client::VncOptions,
     },
+    TrueNas {
+        #[serde(default)]
+        mode: crate::truenas::TrueNasMode,
+        #[serde(default, skip_serializing_if = "is_empty")]
+        host: String,
+        #[serde(default = "default_truenas_port")]
+        port: u16,
+        /// Optional saved TrueNAS Server profile id to inherit host, credentials, Keychain and gateway from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        server_id: Option<String>,
+        #[serde(default)]
+        resource: crate::truenas::ResourceKind,
+        /// Name of the VM, container or app (empty for the system shell).
+        #[serde(default, skip_serializing_if = "is_empty")]
+        machine: String,
+        /// App container (Compose service); empty = the app's first one.
+        #[serde(default, skip_serializing_if = "is_empty")]
+        service: String,
+        #[serde(default)]
+        console: crate::truenas::ConsoleKind,
+        /// Automatically start a stopped VM, container or app when connecting directly.
+        #[serde(default, skip_serializing_if = "is_false")]
+        auto_start: bool,
+        #[serde(default)]
+        auth: crate::truenas::TrueNasAuth,
+        /// TrueNAS user (`truenas_admin`, `root`…); also the owner of an API key.
+        #[serde(default, skip_serializing_if = "is_empty")]
+        user: String,
+        #[serde(default)]
+        save_password: bool,
+        #[serde(default)]
+        vnc_options: crate::vnc_client::VncOptions,
+    },
 }
 
 fn default_vnc_port() -> u16 {
@@ -211,6 +245,9 @@ fn default_rdp_port() -> u16 {
 fn default_proxmox_port() -> u16 {
     crate::proxmox::DEFAULT_PORT
 }
+fn default_truenas_port() -> u16 {
+    crate::truenas::DEFAULT_PORT
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KindTag {
@@ -221,10 +258,11 @@ pub enum KindTag {
     Vnc,
     Rdp,
     Proxmox,
+    TrueNas,
 }
 
 impl KindTag {
-    pub const ALL: [KindTag; 7] = [
+    pub const ALL: [KindTag; 8] = [
         KindTag::Local,
         KindTag::Ssh,
         KindTag::Telnet,
@@ -232,6 +270,7 @@ impl KindTag {
         KindTag::Vnc,
         KindTag::Rdp,
         KindTag::Proxmox,
+        KindTag::TrueNas,
     ];
 
     pub fn label(self) -> &'static str {
@@ -243,6 +282,7 @@ impl KindTag {
             KindTag::Vnc => "VNC",
             KindTag::Rdp => "RDP",
             KindTag::Proxmox => "Proxmox",
+            KindTag::TrueNas => "TrueNAS",
         }
     }
 
@@ -250,7 +290,7 @@ impl KindTag {
     pub fn uses_gateway(self) -> bool {
         matches!(
             self,
-            KindTag::Ssh | KindTag::Telnet | KindTag::Vnc | KindTag::Rdp | KindTag::Proxmox
+            KindTag::Ssh | KindTag::Telnet | KindTag::Vnc | KindTag::Rdp | KindTag::Proxmox | KindTag::TrueNas
         )
     }
 
@@ -264,6 +304,7 @@ impl KindTag {
             KindTag::Vnc => "monitor",
             KindTag::Rdp => "remote-desktop",
             KindTag::Proxmox => "proxmox",
+            KindTag::TrueNas => "truenas",
         }
     }
 }
@@ -278,6 +319,7 @@ impl ProfileKind {
             ProfileKind::Vnc { .. } => KindTag::Vnc,
             ProfileKind::Rdp { .. } => KindTag::Rdp,
             ProfileKind::Proxmox { .. } => KindTag::Proxmox,
+            ProfileKind::TrueNas { .. } => KindTag::TrueNas,
         }
     }
 }
@@ -379,6 +421,8 @@ pub enum Launch {
     Vnc(crate::vnc_client::VncTarget),
     Rdp(crate::rdp_client::RdpTarget),
     Proxmox(crate::proxmox::ProxmoxTarget),
+    #[serde(rename = "truenas")]
+    TrueNas(crate::truenas::TrueNasTarget),
 }
 
 impl Launch {
@@ -395,6 +439,7 @@ impl Launch {
             Launch::Vnc(_) => KindTag::Vnc,
             Launch::Rdp(_) => KindTag::Rdp,
             Launch::Proxmox(_) => KindTag::Proxmox,
+            Launch::TrueNas(_) => KindTag::TrueNas,
         }
     }
 
@@ -406,6 +451,7 @@ impl Launch {
             Launch::Vnc(t) => t.gateway.as_ref(),
             Launch::Rdp(t) => t.gateway.as_ref(),
             Launch::Proxmox(t) => t.gateway.as_ref(),
+            Launch::TrueNas(t) => t.gateway.as_ref(),
             Launch::Local(_) | Launch::Serial { .. } => None,
         }
     }
@@ -418,6 +464,7 @@ impl Launch {
             Launch::Vnc(t) => t.gateway = gw,
             Launch::Rdp(t) => t.gateway = gw,
             Launch::Proxmox(t) => t.gateway = gw,
+            Launch::TrueNas(t) => t.gateway = gw,
             Launch::Local(_) | Launch::Serial { .. } => {}
         }
     }
@@ -436,6 +483,7 @@ impl Launch {
             Launch::Vnc(t) => t.label(),
             Launch::Rdp(t) => t.label(),
             Launch::Proxmox(t) => t.label(),
+            Launch::TrueNas(t) => t.label(),
         }
     }
 }
@@ -465,6 +513,7 @@ impl Launch {
     /// Where it connects, for the status bar, tooltips and dialogs: SSH
     /// `user@host[:port]`, Telnet `host[:port]`, serial `device · baud`,
     /// VNC/RDP `[user@]host[:port]`, Proxmox `host[:port]` plus ` · node/VMID`
+    /// for a machine, TrueNAS `host[:port]` plus ` · vm/name` (`ct/`, `app/`)
     /// for a machine, local the shell. Usual ports are left out.
     pub fn address(&self) -> String {
         match self {
@@ -492,6 +541,14 @@ impl Launch {
                     }
                 };
                 match machine {
+                    Some(m) if t.host.is_empty() => m,
+                    Some(m) => format!("{server} · {m}"),
+                    None => server,
+                }
+            }
+            Launch::TrueNas(t) => {
+                let server = host_port(&t.host, t.port, crate::truenas::DEFAULT_PORT);
+                match t.machine_path() {
                     Some(m) if t.host.is_empty() => m,
                     Some(m) => format!("{server} · {m}"),
                     None => server,
@@ -679,6 +736,34 @@ impl Profile {
                     _ => format!("pve {host}{p} · {con}"),
                 }
             }
+            ProfileKind::TrueNas {
+                mode,
+                host,
+                port,
+                resource,
+                machine,
+                service,
+                console,
+                ..
+            } => {
+                let p = if *port == crate::truenas::DEFAULT_PORT {
+                    String::new()
+                } else {
+                    format!(":{port}")
+                };
+                if *mode == crate::truenas::TrueNasMode::Server {
+                    return format!("truenas {host}{p}");
+                }
+                let path = crate::truenas::machine_path(*resource, machine, service);
+                match (resource, path) {
+                    (crate::truenas::ResourceKind::Vm, Some(path)) => {
+                        format!("truenas {path} · {}", console.short())
+                    }
+                    (_, Some(path)) => format!("truenas {path}"),
+                    (_, None) if host.is_empty() => format!("truenas · {}", tr!("shell")),
+                    (_, None) => format!("truenas {host}{p} · {}", tr!("shell")),
+                }
+            }
         }
     }
 
@@ -826,6 +911,41 @@ impl Profile {
                 vnc_options: vnc_options.clone(),
                 gateway: None,
             }),
+            ProfileKind::TrueNas {
+                mode,
+                host,
+                port,
+                server_id,
+                resource,
+                machine,
+                service,
+                console,
+                auto_start,
+                auth,
+                user,
+                save_password,
+                vnc_options,
+            } => Launch::TrueNas(crate::truenas::TrueNasTarget {
+                mode: *mode,
+                host: host.clone(),
+                port: *port,
+                server_id: if *mode == crate::truenas::TrueNasMode::Server {
+                    Some(self.id.clone())
+                } else {
+                    server_id.clone()
+                },
+                resource: *resource,
+                machine: machine.clone(),
+                service: service.clone(),
+                console: *console,
+                auto_start: *auto_start,
+                auth: *auth,
+                user: user.clone(),
+                keychain_id: save_password.then(|| self.id.clone()),
+                name: Some(self.name.clone()),
+                vnc_options: vnc_options.clone(),
+                gateway: None,
+            }),
         }
     }
 }
@@ -910,6 +1030,24 @@ pub(crate) fn atomic_write_private(path: &std::path::Path, content: &str) -> Res
 
 pub fn path() -> PathBuf {
     dirs::home_dir().unwrap_or_default().join(".config/rusty/profiles.toml")
+}
+
+/// A secret typed in a server dashboard (Proxmox, TrueNAS) with “Save in
+/// the macOS Keychain”, once it signed in: store it under `keychain_id`, and
+/// mark the saved profile `profile_id` as keeping it, so the next launch
+/// reads it and the profile editor doesn't drop it. `Ok(true)` when the
+/// profiles changed.
+pub fn keep_server_secret(keychain_id: &str, profile_id: Option<&str>, secret: &str) -> Result<bool, String> {
+    crate::keychain::try_set(keychain_id, secret)?;
+    let Some(pid) = profile_id else {
+        return Ok(false);
+    };
+    let mut store = Store::load()?;
+    if !store.enable_save_password(pid) {
+        return Ok(false);
+    }
+    store.save()?;
+    Ok(true)
 }
 
 impl Store {
@@ -1046,8 +1184,80 @@ impl Store {
         }
     }
 
+    /// Saved TrueNAS Server profiles (for Machine profile linking).
+    pub fn truenas_servers(&self) -> Vec<Profile> {
+        self.profiles
+            .iter()
+            .filter(|p| {
+                matches!(
+                    p.kind,
+                    ProfileKind::TrueNas {
+                        mode: crate::truenas::TrueNasMode::Server,
+                        ..
+                    }
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Mark a Proxmox or TrueNAS profile as keeping its secret in the
+    /// Keychain; whether it changed.
+    pub fn enable_save_password(&mut self, id: &str) -> bool {
+        let Some(p) = self.profiles.iter_mut().find(|p| p.id == id) else {
+            return false;
+        };
+        match &mut p.kind {
+            ProfileKind::Proxmox { save_password, .. } | ProfileKind::TrueNas { save_password, .. }
+                if !*save_password =>
+            {
+                *save_password = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Before deleting a TrueNAS Server profile, detach the Machine profiles
+    /// linked to it by copying its host/port/auth/user inline so they keep working.
+    pub fn detach_truenas_machines(&mut self, server_id: &str) {
+        let srv_info = self
+            .profiles
+            .iter()
+            .find(|p| p.id == server_id)
+            .and_then(|p| match &p.kind {
+                ProfileKind::TrueNas {
+                    host, port, auth, user, ..
+                } => Some((host.clone(), *port, *auth, user.clone())),
+                _ => None,
+            });
+        let Some((shost, sport, sauth, suser)) = srv_info else {
+            return;
+        };
+        for p in &mut self.profiles {
+            if let ProfileKind::TrueNas {
+                server_id: sid,
+                host,
+                port,
+                auth,
+                user,
+                ..
+            } = &mut p.kind
+                && sid.as_deref() == Some(server_id)
+            {
+                *sid = None;
+                if host.is_empty() {
+                    *host = shost.clone();
+                    *port = sport;
+                    *auth = sauth;
+                    *user = suser.clone();
+                }
+            }
+        }
+    }
+
     /// How a profile opens, with the gateways it hangs from (and resolving any
-    /// linked Proxmox Server/Cluster profile).
+    /// linked Proxmox Server/Cluster or TrueNAS Server profile).
     pub fn launch(&self, p: &Profile, ssh: &SshConfig) -> Launch {
         let mut l = p.launch(ssh);
         let mut inherited_group: Option<&str> = None;
@@ -1068,6 +1278,26 @@ impl Store {
             t.host = host.clone();
             t.port = *port;
             t.fallback_hosts = fallback_hosts.clone();
+            t.auth = *auth;
+            t.user = user.clone();
+            t.keychain_id = save_password.then(|| srv.id.clone());
+            inherited_group = srv.group.as_deref();
+        }
+        if let Launch::TrueNas(t) = &mut l
+            && t.mode == crate::truenas::TrueNasMode::Machine
+            && let Some(sid) = t.server_id.clone()
+            && let Some(srv) = self.profiles.iter().find(|x| x.id == sid)
+            && let ProfileKind::TrueNas {
+                host,
+                port,
+                auth,
+                user,
+                save_password,
+                ..
+            } = &srv.kind
+        {
+            t.host = host.clone();
+            t.port = *port;
             t.auth = *auth;
             t.user = user.clone();
             t.keychain_id = save_password.then(|| srv.id.clone());
@@ -1443,6 +1673,7 @@ impl Store {
 
     pub fn remove_profile(&mut self, id: &str) {
         self.detach_proxmox_machines(id);
+        self.detach_truenas_machines(id);
         self.profiles.retain(|p| p.id != id);
         crate::keychain::forget(id);
     }
@@ -2215,5 +2446,126 @@ save_password = true
         assert_eq!(lt.console, crate::proxmox::ConsoleKind::Novnc);
         assert_eq!(lt.vmid, Some(101));
         assert!(!lt.auto_start);
+    }
+
+    #[test]
+    fn truenas_profile_roundtrip_and_launch() {
+        use crate::truenas::{ConsoleKind, ResourceKind, TrueNasAuth, TrueNasMode};
+        let tn =
+            |mode, host: &str, server_id: Option<&str>, resource, machine: &str, service: &str| ProfileKind::TrueNas {
+                mode,
+                host: host.into(),
+                port: crate::truenas::DEFAULT_PORT,
+                server_id: server_id.map(String::from),
+                resource,
+                machine: machine.into(),
+                service: service.into(),
+                console: ConsoleKind::Auto,
+                auto_start: false,
+                auth: TrueNasAuth::ApiKey,
+                user: if server_id.is_some() {
+                    String::new()
+                } else {
+                    "truenas_admin".into()
+                },
+                save_password: server_id.is_none(),
+                vnc_options: Default::default(),
+            };
+        let profile = |id: &str, name: &str, kind| Profile {
+            id: id.into(),
+            name: name.into(),
+            group: None,
+            color: None,
+            login_script: Vec::new(),
+            terminal: Default::default(),
+            gateway: None,
+            kind,
+        };
+        let mut s = Store::default();
+        s.profiles.push(profile(
+            "tn-srv",
+            "NAS",
+            tn(TrueNasMode::Server, "nas.lan", None, ResourceKind::Vm, "", ""),
+        ));
+        s.profiles.push(profile(
+            "tn-vm",
+            "Ubuntu",
+            tn(TrueNasMode::Machine, "", Some("tn-srv"), ResourceKind::Vm, "ubuntu", ""),
+        ));
+        s.profiles.push(profile(
+            "tn-app",
+            "Immich",
+            tn(
+                TrueNasMode::Machine,
+                "",
+                Some("tn-srv"),
+                ResourceKind::App,
+                "immich",
+                "server",
+            ),
+        ));
+        let raw = toml::to_string_pretty(&s).unwrap();
+        assert!(raw.contains("type = \"truenas\""), "{raw}");
+        let back: Store = toml::from_str(&raw).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.truenas_servers().len(), 1);
+        assert_eq!(back.profiles[0].subtitle(), "truenas nas.lan");
+        assert_eq!(back.profiles[1].subtitle(), "truenas vm/ubuntu · auto");
+        assert_eq!(back.profiles[2].subtitle(), "truenas app/immich/server");
+        assert!(back.profiles[1].kind.tag().uses_gateway());
+
+        // A linked machine takes host, user and Keychain entry from its server.
+        let Launch::TrueNas(t) = back.launch(&back.profiles[1], &SshConfig::default()) else {
+            panic!("expected Launch::TrueNas");
+        };
+        assert_eq!((t.host.as_str(), t.port), ("nas.lan", 443));
+        assert_eq!(t.user, "truenas_admin");
+        assert_eq!(t.keychain_id.as_deref(), Some("tn-srv"));
+        assert_eq!((t.resource, t.machine.as_str()), (ResourceKind::Vm, "ubuntu"));
+        assert_eq!(t.label(), "Ubuntu");
+
+        // A secret the dashboard saved in the Keychain is kept from then on,
+        // by the server and the machines linked to it.
+        let mut off = back.clone();
+        if let ProfileKind::TrueNas { save_password, .. } = &mut off.profiles[0].kind {
+            *save_password = false;
+        }
+        let keychain = |st: &Store| match st.launch(&st.profiles[1], &SshConfig::default()) {
+            Launch::TrueNas(t) => t.keychain_id,
+            _ => panic!("expected Launch::TrueNas"),
+        };
+        assert_eq!(keychain(&off), None);
+        assert!(off.enable_save_password("tn-srv"));
+        assert!(!off.enable_save_password("tn-srv"));
+        assert!(!off.enable_save_password("missing"));
+        assert_eq!(keychain(&off).as_deref(), Some("tn-srv"));
+
+        // Deleting the server copies its connection into the machines.
+        let mut detached = back.clone();
+        detached.remove_profile("tn-srv");
+        let Launch::TrueNas(t2) = detached.launch(&detached.profiles[1], &SshConfig::default()) else {
+            panic!("expected Launch::TrueNas");
+        };
+        assert_eq!((t2.host.as_str(), t2.user.as_str()), ("nas.lan", "truenas_admin"));
+        assert_eq!((t2.server_id.as_deref(), t2.service.as_str()), (None, "server"));
+
+        // A minimal hand-written profile loads with the defaults.
+        let minimal = r#"
+[[profiles]]
+id = "m1"
+name = "Shell"
+type = "truenas"
+host = "10.0.0.5"
+resource = "host"
+"#;
+        let parsed: Store = toml::from_str(minimal).unwrap();
+        let Launch::TrueNas(m) = parsed.launch(&parsed.profiles[0], &SshConfig::default()) else {
+            panic!("expected Launch::TrueNas");
+        };
+        assert_eq!(
+            (m.mode, m.port, m.resource),
+            (TrueNasMode::Machine, 443, ResourceKind::Host)
+        );
+        assert_eq!(parsed.profiles[0].subtitle(), "truenas 10.0.0.5 · shell");
     }
 }

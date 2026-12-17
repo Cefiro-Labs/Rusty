@@ -1,7 +1,7 @@
 # Rusty
 
 Terminal nativa para macOS escrita en Rust (gpui + libghostty-vt + russh), con perfiles
-Local, SSH, Telnet, Serie, RDP, VNC y Proxmox VE, carpetas y SFTP.
+Local, SSH, Telnet, Serie, RDP, VNC, Proxmox VE y TrueNAS, carpetas y SFTP.
 
 ## Instalar
 
@@ -182,7 +182,7 @@ Rusty se actualiza solo desde las [releases de GitHub](https://github.com/Cefiro
   **el contenido de la pantalla e historial** (snapshots binarios de `libghostty-vt` en
   `~/.config/rusty/snapshots/`, los shells locales en su carpeta y las SSH reconectadas). Se
   desactiva en Ajustes.
-- Si una conexión SSH, Telnet, serie, RDP, VNC o Proxmox se cae (o no llega a conectar), el
+- Si una conexión SSH, Telnet, serie, RDP, VNC, Proxmox o TrueNAS se cae (o no llega a conectar), el
   panel no se cierra: una banda al pie explica el motivo y la ruta de gateways, y avisa si la
   causa es que su VPN está caída o que el gateway ya no existe. **Reconectar** y **Cerrar**
   funcionan también en modo solo lectura; con el teclado, **R** o **Intro** reconecta y **Esc**
@@ -249,7 +249,7 @@ La barra lateral muestra tus perfiles en carpetas (que pueden anidarse) y, apart
   izquierda solo aparecen las secciones que usa ese protocolo, cada una con un contador de los
   ajustes que no están por defecto. Bajo **Ubicación** se ve por dónde sale la conexión:
   directa desde este Mac, por su propio ProxyJump o proxy (SSH, en **Red**), o por la ruta de
-  gateways que hereda de su carpeta (o del servidor Proxmox vinculado).
+  gateways que hereda de su carpeta (o del servidor Proxmox o TrueNAS vinculado).
 - Si algo falla al guardar, el editor salta a su sección y al campo. El puerto va de 1 a
   65535. **Guardar y conectar** (**Guardar y abrir** en Local) guarda y abre la conexión.
 - El editor avisa si cierras con cambios sin guardar (Cancelar, ×, Esc o ⌘W).
@@ -262,6 +262,7 @@ La barra lateral muestra tus perfiles en carpetas (que pueden anidarse) y, apart
 | Serie | dispositivo (`/dev/cu.*`, detectados automáticamente), baudios; puerto y texto en sus secciones |
 | VNC / RDP | host, puerto, usuario, dominio (RDP), guardar contraseña; pantalla y control en sus secciones |
 | Proxmox VE | host, puerto (`8006`), token API o usuario+contraseña (2FA), nodo, recurso (QEMU/LXC/Nodo), VMID, consola (`noVNC` o `Terminal`) y botón **Detectar VMs compatibles…** |
+| TrueNAS | modo (Servidor o Máquina), servidor vinculado, host, puerto (`443`), clave API o usuario+contraseña (2FA), destino (VM, contenedor, app o shell del sistema) con su nombre (y el contenedor de una app), consola de la VM (`Auto`, `VNC` o `Serie`), arranque automático y botón **Elegir del servidor…** |
 
 Se guardan en `~/.config/rusty/profiles.toml`; los hosts del antiguo `config.toml` se
 importan la primera vez.
@@ -273,7 +274,7 @@ Mac: un proxy **SOCKS5** o **HTTP CONNECT** (`[usuario:clave@]host:puerto`), un
 **comando** que conecta su entrada y salida con el destino (`%h %p %r`, como
 `ProxyCommand`) o un **salto SSH** (alias de `~/.ssh/config`, `usuario@host[:puerto]` o una
 cadena `a,b`, como `ssh -J`). Sirve para SSH (también para el primer salto de ProxyJump y
-para SFTP), Telnet, VNC, RDP y Proxmox VE.
+para SFTP), Telnet, VNC, RDP, Proxmox VE y TrueNAS.
 
 - Un gateway es una carpeta más del árbol: **todo lo que cuelga de él sale por él**, sin
   elegir nada en el editor de la conexión. Clic derecho en un gateway › **Nueva conexión
@@ -303,8 +304,8 @@ para SFTP), Telnet, VNC, RDP y Proxmox VE.
   perfil pasa a colgar de ese gateway, y el gateway ocupa el lugar del primero que se mueve.
 - Las claves de los servidores alcanzados por un gateway se guardan aparte, porque la misma
   dirección puede ser otra máquina en la red de cada gateway: SSH en
-  `~/.config/rusty/known_hosts.d/<id>` y RDP en `rdp_known_hosts` con el prefijo
-  `gw/<id>/`. La primera conexión por un gateway vuelve a preguntar por la huella aunque el
+  `~/.config/rusty/known_hosts.d/<id>`, y RDP, Proxmox y TrueNAS en `rdp_known_hosts`,
+  `proxmox_known_hosts` y `truenas_known_hosts` con el prefijo `gw/<id>/`. La primera conexión por un gateway vuelve a preguntar por la huella aunque el
   servidor ya estuviera en `~/.ssh/known_hosts`. Las CA (`@cert-authority`) y las claves
   revocadas de `~/.ssh/known_hosts` siguen valiendo.
 - Si el perfil SSH tiene además su propio proxy o `ProxyCommand`, manda el gateway.
@@ -575,7 +576,55 @@ compatibles con gateways (VPN, salto SSH, proxy), en **dos modos**:
 - **Autenticación y TLS (TOFU)**: **Token API** (`PVEAPIToken=usuario@realm!tokenid=secreto`,
   recomendado) o **Usuario y contraseña** con **2FA / TOTP** interactivo, guardando secretos en
   el Llavero de macOS y fijando certificados autofirmados por gateway en
-  `~/.config/rusty/proxmox_known_hosts` antes de enviar credenciales.
+  `~/.config/rusty/proxmox_known_hosts` antes de enviar credenciales. Si el Dashboard pide el
+  secreto, **Guardar en el Llavero de macOS** lo guarda en cuanto inicia sesión, y el perfil del
+  servidor (y las máquinas vinculadas) lo usan desde entonces.
+
+### TrueNAS (`Servidor`, `Máquina`, VNC y consolas de texto)
+
+Perfiles de tipo **TrueNAS** que hablan con la API de TrueNAS por WebSocket sobre HTTPS
+(puerto `443`): JSON-RPC en `/api/current` (25.04 y posteriores) o el protocolo anterior en
+`/websocket` (24.10 y CORE), elegido solo. Admiten gateways (VPN, salto SSH, proxy) y tienen
+**dos modos**:
+
+- **Modo Servidor**: abre una **pestaña Dashboard**. La cabecera muestra el nombre del
+  servidor, su versión, el tiempo encendido, núcleos y memoria, y ofrece **Shell del sistema**
+  (`⌥+clic` lo abre en un panel dividido). Sobre la lista quedan fijos los filtros **Todas /
+  Encendidas / Apagadas**, los de tipo (**VMs**, **Contenedores**, **Apps**, si hay más de
+  uno) y la búsqueda por nombre, tipo o imagen.
+  - Cada VM, contenedor o app ocupa una fila con nombre, consola detectada (`VNC · Serial`,
+    `Serial`, `Shell`…), vCPU, memoria y estado, y una sola acción: **Conectar ·
+    VNC/Serie/Shell** si está encendida (`⌥+clic` en una división) o **Encender** /
+    **Reanudar** si no. **⋯** o el clic derecho abren el resto: **Abrir en una división**, la
+    otra consola de una VM con VNC, un **Shell en** cada contenedor de una app con varios,
+    **Abrir la pantalla en el navegador** para las VMs con SPICE (el cliente web de TrueNAS),
+    **Encender y conectar**, **Guardar como perfil** (vinculado al servidor) y
+    **Reiniciar…** / **Detener…**, con confirmación. Una app se «reinicia» volviendo a
+    desplegarla.
+- **Modo Máquina**: se conecta directamente a una **VM**, un **contenedor**, una **app** o el
+  **shell del sistema**. Puede heredar host, credenciales del Llavero y gateway de un perfil
+  **Servidor** ya guardado, o llevar los suyos. **Elegir del servidor…** lista lo que ejecuta
+  el servidor y rellena el tipo y el nombre. Si la máquina está apagada, pregunta si
+  encenderla (o la enciende sola con *«Encender automáticamente si está apagada»*).
+- **Consolas**:
+  - **VM**: en `Auto`, la pantalla **VNC** si la VM tiene una (TrueNAS 25.10 y posteriores;
+    antes solo había SPICE) y si no, la **consola serie** (`virsh console`, sale con `Ctrl+]`).
+    El VNC se abre con el visor de Rusty (portapapeles, solo ver, OCR, pegado tecleado)
+    directamente en el puerto que da TrueNAS; si la pantalla escucha solo en `127.0.0.1` (lo
+    que TrueNAS pone por defecto), Rusty lo explica y en `Auto` abre la consola serie. Si el
+    usuario no puede ver la contraseña VNC, Rusty la pide.
+  - **Contenedores** (Incus en 25.04/25.10, LXC desde 27), **apps** (Docker; un contenedor
+    concreto con *Contenedor (servicio)*, o el primero en marcha) y el **shell del sistema**:
+    un terminal nativo por el shell web de TrueNAS (`/websocket/shell`), con token de un solo
+    uso y el tamaño de la ventana sincronizado.
+- **Autenticación y TLS (TOFU)**: **clave API** (con su usuario; Rusty solo la envía por
+  HTTPS, porque TrueNAS revoca las claves usadas sin cifrar) o **usuario y contraseña** con el
+  **código de un solo uso (2FA)** pedido al conectar. El Dashboard necesita una clave API o un
+  usuario sin 2FA. Los secretos van al Llavero y los certificados autofirmados se fijan por
+  gateway en `~/.config/rusty/truenas_known_hosts` antes de enviar credenciales. Si el
+  Dashboard pide el secreto, **Guardar en el Llavero de macOS** lo guarda en cuanto inicia
+  sesión, y el perfil del servidor (y las máquinas vinculadas) lo usan desde entonces. En
+  TrueNAS 24.10 una sesión con clave API no puede abrir shells (usa contraseña).
 
 ### Zmodem
 

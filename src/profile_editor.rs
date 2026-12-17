@@ -110,31 +110,44 @@ impl EditorTab {
         }
     }
 
-    /// The sections a protocol shows, General first.
-    fn for_kind(
-        kind: KindTag,
-        proxmox_mode: crate::proxmox::ProxmoxMode,
-        proxmox_console: crate::proxmox::ConsoleKind,
-    ) -> &'static [EditorTab] {
+    /// The sections a protocol shows, General first (`opens` matters only
+    /// for Proxmox and TrueNAS).
+    fn for_kind(kind: KindTag, opens: Opens) -> &'static [EditorTab] {
         use EditorTab::*;
         match kind {
             KindTag::Ssh => &[General, Network, Security, Forwards, Session, Terminal, Files, Login],
             KindTag::Rdp => &[General, Display, Devices, Experience, Input],
             // The login script answers terminal output; VNC has none.
             KindTag::Vnc => &[General, Display, Control],
-            KindTag::Proxmox => match proxmox_mode {
-                crate::proxmox::ProxmoxMode::Server => &[General, Display, Control],
-                crate::proxmox::ProxmoxMode::Machine => match proxmox_console {
-                    crate::proxmox::ConsoleKind::Auto => &[General, Display, Control, Terminal],
-                    crate::proxmox::ConsoleKind::Novnc => &[General, Display, Control],
-                    crate::proxmox::ConsoleKind::Terminal => &[General, Terminal],
-                },
+            // A dashboard opens desktops (VNC) itself, with the profile's options.
+            KindTag::Proxmox | KindTag::TrueNas => match opens {
+                Opens::Dashboard | Opens::Desktop => &[General, Display, Control],
+                Opens::Either => &[General, Display, Control, Terminal],
+                Opens::Text => &[General, Terminal],
             },
             KindTag::Serial => &[General, Port, Text, Terminal, Login],
             KindTag::Telnet => &[General, Text, Terminal, Login],
             KindTag::Local => &[General, Startup, Terminal, Login],
         }
     }
+}
+
+/// What a Proxmox or TrueNAS profile opens, which decides its sections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Opens {
+    /// The server dashboard.
+    Dashboard,
+    /// A remote desktop (noVNC, VNC).
+    Desktop,
+    /// A text console.
+    Text,
+    /// Either, depending on what the machine has (`Auto`).
+    Either,
+}
+
+impl Opens {
+    #[cfg(test)]
+    const ALL: [Opens; 4] = [Opens::Dashboard, Opens::Desktop, Opens::Text, Opens::Either];
 }
 
 /// Why the form can't be saved: the message, the section it belongs to and,
@@ -672,7 +685,54 @@ impl ProxmoxPicker {
     }
 }
 
-struct ProxmoxTestState {
+/// The list of what a TrueNAS server runs, to fill in a machine profile.
+struct TrueNasPicker {
+    request_id: u64,
+    host: String,
+    port: u16,
+    auth: crate::truenas::TrueNasAuth,
+    user: String,
+    keychain_id: Option<String>,
+    gateway: Option<crate::gateway::Gateway>,
+    loading: bool,
+    info: Option<crate::truenas::SystemInfo>,
+    resources: Vec<crate::truenas::TrueNasResource>,
+    selected: Option<usize>,
+    filter: Entity<TextInput>,
+    /// `(host_to_trust, key_id, fingerprint, changed)`.
+    untrusted_cert: Option<(String, String, String, bool)>,
+    error: Option<String>,
+    _sub: Subscription,
+}
+
+impl TrueNasPicker {
+    fn filtered_indices(&self, cx: &App) -> Vec<usize> {
+        let q = self.filter.read(cx).text().trim().to_ascii_lowercase();
+        self.resources
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| {
+                q.is_empty()
+                    || r.name.to_ascii_lowercase().contains(&q)
+                    || r.kind.label().to_ascii_lowercase().contains(&q)
+                    || r.status.contains(&q)
+                    || r.detail.to_ascii_lowercase().contains(&q)
+                    || r.probe().badge.to_ascii_lowercase().contains(&q)
+            })
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    /// The first selectable row among `indices`.
+    fn first_compatible(&self, indices: &[usize]) -> Option<usize> {
+        indices
+            .iter()
+            .copied()
+            .find(|&i| self.resources.get(i).is_some_and(|r| r.probe().compatible))
+    }
+}
+
+struct ApiTestState {
     request_id: u64,
     testing: bool,
     summary: Option<String>,
@@ -722,16 +782,33 @@ pub struct ProfileEditor {
     proxmox_auto_start: bool,
     proxmox_node: Entity<TextInput>,
     proxmox_vmid: Entity<TextInput>,
-    proxmox_secret: Entity<TextInput>,
+    api_secret: Entity<TextInput>,
     proxmox_resource: crate::proxmox::ResourceKind,
     proxmox_console: crate::proxmox::ConsoleKind,
     proxmox_auth: crate::proxmox::ProxmoxAuth,
-    proxmox_has_saved_secret: bool,
+    api_has_saved_secret: bool,
     proxmox_auto_name: Option<String>,
     proxmox_detected_probe: Option<crate::proxmox::ConsoleProbe>,
-    proxmox_test: Option<ProxmoxTestState>,
+    proxmox_test: Option<ApiTestState>,
     proxmox_picker: Option<ProxmoxPicker>,
     proxmox_req_seq: u64,
+    truenas_mode: crate::truenas::TrueNasMode,
+    /// Saved TrueNAS Server profiles a machine can take its connection from.
+    truenas_servers: Vec<Profile>,
+    truenas_server_id: Option<String>,
+    truenas_auto_start: bool,
+    /// Name of the VM, container or app.
+    truenas_machine: Entity<TextInput>,
+    /// App container (Compose service); empty = the first one.
+    truenas_service: Entity<TextInput>,
+    truenas_resource: crate::truenas::ResourceKind,
+    truenas_console: crate::truenas::ConsoleKind,
+    truenas_auth: crate::truenas::TrueNasAuth,
+    truenas_auto_name: Option<String>,
+    truenas_detected_probe: Option<crate::truenas::ConsoleProbe>,
+    truenas_test: Option<ApiTestState>,
+    truenas_picker: Option<TrueNasPicker>,
+    truenas_req_seq: u64,
     forwards: Vec<(ForwardKind, Entity<TextInput>)>,
     agent_forward: bool,
     x11: bool,
@@ -825,10 +902,11 @@ impl ProfileEditor {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (groups, gateways, proxmox_servers) = Store::load()
+        let (groups, gateways, proxmox_servers, truenas_servers) = Store::load()
             .map(|s| {
                 let srvs: Vec<Profile> = s.proxmox_servers().into_iter().filter(|p| p.id != profile.id).collect();
-                (s.groups, s.gateways, srvs)
+                let tn: Vec<Profile> = s.truenas_servers().into_iter().filter(|p| p.id != profile.id).collect();
+                (s.groups, s.gateways, srvs, tn)
             })
             .unwrap_or_default();
         let mk = |ph: &str, text: String, cx: &mut Context<Self>| {
@@ -859,6 +937,13 @@ impl ProfileEditor {
         let mut pve_resource = crate::proxmox::ResourceKind::default();
         let mut pve_console = crate::proxmox::ConsoleKind::default();
         let mut pve_auth = crate::proxmox::ProxmoxAuth::default();
+        let (mut tn_machine, mut tn_service) = (String::new(), String::new());
+        let mut tn_mode = crate::truenas::TrueNasMode::Server;
+        let mut tn_server_id: Option<String> = None;
+        let mut tn_auto_start = false;
+        let mut tn_resource = crate::truenas::ResourceKind::default();
+        let mut tn_console = crate::truenas::ConsoleKind::default();
+        let mut tn_auth = crate::truenas::TrueNasAuth::default();
         let (mut auth, mut save_password) = (AuthMethod::Auto, false);
         let (mut fwds, mut agent_forward, mut x11, mut proxy) = (Vec::new(), false, false, Proxy::default());
         let mut rdp = crate::rdp_client::RdpOptions::default();
@@ -1011,6 +1096,41 @@ impl ProfileEditor {
                 save_password = *sp;
                 vnc = vnc_options.clone();
             }
+            ProfileKind::TrueNas {
+                mode,
+                host: h,
+                port: p,
+                server_id,
+                resource,
+                machine,
+                service,
+                console,
+                auto_start,
+                auth: ta,
+                user: u,
+                save_password: sp,
+                vnc_options,
+            } => {
+                tn_mode = *mode;
+                host = h.clone();
+                port = if *p == crate::truenas::DEFAULT_PORT {
+                    String::new()
+                } else {
+                    p.to_string()
+                };
+                tn_server_id = server_id
+                    .clone()
+                    .filter(|sid| truenas_servers.iter().any(|s| s.id == *sid));
+                tn_resource = *resource;
+                tn_machine = machine.clone();
+                tn_service = service.clone();
+                tn_console = *console;
+                tn_auto_start = *auto_start;
+                tn_auth = *ta;
+                user = u.clone();
+                save_password = *sp;
+                vnc = vnc_options.clone();
+            }
         }
 
         let (sftp_remote, sftp_local) = (ssh.sftp.remote_dir.clone(), ssh.sftp.local_dir.clone());
@@ -1051,7 +1171,7 @@ impl ProfileEditor {
             proxmox_auto_start: pve_auto_start,
             proxmox_node: mk("pve", pve_node, cx),
             proxmox_vmid: mk("100", pve_vmid, cx),
-            proxmox_secret: cx.new(|cx| {
+            api_secret: cx.new(|cx| {
                 TextInput::new("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx", cx)
                     .masked()
                     .revealable()
@@ -1059,12 +1179,26 @@ impl ProfileEditor {
             proxmox_resource: pve_resource,
             proxmox_console: pve_console,
             proxmox_auth: pve_auth,
-            proxmox_has_saved_secret: false,
+            api_has_saved_secret: false,
             proxmox_auto_name: None,
             proxmox_detected_probe: None,
             proxmox_test: None,
             proxmox_picker: None,
             proxmox_req_seq: 0,
+            truenas_mode: tn_mode,
+            truenas_servers,
+            truenas_server_id: tn_server_id,
+            truenas_auto_start: tn_auto_start,
+            truenas_machine: mk("ubuntu, plex…", tn_machine, cx),
+            truenas_service: mk(tr!("First container"), tn_service, cx),
+            truenas_resource: tn_resource,
+            truenas_console: tn_console,
+            truenas_auth: tn_auth,
+            truenas_auto_name: None,
+            truenas_detected_probe: None,
+            truenas_test: None,
+            truenas_picker: None,
+            truenas_req_seq: 0,
             forwards: fwds
                 .iter()
                 .map(|f| (f.kind, mk(fwd_placeholder(f.kind), f.spec.clone(), cx)))
@@ -1142,7 +1276,7 @@ impl ProfileEditor {
             this.watch(&input, window, cx);
         }
         this.update_port_placeholder(cx);
-        if existing && this.kind == KindTag::Proxmox && this.save_password {
+        if existing && matches!(this.kind, KindTag::Proxmox | KindTag::TrueNas) && this.save_password {
             let pid = this.id.clone();
             cx.spawn_in(window, async move |ed, cx| {
                 let has = cx
@@ -1150,7 +1284,7 @@ impl ProfileEditor {
                     .spawn(async move { crate::keychain::get(&pid).is_some() })
                     .await;
                 let _ = ed.update(cx, |ed, cx| {
-                    ed.proxmox_has_saved_secret = has;
+                    ed.api_has_saved_secret = has;
                     ed.update_port_placeholder(cx);
                     cx.notify();
                 });
@@ -1167,6 +1301,8 @@ impl ProfileEditor {
             InputEvent::Submit => {
                 if ed.proxmox_picker.is_some() {
                     ed.confirm_proxmox_picker(cx);
+                } else if ed.truenas_picker.is_some() {
+                    ed.confirm_truenas_picker(cx);
                 } else if let Some(p) = ed.folder_picker.take() {
                     ed.group = p.selected;
                     cx.notify();
@@ -1175,7 +1311,10 @@ impl ProfileEditor {
                 }
             }
             InputEvent::Cancel => {
-                if ed.proxmox_picker.take().is_some() || ed.folder_picker.take().is_some() {
+                if ed.proxmox_picker.take().is_some()
+                    || ed.truenas_picker.take().is_some()
+                    || ed.folder_picker.take().is_some()
+                {
                     cx.notify();
                 } else {
                     ed.request_close(window, cx);
@@ -1232,7 +1371,9 @@ impl ProfileEditor {
             self.domain.clone(),
             self.proxmox_node.clone(),
             self.proxmox_vmid.clone(),
-            self.proxmox_secret.clone(),
+            self.truenas_machine.clone(),
+            self.truenas_service.clone(),
+            self.api_secret.clone(),
             self.rdp_w.clone(),
             self.rdp_h.clone(),
             self.rdp_folder.clone(),
@@ -1308,6 +1449,15 @@ impl ProfileEditor {
             self.proxmox_auth,
             self.proxmox_auto_start,
         ));
+        out.push_str(&format!(
+            "{:?}|{:?}|{:?}|{:?}|{:?}|{}|",
+            self.truenas_mode,
+            self.truenas_server_id,
+            self.truenas_resource,
+            self.truenas_console,
+            self.truenas_auth,
+            self.truenas_auto_start,
+        ));
         for input in self.inputs() {
             out.push('\u{1f}');
             out.push_str(input.read(cx).text());
@@ -1341,7 +1491,7 @@ impl ProfileEditor {
     fn set_kind(&mut self, k: KindTag, window: &mut Window, cx: &mut Context<Self>) {
         if self.kind != k {
             self.kind = k;
-            if !self.existing && k == KindTag::Proxmox {
+            if !self.existing && matches!(k, KindTag::Proxmox | KindTag::TrueNas) {
                 self.save_password = true;
             }
             self.error = None;
@@ -1359,6 +1509,7 @@ impl ProfileEditor {
             KindTag::Vnc => "5900",
             KindTag::Rdp => "3389",
             KindTag::Proxmox => "8006",
+            KindTag::TrueNas => "443",
             _ => "22",
         };
         self.port.update(cx, |i, cx| {
@@ -1371,6 +1522,10 @@ impl ProfileEditor {
                 crate::proxmox::ProxmoxMode::Server => tr!("Homelab cluster, pve…"),
                 crate::proxmox::ProxmoxMode::Machine => tr!("Ubuntu VM, pve…"),
             },
+            KindTag::TrueNas => match self.truenas_mode {
+                crate::truenas::TrueNasMode::Server => tr!("NAS, truenas…"),
+                crate::truenas::TrueNasMode::Machine => tr!("Ubuntu VM, Plex…"),
+            },
             _ => tr!("My server"),
         };
         self.name.update(cx, |i, cx| {
@@ -1379,6 +1534,7 @@ impl ProfileEditor {
         });
         let host_ph = match self.kind {
             KindTag::Proxmox => tr!("pve.example.com or 192.168.1.10"),
+            KindTag::TrueNas => tr!("truenas.local or 192.168.1.20"),
             _ => tr!("server.com, IP or ~/.ssh/config alias"),
         };
         self.host.update(cx, |i, cx| {
@@ -1390,21 +1546,27 @@ impl ProfileEditor {
                 crate::proxmox::ProxmoxAuth::ApiToken => "root@pam!rusty".to_string(),
                 crate::proxmox::ProxmoxAuth::Password => "root@pam".to_string(),
             },
+            KindTag::TrueNas => "truenas_admin".to_string(),
             _ => std::env::var("USER").unwrap_or_default(),
         };
         self.user.update(cx, |i, cx| {
             i.set_placeholder(user_ph);
             cx.notify();
         });
-        let secret_ph = if self.proxmox_has_saved_secret && self.save_password {
+        let secret_ph = if self.api_has_saved_secret && self.save_password {
             tr!("Saved in Keychain (leave blank to keep)")
+        } else if self.kind == KindTag::TrueNas {
+            match self.truenas_auth {
+                crate::truenas::TrueNasAuth::ApiKey => "1-xxxxxxxxxxxxxxxx…",
+                crate::truenas::TrueNasAuth::Password => tr!("Leave blank to prompt on connect"),
+            }
         } else {
             match self.proxmox_auth {
                 crate::proxmox::ProxmoxAuth::ApiToken => "xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx",
                 crate::proxmox::ProxmoxAuth::Password => tr!("Leave blank to prompt on connect"),
             }
         };
-        self.proxmox_secret.update(cx, |i, cx| {
+        self.api_secret.update(cx, |i, cx| {
             i.set_placeholder(secret_ph);
             cx.notify();
         });
@@ -1674,6 +1836,68 @@ impl ProfileEditor {
                     }
                 }
             },
+            KindTag::TrueNas => {
+                use crate::truenas::{ResourceKind, TrueNasAuth, TrueNasMode};
+                let linked = (self.truenas_mode == TrueNasMode::Machine)
+                    .then(|| self.truenas_server_id.clone())
+                    .flatten()
+                    .filter(|sid| self.truenas_servers.iter().any(|s| s.id == *sid));
+                let (host, port, user, save_password) = if linked.is_some() {
+                    (String::new(), crate::truenas::DEFAULT_PORT, String::new(), false)
+                } else {
+                    let host = self.text(&self.host, cx);
+                    if host.is_empty() {
+                        return Err(missing_host());
+                    }
+                    let port = port(crate::truenas::DEFAULT_PORT)?;
+                    let user = self.text(&self.user, cx);
+                    if user.is_empty() && self.truenas_auth == TrueNasAuth::Password {
+                        return Err(Invalid::new(
+                            Tab::General,
+                            Some(&self.user),
+                            tr!("The TrueNAS user is missing."),
+                        ));
+                    }
+                    (host, port, user, self.save_password)
+                };
+                let machine_mode = self.truenas_mode == TrueNasMode::Machine;
+                let resource = if machine_mode {
+                    self.truenas_resource
+                } else {
+                    ResourceKind::Vm
+                };
+                let machine = self.text(&self.truenas_machine, cx);
+                if machine_mode && resource != ResourceKind::Host && machine.is_empty() {
+                    return Err(Invalid::new(
+                        Tab::General,
+                        Some(&self.truenas_machine),
+                        tr!("The name of the VM, container or app is missing."),
+                    ));
+                }
+                let keep = |v: String, on: bool| if on { v } else { String::new() };
+                ProfileKind::TrueNas {
+                    mode: self.truenas_mode,
+                    host,
+                    port,
+                    server_id: linked,
+                    resource,
+                    machine: keep(machine, machine_mode && resource != ResourceKind::Host),
+                    service: keep(
+                        self.text(&self.truenas_service, cx),
+                        machine_mode && resource == ResourceKind::App,
+                    ),
+                    console: if machine_mode && resource == ResourceKind::Vm {
+                        self.truenas_console
+                    } else {
+                        crate::truenas::ConsoleKind::Auto
+                    },
+                    auto_start: machine_mode && self.truenas_auto_start && resource != ResourceKind::Host,
+                    auth: self.truenas_auth,
+                    user,
+                    save_password,
+                    vnc_options: self.vnc.clone(),
+                }
+            }
         };
         if let Some(e) = self.gateway_conflict() {
             return Err(Invalid::new(Tab::General, None, e));
@@ -1716,6 +1940,18 @@ impl ProfileEditor {
                         }
                     }
                 }
+                ProfileKind::TrueNas {
+                    mode,
+                    host,
+                    resource,
+                    machine,
+                    service,
+                    ..
+                } => match (mode, crate::truenas::machine_path(*resource, machine, service)) {
+                    (crate::truenas::TrueNasMode::Machine, Some(_)) => machine.clone(),
+                    (crate::truenas::TrueNasMode::Machine, None) if host.is_empty() => tr!("System shell").into(),
+                    _ => host.clone(),
+                },
                 ProfileKind::Serial { device, .. } => device.trim_start_matches("/dev/").into(),
             };
         }
@@ -1742,9 +1978,8 @@ impl ProfileEditor {
             gateway: None,
             login_script,
             terminal: if matches!(self.kind, KindTag::Vnc | KindTag::Rdp)
-                || (self.kind == KindTag::Proxmox
-                    && (self.proxmox_mode == crate::proxmox::ProxmoxMode::Server
-                        || self.proxmox_console == crate::proxmox::ConsoleKind::Novnc))
+                || (matches!(self.kind, KindTag::Proxmox | KindTag::TrueNas)
+                    && matches!(self.opens(), Opens::Dashboard | Opens::Desktop))
             {
                 Default::default()
             } else {
@@ -1759,10 +1994,32 @@ impl ProfileEditor {
         })
     }
 
+    /// What a Proxmox or TrueNAS profile opens (others: text), for its sections.
+    fn opens(&self) -> Opens {
+        match self.kind {
+            KindTag::Proxmox => match (self.proxmox_mode, self.proxmox_console) {
+                (crate::proxmox::ProxmoxMode::Server, _) => Opens::Dashboard,
+                (_, crate::proxmox::ConsoleKind::Auto) => Opens::Either,
+                (_, crate::proxmox::ConsoleKind::Novnc) => Opens::Desktop,
+                (_, crate::proxmox::ConsoleKind::Terminal) => Opens::Text,
+            },
+            KindTag::TrueNas => {
+                use crate::truenas::{ConsoleKind, ResourceKind, TrueNasMode};
+                match (self.truenas_mode, self.truenas_resource, self.truenas_console) {
+                    (TrueNasMode::Server, _, _) => Opens::Dashboard,
+                    (_, ResourceKind::Vm, ConsoleKind::Auto) => Opens::Either,
+                    (_, ResourceKind::Vm, ConsoleKind::Vnc) => Opens::Desktop,
+                    _ => Opens::Text,
+                }
+            }
+            _ => Opens::Text,
+        }
+    }
+
     /// Show a validation error: go to the section of the field that causes
     /// it and focus that field.
     fn invalid(&mut self, inv: Invalid, window: &mut Window, cx: &mut Context<Self>) {
-        let shown = EditorTab::for_kind(self.kind, self.proxmox_mode, self.proxmox_console).contains(&inv.tab);
+        let shown = EditorTab::for_kind(self.kind, self.opens()).contains(&inv.tab);
         if shown {
             self.tab = inv.tab;
         }
@@ -1793,15 +2050,28 @@ impl ProfileEditor {
                     host.as_str(),
                     user.as_str(),
                 ),
+                ProfileKind::TrueNas { host, user, auth, .. } => (
+                    match auth {
+                        crate::truenas::TrueNasAuth::ApiKey => "truenas-key",
+                        crate::truenas::TrueNasAuth::Password => "truenas-pw",
+                    },
+                    host.as_str(),
+                    user.as_str(),
+                ),
                 ProfileKind::Telnet { host, .. } => ("telnet", host.as_str(), ""),
                 ProfileKind::Serial { device, .. } => ("serial", device.as_str(), ""),
                 ProfileKind::Local { .. } => ("local", "", ""),
             }
         }
-        let proxmox_secret = if self.kind == KindTag::Proxmox
-            && (self.proxmox_mode == crate::proxmox::ProxmoxMode::Server || self.proxmox_server_id.is_none())
-        {
-            self.proxmox_secret.read(cx).text().trim().to_string()
+        let own_api = match self.kind {
+            KindTag::Proxmox => {
+                self.proxmox_mode == crate::proxmox::ProxmoxMode::Server || self.proxmox_server_id.is_none()
+            }
+            KindTag::TrueNas => self.linked_truenas_server().is_none(),
+            _ => false,
+        };
+        let api_secret = if own_api {
+            self.api_secret.read(cx).text().trim().to_string()
         } else {
             String::new()
         };
@@ -1819,11 +2089,14 @@ impl ProfileEditor {
             } | ProfileKind::Proxmox {
                 save_password: true,
                 ..
+            } | ProfileKind::TrueNas {
+                save_password: true,
+                ..
             }
         );
         if keep_password
-            && !proxmox_secret.is_empty()
-            && let Err(e) = crate::keychain::try_set(&profile.id, &proxmox_secret)
+            && !api_secret.is_empty()
+            && let Err(e) = crate::keychain::try_set(&profile.id, &api_secret)
         {
             self.error = Some(tr!("Couldn't save: {e}", e = e));
             cx.notify();
@@ -1845,7 +2118,7 @@ impl ProfileEditor {
             return;
         }
         // Forget stored password if disabled OR if protocol/host/user changed without a fresh secret.
-        if !keep_password || (target_changed && proxmox_secret.is_empty()) {
+        if !keep_password || (target_changed && api_secret.is_empty()) {
             crate::keychain::forget(&profile.id);
         }
         let ws = self.workspace.clone();
@@ -3165,7 +3438,9 @@ impl ProfileEditor {
             EditorTab::Startup => self.render_startup_page(col, cx),
             EditorTab::Terminal => self.render_terminal_page(col, cx),
             EditorTab::Port | EditorTab::Text => self.render_serial_page(tab, col, cx),
-            EditorTab::Display | EditorTab::Control if matches!(self.kind, KindTag::Vnc | KindTag::Proxmox) => {
+            EditorTab::Display | EditorTab::Control
+                if matches!(self.kind, KindTag::Vnc | KindTag::Proxmox | KindTag::TrueNas) =>
+            {
                 self.render_vnc_page(tab, col, cx)
             }
             EditorTab::Control => col,
@@ -3192,7 +3467,9 @@ impl ProfileEditor {
                     + n(o.raw != d.raw)
                     + n(o.auto_reconnect != d.auto_reconnect)
             }
-            EditorTab::Display | EditorTab::Control if matches!(self.kind, KindTag::Vnc | KindTag::Proxmox) => {
+            EditorTab::Display | EditorTab::Control
+                if matches!(self.kind, KindTag::Vnc | KindTag::Proxmox | KindTag::TrueNas) =>
+            {
                 let d = crate::vnc_client::VncOptions::default();
                 let o = &self.vnc;
                 if tab == EditorTab::Display {
@@ -3509,6 +3786,7 @@ impl ProfileEditor {
         let (gw, detail) = match self.proxmox_gateway_for(self.group.as_deref()) {
             Some(gw) => (gw, tr!("Inherited from its location. Choose another one to change it.")),
             None => match self.exit_gateway() {
+                Some(gw) if self.kind == KindTag::TrueNas => (gw, tr!("Inherited from the linked TrueNAS server.")),
                 Some(gw) => (gw, tr!("Inherited from the linked Proxmox server.")),
                 None if own_route(
                     self.kind,
@@ -3881,7 +4159,7 @@ impl ProfileEditor {
                         )
                         .child(field(tr!("Authentication"), auth_row))
                         .child(field(user_label, self.user.clone()))
-                        .child(field(secret_label, self.proxmox_secret.clone()))
+                        .child(field(secret_label, self.api_secret.clone()))
                         .child(
                             checkbox("save-pw-proxmox", self.save_password, tr!("Save in the macOS Keychain"))
                                 .on_click(cx.listener(|ed, _, _, cx| {
@@ -4119,6 +4397,7 @@ impl ProfileEditor {
                         )
                     })
             }
+            KindTag::TrueNas => self.render_truenas_fields(col, cx),
             KindTag::Serial => {
                 let devs =
                     self.devices
@@ -4193,6 +4472,7 @@ impl ProfileEditor {
     fn exit_gateway(&self) -> Option<crate::gateway::Gateway> {
         self.proxmox_gateway_for(self.group.as_deref()).or_else(|| {
             self.linked_proxmox_server()
+                .or_else(|| self.linked_truenas_server())
                 .and_then(|srv| self.proxmox_gateway_for(srv.group.as_deref()))
         })
     }
@@ -4249,12 +4529,12 @@ impl ProfileEditor {
             self.user.read(cx).focus(window);
             return None;
         }
-        let typed_secret = self.text(&self.proxmox_secret, cx);
-        if typed_secret.is_empty() && !self.proxmox_has_saved_secret {
-            self.proxmox_secret.read(cx).focus(window);
+        let typed_secret = self.text(&self.api_secret, cx);
+        if typed_secret.is_empty() && !self.api_has_saved_secret {
+            self.api_secret.read(cx).focus(window);
             return None;
         }
-        let keychain_id = self.proxmox_has_saved_secret.then(|| self.id.clone());
+        let keychain_id = self.api_has_saved_secret.then(|| self.id.clone());
         Some((
             host,
             port,
@@ -4292,9 +4572,9 @@ impl ProfileEditor {
             cx.notify();
             return false;
         }
-        if self.text(&self.proxmox_secret, cx).is_empty() && !self.proxmox_has_saved_secret {
+        if self.text(&self.api_secret, cx).is_empty() && !self.api_has_saved_secret {
             self.error = Some(tr!("Enter the API token secret or password to load VMs.").into());
-            self.proxmox_secret.read(cx).focus(window);
+            self.api_secret.read(cx).focus(window);
             cx.notify();
             return false;
         }
@@ -4313,7 +4593,7 @@ impl ProfileEditor {
         self.error = None;
         self.proxmox_req_seq = self.proxmox_req_seq.wrapping_add(1);
         let req_id = self.proxmox_req_seq;
-        self.proxmox_test = Some(ProxmoxTestState {
+        self.proxmox_test = Some(ApiTestState {
             request_id: req_id,
             testing: true,
             summary: None,
@@ -4616,7 +4896,7 @@ impl ProfileEditor {
         let user = p.user.clone();
         let keychain_id = p.keychain_id.clone();
         let typed_secret = if self.proxmox_server_id.is_none() {
-            self.text(&self.proxmox_secret, cx)
+            self.text(&self.api_secret, cx)
         } else {
             String::new()
         };
@@ -5059,6 +5339,1053 @@ impl ProfileEditor {
     }
 }
 
+// ---- TrueNAS ------------------------------------------------------------------------
+
+/// Where to reach a TrueNAS API from the editor, and with what.
+struct TrueNasApiParams {
+    host: String,
+    port: u16,
+    auth: crate::truenas::TrueNasAuth,
+    user: String,
+    /// Typed in the form (empty: the Keychain's, under `keychain_id`).
+    typed_secret: String,
+    keychain_id: Option<String>,
+    gateway: Option<crate::gateway::Gateway>,
+}
+
+impl ProfileEditor {
+    /// The TrueNAS server a machine takes its host, credentials and gateway from.
+    fn linked_truenas_server(&self) -> Option<&Profile> {
+        if self.kind != KindTag::TrueNas || self.truenas_mode != crate::truenas::TrueNasMode::Machine {
+            return None;
+        }
+        let sid = self.truenas_server_id.as_deref()?;
+        self.truenas_servers.iter().find(|s| s.id == sid)
+    }
+
+    /// The API to ask, or why not (the field to fill in is focused).
+    fn truenas_api_params(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<TrueNasApiParams> {
+        if let Some(srv) = self.linked_truenas_server()
+            && let ProfileKind::TrueNas {
+                host,
+                port,
+                auth,
+                user,
+                save_password,
+                ..
+            } = &srv.kind
+        {
+            return Some(TrueNasApiParams {
+                host: host.clone(),
+                port: *port,
+                auth: *auth,
+                user: user.clone(),
+                typed_secret: String::new(),
+                keychain_id: save_password.then(|| srv.id.clone()),
+                gateway: self.exit_gateway(),
+            });
+        }
+        let fail =
+            |ed: &mut Self, field: &Entity<TextInput>, msg: String, window: &mut Window, cx: &mut Context<Self>| {
+                ed.error = Some(msg);
+                field.read(cx).focus(window);
+                cx.notify();
+            };
+        let host = self.text(&self.host, cx);
+        if host.is_empty() {
+            let f = self.host.clone();
+            fail(self, &f, tr!("The host is missing.").into(), window, cx);
+            return None;
+        }
+        let port = match parse_port(&self.text(&self.port, cx), crate::truenas::DEFAULT_PORT) {
+            Ok(p) => p,
+            Err(e) => {
+                let f = self.port.clone();
+                fail(self, &f, e, window, cx);
+                return None;
+            }
+        };
+        let user = self.text(&self.user, cx);
+        if user.is_empty() && self.truenas_auth == crate::truenas::TrueNasAuth::Password {
+            let f = self.user.clone();
+            fail(self, &f, tr!("The TrueNAS user is missing.").into(), window, cx);
+            return None;
+        }
+        let typed_secret = self.text(&self.api_secret, cx);
+        if typed_secret.is_empty() && !self.api_has_saved_secret {
+            let f = self.api_secret.clone();
+            let msg = match self.truenas_auth {
+                crate::truenas::TrueNasAuth::ApiKey => tr!("Enter the API key to list what the server runs."),
+                crate::truenas::TrueNasAuth::Password => tr!("Enter the password to list what the server runs."),
+            };
+            fail(self, &f, msg.into(), window, cx);
+            return None;
+        }
+        Some(TrueNasApiParams {
+            host,
+            port,
+            auth: self.truenas_auth,
+            user,
+            typed_secret,
+            keychain_id: self.api_has_saved_secret.then(|| self.id.clone()),
+            gateway: self.exit_gateway(),
+        })
+    }
+
+    /// Sign in and read the server, in the background.
+    fn discover_truenas(
+        params: TrueNasApiParams,
+    ) -> flume::Receiver<Result<crate::truenas::ServerSnapshot, crate::truenas::ListError>> {
+        let (tx, rx) = flume::bounded(1);
+        crate::ssh::runtime().spawn(async move {
+            let secret = if !params.typed_secret.is_empty() {
+                params.typed_secret
+            } else {
+                crate::keychain::get_async(params.keychain_id).await.unwrap_or_default()
+            };
+            let res = crate::truenas::discover(
+                &params.host,
+                params.port,
+                params.auth,
+                &params.user,
+                &secret,
+                params.gateway.as_ref(),
+            )
+            .await;
+            let _ = tx.send(res);
+        });
+        rx
+    }
+
+    fn test_truenas_connection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(params) = self.truenas_api_params(window, cx) else {
+            return;
+        };
+        self.error = None;
+        self.truenas_req_seq = self.truenas_req_seq.wrapping_add(1);
+        let req_id = self.truenas_req_seq;
+        self.truenas_test = Some(ApiTestState {
+            request_id: req_id,
+            testing: true,
+            summary: None,
+            detail: None,
+            untrusted_cert: None,
+        });
+        cx.notify();
+        let rx = Self::discover_truenas(params);
+        cx.spawn_in(window, async move |ed, cx| {
+            let Ok(res) = rx.recv_async().await else { return };
+            let _ = ed.update(cx, |ed, cx| {
+                let Some(st) = &mut ed.truenas_test else { return };
+                if st.request_id != req_id {
+                    return;
+                }
+                st.testing = false;
+                match res {
+                    Ok(snap) => {
+                        use crate::truenas::ResourceKind;
+                        let count = |k: ResourceKind| snap.resources.iter().filter(|r| r.kind == k).count();
+                        let running = snap.resources.iter().filter(|r| r.running()).count();
+                        let i = &snap.info;
+                        let name = if i.hostname.is_empty() {
+                            "TrueNAS".to_string()
+                        } else {
+                            i.hostname.clone()
+                        };
+                        st.summary = Some(if i.version.is_empty() {
+                            tr!("Connected to “{name}”", name = name)
+                        } else {
+                            tr!(
+                                "Connected to “{name}” (TrueNAS {version})",
+                                name = name,
+                                version = i.version
+                            )
+                        });
+                        st.detail = Some(tr!(
+                            "{vms} VMs, {cts} containers and {apps} apps ({running} running)",
+                            vms = count(ResourceKind::Vm),
+                            cts = count(ResourceKind::Container),
+                            apps = count(ResourceKind::App),
+                            running = running
+                        ));
+                        st.untrusted_cert = None;
+                        ed.error = None;
+                    }
+                    Err(crate::truenas::ListError::UntrustedCert {
+                        host,
+                        key_id,
+                        fingerprint,
+                        changed,
+                    }) => {
+                        st.untrusted_cert = Some((host, key_id, fingerprint, changed));
+                        ed.error = None;
+                    }
+                    Err(crate::truenas::ListError::Other(msg)) => {
+                        ed.truenas_test = None;
+                        ed.error = Some(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trust_truenas_test_cert_and_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let gw = self.exit_gateway();
+        let port = parse_port(&self.text(&self.port, cx), crate::truenas::DEFAULT_PORT)
+            .unwrap_or(crate::truenas::DEFAULT_PORT);
+        let Some((host, _, fp, _)) = self.truenas_test.as_mut().and_then(|st| st.untrusted_cert.take()) else {
+            return;
+        };
+        if let Err(e) = crate::truenas::trust_host_fingerprint(gw.as_ref(), &host, port, &fp) {
+            self.error = Some(format!("{e:#}"));
+            cx.notify();
+            return;
+        }
+        self.test_truenas_connection(window, cx);
+    }
+
+    fn open_truenas_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(params) = self.truenas_api_params(window, cx) else {
+            return;
+        };
+        self.error = None;
+        self.truenas_req_seq = self.truenas_req_seq.wrapping_add(1);
+        let req_id = self.truenas_req_seq;
+        let filter = cx.new(|cx| TextInput::new(tr!("Filter by name, type or image…"), cx));
+        let sub = cx.subscribe_in(&filter, window, |ed, _, ev: &InputEvent, _, cx| match ev {
+            InputEvent::Cancel => {
+                ed.truenas_picker = None;
+                cx.notify();
+            }
+            InputEvent::Submit => ed.confirm_truenas_picker(cx),
+            InputEvent::Changed => {
+                if let Some(p) = &mut ed.truenas_picker {
+                    let indices = p.filtered_indices(cx);
+                    if p.selected.is_none_or(|s| !indices.contains(&s)) {
+                        p.selected = p.first_compatible(&indices);
+                    }
+                }
+                cx.notify();
+            }
+            _ => {}
+        });
+        self.truenas_picker = Some(TrueNasPicker {
+            request_id: req_id,
+            host: params.host.clone(),
+            port: params.port,
+            auth: params.auth,
+            user: params.user.clone(),
+            keychain_id: params.keychain_id.clone(),
+            gateway: params.gateway.clone(),
+            loading: true,
+            info: None,
+            resources: Vec::new(),
+            selected: None,
+            filter,
+            untrusted_cert: None,
+            error: None,
+            _sub: sub,
+        });
+        cx.notify();
+        self.fetch_truenas_resources(req_id, params, window, cx);
+    }
+
+    fn fetch_truenas_resources(
+        &mut self,
+        req_id: u64,
+        params: TrueNasApiParams,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = Self::discover_truenas(params);
+        cx.spawn_in(window, async move |ed, cx| {
+            let Ok(res) = rx.recv_async().await else { return };
+            let _ = ed.update_in(cx, |ed, window, cx| {
+                let Some(p) = &mut ed.truenas_picker else { return };
+                if p.request_id != req_id {
+                    return;
+                }
+                p.loading = false;
+                match res {
+                    Ok(snap) => {
+                        p.untrusted_cert = None;
+                        p.error = None;
+                        p.info = Some(snap.info);
+                        p.resources = snap.resources;
+                        let all: Vec<usize> = (0..p.resources.len()).collect();
+                        p.selected = p.first_compatible(&all);
+                        p.filter.read(cx).focus(window);
+                    }
+                    Err(crate::truenas::ListError::UntrustedCert {
+                        host,
+                        key_id,
+                        fingerprint,
+                        changed,
+                    }) => {
+                        p.error = None;
+                        p.untrusted_cert = Some((host, key_id, fingerprint, changed));
+                    }
+                    Err(crate::truenas::ListError::Other(msg)) => {
+                        p.untrusted_cert = None;
+                        p.error = Some(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trust_truenas_cert_and_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let typed_secret = if self.linked_truenas_server().is_none() {
+            self.text(&self.api_secret, cx)
+        } else {
+            String::new()
+        };
+        let Some(p) = &mut self.truenas_picker else { return };
+        if p.loading {
+            return;
+        }
+        let Some((trust_host, _, fp, _)) = p.untrusted_cert.take() else {
+            return;
+        };
+        if let Err(e) = crate::truenas::trust_host_fingerprint(p.gateway.as_ref(), &trust_host, p.port, &fp) {
+            p.error = Some(format!("{e:#}"));
+            cx.notify();
+            return;
+        }
+        self.truenas_req_seq = self.truenas_req_seq.wrapping_add(1);
+        let req_id = self.truenas_req_seq;
+        p.request_id = req_id;
+        p.loading = true;
+        p.error = None;
+        let params = TrueNasApiParams {
+            host: p.host.clone(),
+            port: p.port,
+            auth: p.auth,
+            user: p.user.clone(),
+            typed_secret,
+            keychain_id: p.keychain_id.clone(),
+            gateway: p.gateway.clone(),
+        };
+        cx.notify();
+        self.fetch_truenas_resources(req_id, params, window, cx);
+    }
+
+    fn apply_truenas_resource(&mut self, r: crate::truenas::TrueNasResource, cx: &mut Context<Self>) {
+        let probe = r.probe();
+        if !probe.compatible {
+            return;
+        }
+        self.truenas_resource = r.kind;
+        self.truenas_detected_probe = Some(probe);
+        self.truenas_machine.update(cx, |i, cx| {
+            i.set_text(r.name.clone());
+            cx.notify();
+        });
+        // Another app's container would not exist.
+        self.truenas_service.update(cx, |i, cx| {
+            i.set_text("");
+            cx.notify();
+        });
+        let cur_name = self.name.read(cx).text().trim().to_string();
+        let auto_ok = cur_name.is_empty() || self.truenas_auto_name.as_deref() == Some(cur_name.as_str());
+        if auto_ok && !r.name.trim().is_empty() {
+            self.name.update(cx, |i, cx| {
+                i.set_text(r.name.clone());
+                cx.notify();
+            });
+            self.truenas_auto_name = Some(r.name);
+        }
+        self.error = None;
+        self.truenas_picker = None;
+        cx.notify();
+    }
+
+    fn confirm_truenas_picker(&mut self, cx: &mut Context<Self>) {
+        let picked = self.truenas_picker.as_ref().and_then(|p| {
+            if p.loading || p.untrusted_cert.is_some() {
+                return None;
+            }
+            let visible = p.filtered_indices(cx);
+            let idx = p
+                .selected
+                .filter(|s| visible.contains(s))
+                .or_else(|| p.first_compatible(&visible))?;
+            p.resources.get(idx).filter(|r| r.probe().compatible).cloned()
+        });
+        if let Some(r) = picked {
+            self.apply_truenas_resource(r, cx);
+        }
+    }
+
+    /// An untrusted-certificate notice with its Trust button.
+    fn truenas_cert_card(
+        &self,
+        id: &'static str,
+        key_id: &str,
+        fp: &str,
+        changed: bool,
+        on_trust: impl Fn(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let t = theme();
+        let warn_col = to_hsla(if changed { t.ansi[1] } else { t.ansi[3] });
+        div()
+            .p(px(12.))
+            .rounded(px(8.))
+            .bg(to_hsla(t.background))
+            .border_1()
+            .border_color(warn_col.opacity(0.5))
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(warn_col)
+                    .child(if changed {
+                        tr!("The TrueNAS server certificate has changed!")
+                    } else {
+                        tr!("Untrusted TrueNAS certificate")
+                    }),
+            )
+            .child(div().text_size(px(11.5)).text_color(to_hsla(t.muted)).child(if changed {
+                tr!(
+                    "Server {id} presented a different TLS certificate. Only trust it if you regenerated it.",
+                    id = key_id
+                )
+            } else {
+                tr!(
+                    "Server {id} uses a self-signed certificate. Verify its SHA-256 fingerprint before trusting it.",
+                    id = key_id
+                )
+            }))
+            .child(
+                div()
+                    .font_family(crate::theme::mono_font())
+                    .text_size(px(11.))
+                    .text_color(to_hsla(t.foreground))
+                    .child(fp.to_string()),
+            )
+            .child(
+                div().pt(px(2.)).child(
+                    crate::ui::btn(
+                        id,
+                        tr!("Trust certificate"),
+                        if changed {
+                            crate::ui::ButtonKind::Danger
+                        } else {
+                            crate::ui::ButtonKind::Primary
+                        },
+                    )
+                    .on_click(cx.listener(move |ed, _, window, cx| on_trust(ed, window, cx))),
+                ),
+            )
+    }
+
+    fn render_truenas_fields(&self, col: Div, cx: &mut Context<Self>) -> Div {
+        use crate::truenas::{ConsoleKind, ResourceKind, TrueNasAuth, TrueNasMode};
+        let t = theme();
+        let muted = to_hsla(t.muted);
+        let hint = |text: String| div().text_size(px(11.5)).text_color(muted).child(text);
+        let mode_row = TrueNasMode::ALL
+            .iter()
+            .copied()
+            .fold(div().flex().flex_wrap().gap(px(6.)), |d, m| {
+                d.child(
+                    crate::ui::chip(
+                        SharedString::from(format!("tn-mode-{m:?}")),
+                        m.label(),
+                        self.truenas_mode == m,
+                    )
+                    .on_click(cx.listener(move |ed, _, _, cx| {
+                        ed.truenas_mode = m;
+                        if m == TrueNasMode::Machine
+                            && ed.truenas_server_id.is_none()
+                            && ed.host.read(cx).text().trim().is_empty()
+                            && let Some(first) = ed.truenas_servers.first()
+                        {
+                            ed.truenas_server_id = Some(first.id.clone());
+                        }
+                        ed.error = None;
+                        ed.truenas_test = None;
+                        ed.update_port_placeholder(cx);
+                        cx.notify();
+                    })),
+                )
+            });
+        let mode_hint = match self.truenas_mode {
+            TrueNasMode::Server => tr!(
+                "Opens a live dashboard with the server's VMs, containers and apps, to connect to them, start or stop them, and open its system shell."
+            ),
+            TrueNasMode::Machine => {
+                tr!("Connects directly to one VM (VNC display or serial console), container, app or the system shell.")
+            }
+        };
+        let is_server = self.truenas_mode == TrueNasMode::Server;
+        let linked = self.linked_truenas_server();
+
+        let mut c = col
+            .child(field(tr!("Connection mode"), mode_row))
+            .child(hint(mode_hint.into()));
+
+        if !is_server && !self.truenas_servers.is_empty() {
+            let mut srv_chips = div().flex().flex_wrap().gap(px(6.));
+            for (i, srv) in self.truenas_servers.iter().enumerate() {
+                let sid = srv.id.clone();
+                let on = self.truenas_server_id.as_deref() == Some(sid.as_str());
+                srv_chips = srv_chips.child(crate::ui::chip(("tn-srv-pick", i), srv.name.clone(), on).on_click(
+                    cx.listener(move |ed, _, _, cx| {
+                        ed.truenas_server_id = Some(sid.clone());
+                        ed.truenas_detected_probe = None;
+                        ed.error = None;
+                        cx.notify();
+                    }),
+                ));
+            }
+            srv_chips = srv_chips.child(
+                crate::ui::chip(
+                    "tn-srv-direct",
+                    tr!("Direct connection"),
+                    self.truenas_server_id.is_none(),
+                )
+                .on_click(cx.listener(|ed, _, _, cx| {
+                    ed.truenas_server_id = None;
+                    ed.truenas_detected_probe = None;
+                    ed.error = None;
+                    ed.update_port_placeholder(cx);
+                    cx.notify();
+                })),
+            );
+            c = c.child(field(tr!("Server"), srv_chips));
+        }
+
+        if let Some(srv) = linked {
+            c = c.child(
+                div()
+                    .px(px(10.))
+                    .py(px(8.))
+                    .rounded(px(8.))
+                    .bg(to_hsla(t.background))
+                    .border_1()
+                    .border_color(crate::theme::hairline(t))
+                    .text_size(px(12.))
+                    .text_color(muted)
+                    .child(tr!(
+                        "Inherits host, credentials and gateway from “{}” ({}).",
+                        srv.name,
+                        srv.subtitle()
+                    )),
+            );
+        } else {
+            let auth_row = TrueNasAuth::ALL
+                .iter()
+                .copied()
+                .fold(div().flex().flex_wrap().gap(px(6.)), |d, m| {
+                    d.child(
+                        crate::ui::chip(
+                            SharedString::from(format!("tn-auth-{m:?}")),
+                            m.label(),
+                            self.truenas_auth == m,
+                        )
+                        .on_click(cx.listener(move |ed, _, _, cx| {
+                            ed.truenas_auth = m;
+                            ed.error = None;
+                            ed.truenas_test = None;
+                            ed.update_port_placeholder(cx);
+                            cx.notify();
+                        })),
+                    )
+                });
+            let (user_label, secret_label, auth_hint) = match self.truenas_auth {
+                TrueNasAuth::ApiKey => (
+                    tr!("User (the key's owner)"),
+                    tr!("API key"),
+                    tr!(
+                        "Create it in TrueNAS under your user › API Keys. Rusty only uses it over HTTPS (TrueNAS revokes keys sent without it)."
+                    ),
+                ),
+                TrueNasAuth::Password => (
+                    tr!("User"),
+                    tr!("Password"),
+                    tr!(
+                        "Asks for the one-time code when the account has 2FA. The dashboard needs an API key or a user without 2FA."
+                    ),
+                ),
+            };
+            c = c
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(10.))
+                        .child(div().flex_1().child(field("Host", self.host.clone())))
+                        .child(div().w(px(96.)).child(field(tr!("Port"), self.port.clone()))),
+                )
+                .child(field(tr!("Authentication"), auth_row))
+                .child(field(user_label, self.user.clone()))
+                .child(field(secret_label, self.api_secret.clone()))
+                .child(
+                    checkbox("save-pw-truenas", self.save_password, tr!("Save in the macOS Keychain")).on_click(
+                        cx.listener(|ed, _, _, cx| {
+                            ed.save_password = !ed.save_password;
+                            ed.update_port_placeholder(cx);
+                            cx.notify();
+                        }),
+                    ),
+                )
+                .child(hint(auth_hint.into()));
+        }
+
+        if is_server {
+            let testing = self.truenas_test.as_ref().is_some_and(|st| st.testing);
+            c = c.child(crate::ui::divider()).child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(hint(tr!("Check the connection and see what the server runs.").into()))
+                    .child(
+                        crate::ui::btn(
+                            "tn-test-conn",
+                            if testing {
+                                tr!("Testing…")
+                            } else {
+                                tr!("Test & detect")
+                            },
+                            crate::ui::ButtonKind::Secondary,
+                        )
+                        .when(testing, |d| d.opacity(0.55).cursor_default())
+                        .on_click(cx.listener(move |ed, _, window, cx| {
+                            if !testing {
+                                ed.test_truenas_connection(window, cx);
+                            }
+                        })),
+                    ),
+            );
+            if let Some(st) = &self.truenas_test {
+                if let Some((_host, key_id, fp, changed)) = &st.untrusted_cert {
+                    c = c.child(self.truenas_cert_card(
+                        "tn-test-trust",
+                        key_id,
+                        fp,
+                        *changed,
+                        |ed, window, cx| ed.trust_truenas_test_cert_and_retry(window, cx),
+                        cx,
+                    ));
+                } else if let Some(summary) = &st.summary {
+                    c = c.child(
+                        div()
+                            .p(px(10.))
+                            .rounded(px(8.))
+                            .bg(to_hsla(t.ansi[2]).opacity(0.1))
+                            .border_1()
+                            .border_color(to_hsla(t.ansi[2]).opacity(0.4))
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_hsla(t.ansi[2]))
+                                    .child(summary.clone()),
+                            )
+                            .when_some(st.detail.clone(), |d, det| {
+                                d.child(div().text_size(px(11.5)).text_color(muted).child(det))
+                            }),
+                    );
+                }
+            }
+            return c;
+        }
+
+        // Machine mode.
+        let res_row = ResourceKind::ALL
+            .iter()
+            .copied()
+            .fold(div().flex().flex_wrap().gap(px(6.)), |d, r| {
+                d.child(
+                    crate::ui::chip(
+                        SharedString::from(format!("tn-res-{r:?}")),
+                        r.label(),
+                        self.truenas_resource == r,
+                    )
+                    .on_click(cx.listener(move |ed, _, _, cx| {
+                        ed.truenas_resource = r;
+                        ed.truenas_detected_probe = None;
+                        ed.error = None;
+                        cx.notify();
+                    })),
+                )
+            });
+        let loading = self.truenas_picker.as_ref().is_some_and(|p| p.loading);
+        let resource = self.truenas_resource;
+        c = c.child(crate::ui::divider()).child(field(
+            tr!("Connects to"),
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(res_row)
+                .child(
+                    crate::ui::btn(
+                        "tn-load",
+                        tr!("Choose from the server…"),
+                        crate::ui::ButtonKind::Secondary,
+                    )
+                    .when(loading, |d| d.opacity(0.5).cursor_default())
+                    .on_click(cx.listener(move |ed, _, window, cx| {
+                        if !loading {
+                            ed.open_truenas_picker(window, cx);
+                        }
+                    })),
+                ),
+        ));
+        match resource {
+            ResourceKind::Host => {
+                c = c.child(hint(
+                    tr!("Opens the TrueNAS system shell, as the signed-in user.").into(),
+                ));
+            }
+            ResourceKind::App => {
+                c = c
+                    .child(
+                        div()
+                            .flex()
+                            .gap(px(10.))
+                            .child(div().flex_1().child(field(tr!("App"), self.truenas_machine.clone())))
+                            .child(
+                                div()
+                                    .w(px(200.))
+                                    .child(field(tr!("Container (service)"), self.truenas_service.clone())),
+                            ),
+                    )
+                    .child(hint(
+                        tr!("Opens a shell in the app's container: sh (from TrueNAS 27, bash if the image has it).")
+                            .into(),
+                    ));
+            }
+            ResourceKind::Container => {
+                c = c
+                    .child(field(tr!("Container"), self.truenas_machine.clone()))
+                    .child(hint(tr!("Opens a shell in the container.").into()));
+            }
+            ResourceKind::Vm => {
+                let console_row =
+                    ConsoleKind::ALL
+                        .iter()
+                        .copied()
+                        .fold(div().flex().flex_wrap().gap(px(6.)), |d, k| {
+                            d.child(
+                                crate::ui::chip(
+                                    SharedString::from(format!("tn-con-{k:?}")),
+                                    k.label(),
+                                    self.truenas_console == k,
+                                )
+                                .on_click(cx.listener(move |ed, _, _, cx| {
+                                    ed.truenas_console = k;
+                                    ed.error = None;
+                                    cx.notify();
+                                })),
+                            )
+                        });
+                let console_hint: String = match (self.truenas_console, &self.truenas_detected_probe) {
+                    (ConsoleKind::Auto, Some(probe)) if probe.compatible => tr!(
+                        "Detected: {} ({}) → opens {}. Adapts if you change the VM's display later.",
+                        probe.badge,
+                        probe.detail,
+                        match probe.primary {
+                            Some(crate::truenas::ResolvedConsole::Vnc) => "VNC",
+                            _ => tr!("the serial console"),
+                        }
+                    ),
+                    (ConsoleKind::Auto, _) => {
+                        tr!("Opens the VNC display when the VM has one (TrueNAS 25.10 and later), else its serial console.")
+                            .into()
+                    }
+                    (ConsoleKind::Vnc, _) => tr!(
+                        "Connects to the VM's VNC display on the port TrueNAS gives it; its bind address must be reachable from this Mac."
+                    )
+                    .into(),
+                    (ConsoleKind::Serial, _) => {
+                        tr!("Text console of the VM (needs a getty on its serial port, ttyS0).").into()
+                    }
+                };
+                c = c
+                    .child(field("VM", self.truenas_machine.clone()))
+                    .child(field(tr!("Console"), console_row))
+                    .child(hint(console_hint));
+            }
+        }
+        c.when(resource != ResourceKind::Host, |d| {
+            d.child(
+                checkbox(
+                    "tn-auto-start",
+                    self.truenas_auto_start,
+                    tr!("Start automatically if stopped when connecting"),
+                )
+                .on_click(cx.listener(|ed, _, _, cx| {
+                    ed.truenas_auto_start = !ed.truenas_auto_start;
+                    cx.notify();
+                })),
+            )
+        })
+    }
+
+    fn render_truenas_picker(&self, picker: &TrueNasPicker, cx: &mut Context<Self>) -> Stateful<Div> {
+        let t = theme();
+        let muted = to_hsla(t.muted);
+        let visible = picker.filtered_indices(cx);
+        let selected_idx = picker
+            .selected
+            .filter(|s| visible.contains(s) && picker.resources.get(*s).is_some_and(|r| r.probe().compatible))
+            .or_else(|| picker.first_compatible(&visible));
+        let subtitle = match &picker.info {
+            Some(i) if !i.hostname.is_empty() => format!(
+                "{}:{} · {} · TrueNAS {}",
+                picker.host, picker.port, i.hostname, i.version
+            ),
+            _ => format!("{}:{}", picker.host, picker.port),
+        };
+        let can_select = !picker.loading && picker.untrusted_cert.is_none() && selected_idx.is_some();
+
+        let body: AnyElement = if picker.loading {
+            div()
+                .flex_1()
+                .min_h(px(200.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.5))
+                .text_color(muted)
+                .child(tr!("Loading VMs, containers and apps from TrueNAS…"))
+                .into_any_element()
+        } else if let Some((_h, key_id, fp, changed)) = &picker.untrusted_cert {
+            div()
+                .flex_1()
+                .min_h(px(200.))
+                .p(px(18.))
+                .child(self.truenas_cert_card(
+                    "tn-trust-cert",
+                    key_id,
+                    fp,
+                    *changed,
+                    |ed, window, cx| ed.trust_truenas_cert_and_retry(window, cx),
+                    cx,
+                ))
+                .into_any_element()
+        } else {
+            let mut list = div()
+                .id("tn-picker-list")
+                .flex_1()
+                .min_h(px(190.))
+                .max_h(px(310.))
+                .overflow_y_scroll()
+                .py(px(6.))
+                .flex()
+                .flex_col()
+                .gap(px(2.));
+            if visible.is_empty() {
+                list = list.child(
+                    div()
+                        .px(px(18.))
+                        .py(px(18.))
+                        .text_size(px(12.))
+                        .text_color(muted)
+                        .child(if picker.resources.is_empty() {
+                            tr!("No VMs, containers or apps on this server.")
+                        } else {
+                            tr!("No matching machines.")
+                        }),
+                );
+            }
+            for idx in visible {
+                let r = &picker.resources[idx];
+                let probe = r.probe();
+                let compat = probe.compatible;
+                let is_sel = selected_idx == Some(idx);
+                let dot_color = to_hsla(if r.running() { t.ansi[2] } else { t.muted });
+                let r_click = r.clone();
+                list = list.child(
+                    div()
+                        .id(("tn-res-row", idx))
+                        .flex_none()
+                        .mx(px(8.))
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(7.))
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .when(compat, |d| d.cursor_pointer())
+                        .when(!compat, |d| d.opacity(0.55))
+                        .when(is_sel, |d| d.bg(to_hsla(t.accent).opacity(0.16)))
+                        .when(!is_sel && compat, |d| d.hover(|d| d.bg(to_hsla(t.surface_hover))))
+                        .on_click(cx.listener(move |ed, ev: &ClickEvent, _, cx| {
+                            cx.stop_propagation();
+                            if !r_click.probe().compatible {
+                                return;
+                            }
+                            if ev.click_count() >= 2 {
+                                ed.apply_truenas_resource(r_click.clone(), cx);
+                            } else if let Some(p) = &mut ed.truenas_picker {
+                                p.selected = Some(idx);
+                                cx.notify();
+                            }
+                        }))
+                        .child(div().flex_none().size(px(7.)).rounded_full().bg(dot_color))
+                        .child(
+                            div()
+                                .flex_none()
+                                .w(px(76.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(to_hsla(t.surface_hover))
+                                .flex()
+                                .justify_center()
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(muted)
+                                .child(r.kind.label()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .child(
+                                    div()
+                                        .truncate()
+                                        .text_size(px(12.5))
+                                        .font_weight(if is_sel {
+                                            FontWeight::SEMIBOLD
+                                        } else {
+                                            FontWeight::MEDIUM
+                                        })
+                                        .text_color(to_hsla(t.foreground))
+                                        .child(r.name.clone()),
+                                )
+                                .when(!probe.detail.is_empty(), |d| {
+                                    d.child(
+                                        div()
+                                            .truncate()
+                                            .text_size(px(10.5))
+                                            .text_color(if compat { muted } else { to_hsla(t.ansi[1]) })
+                                            .child(probe.detail.clone()),
+                                    )
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_none()
+                                .px(px(6.))
+                                .py(px(1.))
+                                .rounded(px(4.))
+                                .bg(to_hsla(t.background))
+                                .border_1()
+                                .border_color(crate::theme::hairline(t))
+                                .font_family(crate::theme::mono_font())
+                                .text_size(px(10.5))
+                                .text_color(muted)
+                                .child(probe.badge),
+                        ),
+                );
+            }
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_none()
+                        .px(px(12.))
+                        .pt(px(10.))
+                        .pb(px(6.))
+                        .child(picker.filter.clone()),
+                )
+                .child(list)
+                .into_any_element()
+        };
+
+        let sheet = crate::ui::sheet_frame(540.)
+            .id("truenas-picker-dialog")
+            .child(
+                div()
+                    .px(px(18.))
+                    .pt(px(15.))
+                    .pb(px(11.))
+                    .border_b_1()
+                    .border_color(crate::theme::hairline(t))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(14.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(tr!("What the TrueNAS server runs")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_family(crate::theme::mono_font())
+                            .text_color(muted)
+                            .child(subtitle),
+                    ),
+            )
+            .child(body)
+            .when_some(picker.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
+            .child(
+                crate::ui::sheet_footer()
+                    .child(div().flex_1())
+                    .child(
+                        crate::ui::btn("tn-pk-cancel", tr!("Cancel"), crate::ui::ButtonKind::Ghost).on_click(
+                            cx.listener(|ed, _, _, cx| {
+                                ed.truenas_picker = None;
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        crate::ui::btn("tn-pk-ok", tr!("Select"), crate::ui::ButtonKind::Primary)
+                            .when(!can_select, |d| d.opacity(0.45).cursor_default())
+                            .on_click(cx.listener(move |ed, _, _, cx| {
+                                if can_select {
+                                    ed.confirm_truenas_picker(cx);
+                                }
+                            })),
+                    ),
+            );
+
+        div()
+            .id("truenas-picker-backdrop")
+            .absolute()
+            .inset_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(black().opacity(0.45))
+            .occlude()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|ed, _, _, cx| {
+                    cx.stop_propagation();
+                    ed.truenas_picker = None;
+                    cx.notify();
+                }),
+            )
+            .child(sheet)
+    }
+}
+
 impl Focusable for ProfileEditor {
     fn focus_handle(&self, _cx: &App) -> FocusHandle {
         self.focus.clone()
@@ -5069,7 +6396,7 @@ impl Render for ProfileEditor {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let t = theme();
         // The sections this protocol needs; a counter shows on those with changes.
-        let tabs = EditorTab::for_kind(self.kind, self.proxmox_mode, self.proxmox_console);
+        let tabs = EditorTab::for_kind(self.kind, self.opens());
         let tab = if tabs.contains(&self.tab) {
             self.tab
         } else {
@@ -5180,6 +6507,10 @@ impl Render for ProfileEditor {
             .proxmox_picker
             .as_ref()
             .map(|picker| self.render_proxmox_picker(picker, cx));
+        let truenas_overlay = self
+            .truenas_picker
+            .as_ref()
+            .map(|picker| self.render_truenas_picker(picker, cx));
 
         let kind_menu = self.kind_menu.map(|pos| self.render_kind_menu(pos, cx));
 
@@ -5196,6 +6527,17 @@ impl Render for ProfileEditor {
                         cx.notify();
                     } else if ev.keystroke.key == "enter" {
                         ed.confirm_proxmox_picker(cx);
+                        cx.stop_propagation();
+                    }
+                    return;
+                }
+                if ed.truenas_picker.is_some() {
+                    if ev.keystroke.key == "escape" {
+                        ed.truenas_picker = None;
+                        cx.stop_propagation();
+                        cx.notify();
+                    } else if ev.keystroke.key == "enter" {
+                        ed.confirm_truenas_picker(cx);
                         cx.stop_propagation();
                     }
                     return;
@@ -5244,6 +6586,7 @@ impl Render for ProfileEditor {
             .on_action(cx.listener(|ed, _: &crate::workspace::CloseActive, window, cx| {
                 if ed.kind_menu.take().is_some()
                     || ed.proxmox_picker.take().is_some()
+                    || ed.truenas_picker.take().is_some()
                     || ed.folder_picker.take().is_some()
                 {
                     cx.notify();
@@ -5254,6 +6597,7 @@ impl Render for ProfileEditor {
             .child(main_dialog)
             .children(picker_overlay)
             .children(proxmox_overlay)
+            .children(truenas_overlay)
             .children(kind_menu)
     }
 }
@@ -5571,9 +6915,8 @@ fn quote_word(word: &str) -> String {
 mod tests {
     use gpui::AssetSource;
 
-    use super::{EditorTab, own_route, parse_port, quote_word, split_words};
+    use super::{EditorTab, Opens, own_route, parse_port, quote_word, split_words};
     use crate::profiles::KindTag;
-    use crate::proxmox::{ConsoleKind, ProxmoxMode};
     use crate::proxy::ProxyKind;
 
     #[test]
@@ -5611,12 +6954,12 @@ mod tests {
     #[test]
     fn every_section_has_an_icon() {
         for kind in KindTag::ALL {
-            for mode in ProxmoxMode::ALL {
-                for console in ConsoleKind::ALL {
-                    for tab in EditorTab::for_kind(kind, mode, console) {
-                        let path = format!("icons/{}.svg", tab.icon());
-                        assert!(crate::icons::Assets.load(&path).unwrap().is_some(), "{tab:?}: {path}");
-                    }
+            let path = format!("icons/{}.svg", kind.icon());
+            assert!(crate::icons::Assets.load(&path).unwrap().is_some(), "{kind:?}: {path}");
+            for opens in Opens::ALL {
+                for tab in EditorTab::for_kind(kind, opens) {
+                    let path = format!("icons/{}.svg", tab.icon());
+                    assert!(crate::icons::Assets.load(&path).unwrap().is_some(), "{tab:?}: {path}");
                 }
             }
         }

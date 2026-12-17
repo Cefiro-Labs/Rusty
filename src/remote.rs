@@ -1,6 +1,7 @@
 //! Shared pieces for remote desktops (VNC, RDP): the framebuffer the view
 //! paints, the input events it sends back (and which of them a view-only
-//! desktop still lets through), and key tables.
+//! desktop still lets through), key tables, and how a backend learns that
+//! its pane was closed (`until_closed`, `until_pane_gone`).
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -232,6 +233,17 @@ pub async fn until_closed(input: &flume::Receiver<Input>) {
             Ok(Input::Close) | Err(_) => return,
             Ok(_) => {}
         }
+    }
+}
+
+/// Resolves once the pane is gone: its session dropped the sending end of
+/// `keys` (the keyboard). Unlike [`until_closed`] it takes nothing from any
+/// channel, so a whole connection, prompts and desktop included, can be
+/// raced against it: closing the pane then stops it at any step (TLS, API
+/// calls…), not only where it waits for input.
+pub async fn until_pane_gone(keys: &flume::Receiver<Vec<u8>>) {
+    while !keys.is_disconnected() {
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
 }
 
@@ -786,6 +798,20 @@ pub fn mod_scancode(m: Mod) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pane_gone_takes_nothing_from_the_keyboard() {
+        crate::ssh::runtime().block_on(async {
+            let (tx, rx) = flume::unbounded::<Vec<u8>>();
+            tx.send(b"typed".to_vec()).unwrap();
+            let short = std::time::Duration::from_millis(400);
+            assert!(tokio::time::timeout(short, until_pane_gone(&rx)).await.is_err());
+            assert_eq!(rx.try_recv().unwrap(), b"typed");
+            drop(tx);
+            let soon = std::time::Duration::from_secs(2);
+            assert!(tokio::time::timeout(soon, until_pane_gone(&rx)).await.is_ok());
+        });
+    }
 
     #[test]
     fn keys() {

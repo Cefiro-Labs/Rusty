@@ -1,0 +1,1605 @@
+//! Interactive TrueNAS server dashboard tab.
+//!
+//! A header with the server (host name, version, uptime) and its system
+//! shell; filters by state, type (VMs, containers, apps) and text pinned
+//! above the list; and what the server runs in aligned rows (name, type,
+//! console, state). Each one shows one action (open its console, or start
+//! it); its ⋯ button and right click open a menu with the rest: the other
+//! console of a VM, splits, a shell in each container of an app, a SPICE
+//! display in the browser, start and connect, save as a linked profile, and
+//! restart / stop after a confirmation naming it.
+
+use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
+use std::time::Duration;
+
+use gpui::prelude::FluentBuilder;
+use gpui::*;
+
+use crate::menu::{Entry, context_menu_at};
+use crate::profiles::{Profile, ProfileKind, Store, new_id};
+use crate::session::{LINK_CONNECTING, LINK_DOWN, LINK_UP, Link};
+use crate::text_input::{InputEvent, TextInput};
+use crate::theme::{Rgb, accent_text, hairline, hairline_strong, mono_font, surface_elevated, theme, to_hsla};
+use crate::truenas::{
+    ConsoleKind, Display, ListError, PowerAction, ResolvedConsole, ResourceKind, ServerSnapshot, TrueNasAuth,
+    TrueNasMode, TrueNasResource, TrueNasTarget,
+};
+use crate::ui::ButtonKind;
+
+pub enum TrueNasViewEvent {
+    OpenMachine { target: Box<TrueNasTarget>, in_split: bool },
+    ProfilesChanged,
+}
+
+impl EventEmitter<TrueNasViewEvent> for TrueNasView {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StatusFilter {
+    All,
+    Running,
+    Stopped,
+}
+
+struct UntrustedPrompt {
+    host: String,
+    key_id: String,
+    fingerprint: String,
+    changed: bool,
+}
+
+/// What identifies a VM, container or app on the server.
+type Key = (ResourceKind, String);
+
+fn key_of(res: &TrueNasResource) -> Key {
+    (res.kind, res.id.clone())
+}
+
+/// The open ⋯ / right-click menu of a machine.
+struct RowMenu {
+    key: Key,
+    /// Where it opened (window coordinates)…
+    position: Point<Pixels>,
+    /// …and which corner of the menu sits there.
+    corner: Corner,
+}
+
+/// Widths of the fixed columns of a row, so rows line up.
+const STATE_COL_W: f32 = 124.;
+const ACTION_COL_W: f32 = 160.;
+const MORE_BTN: f32 = 28.;
+
+pub struct TrueNasView {
+    target: TrueNasTarget,
+    link: Link,
+    loading: bool,
+    snapshot: Option<ServerSnapshot>,
+    error: Option<String>,
+    notice: Option<(std::time::Instant, String)>,
+    untrusted: Option<UntrustedPrompt>,
+    /// Shown when no secret is stored in the Keychain (or it was rejected).
+    needs_secret: bool,
+    secret_input: Entity<TextInput>,
+    save_secret: bool,
+    session_secret: Option<String>,
+    /// Typed with “Save in the macOS Keychain”: saved once it signs in.
+    pending_save: Option<String>,
+    /// Filters.
+    search: Entity<TextInput>,
+    kind_filter: Option<ResourceKind>,
+    status_filter: StatusFilter,
+    /// Machines with a power action in flight, and which one.
+    busy: HashMap<Key, PowerAction>,
+    /// `(type, name)` of machine profiles already linked to this server.
+    saved: HashSet<(ResourceKind, String)>,
+    menu: Option<RowMenu>,
+    req_seq: u64,
+    _subs: Vec<Subscription>,
+}
+
+fn fmt_bytes(b: u64) -> String {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    if b >= GIB {
+        format!("{:.1} GB", b as f64 / GIB as f64)
+    } else {
+        format!("{:.0} MB", b as f64 / (1024.0 * 1024.0))
+    }
+}
+
+/// `3d 4h`, `5h 12m`, `12m`.
+fn fmt_uptime(secs: u64) -> String {
+    let (d, h, m) = (secs / 86_400, secs % 86_400 / 3600, secs % 3600 / 60);
+    if d > 0 {
+        format!("{d}d {h}h")
+    } else if h > 0 {
+        format!("{h}h {m}m")
+    } else {
+        format!("{m}m")
+    }
+}
+
+/// Singular name of a type.
+fn kind_name(kind: ResourceKind) -> &'static str {
+    match kind {
+        ResourceKind::Vm => "VM",
+        ResourceKind::Container => tr!("Container"),
+        ResourceKind::App => "App",
+        ResourceKind::Host => tr!("System shell"),
+    }
+}
+
+/// Second line of a row: type (and VM number), size, and what was found.
+fn machine_meta(res: &TrueNasResource) -> String {
+    let mut parts = vec![match res.kind {
+        ResourceKind::Vm if res.api == crate::truenas::Api::Vm => format!("VM {}", res.id),
+        k => kind_name(k).to_string(),
+    }];
+    if let Some(c) = res.cpus {
+        parts.push(format!("{c} vCPU"));
+    }
+    if let Some(m) = res.memory.filter(|m| *m > 0) {
+        parts.push(fmt_bytes(m));
+    }
+    let detail = res.probe().detail;
+    if !detail.is_empty() {
+        parts.push(detail);
+    }
+    parts.join(" · ")
+}
+
+/// What a row shows while a power action runs on it.
+fn busy_label(action: PowerAction) -> &'static str {
+    match action {
+        PowerAction::Start => tr!("Starting…"),
+        PowerAction::Resume => tr!("Resuming…"),
+        PowerAction::Stop => tr!("Stopping…"),
+        PowerAction::Restart => tr!("Restarting…"),
+    }
+}
+
+/// Name of a console of `res` in buttons and menus.
+fn console_label(res: &TrueNasResource, console: Option<ResolvedConsole>) -> &'static str {
+    match (console, res.kind) {
+        (Some(ResolvedConsole::Vnc), _) => "VNC",
+        (_, ResourceKind::Vm) => tr!("Serial"),
+        _ => tr!("Shell"),
+    }
+}
+
+fn console_icon(console: Option<ResolvedConsole>) -> &'static str {
+    match console {
+        Some(ResolvedConsole::Vnc) => "monitor",
+        _ => "terminal",
+    }
+}
+
+fn badge_color(res: &TrueNasResource, t: &crate::theme::Theme) -> Rgb {
+    match &res.display {
+        Some(Display::Vnc { .. }) if res.probe().primary == Some(ResolvedConsole::Vnc) => t.ansi[2],
+        Some(Display::Spice) => t.ansi[3],
+        _ if !res.probe().compatible => t.ansi[1],
+        _ => t.accent,
+    }
+}
+
+/// A menu action on machine `res` of the dashboard `view`.
+fn row_action(
+    view: &WeakEntity<TrueNasView>,
+    res: &TrueNasResource,
+    f: impl Fn(&mut TrueNasView, TrueNasResource, &mut Window, &mut Context<TrueNasView>) + 'static,
+) -> impl Fn(&mut Window, &mut App) + 'static {
+    let (view, res) = (view.clone(), res.clone());
+    move |window, cx| {
+        let _ = view.update(cx, |v, cx| f(v, res.clone(), window, cx));
+    }
+}
+
+impl TrueNasView {
+    pub fn new(target: TrueNasTarget, link: Link, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let search = cx.new(|cx| TextInput::new(tr!("Filter by name, type or image…"), cx));
+        let secret_ph = match target.auth {
+            TrueNasAuth::ApiKey => tr!("API key"),
+            TrueNasAuth::Password => tr!("Password"),
+        };
+        let secret_input = cx.new(|cx| TextInput::new(secret_ph, cx).masked().revealable());
+
+        let mut subs = Vec::new();
+        subs.push(cx.subscribe_in(&search, window, |_v, input, ev: &InputEvent, _, cx| {
+            match ev {
+                InputEvent::Cancel => {
+                    input.update(cx, |i, cx| {
+                        i.set_text("");
+                        cx.notify();
+                    });
+                }
+                InputEvent::Changed => {}
+                _ => return,
+            }
+            cx.notify();
+        }));
+        subs.push(
+            cx.subscribe_in(&secret_input, window, |v, _, ev: &InputEvent, window, cx| {
+                if matches!(ev, InputEvent::Submit) {
+                    v.submit_secret(window, cx);
+                } else if matches!(ev, InputEvent::Changed) && v.error.take().is_some() {
+                    cx.notify();
+                }
+            }),
+        );
+
+        let mut this = Self {
+            target,
+            link,
+            loading: false,
+            snapshot: None,
+            error: None,
+            notice: None,
+            untrusted: None,
+            needs_secret: false,
+            secret_input,
+            save_secret: true,
+            session_secret: None,
+            pending_save: None,
+            search,
+            kind_filter: None,
+            status_filter: StatusFilter::All,
+            busy: HashMap::new(),
+            saved: HashSet::new(),
+            menu: None,
+            req_seq: 0,
+            _subs: subs,
+        };
+        this.refresh_saved();
+        this.refresh(window, cx);
+        this
+    }
+
+    fn refresh_saved(&mut self) {
+        self.saved.clear();
+        let Ok(store) = Store::load() else { return };
+        for p in &store.profiles {
+            if let ProfileKind::TrueNas {
+                mode: TrueNasMode::Machine,
+                server_id,
+                host,
+                resource,
+                machine,
+                ..
+            } = &p.kind
+            {
+                let same_server = (self.target.server_id.is_some() && *server_id == self.target.server_id)
+                    || (!host.is_empty() && host.eq_ignore_ascii_case(&self.target.host));
+                if same_server {
+                    self.saved.insert((*resource, machine.clone()));
+                }
+            }
+        }
+    }
+
+    fn show_notice(&mut self, text: impl Into<String>, cx: &mut Context<Self>) {
+        let msg = text.into();
+        let until = std::time::Instant::now() + Duration::from_millis(2400);
+        self.notice = Some((until, msg));
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_millis(2400)).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.notice.as_ref().is_some_and(|(u, _)| *u == until) {
+                    v.notice = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn submit_secret(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let s = self.secret_input.read(cx).text().trim().to_string();
+        if s.is_empty() {
+            self.error = Some(
+                match self.target.auth {
+                    TrueNasAuth::ApiKey => tr!("Enter the API key."),
+                    TrueNasAuth::Password => tr!("Enter the password."),
+                }
+                .into(),
+            );
+            cx.notify();
+            return;
+        }
+        self.session_secret = Some(s.clone());
+        // Into the Keychain only once it proves right (`keep_pending_secret`).
+        self.pending_save = (self.save_secret && self.keychain_target().is_some()).then_some(s);
+        self.needs_secret = false;
+        self.error = None;
+        self.refresh(window, cx);
+    }
+
+    /// Where a typed secret is saved: the profile's Keychain entry, or the
+    /// saved server profile's (`None` when it comes from no profile).
+    fn keychain_target(&self) -> Option<String> {
+        self.target
+            .keychain_id
+            .clone()
+            .or_else(|| self.target.server_id.clone())
+    }
+
+    /// Save the secret typed with “Save in the macOS Keychain” now that
+    /// `used` signed in, and have the profile keep it from now on.
+    fn keep_pending_secret(&mut self, used: &str, cx: &mut Context<Self>) {
+        let Some(secret) = self.pending_save.take_if(|s| s.as_str() == used) else {
+            return;
+        };
+        let Some(id) = self.keychain_target() else { return };
+        match crate::profiles::keep_server_secret(&id, self.target.server_id.as_deref(), &secret) {
+            Ok(changed) => {
+                self.target.keychain_id = Some(id);
+                if changed {
+                    cx.emit(TrueNasViewEvent::ProfilesChanged);
+                }
+            }
+            Err(e) => self.error = Some(tr!("Couldn't save: {e}", e = e)),
+        }
+    }
+
+    /// The secret to sign in with: the one typed in this tab, else the Keychain's.
+    fn secret_source(&self) -> (Option<String>, Option<String>) {
+        (self.session_secret.clone(), self.target.keychain_id.clone())
+    }
+
+    fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.req_seq = self.req_seq.wrapping_add(1);
+        let req_id = self.req_seq;
+        self.loading = true;
+        self.error = None;
+        self.untrusted = None;
+        crate::session::set_link(&self.link, LINK_CONNECTING);
+        cx.notify();
+
+        let target = self.target.clone();
+        let (cached, keychain_id) = self.secret_source();
+        let (tx, rx) = flume::bounded(1);
+        crate::ssh::runtime().spawn(async move {
+            let secret = match cached {
+                Some(s) if !s.is_empty() => s,
+                _ => crate::keychain::get_async(keychain_id).await.unwrap_or_default(),
+            };
+            if secret.is_empty() {
+                let _ = tx.send(Err(None));
+                return;
+            }
+            let res = crate::truenas::discover(
+                &target.host,
+                target.port,
+                target.auth,
+                &target.user,
+                &secret,
+                target.gateway.as_ref(),
+            )
+            .await;
+            let _ = tx.send(res.map(|s| (s, secret)).map_err(Some));
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(res) = rx.recv_async().await else { return };
+            let _ = this.update_in(cx, |v, window, cx| {
+                if v.req_seq != req_id {
+                    return;
+                }
+                v.loading = false;
+                match res {
+                    Ok((snap, used_secret)) => {
+                        v.needs_secret = false;
+                        v.error = None;
+                        v.untrusted = None;
+                        v.keep_pending_secret(&used_secret, cx);
+                        v.session_secret = Some(used_secret);
+                        crate::session::set_link(&v.link, LINK_UP);
+                        v.snapshot = Some(snap);
+                    }
+                    Err(None) => {
+                        v.needs_secret = true;
+                        crate::session::set_link(&v.link, LINK_DOWN);
+                        v.secret_input.read(cx).focus(window);
+                    }
+                    Err(Some(ListError::UntrustedCert {
+                        host,
+                        key_id,
+                        fingerprint,
+                        changed,
+                    })) => {
+                        crate::session::set_link(&v.link, LINK_DOWN);
+                        v.untrusted = Some(UntrustedPrompt {
+                            host,
+                            key_id,
+                            fingerprint,
+                            changed,
+                        });
+                    }
+                    Err(Some(ListError::Other(msg))) => {
+                        crate::session::set_link(&v.link, LINK_DOWN);
+                        v.error = Some(msg);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn trust_cert_and_retry(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(u) = self.untrusted.take() else { return };
+        if let Err(e) = crate::truenas::trust_host_fingerprint(
+            self.target.gateway.as_ref(),
+            &u.host,
+            self.target.port,
+            &u.fingerprint,
+        ) {
+            self.error = Some(format!("{e:#}"));
+            cx.notify();
+            return;
+        }
+        self.refresh(window, cx);
+    }
+
+    fn open_console(
+        &mut self,
+        res: &TrueNasResource,
+        console: ConsoleKind,
+        service: Option<&str>,
+        in_split: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let machine = self.target.machine_target(res, console, service);
+        cx.emit(TrueNasViewEvent::OpenMachine {
+            target: Box::new(machine),
+            in_split,
+        });
+    }
+
+    fn open_host_shell(&mut self, in_split: bool, cx: &mut Context<Self>) {
+        let hostname = self
+            .snapshot
+            .as_ref()
+            .map(|s| s.info.hostname.clone())
+            .unwrap_or_default();
+        cx.emit(TrueNasViewEvent::OpenMachine {
+            target: Box::new(self.target.host_shell_target(&hostname)),
+            in_split,
+        });
+    }
+
+    fn open_display_in_browser(&mut self, res: TrueNasResource, window: &mut Window, cx: &mut Context<Self>) {
+        let target = self.target.clone();
+        let (cached, keychain_id) = self.secret_source();
+        let (tx, rx) = flume::bounded(1);
+        crate::ssh::runtime().spawn(async move {
+            let secret = match cached {
+                Some(s) if !s.is_empty() => s,
+                _ => crate::keychain::get_async(keychain_id).await.unwrap_or_default(),
+            };
+            let r = crate::truenas::display_web_uri(
+                &target.host,
+                target.port,
+                target.auth,
+                &target.user,
+                &secret,
+                target.gateway.as_ref(),
+                &res,
+            )
+            .await;
+            let _ = tx.send(r);
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(r) = rx.recv_async().await else { return };
+            let _ = this.update(cx, |v, cx| match r {
+                Ok(url) => {
+                    cx.open_url(&url);
+                    v.show_notice(tr!("Opened in the browser."), cx);
+                }
+                Err(ListError::Other(e)) => {
+                    v.error = Some(e);
+                    cx.notify();
+                }
+                Err(ListError::UntrustedCert {
+                    host,
+                    key_id,
+                    fingerprint,
+                    changed,
+                }) => {
+                    v.untrusted = Some(UntrustedPrompt {
+                        host,
+                        key_id,
+                        fingerprint,
+                        changed,
+                    });
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn trigger_power(
+        &mut self,
+        res: TrueNasResource,
+        action: PowerAction,
+        auto_connect: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = key_of(&res);
+        if self.busy.contains_key(&key) {
+            return;
+        }
+        self.busy.insert(key.clone(), action);
+        self.error = None;
+        cx.notify();
+
+        let target = self.target.clone();
+        let (cached, keychain_id) = self.secret_source();
+        let (tx, rx) = flume::bounded(1);
+        let r = res.clone();
+        crate::ssh::runtime().spawn(async move {
+            let secret = match cached {
+                Some(s) if !s.is_empty() => s,
+                _ => crate::keychain::get_async(keychain_id).await.unwrap_or_default(),
+            };
+            let act = crate::truenas::power_action(
+                &target.host,
+                target.port,
+                target.auth,
+                &target.user,
+                &secret,
+                target.gateway.as_ref(),
+                &r,
+                action,
+            )
+            .await;
+            let _ = tx.send(act);
+        });
+
+        cx.spawn_in(window, async move |this, cx| {
+            let Ok(result) = rx.recv_async().await else { return };
+            let _ = this.update_in(cx, |v, window, cx| {
+                v.busy.remove(&key);
+                match result {
+                    Ok(()) => {
+                        match action {
+                            PowerAction::Start | PowerAction::Resume => {
+                                if auto_connect {
+                                    v.open_console(&res, ConsoleKind::Auto, None, false, cx);
+                                } else {
+                                    v.show_notice(tr!("Started “{}”.", res.name), cx);
+                                }
+                            }
+                            PowerAction::Stop => v.show_notice(tr!("Stopped “{}”.", res.name), cx),
+                            PowerAction::Restart => v.show_notice(tr!("Restarted “{}”.", res.name), cx),
+                        }
+                        v.refresh(window, cx);
+                    }
+                    Err(ListError::Other(e)) => {
+                        v.error = Some(e);
+                    }
+                    Err(ListError::UntrustedCert {
+                        host,
+                        key_id,
+                        fingerprint,
+                        changed,
+                    }) => {
+                        v.untrusted = Some(UntrustedPrompt {
+                            host,
+                            key_id,
+                            fingerprint,
+                            changed,
+                        });
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Stop or restart `res` once the user confirms it in an alert that
+    /// names it (other actions run directly).
+    fn confirm_power(
+        &mut self,
+        res: TrueNasResource,
+        action: PowerAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let kind = kind_name(res.kind);
+        let (title, detail, confirm) = match action {
+            PowerAction::Stop => (
+                tr!("Stop “{}”?", res.name),
+                if res.kind == ResourceKind::App {
+                    tr!(
+                        "TrueNAS will stop the containers of app {name}. Open shells in them will be disconnected.",
+                        name = res.name
+                    )
+                } else {
+                    tr!(
+                        "TrueNAS will ask {kind} {name} to shut down. Open consoles to it will be disconnected.",
+                        kind = kind,
+                        name = res.name
+                    )
+                },
+                tr!("Stop"),
+            ),
+            PowerAction::Restart => (
+                tr!("Restart “{}”?", res.name),
+                if res.kind == ResourceKind::App {
+                    tr!(
+                        "TrueNAS will redeploy app {name}, recreating its containers. Open shells in them will be disconnected.",
+                        name = res.name
+                    )
+                } else {
+                    tr!(
+                        "TrueNAS will restart {kind} {name}. Open consoles to it will be disconnected.",
+                        kind = kind,
+                        name = res.name
+                    )
+                },
+                tr!("Restart"),
+            ),
+            PowerAction::Start | PowerAction::Resume => return self.trigger_power(res, action, false, window, cx),
+        };
+        let answer = window.prompt(
+            PromptLevel::Warning,
+            &title,
+            Some(&detail),
+            &[PromptButton::ok(confirm), PromptButton::cancel(tr!("Cancel"))],
+            cx,
+        );
+        cx.spawn_in(window, async move |this, cx| {
+            if answer.await == Ok(0) {
+                let _ = this.update_in(cx, |v, window, cx| v.trigger_power(res, action, false, window, cx));
+            }
+        })
+        .detach();
+    }
+
+    fn save_as_machine_profile(&mut self, res: &TrueNasResource, cx: &mut Context<Self>) {
+        let linked = self.target.server_id.clone();
+        let parent_group = linked
+            .as_deref()
+            .and_then(|sid| Store::load().ok()?.profiles.into_iter().find(|p| p.id == sid)?.group);
+        let profile = Profile {
+            id: new_id("p"),
+            name: res.name.clone(),
+            group: parent_group,
+            color: None,
+            login_script: Vec::new(),
+            terminal: Default::default(),
+            gateway: None,
+            kind: ProfileKind::TrueNas {
+                mode: TrueNasMode::Machine,
+                host: if linked.is_some() {
+                    String::new()
+                } else {
+                    self.target.host.clone()
+                },
+                port: self.target.port,
+                server_id: linked.clone(),
+                resource: res.kind,
+                machine: res.name.clone(),
+                service: String::new(),
+                console: ConsoleKind::Auto,
+                auto_start: false,
+                auth: self.target.auth,
+                user: if linked.is_some() {
+                    String::new()
+                } else {
+                    self.target.user.clone()
+                },
+                save_password: false,
+                vnc_options: self.target.vnc_options.clone(),
+            },
+        };
+        let save_res = Store::load().and_then(|mut s| {
+            s.upsert(profile.clone());
+            s.save()
+        });
+        match save_res {
+            Ok(()) => {
+                self.saved.insert((res.kind, res.name.clone()));
+                cx.emit(TrueNasViewEvent::ProfilesChanged);
+                self.show_notice(tr!("Saved profile “{}”.", res.name), cx);
+            }
+            Err(e) => {
+                self.error = Some(tr!("Couldn't save: {e}", e = e));
+                cx.notify();
+            }
+        }
+    }
+
+    /// One machine: name, console badge, type and size; state; its one
+    /// visible action; and the ⋯ menu with everything else.
+    fn render_row(&self, res: &TrueNasResource, cx: &mut Context<Self>) -> AnyElement {
+        let t = theme();
+        let muted = to_hsla(t.muted);
+        let key = key_of(res);
+        let busy = self.busy.get(&key).copied();
+        let running = res.running();
+        let paused = res.paused();
+        let moving = res.transitioning();
+        let probe = res.probe();
+        let compat = probe.compatible;
+        let menu_here = self.menu.as_ref().is_some_and(|m| m.key == key);
+        let slug = format!("{:?}-{}", res.kind, res.id);
+        let id = |what: &str| SharedString::from(format!("tn-{what}-{slug}"));
+
+        let (dot, state): (Option<Hsla>, String) = match busy {
+            Some(action) => (Some(to_hsla(t.ansi[3])), busy_label(action).into()),
+            None if running => (Some(to_hsla(t.ansi[2])), tr!("Running").into()),
+            None if paused => (Some(to_hsla(t.ansi[3])), tr!("Suspended").into()),
+            None if res.status == "crashed" || res.status == "error" => {
+                (Some(to_hsla(t.ansi[1])), tr!("Crashed").into())
+            }
+            None if moving => (Some(to_hsla(t.ansi[3])), res.transition_label().unwrap_or("…").into()),
+            None => (None, tr!("Stopped").into()),
+        };
+        let badge_col = to_hsla(badge_color(res, t));
+
+        // The one visible action; inert while a power action runs.
+        let inert = busy.is_some() || moving;
+        let action: AnyElement = if !compat {
+            div()
+                .id(id("na"))
+                .text_size(px(11.5))
+                .text_color(muted)
+                .child(tr!("Not connectable"))
+                .when(!probe.detail.is_empty(), |d| {
+                    d.tooltip(crate::ui::tooltip(probe.detail.clone()))
+                })
+                .into_any_element()
+        } else if running {
+            let mode = console_label(res, probe.primary);
+            let b = crate::ui::btn(id("con"), tr!("Connect · {mode}", mode = mode), ButtonKind::Secondary);
+            if inert {
+                b.opacity(0.55).cursor_default().into_any_element()
+            } else {
+                let r = res.clone();
+                b.tooltip(crate::ui::tooltip(tr!("⌥-click opens it in a split")))
+                    .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| {
+                        v.open_console(&r, ConsoleKind::Auto, None, ev.modifiers().alt, cx);
+                    }))
+                    .into_any_element()
+            }
+        } else {
+            let act = if paused {
+                PowerAction::Resume
+            } else {
+                PowerAction::Start
+            };
+            let b = crate::ui::btn(
+                id("start"),
+                if paused { tr!("Resume") } else { tr!("Start") },
+                ButtonKind::Secondary,
+            );
+            if inert {
+                b.opacity(0.55).cursor_default().into_any_element()
+            } else {
+                let r = res.clone();
+                b.on_click(cx.listener(move |v, _, window, cx| {
+                    v.trigger_power(r.clone(), act, false, window, cx);
+                }))
+                .into_any_element()
+            }
+        };
+
+        let more: AnyElement = {
+            let k = key.clone();
+            crate::ui::icon_btn(id("more"), "more", MORE_BTN, menu_here)
+                .tooltip(crate::ui::tooltip(tr!("More actions")))
+                .on_click(cx.listener(move |v, ev: &ClickEvent, _, cx| {
+                    cx.stop_propagation();
+                    v.menu = Some(RowMenu {
+                        key: k.clone(),
+                        position: ev.position(),
+                        corner: Corner::TopRight,
+                    });
+                    cx.notify();
+                }))
+                .into_any_element()
+        };
+
+        div()
+            .id(id("row"))
+            .flex_none()
+            .min_h(px(56.))
+            .px(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .border_b_1()
+            .border_color(hairline(t))
+            .when(menu_here, |d| d.bg(to_hsla(t.surface_hover).opacity(0.6)))
+            .hover(|d| d.bg(to_hsla(t.surface_hover).opacity(0.6)))
+            .when(!compat, |d| d.opacity(0.65))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |v, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    v.menu = Some(RowMenu {
+                        key: key.clone(),
+                        position: ev.position,
+                        corner: Corner::TopLeft,
+                    });
+                    cx.notify();
+                }),
+            )
+            .child(
+                div()
+                    .flex_grow()
+                    .flex_basis(px(160.))
+                    .min_w(px(64.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_hsla(t.foreground))
+                                    .child(res.name.clone()),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(5.))
+                                    .bg(to_hsla(t.background))
+                                    .border_1()
+                                    .border_color(badge_col.opacity(0.35))
+                                    .font_family(mono_font())
+                                    .text_size(px(10.5))
+                                    .text_color(badge_col)
+                                    .child(probe.badge),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(muted)
+                            .child(machine_meta(res)),
+                    ),
+            )
+            .child(
+                div()
+                    .id(id("state"))
+                    .w(px(STATE_COL_W))
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .gap(px(7.))
+                    .text_size(px(12.))
+                    .child(crate::ui::status_dot(dot, 8.))
+                    .child(div().min_w_0().truncate().child(state)),
+            )
+            .child(div().flex_none().w(px(ACTION_COL_W)).flex().justify_end().child(action))
+            .child(more)
+            .into_any_element()
+    }
+
+    /// The ⋯ / right-click menu of `res`: every action on it.
+    fn render_menu(&self, res: &TrueNasResource, menu: &RowMenu, cx: &mut Context<Self>) -> AnyElement {
+        let busy = self.busy.contains_key(&menu.key) || res.transitioning();
+        let running = res.running();
+        let paused = res.paused();
+        let probe = res.probe();
+        let view = cx.entity().downgrade();
+        let on_close: crate::menu::Callback = {
+            let view = view.clone();
+            Rc::new(move |_, cx| {
+                let _ = view.update(cx, |v, cx| {
+                    v.menu = None;
+                    cx.notify();
+                });
+            })
+        };
+
+        let mut items = vec![Entry::label(format!("{} · {}", res.name, kind_name(res.kind)))];
+        if running && probe.compatible {
+            let primary = probe.primary;
+            let mode = console_label(res, primary);
+            items.push(
+                Entry::item(
+                    tr!("Connect · {mode}", mode = mode),
+                    row_action(&view, res, |v, r, _, cx| {
+                        v.open_console(&r, ConsoleKind::Auto, None, false, cx)
+                    }),
+                )
+                .icon(console_icon(primary))
+                .enabled(!busy),
+            );
+            items.push(
+                Entry::item(
+                    tr!("Open in a split"),
+                    row_action(&view, res, |v, r, _, cx| {
+                        v.open_console(&r, ConsoleKind::Auto, None, true, cx)
+                    }),
+                )
+                .icon("split")
+                .enabled(!busy),
+            );
+            if let Some(sec) = probe.secondary {
+                let label = console_label(res, Some(sec));
+                items.push(
+                    Entry::item(
+                        tr!("Open with {mode}", mode = label),
+                        row_action(&view, res, move |v, r, _, cx| {
+                            v.open_console(&r, sec.as_kind(), None, false, cx)
+                        }),
+                    )
+                    .icon(console_icon(Some(sec)))
+                    .enabled(!busy),
+                );
+                items.push(
+                    Entry::item(
+                        tr!("Open with {mode} in a split", mode = label),
+                        row_action(&view, res, move |v, r, _, cx| {
+                            v.open_console(&r, sec.as_kind(), None, true, cx)
+                        }),
+                    )
+                    .icon("split")
+                    .enabled(!busy),
+                );
+            }
+            // A shell in each container of a multi-container app.
+            if res.kind == ResourceKind::App && res.containers.len() > 1 {
+                items.push(Entry::Separator);
+                for c in &res.containers {
+                    let service = c.service.clone();
+                    let label = if c.service.is_empty() {
+                        c.id.chars().take(12).collect()
+                    } else {
+                        c.service.clone()
+                    };
+                    items.push(
+                        Entry::item(
+                            tr!("Shell in {service}", service = label),
+                            row_action(&view, res, move |v, r, _, cx| {
+                                v.open_console(&r, ConsoleKind::Auto, Some(&service), false, cx)
+                            }),
+                        )
+                        .icon("terminal")
+                        .enabled(!busy && c.state == "running"),
+                    );
+                }
+            }
+        } else if !running {
+            let act = if paused {
+                PowerAction::Resume
+            } else {
+                PowerAction::Start
+            };
+            items.push(
+                Entry::item(
+                    if paused { tr!("Resume") } else { tr!("Start") },
+                    row_action(&view, res, move |v, r, w, cx| v.trigger_power(r, act, false, w, cx)),
+                )
+                .icon("play")
+                .enabled(!busy),
+            );
+            if probe.compatible {
+                items.push(
+                    Entry::item(
+                        if paused {
+                            tr!("Resume & connect")
+                        } else {
+                            tr!("Start & connect")
+                        },
+                        row_action(&view, res, move |v, r, w, cx| v.trigger_power(r, act, true, w, cx)),
+                    )
+                    .icon(console_icon(probe.primary))
+                    .enabled(!busy),
+                );
+            }
+        }
+        if probe.browser_display {
+            items.push(
+                Entry::item(
+                    tr!("Open display in the browser"),
+                    row_action(&view, res, |v, r, w, cx| v.open_display_in_browser(r, w, cx)),
+                )
+                .icon("link")
+                .enabled(running && !busy),
+            );
+        }
+        items.push(Entry::Separator);
+        let save = Entry::item(
+            tr!("Save as profile"),
+            row_action(&view, res, |v, r, _, cx| v.save_as_machine_profile(&r, cx)),
+        )
+        .icon("plus");
+        items.push(if self.saved.contains(&(res.kind, res.name.clone())) {
+            save.shortcut(tr!("Saved"))
+        } else {
+            save
+        });
+        if running {
+            items.extend([
+                Entry::Separator,
+                Entry::item(
+                    tr!("Restart…"),
+                    row_action(&view, res, |v, r, w, cx| {
+                        v.confirm_power(r, PowerAction::Restart, w, cx)
+                    }),
+                )
+                .icon("refresh")
+                .enabled(!busy),
+                Entry::item(
+                    tr!("Stop…"),
+                    row_action(&view, res, |v, r, w, cx| v.confirm_power(r, PowerAction::Stop, w, cx)),
+                )
+                .icon("power")
+                .danger()
+                .enabled(!busy),
+            ]);
+        }
+        context_menu_at(menu.position, menu.corner, items, on_close).into_any_element()
+    }
+}
+
+impl Render for TrueNasView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let t = theme();
+        let accent = to_hsla(t.accent);
+        let muted = to_hsla(t.muted);
+
+        // Header: the server once it answered (or the target before).
+        let (summary, dot) = match &self.snapshot {
+            Some(snap) => {
+                let i = &snap.info;
+                let mut parts = Vec::new();
+                parts.push(if i.version.is_empty() {
+                    "TrueNAS".to_string()
+                } else {
+                    format!("TrueNAS {}", i.version)
+                });
+                if !i.hostname.is_empty() {
+                    parts.push(i.hostname.clone());
+                }
+                if let Some(up) = i.uptime_secs {
+                    parts.push(tr!("up {time}", time = fmt_uptime(up)));
+                }
+                if let Some(c) = i.cores {
+                    parts.push(tr!("{n} cores", n = c));
+                }
+                if let Some(m) = i.physmem {
+                    parts.push(fmt_bytes(m));
+                }
+                (parts.join(" · "), Some(to_hsla(t.ansi[2])))
+            }
+            None if self.loading => (tr!("Connecting…").to_string(), Some(to_hsla(t.ansi[3]))),
+            None => ("TrueNAS".to_string(), None),
+        };
+        let address = {
+            let hh = crate::web::host_header(&self.target.host, self.target.port);
+            if self.target.user.trim().is_empty() {
+                format!("https://{hh}")
+            } else {
+                format!("https://{hh} · {}", self.target.user.trim())
+            }
+        };
+        let connected = self.snapshot.is_some();
+
+        let header = div()
+            .flex_none()
+            .px(px(22.))
+            .pt(px(16.))
+            .pb(px(14.))
+            .border_b_1()
+            .border_color(hairline(t))
+            .bg(to_hsla(t.surface).opacity(0.65))
+            .flex()
+            .items_center()
+            .gap(px(12.))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .child(crate::ui::icon("truenas", 16., accent_text(t)))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .text_size(px(15.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(to_hsla(t.foreground))
+                                    .child(self.target.label()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_x(px(6.))
+                            .gap_y(px(2.))
+                            .text_size(px(12.))
+                            .text_color(muted)
+                            .child(crate::ui::status_dot(dot, 7.))
+                            .child(summary)
+                            .child("·")
+                            .child(div().font_family(mono_font()).text_size(px(11.5)).child(address)),
+                    ),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        crate::ui::btn_icon(
+                            "tn-refresh",
+                            "refresh",
+                            if self.loading {
+                                tr!("Loading…")
+                            } else {
+                                tr!("Refresh")
+                            },
+                            ButtonKind::Ghost,
+                        )
+                        .when(self.loading, |d| d.opacity(0.55).cursor_default())
+                        .on_click(cx.listener(|v, _, window, cx| {
+                            if !v.loading {
+                                v.refresh(window, cx);
+                            }
+                        })),
+                    )
+                    .when(connected, |d| {
+                        d.child(
+                            crate::ui::btn_icon(
+                                "tn-host-shell",
+                                "terminal",
+                                tr!("System shell"),
+                                ButtonKind::Secondary,
+                            )
+                            .tooltip(crate::ui::tooltip(tr!(
+                                "Shell on the TrueNAS server · ⌥-click opens it in a split"
+                            )))
+                            .on_click(cx.listener(|v, ev: &ClickEvent, _, cx| {
+                                v.open_host_shell(ev.modifiers().alt, cx);
+                            })),
+                        )
+                    }),
+            );
+
+        // The menu of a machine that is still listed (it closes otherwise).
+        let list_shown = self.untrusted.is_none() && !self.needs_secret;
+        let menu_target = self
+            .menu
+            .as_ref()
+            .filter(|_| list_shown)
+            .and_then(|m| self.snapshot.as_ref()?.resources.iter().find(|r| key_of(r) == m.key))
+            .cloned();
+        if menu_target.is_none() {
+            self.menu = None;
+        }
+        let menu = menu_target
+            .zip(self.menu.as_ref())
+            .map(|(res, m)| self.render_menu(&res, m, cx));
+
+        let card = || {
+            div()
+                .max_w(relative(0.95))
+                .p(px(20.))
+                .rounded(px(12.))
+                .bg(surface_elevated(t))
+                .border_1()
+                .border_color(hairline_strong(t))
+                .flex()
+                .flex_col()
+                .gap(px(12.))
+        };
+
+        let body: AnyElement = if let Some(u) = &self.untrusted {
+            let warn_col = to_hsla(if u.changed { t.ansi[1] } else { t.ansi[3] });
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(24.))
+                .child(
+                    card()
+                        .w(px(500.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(warn_col)
+                                .child(if u.changed {
+                                    tr!("The TrueNAS server certificate has changed!")
+                                } else {
+                                    tr!("Untrusted TrueNAS certificate")
+                                }),
+                        )
+                        .child(div().text_size(px(12.5)).text_color(muted).child(if u.changed {
+                            tr!(
+                                "Server {id} presented a different TLS certificate. Only trust it if you regenerated it.",
+                                id = u.key_id
+                            )
+                        } else {
+                            tr!(
+                                "Server {id} uses a self-signed certificate. Verify its SHA-256 fingerprint before trusting it.",
+                                id = u.key_id
+                            )
+                        }))
+                        .child(
+                            div()
+                                .p(px(10.))
+                                .rounded(px(7.))
+                                .bg(to_hsla(t.background))
+                                .border_1()
+                                .border_color(hairline(t))
+                                .font_family(mono_font())
+                                .text_size(px(11.5))
+                                .child(u.fingerprint.clone()),
+                        )
+                        .child(
+                            div().flex().justify_end().gap(px(8.)).child(
+                                crate::ui::btn(
+                                    "tn-dash-trust",
+                                    tr!("Trust certificate"),
+                                    if u.changed {
+                                        ButtonKind::Danger
+                                    } else {
+                                        ButtonKind::Primary
+                                    },
+                                )
+                                .on_click(cx.listener(|v, _, window, cx| v.trust_cert_and_retry(window, cx))),
+                            ),
+                        ),
+                )
+                .into_any_element()
+        } else if self.needs_secret {
+            let label = match self.target.auth {
+                TrueNasAuth::ApiKey => tr!("API key"),
+                TrueNasAuth::Password => tr!("Password"),
+            };
+            // Saving is offered where there is a profile to keep it for.
+            let can_save = self.keychain_target().is_some();
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(24.))
+                .child(
+                    card()
+                        .w(px(440.))
+                        .child(
+                            div()
+                                .text_size(px(14.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(tr!("Sign in to TrueNAS")),
+                        )
+                        .child(div().text_size(px(12.)).text_color(muted).child(label))
+                        .child(self.secret_input.clone())
+                        .when(can_save, |d| {
+                            d.child(
+                                div()
+                                    .id("tn-dash-save-sec")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.save_secret = !v.save_secret;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(16.))
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(if self.save_secret { accent } else { hairline_strong(t) })
+                                            .when(self.save_secret, |d| {
+                                                d.bg(accent)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(crate::ui::icon("check", 10., crate::theme::on_accent(t)))
+                                            }),
+                                    )
+                                    .child(tr!("Save in the macOS Keychain")),
+                            )
+                        })
+                        .child(
+                            div().flex().justify_end().child(
+                                crate::ui::btn("tn-dash-login", tr!("Connect"), ButtonKind::Primary)
+                                    .on_click(cx.listener(|v, _, window, cx| v.submit_secret(window, cx))),
+                            ),
+                        ),
+                )
+                .into_any_element()
+        } else if self.snapshot.is_none() && self.loading {
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .text_color(muted)
+                .child(tr!("Loading VMs, containers and apps from TrueNAS…"))
+                .into_any_element()
+        } else if let Some(snap) = &self.snapshot {
+            let query = self.search.read(cx).text().trim().to_ascii_lowercase();
+            let all = &snap.resources;
+            let count = |k: ResourceKind| all.iter().filter(|r| r.kind == k).count();
+            let in_kind = |r: &&TrueNasResource| self.kind_filter.is_none_or(|k| r.kind == k);
+            let running_count = all.iter().filter(in_kind).filter(|r| r.running()).count();
+            let kind_total = all.iter().filter(in_kind).count();
+            let stopped_count = kind_total - running_count;
+
+            let matches = |r: &&TrueNasResource| -> bool {
+                if !in_kind(r) {
+                    return false;
+                }
+                match self.status_filter {
+                    StatusFilter::All => {}
+                    StatusFilter::Running if !r.running() => return false,
+                    StatusFilter::Stopped if r.running() => return false,
+                    _ => {}
+                }
+                if !query.is_empty() {
+                    let hit = r.name.to_ascii_lowercase().contains(&query)
+                        || kind_name(r.kind).to_ascii_lowercase().contains(&query)
+                        || r.detail.to_ascii_lowercase().contains(&query)
+                        || r.probe().badge.to_ascii_lowercase().contains(&query)
+                        || r.containers.iter().any(|c| {
+                            c.service.to_ascii_lowercase().contains(&query)
+                                || c.image.to_ascii_lowercase().contains(&query)
+                        });
+                    if !hit {
+                        return false;
+                    }
+                }
+                true
+            };
+            let filtered: Vec<&TrueNasResource> = all.iter().filter(matches).collect();
+
+            let mut status_chips = div()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(6.))
+                .child(
+                    crate::ui::chip(
+                        "tn-st-all",
+                        tr!("All ({n})", n = kind_total),
+                        self.status_filter == StatusFilter::All,
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.status_filter = StatusFilter::All;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    crate::ui::chip(
+                        "tn-st-run",
+                        tr!("Running ({n})", n = running_count),
+                        self.status_filter == StatusFilter::Running,
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.status_filter = StatusFilter::Running;
+                        cx.notify();
+                    })),
+                )
+                .child(
+                    crate::ui::chip(
+                        "tn-st-stop",
+                        tr!("Stopped ({n})", n = stopped_count),
+                        self.status_filter == StatusFilter::Stopped,
+                    )
+                    .on_click(cx.listener(|v, _, _, cx| {
+                        v.status_filter = StatusFilter::Stopped;
+                        cx.notify();
+                    })),
+                );
+            // Type chips, only for the types the server has.
+            let kinds = [
+                (ResourceKind::Vm, tr!("VMs ({n})", n = count(ResourceKind::Vm))),
+                (
+                    ResourceKind::Container,
+                    tr!("Containers ({n})", n = count(ResourceKind::Container)),
+                ),
+                (ResourceKind::App, tr!("Apps ({n})", n = count(ResourceKind::App))),
+            ];
+            let present: Vec<_> = kinds.into_iter().filter(|(k, _)| count(*k) > 0).collect();
+            if present.len() > 1 {
+                status_chips = status_chips.child(div().flex_1());
+                for (i, (k, label)) in present.into_iter().enumerate() {
+                    let on = self.kind_filter == Some(k);
+                    status_chips = status_chips.child(crate::ui::chip(("tn-kind", i), label, on).on_click(
+                        cx.listener(move |v, _, _, cx| {
+                            v.kind_filter = if v.kind_filter == Some(k) { None } else { Some(k) };
+                            cx.notify();
+                        }),
+                    ));
+                }
+            }
+
+            // Filters stay put above the list while it scrolls.
+            let toolbar = div()
+                .flex_none()
+                .px(px(22.))
+                .pt(px(12.))
+                .pb(px(10.))
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .border_b_1()
+                .border_color(hairline(t))
+                .child(status_chips)
+                .child(self.search.clone());
+
+            let section_heading = |title: String| {
+                div()
+                    .flex_none()
+                    .pt(px(14.))
+                    .pb(px(6.))
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(muted)
+                    .child(title)
+            };
+
+            let mut list = div()
+                .id("tn-dashboard-scroll")
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .px(px(22.))
+                .pb(px(14.))
+                .flex()
+                .flex_col();
+            for kind in [ResourceKind::Vm, ResourceKind::Container, ResourceKind::App] {
+                let rows: Vec<&TrueNasResource> = filtered.iter().copied().filter(|r| r.kind == kind).collect();
+                if rows.is_empty() {
+                    continue;
+                }
+                let n = rows.len();
+                list = list.child(section_heading(match kind {
+                    ResourceKind::Vm => tr!("VIRTUAL MACHINES ({n})", n = n),
+                    ResourceKind::Container => tr!("CONTAINERS ({n})", n = n),
+                    _ => tr!("APPS ({n})", n = n),
+                }));
+                for r in rows {
+                    list = list.child(self.render_row(r, cx));
+                }
+            }
+            if filtered.is_empty() {
+                list = list.child(
+                    div()
+                        .py(px(36.))
+                        .flex()
+                        .justify_center()
+                        .text_size(px(12.5))
+                        .text_color(muted)
+                        .child(if all.is_empty() {
+                            tr!("No VMs, containers or apps on this server.")
+                        } else {
+                            tr!("No matching machines.")
+                        }),
+                );
+            }
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(toolbar)
+                .child(list)
+                .into_any_element()
+        } else {
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(10.))
+                .p(px(24.))
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(muted)
+                        .child(tr!("Couldn't connect to TrueNAS.")),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(8.))
+                        .child(
+                            // When the saved key or password is the problem.
+                            crate::ui::btn("tn-sign-in-again", tr!("Sign in again…"), ButtonKind::Secondary).on_click(
+                                cx.listener(|v, _, window, cx| {
+                                    v.session_secret = None;
+                                    v.pending_save = None;
+                                    v.needs_secret = true;
+                                    v.error = None;
+                                    v.secret_input.read(cx).focus(window);
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            crate::ui::btn("tn-retry-empty", tr!("Retry"), ButtonKind::Primary)
+                                .on_click(cx.listener(|v, _, window, cx| v.refresh(window, cx))),
+                        ),
+                )
+                .into_any_element()
+        };
+
+        let notice_pill = self
+            .notice
+            .as_ref()
+            .map(|(_, text)| crate::ui::notice_pill(text.clone()));
+
+        // No background of its own: like a terminal, the pane shows the
+        // window's (theme, opacity, animated gradient).
+        div()
+            .id("truenas-dashboard")
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .font_family(".SystemUIFont")
+            .text_color(to_hsla(t.foreground))
+            .child(header)
+            .child(body)
+            .when_some(self.error.clone(), |d, e| d.child(crate::ui::error_bar(e)))
+            .children(notice_pill)
+            .children(menu)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{fmt_uptime, machine_meta};
+    use crate::truenas::{Api, ResourceKind, TrueNasResource};
+
+    #[test]
+    fn uptime_and_meta() {
+        assert_eq!(fmt_uptime(3 * 86_400 + 4 * 3600 + 59), "3d 4h");
+        assert_eq!(fmt_uptime(5 * 3600 + 12 * 60), "5h 12m");
+        assert_eq!(fmt_uptime(90), "1m");
+        let vm = TrueNasResource {
+            kind: ResourceKind::Vm,
+            id: "3".into(),
+            name: "web".into(),
+            status: "running".into(),
+            cpus: Some(2),
+            memory: Some(2 << 30),
+            detail: String::new(),
+            display: None,
+            containers: Vec::new(),
+            api: Api::Vm,
+        };
+        assert_eq!(machine_meta(&vm), "VM 3 · 2 vCPU · 2.0 GB · No display");
+    }
+}
