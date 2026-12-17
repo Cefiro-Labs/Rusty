@@ -1,690 +1,689 @@
-# Manual de Cefiro Terminal
+# Cefiro Terminal Manual
 
-Todo lo que hace [Cefiro Terminal](../README.md), función por función: terminal nativa para macOS
-escrita en Rust (gpui + libghostty-vt + russh), con perfiles Local, SSH, Telnet, Serie, RDP,
-VNC, Proxmox VE y TrueNAS, carpetas, gateways y SFTP.
+Everything [Cefiro Terminal](../README.md) does, feature by feature: a native macOS terminal
+written in Rust (gpui + libghostty-vt + russh), with Local, SSH, Telnet, Serial, RDP,
+VNC, Proxmox VE and TrueNAS profiles, folders, gateways and SFTP.
 
-**Contenido:** [Instalar](#instalar) · [Actualizaciones](#actualizaciones) · [Atajos](#atajos) ·
-[Pestañas, paneles y ventanas](#pestañas-paneles-y-ventanas) · [Ajustes](#ajustes-) ·
-[Perfiles y carpetas](#perfiles-y-carpetas) · [Gateways](#gateways) · [SSH](#ssh) ·
-[Escritorio remoto](#escritorio-remoto-rdp-y-vnc) · [Proxmox VE](#proxmox-ve-servidor--clúster-máquina-novnc-y-termproxy) ·
-[TrueNAS](#truenas-servidor-máquina-vnc-y-consolas-de-texto) · [SFTP](#sftp) · [Tests](#tests) ·
-[Licencia](#licencia)
+**Contents:** [Install](#install) · [Updates](#updates) · [Shortcuts](#shortcuts) ·
+[Tabs, panes and windows](#tabs-panes-and-windows) · [Settings](#settings-) ·
+[Profiles and folders](#profiles-and-folders) · [Gateways](#gateways) · [SSH](#ssh) ·
+[Remote desktop](#remote-desktop-rdp-and-vnc) · [Proxmox VE](#proxmox-ve-server--cluster-machine-novnc-and-termproxy) ·
+[TrueNAS](#truenas-server-machine-vnc-and-text-consoles) · [SFTP](#sftp) · [Tests](#tests) ·
+[License](#license)
 
-## Instalar
+## Install
 
-Descarga `Cefiro-Terminal-<versión>-arm64.dmg` de la [última release](https://github.com/Cefiro-Labs/cefiro-terminal/releases/latest)
-y arrastra Cefiro Terminal a Aplicaciones. Necesita macOS 13 o posterior en un Mac con Apple silicon.
+Download `Cefiro-Terminal-<version>-arm64.dmg` from the [latest release](https://github.com/Cefiro-Labs/cefiro-terminal/releases/latest)
+and drag Cefiro Terminal to Applications. It needs macOS 13 or later on a Mac with Apple silicon.
 
-La versión 0.4.0 se instala por separado de Rusty. Usa el identificador `io.cefiro.terminal`,
-el servicio del Llavero `Cefiro Terminal` y la carpeta `~/.config/cefiro-terminal/`.
-No importa ni borra las conexiones de Rusty. Registra tus perfiles en la nueva aplicación.
-En scripts propios, cambia `TERM_PROGRAM=Rusty` por `TERM_PROGRAM=cefiro-terminal` y el prefijo
-`RUSTY_` de las variables de desarrollo por `CEFIRO_TERMINAL_`.
+Version 0.4.0 installs separately from Rusty. It uses the identifier `io.cefiro.terminal`,
+the Keychain service `Cefiro Terminal` and the folder `~/.config/cefiro-terminal/`.
+It does not import or delete Rusty's connections. Add your profiles again in the new app.
+In your own scripts, change `TERM_PROGRAM=Rusty` to `TERM_PROGRAM=cefiro-terminal` and the
+`RUSTY_` prefix of the development variables to `CEFIRO_TERMINAL_`.
 
-Para compilarla tú: `scripts/bundle.sh` crea `dist/Cefiro Terminal.app` firmada ad hoc, y
-`cargo run --release` la ejecuta en desarrollo.
+To build it yourself: `scripts/bundle.sh` creates an ad-hoc signed `dist/Cefiro Terminal.app`, and
+`cargo run --release` runs it in development.
 
-## Actualizaciones
+## Updates
 
-Cefiro Terminal se actualiza solo desde las [releases de GitHub](https://github.com/Cefiro-Labs/cefiro-terminal/releases):
+Cefiro Terminal updates itself from the [GitHub releases](https://github.com/Cefiro-Labs/cefiro-terminal/releases):
 
-- **Comprueba** si hay una versión nueva unos segundos después de abrirse y cada 6 horas (si
-  falla, sin conexión o con GitHub limitando peticiones, lo reintenta a los 30 minutos), o
-  cuando se pide con **Ajustes › Actualizaciones › Comprobar ahora**, que muestra el resultado
-  en esa misma página, o con **Cefiro Terminal › Buscar actualizaciones…**, que abre esa página y pulsa
-  **Comprobar ahora** (si hay abierto un editor —perfil, carpeta, gateway…—, Ajustes se abre al
-  cerrarlo). Solo se ofrecen versiones con imagen para la
-  arquitectura del Mac (`Cefiro-Terminal-<versión>-arm64.dmg` en Apple Silicon); las preliminares (betas,
-  RC), solo si se activan. Al desactivarlas con una preliminar en oferta, se retira (se detiene
-  su descarga) y se vuelve a buscar.
-- **La descarga** va a `$TMPDIR/cefiro-terminal-update/`, una carpeta temporal privada del usuario. Empieza
-  sola en segundo plano solo con **Buscar** y **Descargar actualizaciones automáticamente**
-  activados y en una copia firmada con un Developer ID; si no, con **Descargar** en la hoja. Se puede cancelar, se reanuda donde se quedó
-  si se corta la conexión y se detiene al salir de Cefiro Terminal. Una compilación de desarrollo
-  (`cargo run`) avisa de las versiones nuevas pero nunca las descarga.
-- **Se verifica antes de instalar**: tamaño y SHA-256 del `.dmg` frente al resumen que publica
-  GitHub y/o al archivo `.sha256` de la release (al menos uno; si están los dos, deben
-  coincidir). La `Cefiro Terminal.app` que sale de la imagen debe pasar `codesign --verify --deep
-  --strict`, ser Cefiro Terminal (identificador, versión y ejecutable) y tener el entitlement de
-  virtualización que necesita la VM de gateways. Si la instalada está firmada con un Developer
-  ID, la nueva debe cumplir además un requisito de firma anclado en la CA de Apple con el mismo
-  Team ID (una firma ad hoc puede declarar cualquier Team ID, así que no cuenta). Una copia
-  firmada ad hoc (la de `scripts/bundle.sh`, o una release compilada sin los secretos de Apple)
-  no tiene con qué comprobar quién hizo la actualización: confía solo en la release de GitHub
-  (los dos resúmenes vienen de ella).
-- Con una versión nueva, la barra superior muestra el botón **Actualizar** (con el porcentaje
-  mientras se descarga, **Verificando…** mientras se comprueba, **Reiniciar para actualizar**
-  cuando está lista e **Instalando…** al instalarla; tras un fallo, un icono de alerta con el
-  motivo al pasar el puntero). Si no cabe sin estrechar la pestaña activa, solo muestra el
-  icono. Abre la hoja **Actualización de software**: versión nueva y actual, fecha, tamaño,
-  notas de la versión, progreso y los botones **Ver en GitHub**, **Más tarde**, **Descargar**,
-  **Cancelar la descarga** o **Reiniciar para actualizar**. Cerrar la hoja (Más tarde, Esc o
-  ×) no detiene nada, ni la descarga ni la instalación; los botones que empiezan una tarea
-  esperan, desactivados, a que acabe la que esté en marcha.
-- **Reiniciar para actualizar** pregunta antes, como al salir, si hay programas o conexiones
-  abiertas o túneles VPN activos (salvo con «Confirmar antes de cerrar» desactivado).
-  Comprueba que la app que se va a sustituir sigue siendo la versión en marcha y que la nueva
-  es más reciente, y vuelve a verificar la copia junto a la app. Después cambia `Cefiro Terminal.app` por
-  la nueva de una vez (`renamex_np` con `RENAME_SWAP`, sin sobrescribir nada de la app en
-  marcha) y solo entonces detiene la VM de gateways (se cortan sus túneles; la versión nueva
-  arranca la suya al conectar): si macOS no deja sustituir la app, los túneles siguen, y si la
-  VM no se detiene, vuelve a poner la app anterior. Por último guarda la sesión y vuelve a abrir
-  Cefiro Terminal con sus ventanas y pestañas, aunque «Restaurar sesión anterior» esté desactivado. Si algo falla, la app instalada no
-  cambia y la hoja vuelve a abrirse para decir por qué, con **Reintentar** y **Mostrar el DMG
-  en el Finder** para instalarla a mano. Si la versión nueva ya está instalada pero Cefiro Terminal no
-  consigue volver a abrirse, la hoja lo dice y ofrece **Salir de Cefiro Terminal**: al abrirlo de nuevo
-  se restauran sus ventanas y pestañas.
-- **Cuándo no puede instalarse sola**: si Cefiro Terminal se ejecuta desde el propio DMG o desde una
-  carpeta sin permiso de escritura (en Aplicaciones, cuando hace falta una cuenta de
-  administrador), si macOS la ha trasladado a una ubicación temporal (*App Translocation*, al
-  abrirla con cuarentena sin moverla a Aplicaciones) o en una compilación de desarrollo
-  (`cargo run`). La hoja lo explica y ofrece **Descargar de GitHub** para instalarla a mano. Si
-  macOS impide sustituir la app, indica dónde permitirlo (Ajustes del Sistema › Privacidad y
-  seguridad › Gestión de apps).
-- **Ajustes › Actualizaciones**: estado y última comprobación, **Comprobar ahora**, **Ver la
-  actualización…** y los interruptores **Buscar actualizaciones automáticamente**, **Descargar
-  actualizaciones automáticamente** (solo con la búsqueda automática activada) e **Incluir
-  versiones preliminares** (`check_updates`, `download_updates` y `update_prereleases` en
+- **Checking**: it looks for a new version a few seconds after launch and every 6 hours (if
+  that fails, you are offline or GitHub is rate-limiting, it retries after 30 minutes), or
+  when you ask with **Settings › Updates › Check Now**, which shows the result
+  on that same page, or with **Cefiro Terminal › Check for Updates…**, which opens that page and
+  presses **Check Now** (if an editor is open, such as a profile, folder or gateway, Settings
+  opens when you close it). Only versions with an image for the
+  Mac's architecture are offered (`Cefiro-Terminal-<version>-arm64.dmg` on Apple silicon); pre-releases (betas,
+  RCs) only if enabled. If you turn them off while a pre-release is on offer, it is withdrawn (its
+  download stops) and the check runs again.
+- **The download** goes to `$TMPDIR/cefiro-terminal-update/`, a private temporary folder of the user. It starts
+  by itself in the background only with **Check for updates automatically** and **Download updates automatically**
+  on and on a copy signed with a Developer ID; otherwise, with **Download** in the sheet. It can be cancelled, resumes where it left off
+  if the connection drops, and stops when you quit Cefiro Terminal. A development build
+  (`cargo run`) announces new versions but never downloads them.
+- **It is verified before installing**: size and SHA-256 of the `.dmg` against the digest GitHub
+  publishes and/or the release's `.sha256` file (at least one; if both are present, they must
+  match). The `Cefiro Terminal.app` inside the image must pass `codesign --verify --deep
+  --strict`, be Cefiro Terminal (identifier, version and executable) and have the
+  virtualization entitlement that the gateway VM needs. If the installed one is signed with a Developer
+  ID, the new one must also meet a signing requirement anchored to Apple's CA with the same
+  Team ID (an ad-hoc signature can claim any Team ID, so it does not count). An ad-hoc signed
+  copy (the one from `scripts/bundle.sh`, or a release built without the Apple secrets)
+  has nothing to verify who made the update: it trusts only the GitHub release
+  (both digests come from it).
+- With a new version, the top bar shows the **Update** button (with the percentage
+  while downloading, **Verifying…** while it is checked, **Restart to Update**
+  when it is ready and **Installing…** while installing; after a failure, an alert icon with the
+  reason on hover). If it does not fit without narrowing the active tab, it shows only the
+  icon. It opens the **Software Update** sheet: new and current version, date, size,
+  release notes, progress and the buttons **View on GitHub**, **Later**, **Download**,
+  **Cancel Download** or **Restart to Update**. Closing the sheet (Later, Esc or
+  ×) stops nothing, neither the download nor the installation; buttons that start a task
+  wait, disabled, for the one in progress to finish.
+- **Restart to Update** asks first, as when quitting, if there are programs or connections
+  open or active VPN tunnels (unless **Confirm before closing** is off).
+  It checks that the app to be replaced is still the running version and that the new one
+  is newer, and verifies the copy next to the app again. Then it swaps `Cefiro Terminal.app` for
+  the new one in one step (`renamex_np` with `RENAME_SWAP`, without overwriting anything of the running
+  app) and only then stops the gateway VM (its tunnels are cut; the new version
+  starts its own when connecting): if macOS does not let the app be replaced, the tunnels stay up, and if the
+  VM does not stop, the previous app is put back. Finally it saves the session and reopens
+  Cefiro Terminal with its windows and tabs, even if **Restore previous session** is off. If something fails, the installed app does not
+  change and the sheet reopens to say why, with **Retry** and **Show DMG
+  in Finder** to install it by hand. If the new version is already installed but Cefiro Terminal
+  cannot reopen, the sheet says so and offers **Quit Cefiro Terminal**: when you open it again
+  its windows and tabs are restored.
+- **When it cannot install itself**: if Cefiro Terminal runs from the DMG itself or from a
+  folder without write permission (in Applications, when an administrator
+  account is needed), if macOS has moved it to a temporary location (*App Translocation*, when
+  opening it with quarantine without moving it to Applications) or in a development build
+  (`cargo run`). The sheet explains it and offers **Download from GitHub** to install by hand. If
+  macOS prevents replacing the app, it says where to allow it (System Settings › Privacy &
+  Security › App Management).
+- **Settings › Updates**: status and last check, **Check Now**, **View Update…**
+  and the switches **Check for updates automatically**, **Download updates automatically**
+  (only with automatic checking on) and **Include pre-releases**
+  (`check_updates`, `download_updates` and `update_prereleases` in
   `settings.toml`).
-- **Privacidad**: solo se contacta con GitHub (la API de releases y sus descargas), por HTTPS
-  con `/usr/bin/curl` (sin leer su configuración ni otras CA) y un User-Agent genérico
-  (`Cefiro Terminal/<versión>`), sin datos del usuario.
+- **Privacy**: only GitHub is contacted (the releases API and its downloads), over HTTPS
+  with `/usr/bin/curl` (without reading its configuration or other CAs) and a generic User-Agent
+  (`Cefiro Terminal/<version>`), with no user data.
 
-## Atajos
+## Shortcuts
 
-| Atajo | Acción |
+| Shortcut | Action |
 |---|---|
-| ⌘T | Nueva pestaña local (en la carpeta de la actual) |
-| ⌘N | Nueva ventana |
-| ⌘W | Cerrar panel / pestaña (pregunta si hay algo en marcha) |
-| ⌘D / ⇧⌘D | Dividir a la derecha / abajo |
-| ⇧⌘↵ | Maximizar / restaurar el panel dividido activo |
-| ⌥⌘= | Igualar tamaños de los paneles divididos (también doble clic en el separador) |
-| ⌘[ / ⌘] | Panel anterior / siguiente |
-| ⇧⌘[ / ⇧⌘], ⌃Tab | Pestaña anterior / siguiente |
-| ⌘1…⌘9 | Ir a la pestaña N (⌘9 = última) |
-| ⌘P | Buscar host / conectar a `user@host[:puerto]` |
-| ⌘B | Mostrar / ocultar barra lateral |
-| ⌘I | Detalles de la sesión del panel activo (en un escritorio remoto que envía ⌘ como Ctrl, llega al remoto como Ctrl+I) |
-| ⇧⌘F | Panel SFTP de la pestaña SSH activa |
-| ⌘F | Buscar en el terminal (↑/Intro = más antiguo, ↓ = más reciente, Esc cierra) |
-| ⌘↑ / ⌘↓ | Saltar al prompt anterior / siguiente (OSC 133) |
-| ⇧⌘O | Seleccionar la salida del último comando (o clic derecho sobre una salida) |
-| ⌘+ / ⌘- / ⌘0 | Aumentar / reducir / restablecer el tamaño de letra del panel |
-| ⇧⌘L | Activar / desactivar el modo solo lectura del panel; en un escritorio remoto, alternar Control remoto / Solo ver |
-| ⌘, | Ajustes |
-| ⌘M / ⌘H / ⌥⌘H | Minimizar / ocultar Cefiro Terminal / ocultar las demás apps |
-| ⌘C / ⌘V / ⌘A / ⌘K | Copiar / pegar / seleccionar todo / limpiar |
-| ⇧⌘B | Enviar BREAK por el puerto serie |
-| ⌘ + clic | Abrir enlace (URLs y enlaces OSC 8) |
-| ⇧ + ratón | Seleccionar aunque la app capture el ratón (vim, htop) |
-| ⌥ + arrastrar | Selección en bloque |
-| ↑ ↓ ← → Intro | En la barra lateral: moverse, plegar/desplegar carpetas, conectar |
-| ↑ ↓ Intro Esc | En un menú contextual: elegir opción |
+| ⌘T | New local tab (in the current one's folder) |
+| ⌘N | New window |
+| ⌘W | Close pane / tab (asks if something is running) |
+| ⌘D / ⇧⌘D | Split right / down |
+| ⇧⌘↵ | Maximize / restore the active split pane |
+| ⌥⌘= | Equalize split pane sizes (also double-click the divider) |
+| ⌘[ / ⌘] | Previous / next pane |
+| ⇧⌘[ / ⇧⌘], ⌃Tab | Previous / next tab |
+| ⌘1…⌘9 | Go to tab N (⌘9 = last) |
+| ⌘P | Search host / connect to `user@host[:port]` |
+| ⌘B | Show / hide sidebar |
+| ⌘I | Session details of the active pane (in a remote desktop that sends ⌘ as Ctrl, it reaches the remote as Ctrl+I) |
+| ⇧⌘F | SFTP pane of the active SSH tab |
+| ⌘F | Search the terminal (↑/Return = older, ↓ = newer, Esc closes) |
+| ⌘↑ / ⌘↓ | Jump to previous / next prompt (OSC 133) |
+| ⇧⌘O | Select the output of the last command (or right-click an output) |
+| ⌘+ / ⌘- / ⌘0 | Increase / decrease / reset the pane's font size |
+| ⇧⌘L | Turn the pane's read-only mode on / off; in a remote desktop, toggle Remote control / View only |
+| ⌘, | Settings |
+| ⌘M / ⌘H / ⌥⌘H | Minimize / hide Cefiro Terminal / hide other apps |
+| ⌘C / ⌘V / ⌘A / ⌘K | Copy / paste / select all / clear |
+| ⇧⌘B | Send BREAK over the serial port |
+| ⌘ + click | Open link (URLs and OSC 8 links) |
+| ⇧ + mouse | Select even when the app captures the mouse (vim, htop) |
+| ⌥ + drag | Block selection |
+| ↑ ↓ ← → Return | In the sidebar: move, collapse/expand folders, connect |
+| ↑ ↓ Return Esc | In a context menu: choose an option |
 
-## Pestañas, paneles y ventanas
+## Tabs, panes and windows
 
-- Arrastra una pestaña para reordenarla; doble clic para renombrarla; **×** para cerrarla.
-  Doble clic en la zona libre de la barra superior para maximizar o restaurar la ventana.
-- Clic derecho en una pestaña: renombrar, color, duplicar, mover a otra ventana o a una
-  nueva, cerrar las demás / las de la derecha.
-- Si hay muchas pestañas, primero se estrechan las demás y después la barra se desplaza; la
-  activa no se estrecha (hasta 200 pt, o lo que quepa si la ventana es muy estrecha) y siempre
-  queda a la vista, también al estrechar la ventana. Un punto ámbar en el icono indica que la
-  conexión se está estableciendo, y una **!** roja que se ha caído o que falla su gateway (en
-  cualquier panel de la pestaña, también en segundo plano). El tooltip de la pestaña muestra
-  el destino, la ruta de gateways y el número de paneles.
-- **Barra superior**: la zona de los semáforos mide lo mismo que la barra lateral y lleva el
-  botón que la muestra u oculta (⌘B). A la derecha: **SFTP** (solo en pestañas SSH, ⇧⌘F), el
-  botón de **dividir** (dividir a la derecha o abajo, maximizar, igualar, panel anterior o
-  siguiente, cerrar panel) y **⋯** con las acciones del panel activo: **Detalles de la
-  sesión…**, modo solo lectura (o **Solo ver** / **Control remoto** en un escritorio remoto),
-  **Editar conexión…** (si el perfil del panel sigue guardado), **Redirecciones de
-  puertos…** (SSH), **Pegado seguro…** y **Ajustes…**. El engranaje de Ajustes solo aparece
-  aquí con la barra lateral oculta.
-- **Barra de estado** bajo los paneles (**Ver › Barra de estado** o Ajustes › Apariencia la
-  muestran u ocultan en todas las ventanas). Sigue al panel con foco: el estado (Local,
-  Conectado, Conectando…, Sin conexión o Finalizada; clic abre los detalles de la sesión), el
-  tipo y la dirección, la ruta de gateways (roja si uno falla o ya no existe, ámbar mientras
-  su VPN conecta; clic abre un menú para editar el gateway, conectar, reconectar o desconectar
-  la VPN y ver sus registros), la carpeta actual y el candado de solo lectura (clic lo
-  alterna).
-- Arrastra el separador entre paneles para cambiar su tamaño, o haz doble clic (o **⌥⌘=**)
-  para igualar las divisiones. **⇧⌘↵** maximiza temporalmente el panel activo. Los paneles sin
-  foco se atenúan un poco (se desactiva en Ajustes → Apariencia).
-- En una pestaña dividida, cada panel tiene una fila de título con su icono, nombre, carpeta
-  (shell local) o dirección, un punto si conecta o se ha caído, un candado si está en solo
-  lectura y **×** para cerrarlo; el panel con foco lleva una franja de color. Clic en la fila
-  enfoca el panel y doble clic lo maximiza.
-- **Detalles de la sesión** (**⌘I** —salvo en un escritorio remoto con «⌘ como Ctrl», donde
-  llega al remoto como Ctrl+I—, Ver › Detalles de la sesión…, **⋯** o clic en el estado de la
-  barra de estado): nombre, tipo y dirección (con **Copiar dirección**), la ruta «Este
-  Mac → gateways → destino», el estado de la conexión, la entrada (escritura, solo lectura o
-  solo ver), el directorio y el perfil, con botones para editar la conexión o el gateway.
-- Sin pestañas, la ventana muestra la bienvenida: **Nueva terminal local** (⌘T), **Buscar o
-  conectar…** (⌘P), **Nueva conexión…** y **Ajustes…** (⌘,); debajo, más discretos, hasta 4
-  conexiones guardadas, los terminales locales (o los shells detectados), **Nueva carpeta…** y
-  el tema actual.
-- **Modo solo lectura** (**⇧⌘L**, menú **⋯**, menú contextual o el candado de la barra de
-  estado): bloquea teclado, pegado y clics al PTY mientras sigues pudiendo seleccionar, copiar,
-  buscar y hacer scroll. Si intentas pegar, un aviso breve lo explica («Solo lectura: pegado
-  bloqueado»). Con la barra de estado oculta, el panel muestra una píldora «Solo lectura».
-- **Pegado seguro**: antes de pegar varias líneas, comandos con salto de línea sin *bracketed
-  paste* o texto con secuencias de escape peligrosas (`\e[201~`), Cefiro Terminal muestra una vista previa
-  con el destino (el panel y su dirección, con la ruta de gateways, o «Este Mac» y el shell) y
-  el número de líneas, para confirmar (**Intro**) o cancelar (**Esc**). **⋯ › Pegado seguro…**
-  pega pasando siempre por esa vista previa.
-- **Progreso y notificaciones**: las barras de progreso OSC 9;4 aparecen en el panel y en su
-  pestaña, y las notificaciones OSC 9 / 777 se muestran como notificaciones nativas de macOS.
-- El historial en reposo se comprime automáticamente en segundo plano con LZ4.
-- La barra lateral y el panel SFTP se redimensionan arrastrando su borde.
-- Clic derecho en el terminal: si hay texto seleccionado lo copia (y limpia la selección); si
-  no, pega. **⇧ + clic derecho** o **⌘ + clic derecho** abre siempre el menú contextual (copiar,
-  pegar, buscar, dividir, SFTP, editar la conexión, limpiar, cerrar); también puede ponerse el
-  menú como acción por defecto en Ajustes → Comportamiento.
-- **Integración automática de shell** (`zsh`, `bash` y `fish`, activada por defecto en
-  Ajustes → Comportamiento): inyecta seguimiento de carpeta OSC 7 y marcas de prompt OSC 133
-  sin modificar `~/.zshrc` ni `~/.bashrc`. Permite saltar entre prompts (**⌘↑** / **⌘↓**),
-  seleccionar la salida de un comando (**⇧⌘O** o clic derecho) y recibir una notificación
-  nativa de macOS al terminar comandos largos en pestañas sin foco.
-- **Entrada segura automática**: al escribir contraseñas en un PTY local (`sudo`, `ssh`,
-  `passwd`…) o en los prompts de Cefiro Terminal (SSH, VNC, RDP, VPN), se activa automáticamente el
-  *Secure Keyboard Input* de macOS (`EnableSecureEventInput`) y se libera al salir o perder foco.
-  Mientras está activa, el panel muestra la píldora «Entrada segura».
-- Al reabrir Cefiro Terminal vuelven las ventanas (con su posición y tamaño), pestañas, divisiones y
-  **el contenido de la pantalla e historial** (snapshots binarios de `libghostty-vt` en
-  `~/.config/cefiro-terminal/snapshots/`, los shells locales en su carpeta y las SSH reconectadas). Se
-  desactiva en Ajustes.
-- Si una conexión SSH, Telnet, serie, RDP, VNC, Proxmox o TrueNAS se cae (o no llega a conectar), el
-  panel no se cierra: una banda al pie explica el motivo y la ruta de gateways, y avisa si la
-  causa es que su VPN está caída o que el gateway ya no existe. **Reconectar** y **Cerrar**
-  funcionan también en modo solo lectura; con el teclado, **R** o **Intro** reconecta y **Esc**
-  cierra el panel (las demás teclas se ignoran). Durante la reconexión automática la banda
-  ofrece **Cancelar**, y en un puerto serie que espera a que vuelva el dispositivo, **Dejar de
-  esperar**. Mientras está caída no se pega nada («Sin conexión: pegado bloqueado») y el menú
-  contextual ofrece **Reconectar**.
-- Antes de cerrar un panel, pestaña o ventana, o de salir, Cefiro Terminal pregunta si hay un programa
-  en marcha en un shell local o una conexión abierta. Se desactiva en Ajustes → Comportamiento.
+- Drag a tab to reorder it; double-click to rename it; **×** to close it.
+  Double-click the empty area of the top bar to maximize or restore the window.
+- Right-click a tab: rename, color, duplicate, move to another window or to a
+  new one, close the others / those to the right.
+- With many tabs, the others narrow first and then the bar scrolls; the
+  active one does not narrow (up to 200 pt, or whatever fits if the window is very narrow) and always
+  stays in view, also when the window narrows. An amber dot on the icon means the
+  connection is being established, and a red **!** that it dropped or its gateway is failing (in
+  any pane of the tab, also in the background). The tab tooltip shows
+  the destination, the gateway route and the number of panes.
+- **Top bar**: the traffic-light area is as wide as the sidebar and holds the
+  button that shows or hides it (⌘B). On the right: **SFTP** (only on SSH tabs, ⇧⌘F), the
+  **split** button (split right or down, maximize, equalize, previous or next
+  pane, close pane) and **⋯** with the active pane's actions: **Session
+  Details…**, read-only mode (or **View only** / **Remote control** in a remote desktop),
+  **Edit connection…** (if the pane's profile is still saved), **Port
+  forwarding…** (SSH), **Safe paste…** and **Settings…**. The Settings gear only appears
+  here when the sidebar is hidden.
+- **Status bar** below the panes (**View › Status Bar** or Settings › Appearance
+  show or hide it in all windows). It follows the focused pane: the state (Local,
+  Connected, Connecting…, No connection or Ended; a click opens the session details), the
+  type and address, the gateway route (red if one fails or no longer exists, amber while
+  its VPN connects; a click opens a menu to edit the gateway, connect, reconnect or disconnect
+  the VPN and see its logs), the current folder and the read-only lock (a click
+  toggles it).
+- Drag the divider between panes to resize them, or double-click it (or **⌥⌘=**)
+  to equalize the splits. **⇧⌘↵** temporarily maximizes the active pane. Unfocused panes
+  are dimmed slightly (turn it off in Settings → Appearance).
+- In a split tab, each pane has a title row with its icon, name, folder
+  (local shell) or address, a dot if it is connecting or dropped, a lock if it is read-only
+  and **×** to close it; the focused pane has a colored stripe. Clicking the row
+  focuses the pane and double-clicking it maximizes it.
+- **Session details** (**⌘I** —except in a remote desktop with "⌘ as Ctrl", where it
+  reaches the remote as Ctrl+I—, View › Session Details…, **⋯** or a click on the status in the
+  status bar): name, type and address (with **Copy address**), the route "This
+  Mac → gateways → destination", the connection state, the input (typing, read-only or
+  view only), the directory and the profile, with buttons to edit the connection or the gateway.
+- With no tabs, the window shows the welcome screen: **New local terminal** (⌘T), **Search or
+  connect…** (⌘P), **New connection…** and **Settings…** (⌘,); below, more discreet, up to 4
+  saved connections, the local terminals (or the detected shells), **New folder…** and
+  the current theme.
+- **Read-only mode** (**⇧⌘L**, the **⋯** menu, the context menu or the status bar
+  lock): blocks keyboard, paste and clicks to the PTY while you can still select, copy,
+  search and scroll. If you try to paste, a short notice explains it ("Read-only:
+  paste blocked"). With the status bar hidden, the pane shows a "Read-only" pill.
+- **Safe paste**: before pasting several lines, commands with a newline without *bracketed
+  paste* or text with dangerous escape sequences (`\e[201~`), Cefiro Terminal shows a preview
+  with the destination (the pane and its address, with the gateway route, or "This Mac" and the shell) and
+  the number of lines, to confirm (**Return**) or cancel (**Esc**). **⋯ › Safe paste…**
+  always pastes through that preview.
+- **Progress and notifications**: OSC 9;4 progress bars appear in the pane and its
+  tab, and OSC 9 / 777 notifications are shown as native macOS notifications.
+- Idle scrollback is compressed automatically in the background with LZ4.
+- The sidebar and the SFTP pane are resized by dragging their edge.
+- Right-click in the terminal: if text is selected it copies it (and clears the selection); otherwise,
+  it pastes. **⇧ + right-click** or **⌘ + right-click** always opens the context menu (copy,
+  paste, search, split, SFTP, edit connection, clear, close); the
+  menu can also be made the default action in Settings → Behavior.
+- **Automatic shell integration** (`zsh`, `bash` and `fish`, on by default in
+  Settings → Behavior): injects OSC 7 folder tracking and OSC 133 prompt marks
+  without modifying `~/.zshrc` or `~/.bashrc`. It lets you jump between prompts (**⌘↑** / **⌘↓**),
+  select a command's output (**⇧⌘O** or right-click) and get a native macOS
+  notification when long commands finish in unfocused tabs.
+- **Automatic secure input**: when typing passwords in a local PTY (`sudo`, `ssh`,
+  `passwd`…) or in Cefiro Terminal's prompts (SSH, VNC, RDP, VPN), macOS
+  *Secure Keyboard Input* (`EnableSecureEventInput`) turns on automatically and is released on exit or focus loss.
+  While it is on, the pane shows a "Secure input" pill.
+- When you reopen Cefiro Terminal, your windows (with their position and size), tabs, splits and
+  **the screen contents and scrollback** come back (binary `libghostty-vt` snapshots in
+  `~/.config/cefiro-terminal/snapshots/`, local shells in their folder and reconnected SSH ones). It can be
+  turned off in Settings.
+- If an SSH, Telnet, serial, RDP, VNC, Proxmox or TrueNAS connection drops (or never gets to connect), the
+  pane does not close: a band at the bottom explains the reason and the gateway route, and says if the
+  cause is that its VPN is down or that the gateway no longer exists. **Reconnect** and **Close**
+  also work in read-only mode; with the keyboard, **R** or **Return** reconnects and **Esc**
+  closes the pane (other keys are ignored). During automatic reconnection the band
+  offers **Cancel**, and on a serial port waiting for the device to come back, **Stop
+  waiting**. While it is down nothing is pasted ("Disconnected: paste blocked") and the context
+  menu offers **Reconnect**.
+- Before closing a pane, tab or window, or quitting, Cefiro Terminal asks if a program is
+  running in a local shell or a connection is open. It can be turned off in Settings → Behavior.
 
-## Ajustes (⌘,)
+## Settings (⌘,)
 
-34 temas: 14 de color fijo (Cefiro Terminal, Obsidian, Catppuccin Mocha/Latte, Dracula, Nord,
-Gruvbox, Solarized, One Dark, Tokyo Night…) y 20 con fondo de gradiente animado, con modo
-automático **Claro/Oscuro siguiendo macOS** (eligiendo un tema distinto para cada modo).
-Además: **contraste mínimo WCAG** (3:1, AA 4.5:1, AAA 7:1), fuente, tamaño, interlineado,
-cursor, opacidad con desenfoque, copiar al seleccionar, **ocultar puntero al escribir**,
-clic derecho, reabrir sesión con historial, historial, integración automática de shell,
-avisos tras comandos largos, confirmar antes de cerrar y **Option como tecla Meta** (⌥B,
-⌥F… envían Esc + tecla, útil en bash, zsh y emacs). Se aplican al momento y se guardan en
+34 themes: 14 fixed-color (Cefiro Terminal, Obsidian, Catppuccin Mocha/Latte, Dracula, Nord,
+Gruvbox, Solarized, One Dark, Tokyo Night…) and 20 with an animated gradient background, with an
+automatic **Light/Dark following macOS** mode (choosing a different theme for each mode).
+Also: **minimum WCAG contrast** (3:1, AA 4.5:1, AAA 7:1), font, size, line spacing,
+cursor, opacity with blur, copy on select, **hide pointer while typing**,
+right-click, reopening the session with scrollback, scrollback, automatic shell integration,
+notices after long commands, confirm before closing and **Option as Meta key** (⌥B,
+⌥F… send Esc + key, useful in bash, zsh and emacs). They apply instantly and are saved in
 `~/.config/cefiro-terminal/settings.toml`.
 
-Apariencia y Tipografía comparten una vista previa del terminal, siempre visible sobre la
-página: el tema que eliges (con su gradiente; en modo automático, el del modo Claro u Oscuro
-que estás editando), la fuente, el tamaño, el interlineado, el grosor, el cursor y el
-contraste mínimo. El contraste mínimo está en **Apariencia › Salida del terminal**, junto a un
-recordatorio de que cada conexión puede usar su propio tema, fuente y tamaño en su sección
-Terminal (y cuántas tienen tema propio). En **Apariencia › Ventana** están también **Mostrar la
-barra de estado** y **Usar filas compactas en la barra lateral** (solo el nombre de cada
-conexión; la búsqueda sigue mostrando la dirección).
+Appearance and Typography share a terminal preview, always visible above the
+page: the theme you choose (with its gradient; in automatic mode, the one for the Light or Dark mode
+you are editing), the font, the size, the line spacing, the weight, the cursor and the
+minimum contrast. The minimum contrast is in **Appearance › Terminal output**, next to a
+reminder that each connection can use its own theme, font and size in its
+Terminal section (and how many have their own theme). In **Appearance › Window** you also find **Show status
+bar** and **Use compact rows in the sidebar** (only each
+connection's name; search still shows the address).
 
-**Actualizaciones**: página **Actualizaciones** (*Updates* con la interfaz en inglés); ver
-[Actualizaciones](#actualizaciones).
+**Updates**: the **Updates** page; see
+[Updates](#updates).
 
-**Idioma**: la interfaz está en inglés por defecto; en Ajustes › Behavior › Language se cambia
-a español (los menús de la barra se actualizan en un par de segundos). Los mensajes de la VM de
-gateways (sus registros, errores y estados de los túneles) siguen también el idioma elegido, sin
-reiniciarla; lo que escriben otros programas (los clientes VPN y `gvproxy`, en el registro de la
-red) sale tal cual, en inglés.
+**Language**: the interface is in English by default; in Settings › Behavior › Language you can switch
+to Spanish (the menu bar menus update within a couple of seconds). The gateway VM's messages
+(its logs, errors and tunnel states) also follow the chosen language, without
+restarting it; what other programs write (the VPN clients and `gvproxy`, in the network
+log) appears as is, in English.
 
-## Perfiles y carpetas
+## Profiles and folders
 
-La barra lateral muestra tus perfiles en carpetas (que pueden anidarse) y, aparte, los
-`Host` de `~/.ssh/config`.
+The sidebar shows your profiles in folders (which can be nested) and, separately, the
+`Host` entries of `~/.ssh/config`.
 
-- Arriba, el buscador (⌘P) filtra por nombre, dirección o carpeta. Los resultados muestran
-  siempre la dirección y, tras ellos, **SSH · lo escrito** conecta directamente (Intro lo usa
-  si no hay coincidencias; también se llega con ↓ o con un clic).
-- La lista tiene dos secciones: **En este Mac** (terminales locales; clic abre una pestaña) y
-  **Conexiones** (carpetas, gateways y perfiles). Arrastra conexiones, carpetas y gateways
-  para moverlos. Lo plegado se recuerda.
-- Abajo, **Nueva conexión** crea un perfil en la carpeta o el gateway seleccionado (o en el que
-  contiene la conexión seleccionada). Su flecha abre un menú con **Nueva conexión…**, **Nueva
-  carpeta…** y **Nuevo gateway…** (en ese mismo sitio) y **Nueva terminal local…**. El
-  engranaje abre Ajustes.
-- Un punto marca los perfiles con sesión abierta en la ventana: verde si está conectada,
-  ámbar mientras conecta y rojo, con la palabra «caída», si se ha caído. Una franja de color
-  señala la del panel con foco. Clic derecho › **Ir a la sesión abierta** la muestra.
-- Las filas son compactas (una línea; la dirección se ve al pasar el puntero). Desactívalo en
-  Ajustes › Apariencia para ver la dirección bajo el nombre.
-- Clic derecho en un perfil: conectar, editar, duplicar, borrar. En una carpeta:
-  nueva conexión, gateway o subcarpeta, renombrar, borrar (su contenido pasa a la carpeta
-  superior).
-  En un host de `~/.ssh/config`: **Guardar como conexión…**.
-- Clic selecciona, doble clic (o Intro) abre una pestaña. ⌘P busca entre todos.
-- En el editor de conexiones, el protocolo se elige junto al nombre, en **General**. A la
-  izquierda solo aparecen las secciones que usa ese protocolo, cada una con un contador de los
-  ajustes que no están por defecto. Bajo **Ubicación** se ve por dónde sale la conexión:
-  directa desde este Mac, por su propio ProxyJump o proxy (SSH, en **Red**), o por la ruta de
-  gateways que hereda de su carpeta (o del servidor Proxmox o TrueNAS vinculado).
-- Si algo falla al guardar, el editor salta a su sección y al campo. El puerto va de 1 a
-  65535. **Guardar y conectar** (**Guardar y abrir** en Local) guarda y abre la conexión.
-- El editor avisa si cierras con cambios sin guardar (Cancelar, ×, Esc o ⌘W).
+- At the top, the search box (⌘P) filters by name, address or folder. Results always show
+  the address and, after them, **SSH · what you typed** connects directly (Return uses it
+  if there are no matches; you can also reach it with ↓ or a click).
+- The list has two sections: **On this Mac** (local terminals; a click opens a tab) and
+  **Connections** (folders, gateways and profiles). Drag connections, folders and gateways
+  to move them. What is collapsed is remembered.
+- At the bottom, **New connection** creates a profile in the selected folder or gateway (or in the one that
+  contains the selected connection). Its arrow opens a menu with **New connection…**, **New
+  folder…** and **New gateway…** (in that same place) and **New local terminal…**. The
+  gear opens Settings.
+- A dot marks profiles with an open session in the window: green if connected,
+  amber while connecting and red, with the word "down", if it dropped. A colored stripe
+  marks the focused pane's one. Right-click › **Go to open session** shows it.
+- Rows are compact (one line; the address shows on hover). Turn it off in
+  Settings › Appearance to see the address under the name.
+- Right-click a profile: connect, edit, duplicate, delete. On a folder:
+  new connection, gateway or subfolder, rename, delete (its contents move to the parent
+  folder).
+  On a host from `~/.ssh/config`: **Save as connection…**.
+- A click selects, a double-click (or Return) opens a tab. ⌘P searches across all of them.
+- In the connection editor, the protocol is chosen next to the name, in **General**. On the
+  left only the sections that protocol uses appear, each with a counter of the
+  settings that are not at their defaults. Under **Location** you see how the connection leaves:
+  directly from this Mac, through its own ProxyJump or proxy (SSH, in **Network**), or through the
+  gateway route it inherits from its folder (or from the linked Proxmox or TrueNAS server).
+- If something fails when saving, the editor jumps to its section and field. The port goes from 1 to
+  65535. **Save and connect** (**Save and open** in Local) saves and opens the connection.
+- The editor warns you if you close with unsaved changes (Cancel, ×, Esc or ⌘W).
 
-| Tipo | Campos |
+| Type | Fields |
 |---|---|
-| Local | shell, argumentos, carpeta inicial, variables de entorno; arranque en su sección |
-| SSH | host (o alias de `~/.ssh/config`), puerto, usuario, autenticación, clave, ProxyJump, guardar contraseña |
-| Telnet | host, puerto |
-| Serie | dispositivo (`/dev/cu.*`, detectados automáticamente), baudios; puerto y texto en sus secciones |
-| VNC / RDP | host, puerto, usuario, dominio (RDP), guardar contraseña; pantalla y control en sus secciones |
-| Proxmox VE | host, puerto (`8006`), token API o usuario+contraseña (2FA), nodo, recurso (QEMU/LXC/Nodo), VMID, consola (`noVNC` o `Terminal`) y botón **Detectar VMs compatibles…** |
-| TrueNAS | modo (Servidor o Máquina), servidor vinculado, host, puerto (`443`), clave API o usuario+contraseña (2FA), destino (VM, contenedor, app o shell del sistema) con su nombre (y el contenedor de una app), consola de la VM (`Auto`, `VNC` o `Serie`), arranque automático y botón **Elegir del servidor…** |
+| Local | shell, arguments, initial folder, environment variables; startup in its section |
+| SSH | host (or `~/.ssh/config` alias), port, user, authentication, key, ProxyJump, save password |
+| Telnet | host, port |
+| Serial | device (`/dev/cu.*`, detected automatically), baud rate; port and text in their sections |
+| VNC / RDP | host, port, user, domain (RDP), save password; display and control in their sections |
+| Proxmox VE | host, port (`8006`), API token or user+password (2FA), node, resource (QEMU/LXC/Node), VMID, console (`noVNC` or `Terminal`) and the **Detect compatible VMs…** button |
+| TrueNAS | mode (Server or Machine), linked server, host, port (`443`), API key or user+password (2FA), target (VM, container, app or system shell) with its name (and an app's container), VM console (`Auto`, `VNC` or `Serial`), auto-start and the **Choose from the server…** button |
 
-Se guardan en `~/.config/cefiro-terminal/profiles.toml`; los hosts del antiguo `config.toml` se
-importan la primera vez.
+They are saved in `~/.config/cefiro-terminal/profiles.toml`; hosts from the old `config.toml` are
+imported the first time.
 
 ### Gateways
 
-Un gateway es el sitio por el que salen las conexiones de un perfil en vez de salir del
-Mac: un proxy **SOCKS5** o **HTTP CONNECT** (`[usuario:clave@]host:puerto`), un
-**comando** que conecta su entrada y salida con el destino (`%h %p %r`, como
-`ProxyCommand`) o un **salto SSH** (alias de `~/.ssh/config`, `usuario@host[:puerto]` o una
-cadena `a,b`, como `ssh -J`). Sirve para SSH (también para el primer salto de ProxyJump y
-para SFTP), Telnet, VNC, RDP, Proxmox VE y TrueNAS.
+A gateway is the place a profile's connections go out through instead of leaving from the
+Mac: a **SOCKS5** or **HTTP CONNECT** proxy (`[user:password@]host:port`), a
+**command** that connects its input and output to the destination (`%h %p %r`, like
+`ProxyCommand`) or an **SSH jump host** (an alias from `~/.ssh/config`, `user@host[:port]` or a
+`a,b` chain, like `ssh -J`). It works for SSH (also for ProxyJump's first hop and
+for SFTP), Telnet, VNC, RDP, Proxmox VE and TrueNAS.
 
-- Un gateway es una carpeta más del árbol: **todo lo que cuelga de él sale por él**, sin
-  elegir nada en el editor de la conexión. Clic derecho en un gateway › **Nueva conexión
-  aquí…**, **Nuevo gateway aquí…** o **Nueva carpeta aquí…**, o arrastra cosas encima.
-  Las carpetas que hay dentro de un gateway también salen por él.
-- **Nuevo gateway…** en el menú del botón **Nueva conexión** (abajo en la barra lateral), o
-  clic derecho › **Nuevo gateway…**. El editor tiene, como el de perfiles, sus páginas a la
-  izquierda. En **General** se elige el tipo, **VPN** o **Salto** (proxy, comando o salto
-  SSH), y su cliente. Su apartado **Ruta** muestra dónde cuelga, la cadena completa por la que
-  sale (Este Mac → gateways de fuera → este gateway), cuántas conexiones salen por él (con sus
-  nombres) y, si no puede colgar ahí, por qué.
-- **Gateways anidados**: un gateway dentro de otro sale por él. Por ejemplo, un salto SSH
-  dentro de una VPN, o un proxy al que solo se llega desde una máquina de salto. Un gateway
-  de tipo comando no puede ir dentro de otro (corre en el Mac), y una VPN tampoco, de
-  momento: la VPN arranca en la micro-VM y aún no sabe salir por otro gateway.
-- Dentro de un gateway solo hay conexiones remotas: la terminal local y el puerto serie no
-  aparecen al crear una conexión ahí, ni se pueden arrastrar dentro.
-- La barra de estado muestra la ruta de gateways del panel activo (p. ej. `VPN oficina →
-  Bastión`), y el tooltip de la pestaña también. Si un gateway ha desaparecido o su VPN se
-  cae, la pestaña muestra una **!** roja.
-- El nombre del servidor se resuelve en el gateway, nunca con el DNS del Mac.
-- Una conexión cuyo gateway se ha borrado a mano en `profiles.toml` no conecta en directo:
-  da error hasta que la mueves. Borrar un gateway desde la barra lateral sube un nivel lo
-  que contenía, que deja de salir por él.
-- Las versiones anteriores elegían el gateway en el perfil o en la carpeta. Al abrir
-  `profiles.toml`, cada elección se convierte en su sitio en el árbol: la carpeta o el
-  perfil pasa a colgar de ese gateway, y el gateway ocupa el lugar del primero que se mueve.
-- Las claves de los servidores alcanzados por un gateway se guardan aparte, porque la misma
-  dirección puede ser otra máquina en la red de cada gateway: SSH en
-  `~/.config/cefiro-terminal/known_hosts.d/<id>`, y RDP, Proxmox y TrueNAS en `rdp_known_hosts`,
-  `proxmox_known_hosts` y `truenas_known_hosts` con el prefijo `gw/<id>/`. La primera conexión por un gateway vuelve a preguntar por la huella aunque el
-  servidor ya estuviera en `~/.ssh/known_hosts`. Las CA (`@cert-authority`) y las claves
-  revocadas de `~/.ssh/known_hosts` siguen valiendo.
-- Si el perfil SSH tiene además su propio proxy o `ProxyCommand`, manda el gateway.
-- VNC no cifra: desde el gateway hasta el servidor el tráfico va en claro.
+- A gateway is just another folder in the tree: **everything under it goes out through it**, with
+  nothing to pick in the connection editor. Right-click a gateway › **New connection
+  here…**, **New gateway here…** or **New folder here…**, or drag things onto it.
+  Folders inside a gateway also go out through it.
+- **New gateway…** in the **New connection** button's menu (at the bottom of the sidebar), or
+  right-click › **New gateway…**. Like the profile editor, the editor has its pages on the
+  left. In **General** you choose the type, **VPN** or **Jump** (proxy, command or SSH
+  jump host), and its client. Its **Route** section shows where it hangs, the full chain it
+  goes out through (This Mac → outer gateways → this gateway), how many connections go out through it (with their
+  names) and, if it cannot hang there, why.
+- **Nested gateways**: a gateway inside another goes out through it. For example, an SSH jump host
+  inside a VPN, or a proxy that can only be reached from a jump machine. A command-type
+  gateway cannot go inside another (it runs on the Mac), and neither can a VPN, for
+  now: the VPN starts in the micro-VM and does not yet know how to go out through another gateway.
+- Inside a gateway there are only remote connections: the local terminal and the serial port
+  do not appear when creating a connection there, and cannot be dragged in.
+- The status bar shows the active pane's gateway route (e.g. `Office VPN →
+  Bastion`), and so does the tab tooltip. If a gateway has disappeared or its VPN
+  drops, the tab shows a red **!**.
+- The server name is resolved at the gateway, never with the Mac's DNS.
+- A connection whose gateway was deleted by hand in `profiles.toml` does not connect directly:
+  it errors until you move it. Deleting a gateway from the sidebar moves what it
+  contained up one level, and that stops going out through it.
+- Earlier versions chose the gateway in the profile or the folder. When opening
+  `profiles.toml`, each choice is converted into its place in the tree: the folder or
+  profile now hangs from that gateway, and the gateway takes the place of the first one that moves.
+- The keys of servers reached through a gateway are stored separately, because the same
+  address can be a different machine on each gateway's network: SSH in
+  `~/.config/cefiro-terminal/known_hosts.d/<id>`, and RDP, Proxmox and TrueNAS in `rdp_known_hosts`,
+  `proxmox_known_hosts` and `truenas_known_hosts` with the prefix `gw/<id>/`. The first connection through a gateway asks for the fingerprint again even if the
+  server was already in `~/.ssh/known_hosts`. CAs (`@cert-authority`) and revoked
+  keys in `~/.ssh/known_hosts` still apply.
+- If the SSH profile also has its own proxy or `ProxyCommand`, the gateway wins.
+- VNC does not encrypt: from the gateway to the server the traffic is in the clear.
 
-#### Gateways VPN
+#### VPN gateways
 
-Un gateway también puede ser una **VPN** (WireGuard, OpenVPN, Cisco AnyConnect,
-GlobalProtect, Ivanti/Pulse, Fortinet, F5, Array o IPsec IKEv2/IKEv1) que Cefiro Terminal conecta dentro
-de una pequeña máquina virtual Linux propia (Virtualization.framework, solo Mac con Apple
-silicon). Así puedes tener a la vez las VPN de varios clientes, aunque usen las mismas
-subredes, y ninguna toca la red del Mac: ni rutas, ni DNS, ni interfaces nuevas.
+A gateway can also be a **VPN** (WireGuard, OpenVPN, Cisco AnyConnect,
+GlobalProtect, Ivanti/Pulse, Fortinet, F5, Array or IPsec IKEv2/IKEv1) that Cefiro Terminal connects inside
+its own small Linux virtual machine (Virtualization.framework, Apple silicon Macs
+only). This way you can have several customers' VPNs at once, even if they use the same
+subnets, and none touches the Mac's network: no routes, no DNS, no new interfaces.
 
-El editor de cada VPN tiene sus páginas a la izquierda, como el de perfiles, y su barra de
-título muestra el cliente y el estado del túnel. **General** tiene el nombre, el tipo y el
-cliente, la desconexión por inactividad, el color y la ubicación con su ruta; el resto son las
-páginas de cada tipo, con lo que permite el cliente oficial:
+Like the profile editor, each VPN's editor has its pages on the left, and its title
+bar shows the client and the tunnel state. **General** has the name, the type and the
+client, idle disconnect, the color and the location with its route; the rest are the
+pages of each type, with what the official client allows:
 
-- *WireGuard* (como la app oficial): **Interfaz** con clave privada (**Generar** crea un
-  par nuevo y se muestra la clave pública para copiarla), direcciones, DNS, MTU y puerto;
-  **Pares** con clave pública, IP permitidas, endpoint, clave precompartida y keepalive,
-  para añadir o quitar. **Importar archivo…** (un `.conf`) o **Pegar** rellena los campos;
-  se guarda lo que ves.
-- *OpenVPN* (como OpenVPN Connect): **Perfil** con el `.ovpn` importado o pegado (los
-  archivos que menciona, `ca`, `cert`, `key`, `tls-auth`…, se incorporan; **Descartar la
-  importación** deja el que ya estaba guardado, y el usuario y la contraseña de antes si el
-  `.ovpn` traía los suyos), usuario, contraseña y la contraseña de la
-  clave privada si está cifrada. **Conexión** sustituye
-  el servidor y el protocolo (UDP/TCP) del perfil, el tiempo de espera, el MTU o ignora el
-  IPv6 del servidor. **Seguridad**: TLS mínimo, cifrados antiguos (BF-CBC) y compresión.
-- *Cisco · GlobalProtect · Ivanti…* (openconnect): **Servidor** con el protocolo (Cisco
-  AnyConnect, GlobalProtect, Ivanti/Pulse, Juniper, Fortinet, F5 o Array), el grupo y el
-  grupo de usuario (*portal* o *gateway* en GlobalProtect). **Autenticación**: usuario y
-  contraseña o SAML, **token OTP** (con la semilla TOTP/HOTP, Cefiro Terminal genera los códigos
-  como el autenticador del móvil) y **certificado de cliente** (`.p12`, `.pfx` o `.pem`).
-  **Seguridad**: huella del certificado del servidor (`pin-sha256:…`) y cifrados antiguos.
-  **Avanzado**: sistema operativo y versión que se comunican al servidor (para políticas
-  HIP), User-Agent, nombre del equipo, solo TLS (sin DTLS), MTU y sin IPv6.
-- *FortiGate* (openfortivpn, como FortiClient): **Servidor** (`vpn.empresa.com:10443`) y
-  *realm*. **Autenticación**: usuario y contraseña o SAML, escribir el código de
-  FortiToken en vez de esperar el push, y certificado de cliente (PEM y su clave).
-  **Seguridad**: huella SHA-256 del certificado si no es de una CA reconocida
-  (openfortivpn la muestra en el registro al rechazarlo), TLS mínimo, nivel de seguridad 1
-  de OpenSSL y protocolos antiguos para FortiOS viejos.
-- **SAML (navegador)**: en *FortiGate* y en *Cisco AnyConnect*, elige *SAML (navegador)*
-  si la VPN inicia sesión con el proveedor de identidad de la empresa (Entra ID, Okta…).
-  Al conectar, Cefiro Terminal abre la página de inicio de sesión en tu navegador y, al terminar,
-  recoge la sesión y conecta la VPN dentro de la VM; tienes 3 minutos. El FortiGate debe
-  redirigir a `127.0.0.1:8020` (su `saml-redirect-port` por defecto) y el Cisco ASA o FTD
-  debe tener `saml external-browser` en el grupo. Los puertos 8020 y
-  29786 del Mac deben estar libres mientras inicias sesión.
-- *IPsec* (strongSwan): **IKEv2** como la VPN IKEv2 de macOS (usuario y contraseña EAP,
-  certificado `.p12` o clave compartida) o **IKEv1 · Cisco IPSec** (nombre de grupo, clave
-  del grupo, usuario y contraseña XAuth, para ASA, Meraki y muchos firewalls). Identidad
-  del servidor y local, CA propia o las del sistema y, en **Avanzado**, propuestas IKE y
-  ESP, intervalo DPD, MOBIKE y las redes que van por el túnel (vacío: todo).
-- **Registros** (en una VPN ya guardada): el estado del túnel, con el motivo si se ha caído, y
-  lo que registra su cliente en la VM, actualizado cada dos segundos, con **Copiar** y
-  **Todos los registros de la VM…** (disponible cuando no hay cambios sin guardar).
-- **Certificado electrónico**: en *Cisco · GlobalProtect · Ivanti…* (todos sus
-  protocolos), *FortiGate*, *IPsec* y *OpenVPN*, **Elegir del Llavero…** lista los
-  certificados con clave privada instalados en el Mac (FNMT, el de la empresa…) y usa el
-  que elijas; también se puede importar un archivo (`.p12`, `.pfx` o `.pem`). macOS pide
-  permiso para exportarlo una vez: Cefiro Terminal lo guarda en su entrada del Llavero, porque la
-  VPN corre en la VM y no ve el Llavero. Se combina con usuario y contraseña cuando el
-  servidor pide ambos (en IPsec, método *Certificado + usuario*). Al renovar el
-  certificado, vuelve a elegirlo. Los certificados en tarjeta (DNIe) o instalados como no
-  exportables no se pueden usar todavía: su clave no puede salir de la tarjeta.
-- **OTP y push**: si la VPN pide un código de un solo uso, un segundo factor o confirmar
-  un *push*, la pregunta aparece en la pestaña que está conectando: escribe el código (o
-  `push`, según lo que pida el servidor) e Intro. Ctrl-C cancela la conexión.
-- La configuración, las contraseñas, las semillas de token, las claves y los certificados
-  se guardan en el **Llavero** (`gateway:<id>`), nunca en `profiles.toml`.
-- La VPN se conecta sola la primera vez que abres un perfil que sale por ella; la pestaña
-  muestra el progreso. La barra lateral lo indica con un punto (verde *conectada*, ámbar
-  *conectando*, rojo *caída*). Si el túnel cae, la ruta de la barra de estado se pone roja y
-  la pestaña muestra una **!**. Clic derecho en la barra lateral, o clic en la ruta de la
-  barra de estado: **Conectar la VPN** / **Reconectar la VPN**, **Desconectar la VPN** y
-  **Registros…**.
-- El menú **Gateways** lista las VPN con su estado para conectarlas (en una pestaña que
-  pide el OTP si hace falta y se cierra sola al conectar) o desconectarlas.
-- **Desconectar si no se usa**: en el gateway, el tiempo (15 min, 1 h, 4 h, 8 h o nunca)
-  tras el que la VPN se desconecta si no queda ninguna conexión abierta por ella. Vuelve a
-  conectar sola al abrir un perfil que la use.
-- Al despertar el Mac o cambiar de red (otra wifi, cable, hotspot), la VM se pone en hora
-  y renueva los túneles: WireGuard cambia de puerto y openconnect y OpenVPN reconectan
-  sin esperar a que caduquen. Un túnel muerto se detecta en unos 30 segundos.
-- **Kill switch**: las conexiones de un gateway VPN solo pueden salir por su túnel. Si el
-  túnel cae, fallan en vez de salir por tu red normal. Los nombres se resuelven con el DNS
-  que da la VPN.
-- La VM arranca en menos de un segundo, usa unos 60 MB de memoria con varias VPN y sigue
-  en marcha al cerrar Cefiro Terminal mientras haya VPN conectadas; sin ellas se apaga sola a los
-  diez minutos. **Ajustes › Gateways VPN** muestra su estado, permite reiniciarla (así
-  toma los procesadores y la memoria nuevos; los gateways que estaban conectados se vuelven a
-  conectar solos y, si alguno pide un código o una aprobación, se abre su pestaña para
-  responder) o apagarla, ver los registros (uno por cada
-  túnel de la VM, con su estado, además de los de la VM, la consola y la red) y cambiar
-  procesadores y memoria. Mientras está en marcha, **Monitorización** dibuja en dos
-  gráficas en tiempo real (el último minuto, una muestra por segundo) el uso de CPU y de
-  memoria dentro de la VM. Los registros de una VPN concreta se abren también desde su menú
-  contextual o en la página Registros de su editor.
-- La primera vez Cefiro Terminal descarga la imagen de la VM (unos 39 MB) de las *releases* del
-  repositorio y comprueba su SHA-256. Mientras el repositorio sea privado necesita un
-  token: el de `gh auth login` o la variable `GITHUB_TOKEN`. También necesita `gvproxy`,
-  que ya trae podman (`brew install podman`).
-- Al ejecutar con `cargo run`, la primera vez Cefiro Terminal se copia a
-  `~/Library/Application Support/Cefiro Terminal/bin/cefiro-terminal-vmd` y se firma con el permiso de
-  virtualización; `scripts/bundle.sh` firma la app con ese permiso directamente.
-- Registros, sockets e imágenes: `~/Library/Application Support/Cefiro Terminal/vm/`.
+- *WireGuard* (like the official app): **Interface** with private key (**Generate** creates a new
+  pair and the public key is shown to copy), addresses, DNS, MTU and port;
+  **Peers** with public key, allowed IPs, endpoint, pre-shared key and keepalive,
+  to add or remove. **Import file…** (a `.conf`) or **Paste** fills in the fields;
+  what you see is what gets saved.
+- *OpenVPN* (like OpenVPN Connect): **Profile** with the imported or pasted `.ovpn` (the
+  files it mentions, `ca`, `cert`, `key`, `tls-auth`…, are incorporated; **Discard
+  import** keeps the one already saved, and the previous user and password if the
+  `.ovpn` brought its own), user, password and the
+  private key's password if it is encrypted. **Connection** overrides
+  the profile's server and protocol (UDP/TCP), the timeout, the MTU or ignores the server's
+  IPv6. **Security**: minimum TLS, legacy ciphers (BF-CBC) and compression.
+- *Cisco · GlobalProtect · Ivanti…* (openconnect): **Server** with the protocol (Cisco
+  AnyConnect, GlobalProtect, Ivanti/Pulse, Juniper, Fortinet, F5 or Array), the group and the
+  user group (*portal* or *gateway* in GlobalProtect). **Authentication**: user and
+  password or SAML, **OTP token** (with the TOTP/HOTP seed, Cefiro Terminal generates the codes
+  like your phone's authenticator) and **client certificate** (`.p12`, `.pfx` or `.pem`).
+  **Security**: the server certificate's fingerprint (`pin-sha256:…`) and legacy ciphers.
+  **Advanced**: operating system and version reported to the server (for HIP
+  policies), User-Agent, computer name, TLS only (no DTLS), MTU and no IPv6.
+- *FortiGate* (openfortivpn, like FortiClient): **Server** (`vpn.company.com:10443`) and
+  *realm*. **Authentication**: user and password or SAML, typing the
+  FortiToken code instead of waiting for the push, and client certificate (PEM and its key).
+  **Security**: the certificate's SHA-256 fingerprint if it is not from a recognized CA
+  (openfortivpn shows it in the log when it rejects it), minimum TLS, OpenSSL security
+  level 1 and legacy protocols for old FortiOS.
+- **SAML (browser)**: in *FortiGate* and *Cisco AnyConnect*, choose *SAML (browser)*
+  if the VPN signs in with the company's identity provider (Entra ID, Okta…).
+  When connecting, Cefiro Terminal opens the sign-in page in your browser and, when it finishes,
+  picks up the session and connects the VPN inside the VM; you have 3 minutes. The FortiGate must
+  redirect to `127.0.0.1:8020` (its default `saml-redirect-port`) and the Cisco ASA or FTD
+  must have `saml external-browser` in the group. Ports 8020 and
+  29786 on the Mac must be free while you sign in.
+- *IPsec* (strongSwan): **IKEv2** like macOS's IKEv2 VPN (EAP user and password,
+  `.p12` certificate or pre-shared key) or **IKEv1 · Cisco IPSec** (group name, group
+  key, XAuth user and password, for ASA, Meraki and many firewalls). Server and local
+  identity, own CA or the system's and, in **Advanced**, IKE and
+  ESP proposals, DPD interval, MOBIKE and the networks that go through the tunnel (empty: everything).
+- **Logs** (on an already saved VPN): the tunnel state, with the reason if it dropped, and
+  what its client logs in the VM, refreshed every two seconds, with **Copy** and
+  **All VM logs…** (available when there are no unsaved changes).
+- **Electronic certificate**: in *Cisco · GlobalProtect · Ivanti…* (all its
+  protocols), *FortiGate*, *IPsec* and *OpenVPN*, **Choose from Keychain…** lists the
+  certificates with a private key installed on the Mac (FNMT, the company's…) and uses the
+  one you choose; a file can also be imported (`.p12`, `.pfx` or `.pem`). macOS asks
+  permission to export it once: Cefiro Terminal stores it in its Keychain entry, because the
+  VPN runs in the VM and cannot see the Keychain. It combines with user and password when the
+  server asks for both (in IPsec, the *Certificate + user* method). When the
+  certificate is renewed, choose it again. Certificates on a card (DNIe) or installed as non-
+  exportable cannot be used yet: their key cannot leave the card.
+- **OTP and push**: if the VPN asks for a one-time code, a second factor or to confirm
+  a *push*, the question appears in the tab that is connecting: type the code (or
+  `push`, depending on what the server asks) and Return. Ctrl-C cancels the connection.
+- The configuration, passwords, token seeds, keys and certificates
+  are stored in the **Keychain** (`gateway:<id>`), never in `profiles.toml`.
+- The VPN connects by itself the first time you open a profile that goes out through it; the tab
+  shows the progress. The sidebar shows it with a dot (green *connected*, amber
+  *connecting*, red *down*). If the tunnel drops, the status bar route turns red and
+  the tab shows a **!**. Right-click in the sidebar, or click the route in the
+  status bar: **Connect VPN** / **Reconnect VPN**, **Disconnect VPN** and
+  **Logs…**.
+- The **Gateways** menu lists the VPNs with their state so you can connect them (in a tab that
+  asks for the OTP if needed and closes by itself when connected) or disconnect them.
+- **Disconnect when idle**: on the gateway, the time (15 min, 1 h, 4 h, 8 h or never)
+  after which the VPN disconnects if no connection remains open through it. It reconnects
+  by itself when you open a profile that uses it.
+- When the Mac wakes up or changes network (another wifi, cable, hotspot), the VM sets its clock
+  and renews the tunnels: WireGuard changes port and openconnect and OpenVPN reconnect
+  without waiting for them to expire. A dead tunnel is detected in about 30 seconds.
+- **Kill switch**: connections of a VPN gateway can only leave through its tunnel. If the
+  tunnel drops, they fail instead of leaving through your normal network. Names are resolved with the DNS
+  the VPN provides.
+- The VM starts in under a second, uses about 60 MB of memory with several VPNs and keeps
+  running when you quit Cefiro Terminal as long as VPNs are connected; without them it shuts itself down after
+  ten minutes. **Settings › VPN gateways** shows its state, lets you restart it (so it
+  picks up new processors and memory; gateways that were connected reconnect
+  by themselves and, if one asks for a code or an approval, its tab opens to
+  answer) or shut it down, view the logs (one for each
+  tunnel in the VM, with its state, plus those of the VM, the console and the network) and change
+  processors and memory. While it is running, **Monitoring** draws, in two
+  real-time charts (the last minute, one sample per second), CPU and
+  memory use inside the VM. A specific VPN's logs can also be opened from its context
+  menu or on the Logs page of its editor.
+- The first time, Cefiro Terminal downloads the VM image (about 39 MB) from the repository's
+  *releases* and checks its SHA-256. While the repository is private it needs a
+  token: the one from `gh auth login` or the `GITHUB_TOKEN` variable. It also needs `gvproxy`,
+  which podman already ships (`brew install podman`).
+- When running with `cargo run`, the first time Cefiro Terminal copies itself to
+  `~/Library/Application Support/Cefiro Terminal/bin/cefiro-terminal-vmd` and signs it with the
+  virtualization entitlement; `scripts/bundle.sh` signs the app with that entitlement directly.
+- Logs, sockets and images: `~/Library/Application Support/Cefiro Terminal/vm/`.
 
 ### Local
 
-- **Arranque**: un comando que se escribe al abrir (`htop`, `tmux attach`…), shell de
-  inicio de sesión o no (`-l`), abrir en la carpeta de la pestaña actual y qué hacer al
-  terminar la shell: cerrar, cerrar solo si no hubo error o dejarla abierta para leer el
-  último mensaje (Intro o Esc la cierra).
+- **Startup**: a command typed when it opens (`htop`, `tmux attach`…), login
+  shell or not (`-l`), open in the current tab's folder and what to do when the
+  shell ends: close, close only if there was no error or leave it open to read the
+  last message (Return or Esc closes it).
 
-### Sección Terminal (Local, SSH, Telnet y serie)
+### Terminal section (Local, SSH, Telnet and serial)
 
-- **Tema** propio del perfil (por ejemplo, uno rojizo para producción), **fuente** y
-  **tamaño de letra**.
-- **Palabras resaltadas** en toda la salida (`error, warning…`, sin importar mayúsculas).
-- **Campana**: nada, sonido o destello.
-- **Historial** propio (líneas guardadas por encima de la pantalla).
-- Borrar envía **^H** en vez de DEL, para equipos antiguos.
-- **Registro**: guarda lo que se ve en un archivo de texto sin colores, uno por pestaña,
-  en `~/Documents/Cefiro Terminal/Registros` o la carpeta que elijas.
+- The profile's own **theme** (for example, a reddish one for production), **font** and
+  **font size**.
+- **Highlighted words** across all output (`error, warning…`, case-insensitive).
+- **Bell**: nothing, sound or flash.
+- Its own **scrollback** (lines kept above the screen).
+- Delete sends **^H** instead of DEL, for old equipment.
+- **Log**: saves what you see to a plain-text file without colors, one per tab,
+  in `~/Documents/Cefiro Terminal/Registros` or the folder you choose.
 
 ### SSH
 
-Autenticación «Automático»: ssh-agent → claves (pide frase de paso) → keyboard-interactive →
-contraseña. También se puede fijar a un solo método. Con «Guardar la contraseña en el
-Llavero» la contraseña se guarda en el Llavero de macOS (servicio «Cefiro Terminal») tras el primer
-acceso correcto, y se borra sola si deja de funcionar. Las huellas de host se verifican
-contra `~/.ssh/known_hosts`.
+"Auto" authentication: ssh-agent → keys (asks for the passphrase) → keyboard-interactive →
+password. It can also be fixed to a single method. With "Save the password in the macOS
+Keychain" the password is stored in the macOS Keychain (service "Cefiro Terminal") after the first
+successful login, and is deleted automatically if it stops working. Host fingerprints are verified
+against `~/.ssh/known_hosts`.
 
-- **Certificados de host**: si `known_hosts` tiene una línea `@cert-authority` que cubre el
-  host, Cefiro Terminal pide el certificado y lo acepta sin preguntar cuando lo firma esa CA, está en
-  vigor y es para ese nombre. Si no, vuelve a la clave normal (y pregunta como siempre).
-- **Redirecciones de puertos** en el perfil o en vivo (clic derecho en el terminal o **⋯** →
-  «Redirecciones de puertos…»):
-  - Local `8080:db.interna:5432` (como `ssh -L`)
-  - Remota `9000:localhost:3000` (como `ssh -R`)
-  - SOCKS `1080` (como `ssh -D`; SOCKS4/4a/5)
+- **Host certificates**: if `known_hosts` has a `@cert-authority` line that covers the
+  host, Cefiro Terminal requests the certificate and accepts it without asking when that CA signed it, it is
+  valid and it is for that name. Otherwise, it falls back to the normal key (and asks as usual).
+- **Port forwarding** in the profile or live (right-click in the terminal or **⋯** →
+  "Port forwarding…"):
+  - Local `8080:db.internal:5432` (like `ssh -L`)
+  - Remote `9000:localhost:3000` (like `ssh -R`)
+  - SOCKS `1080` (like `ssh -D`; SOCKS4/4a/5)
 
-  Se rearrancan al reconectar. También se leen `LocalForward`, `RemoteForward` y
-  `DynamicForward` de `~/.ssh/config`. En el diálogo en vivo cada redirección indica si está
-  **Guardada** (viene del perfil o de `~/.ssh/config` y la arrancan todas sus pestañas) o es
-  **Solo esta pestaña** (añadida en vivo; desaparece al cerrarla), su estado (activa,
-  arrancando, al conectar) y, si falla, el error justo debajo.
-- **Reenviar el agente** (`ForwardAgent`) y **X11** (`ForwardX11`; necesita XQuartz).
-- **Proxy**: SOCKS5 o HTTP CONNECT (`[usuario:clave@]host:puerto`) o un comando
-  (`ProxyCommand`, con `%h %p %r`), también desde `~/.ssh/config`.
-- **Red**: keepalive (o ninguno), tiempo máximo para conectar y compresión zlib.
-- **Seguridad**: qué hacer con una clave de host nueva (preguntar, aceptarla o rechazarla),
-  probar solo la clave elegida (`IdentitiesOnly`) y permitir algoritmos antiguos (SHA-1,
-  CBC) para equipos viejos.
-- **Sesión**: reconectar sola si se corta, `TERM` y variables de entorno remotas (el
-  servidor debe aceptarlas con `AcceptEnv`). Para abrir un programa en vez de la shell,
-  escríbelo en «Shell».
+  They restart on reconnect. `LocalForward`, `RemoteForward` and
+  `DynamicForward` from `~/.ssh/config` are also read. In the live dialog each forward shows whether it is
+  **Saved** (it comes from the profile or `~/.ssh/config` and every one of its tabs starts it) or
+  **This tab only** (added live; it disappears when the tab closes), its state (active,
+  starting, on connect) and, if it fails, the error right below.
+- **Forward the agent** (`ForwardAgent`) and **X11** (`ForwardX11`; needs XQuartz).
+- **Proxy**: SOCKS5 or HTTP CONNECT (`[user:password@]host:port`) or a command
+  (`ProxyCommand`, with `%h %p %r`), also from `~/.ssh/config`.
+- **Network**: keepalive (or none), connection timeout and zlib compression.
+- **Security**: what to do with a new host key (ask, accept or reject it),
+  try only the chosen key (`IdentitiesOnly`) and allow legacy algorithms (SHA-1,
+  CBC) for old equipment.
+- **Session**: reconnect by itself if it drops, `TERM` and remote environment variables (the
+  server must accept them with `AcceptEnv`). To open a program instead of the shell,
+  type it in "Shell".
 
 ### Telnet
 
-Qué envía Intro (CR NUL, CR+LF, LF o CR), eco local (no, siempre o solo si el servidor no
-lo hace), el tipo de terminal que se anuncia, modo crudo (TCP sin negociar nada, para
-consolas de servidores de terminales) y reconectar sola si se corta.
+What Return sends (CR NUL, CR+LF, LF or CR), local echo (no, always or only if the server does not
+do it), the terminal type announced, raw mode (TCP without negotiating anything, for
+terminal-server consoles) and reconnect by itself if it drops.
 
-### Serie
+### Serial
 
-- **Puerto**: bits de datos (5–8), paridad (ninguna, par, impar), bits de parada (1 o 2),
-  control de flujo (RTS/CTS o XON/XOFF), DTR y RTS al abrir (desactívalos si la placa se
-  reinicia al conectar) y volver a abrir el puerto sola cuando se reconecta el USB.
-- **Texto**: qué envía Intro (CR, LF o CR+LF), salto de línea al recibir LF, eco local,
-  pausas entre caracteres y entre líneas al pegar, vista hexadecimal y hora en cada línea.
-- **BREAK**: ⇧⌘B o Edición › Enviar BREAK.
+- **Port**: data bits (5–8), parity (none, even, odd), stop bits (1 or 2),
+  flow control (RTS/CTS or XON/XOFF), DTR and RTS on open (turn them off if the board
+  resets on connect) and reopen the port by itself when USB is reconnected.
+- **Text**: what Return sends (CR, LF or CR+LF), newline on receiving LF, local echo,
+  pauses between characters and between lines when pasting, hexadecimal view and a timestamp on each line.
+- **BREAK**: ⇧⌘B or Edit › Send BREAK (serial).
 
-### Script de inicio de sesión
+### Login script
 
-En cualquier perfil: pares «espera → escribe». Cefiro Terminal mira la salida (sin colores) y cuando
-aparece el texto (o `/regex/` si va entre barras; vacío = en cuanto empiece) escribe la
-respuesta y pulsa Intro. Admite `\n \t \e`. Sirve para menús, `sudo -i`, `cd`, etc.
-Se guarda en texto plano en `profiles.toml`: para contraseñas mejor el Llavero.
+On any profile: "wait → type" pairs. Cefiro Terminal watches the output (without colors) and when the
+text appears (or `/regex/` if it is between slashes; empty = as soon as it starts) it types the
+reply and presses Return. It accepts `\n \t \e`. Useful for menus, `sudo -i`, `cd`, etc.
+It is saved as plain text in `profiles.toml`: for passwords, the Keychain is better.
 
-### Escritorio remoto: RDP y VNC
+### Remote desktop: RDP and VNC
 
-Perfiles de tipo **RDP** (Windows; IronRDP) y **VNC** (vnc-rs). El panel muestra primero la
-consola de conexión (contraseña, huella del servidor) y, al conectar, se convierte en el
-escritorio remoto, ajustado al panel. Al pasar el ratón sobre la imagen remota (salvo en modo
-solo ver), el puntero local de macOS se oculta para ver únicamente el del escritorio remoto.
-Las pestañas, divisiones y la restauración de sesión funcionan igual que con un terminal.
+**RDP** (Windows; IronRDP) and **VNC** (vnc-rs) profiles. The pane first shows the
+connection console (password, server fingerprint) and, once connected, becomes the
+remote desktop, fitted to the pane. When the mouse is over the remote image (except in
+view-only mode), the local macOS pointer is hidden so you only see the remote desktop's.
+Tabs, splits and session restore work the same as with a terminal.
 
-- **RDP**: TLS + NLA (CredSSP/NTLM). La primera vez muestra la huella SHA-256 de la clave
-  del servidor y la recuerda en `~/.config/cefiro-terminal/rdp_known_hosts`. En sus secciones del
-  perfil (cada una con **Restablecer esta sección**):
-  - **Pantalla**: resolución ajustada a la ventana (y que la sigue al redimensionar) o fija
-    (1280×720 … 3840×2160, o personalizada), optimizar para Retina, escala de Windows
-    (automática o 100–300 %) y calidad del color (32, 24, 16 o 15 bits).
-  - **Dispositivos**: portapapeles de texto bidireccional, solo de ida, solo de
-    vuelta o desactivado; sonido en este Mac o sin sonido; micrófono del Mac; una carpeta
-    del Mac como unidad en Windows; imprimir en la impresora predeterminada del Mac.
-  - **Experiencia**: velocidad de la conexión (ajusta las casillas), fondo de escritorio,
-    suavizado de fuentes, composición, arrastre con contenido, animaciones, estilos
-    visuales, sombra del puntero y compresión.
-  - **Teclado**: distribución del teclado de Windows, intercambiar botones del ratón
-    y reconectar solo si se corta (Esc lo cancela).
-- **VNC**: contraseña VNC, o usuario y contraseña de macOS para la «Compartición de pantalla»
-  de otro Mac (autenticación ARD). Codificaciones Tight (JPEG), ZRLE, TRLE, CopyRect y Raw.
-  - **Pantalla**: ajustar a la ventana o tamaño real (la imagen se desplaza con el puntero),
-    millones o miles de colores (16 bits, más rápido) y dibujar el puntero aquí, sin retraso.
-  - **Control**: solo ver (cómo empieza; ⇧⌘L lo cambia en caliente), portapapeles (en los
-    dos sentidos, solo hacia el remoto, solo hacia el Mac o ninguno; lo copiado en el Mac
-    pasa al hacer clic), enviar ⌘ como Ctrl para PC o Linux, compartir la sesión con otros
-    visores y reconectar sola.
-- Teclado: el texto (con tildes, ñ y teclas muertas) va como texto; las teclas especiales y
-  ⌃+tecla como teclas. ⌘V pega el portapapeles en el remoto; **⇧⌘V** teclea siempre el
-  portapapeles carácter a carácter (cancelable con **Esc**); **⌥ + arrastrar** o **⇧⌘C**
-  copia texto de la pantalla mediante **OCR nativo (Apple Vision)**; el resto de atajos con ⌘
-  siguen siendo de Cefiro Terminal. Una barra sobre la imagen (sin taparla) ofrece **Copiar texto**
-  (OCR, ⇧⌘C), **Pegar** (⇧⌘V; mientras teclea pasa a **Detener pegado** y un aviso indica en
-  qué escritorio está tecleando), **Ctrl+Alt+Supr** y, si el panel se abrió desde un perfil,
-  un botón para editar la conexión (mientras el perfil siga guardado).
-- **Control remoto / Solo ver**: **⇧⌘L**, el menú **⋯** o el candado de la barra de estado
-  cambian en caliente entre controlar el escritorio y solo mirarlo, sin guardarlo en el
-  perfil (la opción «Solo ver» del perfil VNC solo fija cómo empieza). En solo ver no llega al
-  remoto nada del teclado, el ratón ni el portapapeles; Pegar y Ctrl+Alt+Supr se ocultan y el
-  OCR sigue funcionando. Con la barra de estado oculta, el conmutador está en la barra del
-  escritorio.
-- La contraseña se puede guardar en el Llavero.
+- **RDP**: TLS + NLA (CredSSP/NTLM). The first time it shows the SHA-256 fingerprint of the server's
+  key and remembers it in `~/.config/cefiro-terminal/rdp_known_hosts`. In the profile's
+  sections (each with **Reset this section**):
+  - **Display**: resolution fitted to the window (and following it when resized) or fixed
+    (1280×720 … 3840×2160, or custom), optimize for Retina, Windows scaling
+    (automatic or 100–300 %) and color quality (32, 24, 16 or 15 bits).
+  - **Devices**: two-way text clipboard, one-way to the remote, one-way from the remote
+    or off; sound on this Mac or no sound; the Mac's microphone; a folder
+    of the Mac as a drive in Windows; printing to the Mac's default printer.
+  - **Experience**: connection speed (sets the checkboxes), desktop background,
+    font smoothing, composition, drag with contents, animations, visual
+    styles, pointer shadow and compression.
+  - **Keyboard**: Windows keyboard layout, swap mouse buttons
+    and reconnect only if it drops (Esc cancels it).
+- **VNC**: VNC password, or macOS user and password for another Mac's "Screen Sharing"
+  (ARD authentication). Tight (JPEG), ZRLE, TRLE, CopyRect and Raw encodings.
+  - **Display**: fit to window or actual size (the image scrolls with the pointer),
+    millions or thousands of colors (16 bits, faster) and draw the pointer here, without lag.
+  - **Control**: view only (how it starts; ⇧⌘L changes it live), clipboard (in
+    both directions, only to the remote, only to the Mac or none; what you copy on the Mac
+    is transferred on click), send ⌘ as Ctrl for PC or Linux, share the session with other
+    viewers and reconnect by itself.
+- Keyboard: text (with accents, ñ and dead keys) is sent as text; special keys and
+  ⌃+key as keys. ⌘V pastes the clipboard on the remote; **⇧⌘V** always types the
+  clipboard character by character (cancel with **Esc**); **⌥ + drag** or **⇧⌘C**
+  copies text from the screen using **native OCR (Apple Vision)**; the other ⌘ shortcuts
+  remain Cefiro Terminal's. A bar over the image (not covering it) offers **Copy text**
+  (OCR, ⇧⌘C), **Paste** (⇧⌘V; while it types it becomes **Stop pasting** and a notice says
+  which desktop it is typing into), **Ctrl+Alt+Del** and, if the pane was opened from a profile,
+  a button to edit the connection (as long as the profile is still saved).
+- **Remote control / View only**: **⇧⌘L**, the **⋯** menu or the status bar lock
+  switch live between controlling the desktop and only watching it, without saving it in the
+  profile (the VNC profile's "View only" option only sets how it starts). In view only, nothing from the keyboard, mouse or clipboard
+  reaches the remote; Paste and Ctrl+Alt+Del are hidden and
+  OCR keeps working. With the status bar hidden, the toggle is in the desktop's
+  bar.
+- The password can be saved in the Keychain.
 
-### Proxmox VE (`Servidor / Clúster`, `Máquina`, `noVNC` y `termproxy`)
+### Proxmox VE (`Server / Cluster`, `Machine`, `noVNC` and `termproxy`)
 
-Perfiles de tipo **Proxmox** con conexión directa a la API HTTPS de Proxmox VE (puerto `8006`),
-compatibles con gateways (VPN, salto SSH, proxy), en **dos modos**:
+**Proxmox** profiles with a direct connection to the Proxmox VE HTTPS API (port `8006`),
+compatible with gateways (VPN, SSH jump host, proxy), in **two modes**:
 
-- **Modo Servidor / Clúster**:
-  - Detecta automáticamente si el destino es un **servidor único** o un **clúster multinodo**
-    (mostrando nombre del clúster, quórum, estado por nodo y guardando los demás nodos como
-    respaldo automático en caso de caída).
-  - Abre una **pestaña Dashboard interactiva**. La cabecera resume el servidor o el clúster
-    (nodos en línea, quórum y dirección) y ofrece **Shell del nodo** (`⌥+clic` lo abre en un
-    panel dividido). Los filtros quedan fijos sobre la lista: **Todas / Encendidas /
-    Apagadas** con contadores, nodos del clúster, **Incompatibles** y búsqueda por nombre,
-    VMID, nodo o vídeo.
-  - Cada máquina ocupa una fila con nombre, tipo · VMID, uso de CPU y memoria, nodo y estado,
-    y muestra una sola acción: **Conectar · noVNC/Terminal** si está encendida (`⌥+clic` la
-    abre en un panel dividido) o **Encender** / **Reanudar** si no. El botón **⋯** o el clic
-    derecho abren el resto: **Encender y conectar** (espera al arranque y abre la consola
-    sola), **Abrir en una división**, el otro modo de consola de las VMs híbridas, **Guardar
-    como perfil** (perfil vinculado) y **Reiniciar…** / **Apagar…**, que piden confirmación
-    indicando la máquina, su VMID y su nodo. Mientras una acción está en curso, la fila lo
-    indica (Arrancando…, Apagando…, Reiniciando…).
-- **Modo Máquina específica**:
-  - Puedes vincularla a un perfil **Servidor / Clúster** ya guardado (heredando host, puerto,
-    token del Llavero, nodos de respaldo y gateway sin duplicar credenciales) o introducir
-    datos directos.
-  - Botón **Detectar VMs compatibles…**: consulta el servidor/clúster e inspecciona cada
-    máquina para mostrar solo las configuraciones compatibles junto con su formato de vídeo
-    detectado (las plantillas o VMs con `vga: none` sin `serial0` quedan filtradas con un
-    selector opcional para inspeccionar el motivo).
-  - **Migración HA y arranque automático**: si una VM migró a otro nodo del clúster, Cefiro Terminal
-    localiza el nodo actual automáticamente; si está apagada, pregunta para encenderla (o la
-    enciende sola con la opción *«Encender automáticamente si está apagada»*).
-- **Autodetección automática de vídeo y consola (`Auto`)**:
-  - Inspecciona `vga`, `serial0` y `cmode` de cada máquina y elige automáticamente **noVNC**
-    (gráfico, incluyendo `std`/`virtio`/`vmware`/`qxl`) o **Terminal nativo (`termproxy`)**
-    (para `vga: serial0`, `vga: none + serial0`, contenedores LXC y shell de nodo). En VMs
-    híbridas (`vga` + `serial0`) ofrece ambos modos (en el Dashboard, el otro está en el menú
-    **⋯**).
-  - En **noVNC**, resuelve el problema clásico de copiar y pegar mediante **pegado tecleado
-    con cadencia** (**⌘V** / **⇧⌘V**, que funciona en BIOS, GRUB, TTY de Linux y pantallas de
-    login sin agentes instalados, cancelable con **Esc**), portapapeles RFB cuando hay agente,
-    y **copia de texto por OCR nativo de macOS Vision** (**⌥ + arrastrar** o **⇧⌘C**).
-- **Autenticación y TLS (TOFU)**: **Token API** (`PVEAPIToken=usuario@realm!tokenid=secreto`,
-  recomendado) o **Usuario y contraseña** con **2FA / TOTP** interactivo, guardando secretos en
-  el Llavero de macOS y fijando certificados autofirmados por gateway en
-  `~/.config/cefiro-terminal/proxmox_known_hosts` antes de enviar credenciales. Si el Dashboard pide el
-  secreto, **Guardar en el Llavero de macOS** lo guarda en cuanto inicia sesión, y el perfil del
-  servidor (y las máquinas vinculadas) lo usan desde entonces.
+- **Server / Cluster mode**:
+  - Automatically detects whether the target is a **single server** or a **multi-node cluster**
+    (showing the cluster name, quorum and per-node state, and saving the other nodes as an
+    automatic fallback in case of an outage).
+  - Opens an **interactive Dashboard tab**. The header summarizes the server or cluster
+    (nodes online, quorum and address) and offers **Node shell** (`⌥+click` opens it in a split
+    pane). The filters stay fixed above the list: **All / Running /
+    Stopped** with counters, cluster nodes, **Incompatible** and search by name,
+    VMID, node or video.
+  - Each machine takes a row with name, type · VMID, CPU and memory use, node and state,
+    and shows a single action: **Connect · noVNC/Terminal** if it is running (`⌥+click` opens it
+    in a split pane) or **Start** / **Resume** if not. The **⋯** button or a right-click
+    opens the rest: **Start & connect** (waits for the boot and opens the console
+    by itself), **Open in a split**, the other console mode for hybrid VMs, **Save
+    as profile** (linked profile) and **Reboot…** / **Shut down…**, which ask for confirmation
+    showing the machine, its VMID and its node. While an action is in progress, the row shows it
+    (Starting…, Shutting down…, Rebooting…).
+- **Specific machine mode**:
+  - You can link it to an already saved **Server / Cluster** profile (inheriting host, port,
+    Keychain token, fallback nodes and gateway without duplicating credentials) or enter
+    direct details.
+  - **Detect compatible VMs…** button: queries the server/cluster and inspects each
+    machine to show only the compatible configurations along with their detected
+    video format (templates or VMs with `vga: none` without `serial0` are filtered out, with an optional
+    selector to inspect the reason).
+  - **HA migration and auto-start**: if a VM migrated to another cluster node, Cefiro Terminal
+    finds the current node automatically; if it is stopped, it asks whether to start it (or
+    starts it by itself with the option *"Start automatically if stopped when connecting"*).
+- **Automatic video and console detection (`Auto`)**:
+  - Inspects `vga`, `serial0` and `cmode` of each machine and automatically chooses **noVNC**
+    (graphical, including `std`/`virtio`/`vmware`/`qxl`) or **native Terminal (`termproxy`)**
+    (for `vga: serial0`, `vga: none + serial0`, LXC containers and the node shell). On
+    hybrid VMs (`vga` + `serial0`) it offers both modes (in the Dashboard, the other one is in the
+    **⋯** menu).
+  - In **noVNC**, it solves the classic copy-and-paste problem with **paced typed
+    paste** (**⌘V** / **⇧⌘V**, which works in BIOS, GRUB, Linux TTYs and login
+    screens with no agents installed, cancelable with **Esc**), RFB clipboard when there is an agent,
+    and **text copy by native macOS Vision OCR** (**⌥ + drag** or **⇧⌘C**).
+- **Authentication and TLS (TOFU)**: **API Token** (`PVEAPIToken=user@realm!tokenid=secret`,
+  recommended) or **User and password** with interactive **2FA / TOTP**, storing secrets in
+  the macOS Keychain and pinning self-signed certificates per gateway in
+  `~/.config/cefiro-terminal/proxmox_known_hosts` before sending credentials. If the Dashboard asks for the
+  secret, **Save in the macOS Keychain** saves it as soon as you sign in, and the
+  server profile (and linked machines) use it from then on.
 
-### TrueNAS (`Servidor`, `Máquina`, VNC y consolas de texto)
+### TrueNAS (`Server`, `Machine`, VNC and text consoles)
 
-Perfiles de tipo **TrueNAS** que hablan con la API de TrueNAS por WebSocket sobre HTTPS
-(puerto `443`): JSON-RPC en `/api/current` (25.04 y posteriores) o el protocolo anterior en
-`/websocket` (24.10 y CORE), elegido solo. Admiten gateways (VPN, salto SSH, proxy) y tienen
-**dos modos**:
+**TrueNAS** profiles that talk to the TrueNAS API over WebSocket on HTTPS
+(port `443`): JSON-RPC at `/api/current` (25.04 and later) or the older protocol at
+`/websocket` (24.10 and CORE), chosen automatically. They support gateways (VPN, SSH jump host, proxy) and have
+**two modes**:
 
-- **Modo Servidor**: abre una **pestaña Dashboard**. La cabecera muestra el nombre del
-  servidor, su versión, el tiempo encendido, núcleos y memoria, y ofrece **Shell del sistema**
-  (`⌥+clic` lo abre en un panel dividido). Sobre la lista quedan fijos los filtros **Todas /
-  Encendidas / Apagadas**, los de tipo (**VMs**, **Contenedores**, **Apps**, si hay más de
-  uno) y la búsqueda por nombre, tipo o imagen.
-  - Cada VM, contenedor o app ocupa una fila con nombre, consola detectada (`VNC · Serial`,
-    `Serial`, `Shell`…), vCPU, memoria y estado, y una sola acción: **Conectar ·
-    VNC/Serie/Shell** si está encendida (`⌥+clic` en una división) o **Encender** /
-    **Reanudar** si no. **⋯** o el clic derecho abren el resto: **Abrir en una división**, la
-    otra consola de una VM con VNC, un **Shell en** cada contenedor de una app con varios,
-    **Abrir la pantalla en el navegador** para las VMs con SPICE (el cliente web de TrueNAS),
-    **Encender y conectar**, **Guardar como perfil** (vinculado al servidor) y
-    **Reiniciar…** / **Detener…**, con confirmación. Una app se «reinicia» volviendo a
-    desplegarla.
-- **Modo Máquina**: se conecta directamente a una **VM**, un **contenedor**, una **app** o el
-  **shell del sistema**. Puede heredar host, credenciales del Llavero y gateway de un perfil
-  **Servidor** ya guardado, o llevar los suyos. **Elegir del servidor…** lista lo que ejecuta
-  el servidor y rellena el tipo y el nombre. Si la máquina está apagada, pregunta si
-  encenderla (o la enciende sola con *«Encender automáticamente si está apagada»*).
-- **Consolas**:
-  - **VM**: en `Auto`, la pantalla **VNC** si la VM tiene una (TrueNAS 25.10 y posteriores;
-    antes solo había SPICE) y si no, la **consola serie** (`virsh console`, sale con `Ctrl+]`).
-    El VNC se abre con el visor de Cefiro Terminal (portapapeles, solo ver, OCR, pegado tecleado)
-    directamente en el puerto que da TrueNAS; si la pantalla escucha solo en `127.0.0.1` (lo
-    que TrueNAS pone por defecto), Cefiro Terminal lo explica y en `Auto` abre la consola serie. Si el
-    usuario no puede ver la contraseña VNC, Cefiro Terminal la pide.
-  - **Contenedores** (Incus en 25.04/25.10, LXC desde 27), **apps** (Docker; un contenedor
-    concreto con *Contenedor (servicio)*, o el primero en marcha) y el **shell del sistema**:
-    un terminal nativo por el shell web de TrueNAS (`/websocket/shell`), con token de un solo
-    uso y el tamaño de la ventana sincronizado.
-- **Autenticación y TLS (TOFU)**: **clave API** (con su usuario; Cefiro Terminal solo la envía por
-  HTTPS, porque TrueNAS revoca las claves usadas sin cifrar) o **usuario y contraseña** con el
-  **código de un solo uso (2FA)** pedido al conectar. El Dashboard necesita una clave API o un
-  usuario sin 2FA. Los secretos van al Llavero y los certificados autofirmados se fijan por
-  gateway en `~/.config/cefiro-terminal/truenas_known_hosts` antes de enviar credenciales. Si el
-  Dashboard pide el secreto, **Guardar en el Llavero de macOS** lo guarda en cuanto inicia
-  sesión, y el perfil del servidor (y las máquinas vinculadas) lo usan desde entonces. En
-  TrueNAS 24.10 una sesión con clave API no puede abrir shells (usa contraseña).
+- **Server mode**: opens a **Dashboard tab**. The header shows the server's
+  name, its version, uptime, cores and memory, and offers **System shell**
+  (`⌥+click` opens it in a split pane). Above the list the filters stay fixed: **All /
+  Running / Stopped**, the type ones (**VMs**, **Containers**, **Apps**, if there is more than
+  one) and search by name, type or image.
+  - Each VM, container or app takes a row with name, detected console (`VNC · Serial`,
+    `Serial`, `Shell`…), vCPU, memory and state, and a single action: **Connect ·
+    VNC/Serial/Shell** if it is running (`⌥+click` in a split pane) or **Start** /
+    **Resume** if not. **⋯** or a right-click opens the rest: **Open in a split**, the
+    other console of a VM with VNC, a **Shell in** each container of an app with several,
+    **Open display in the browser** for VMs with SPICE (TrueNAS's web client),
+    **Start & connect**, **Save as profile** (linked to the server) and
+    **Restart…** / **Stop…**, with confirmation. An app is "restarted" by redeploying it.
+- **Machine mode**: connects directly to a **VM**, a **container**, an **app** or the
+  **system shell**. It can inherit host, Keychain credentials and gateway from an already saved
+  **Server** profile, or carry its own. **Choose from the server…** lists what the
+  server runs and fills in the type and name. If the machine is stopped, it asks whether to
+  start it (or starts it by itself with *"Start automatically if stopped when connecting"*).
+- **Consoles**:
+  - **VM**: in `Auto`, the **VNC** screen if the VM has one (TrueNAS 25.10 and later;
+    before that there was only SPICE) and otherwise the **serial console** (`virsh console`, exit with `Ctrl+]`).
+    VNC opens in Cefiro Terminal's viewer (clipboard, view only, OCR, typed paste)
+    directly on the port TrueNAS provides; if the display listens only on `127.0.0.1` (what
+    TrueNAS sets by default), Cefiro Terminal explains it and in `Auto` opens the serial console. If the
+    user cannot see the VNC password, Cefiro Terminal asks for it.
+  - **Containers** (Incus in 25.04/25.10, LXC from 27), **apps** (Docker; a specific
+    container with *Container (service)*, or the first one running) and the **system shell**:
+    a native terminal over TrueNAS's web shell (`/websocket/shell`), with a single-use
+    token and the window size synchronized.
+- **Authentication and TLS (TOFU)**: **API key** (with its user; Cefiro Terminal only sends it
+  over HTTPS, because TrueNAS revokes keys used unencrypted) or **user and password** with the
+  **one-time code (2FA)** asked for on connect. The Dashboard needs an API key or a
+  user without 2FA. Secrets go to the Keychain and self-signed certificates are pinned per
+  gateway in `~/.config/cefiro-terminal/truenas_known_hosts` before sending credentials. If the
+  Dashboard asks for the secret, **Save in the macOS Keychain** saves it as soon as you sign
+  in, and the server profile (and linked machines) use it from then on. On
+  TrueNAS 24.10 a session with an API key cannot open shells (use a password).
 
 ### Zmodem
 
-Si en el servidor ejecutas `sz archivo`, Cefiro Terminal lo recibe en Descargas; con `rz`, te pide los
-archivos y los envía. El progreso sale en el propio terminal; ⌃C cancela.
+If you run `sz file` on the server, Cefiro Terminal receives it into Downloads; with `rz`, it asks you for the
+files and sends them. Progress appears in the terminal itself; ⌃C cancels.
 
 ## SFTP
 
-⇧⌘F o el botón «SFTP» de la barra superior lo abren y lo cierran; la **×** de su cabecera
-(«nombre · SFTP») también lo cierra. El panel sigue a la pestaña activa y reutiliza su
-conexión SSH ya autenticada (también tras reconectar); si la pestaña aún está conectando,
-espera.
+⇧⌘F or the "SFTP" button in the top bar opens and closes it; the **×** in its header
+("name · SFTP") also closes it. The pane follows the active tab and reuses its
+already authenticated SSH connection (also after reconnecting); if the tab is still connecting,
+it waits.
 
-- Abre en la carpeta del terminal si se conoce. Junto a la ruta, que se puede escribir:
-  **←** carpeta superior, **⌂** carpeta de inicio y **⌖** la carpeta del terminal.
-- **Subir** abre un selector que admite archivos y carpetas a la vez; también puedes
-  arrastrarlos desde Finder. **Nueva carpeta** crea una. A la derecha, el **ojo** muestra u
-  oculta los archivos ocultos y **↻** actualiza.
-- Clic selecciona (un clic en el hueco de la lista quita la selección); doble clic entra en la
-  carpeta o descarga el archivo a Descargas. Abajo, una barra actúa sobre lo seleccionado y
-  queda atenuada si no hay nada: **Descargar** (o **Descargar carpeta**; descargar quita la
-  selección), copiar la ruta (avisa con «Ruta copiada») y **⋯**, el mismo menú que el clic
-  derecho: editar en local, descargar (también carpetas), renombrar/mover, permisos, copiar
-  ruta y borrar (carpetas incluidas).
-- **Editar en local** abre el archivo con tu editor y lo sube cada vez que guardas.
-- Las transferencias quedan fijas al pie, con el host en su cabecera (al pasar el puntero por
-  un nombre se ven el host y la ruta remota): porcentaje, velocidad, tiempo restante y **×**
-  para cancelar. **Mostrar en el Finder** enseña una descarga terminada; **Borrar** quita las
-  terminadas.
-- Si una operación falla, el error queda en una barra bajo la lista hasta que la cierras o se
-  vuelve a cargar la lista.
-- En la sección **Archivos** del perfil SSH: carpeta remota al abrir, carpeta para las
-  descargas, mostrar ocultos, qué hacer si el archivo ya existe (preguntar, sobrescribir,
-  saltar o solo si es más nuevo), conservar fecha y permisos, y cuántos archivos copiar a
-  la vez dentro de una carpeta.
+- It opens in the terminal's folder if known. Next to the path, which you can type:
+  **←** parent folder, **⌂** home folder and **⌖** the terminal's folder.
+- **Upload** opens a picker that accepts files and folders at once; you can also
+  drag them from Finder. **New folder** creates one. On the right, the **eye** shows or
+  hides hidden files and **↻** refreshes.
+- A click selects (a click on the empty space in the list clears the selection); a double-click enters the
+  folder or downloads the file to Downloads. At the bottom, a bar acts on the selection and
+  is dimmed if nothing is selected: **Download** (or **Download folder**; downloading clears the
+  selection), copy the path (it shows "Path copied") and **⋯**, the same menu as a right-
+  click: edit locally, download (folders too), rename/move, permissions, copy
+  path and delete (folders included).
+- **Edit locally** opens the file with your editor and uploads it each time you save.
+- Transfers stay pinned at the bottom, with the host in their header (hovering a
+  name shows the host and the remote path): percentage, speed, time remaining and **×**
+  to cancel. **Show in Finder** shows a finished download; **Clear** removes the
+  finished ones.
+- If an operation fails, the error stays in a bar below the list until you close it or the
+  list is reloaded.
+- In the SSH profile's **Files** section: remote folder on open, folder for
+  downloads, show hidden files, what to do if the file already exists (ask, overwrite,
+  skip or only if newer), keep date and permissions, and how many files to copy
+  at once inside a folder.
 
-Para que Cefiro Terminal sepa la carpeta del shell remoto, el título debe ser «user@host: ruta»
-(lo normal en Debian/Ubuntu) o el shell debe enviar OSC 7. En bash, por ejemplo:
+For Cefiro Terminal to know the remote shell's folder, the title must be "user@host: path"
+(normal on Debian/Ubuntu) or the shell must send OSC 7. In bash, for example:
 
 ```bash
 PROMPT_COMMAND='printf "\033]7;file://%s%s\007" "$HOSTNAME" "$PWD"'
@@ -696,38 +695,38 @@ PROMPT_COMMAND='printf "\033]7;file://%s%s\007" "$HOSTNAME" "$PWD"'
 cargo test
 ```
 
-Incluye un test de extremo a extremo con un servidor SSH/SFTP en localhost, Telnet contra
-un servidor local y Serie contra un pseudoterminal. SSH, Telnet y VNC se prueban también a
-través de un gateway SOCKS5 en localhost (el de RDP va en su test opcional). Tests opcionales contra un OpenSSH real:
+It includes an end-to-end test with an SSH/SFTP server on localhost, Telnet against
+a local server and Serial against a pseudo-terminal. SSH, Telnet and VNC are also tested
+through a SOCKS5 gateway on localhost (RDP's is in its optional test). Optional tests against a real OpenSSH:
 
 ```bash
 CEFIRO_TERMINAL_SSHD_PORT=2222 CEFIRO_TERMINAL_SSHD_KEY=~/.ssh/clave_de_prueba CEFIRO_TERMINAL_SSHD_CA=ca.pub cargo test real_openssh -- --ignored
 ```
 
-(`CEFIRO_TERMINAL_SSHD_CA` es la CA que firmó el `HostCertificate` del servidor.) Y contra `rz`/`sz`
-reales (`cargo install rzsz`):
+(`CEFIRO_TERMINAL_SSHD_CA` is the CA that signed the server's `HostCertificate`.) And against real
+`rz`/`sz` (`cargo install rzsz`):
 
 ```bash
 CEFIRO_TERMINAL_RZSZ_BIN=~/.cargo/bin cargo test with_rzsz -- --ignored
 ```
 
-VNC se prueba siempre contra `rustvncserver`. RDP, contra el servidor de IronRDP compilado
-aparte (con NLA y un certificado autofirmado):
+VNC is always tested against `rustvncserver`. RDP, against the IronRDP server built
+separately (with NLA and a self-signed certificate):
 
 ```bash
-CEFIRO_TERMINAL_RDP_SERVER="ruta/al/servidor cert.pem key.pem" cargo test against_ironrdp_server -- --ignored
+CEFIRO_TERMINAL_RDP_SERVER="path/to/server cert.pem key.pem" cargo test against_ironrdp_server -- --ignored
 ```
 
-## Licencia
+## License
 
-Cefiro Terminal se distribuye bajo la [Licencia Apache 2.0](../LICENSE).
+Cefiro Terminal is distributed under the [Apache License 2.0](../LICENSE).
 
-`Cefiro Terminal.app` incluye en `Contents/Resources/licenses/` los avisos de licencia de terceros:
-los crates enlazados en el binario (`THIRD_PARTY_LICENSES.txt`, generado por
-`scripts/third-party-licenses.py`), los módulos Go de `gvproxy`
-(`gvproxy/THIRD_PARTY_LICENSES.txt`, generado por `scripts/go-licenses.py` a partir del
-propio binario) y los componentes de la micro-VM de los gateways. Esta
-lleva el kernel Linux (GPL-2.0) y paquetes de Ubuntu con sus propias licencias (OpenVPN,
-strongSwan, iproute2, BusyBox, glibc…); su código fuente completo se publica en cada
-release como `Cefiro-Terminal-<versión>-vm-sources.tar`, y la imagen se compila desde
+`Cefiro Terminal.app` includes the third-party license notices in `Contents/Resources/licenses/`:
+the crates linked into the binary (`THIRD_PARTY_LICENSES.txt`, generated by
+`scripts/third-party-licenses.py`), the Go modules of `gvproxy`
+(`gvproxy/THIRD_PARTY_LICENSES.txt`, generated by `scripts/go-licenses.py` from the
+binary itself) and the gateways' micro-VM components. The latter
+carries the Linux kernel (GPL-2.0) and Ubuntu packages with their own licenses (OpenVPN,
+strongSwan, iproute2, BusyBox, glibc…); their complete source code is published with each
+release as `Cefiro-Terminal-<version>-vm-sources.tar`, and the image is built from
 [`vm/image/`](../vm/image/).
