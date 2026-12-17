@@ -1,36 +1,36 @@
-//! `rusty-vmm`: runs the gateway micro-VM on macOS (Apple silicon) with
+//! `cefiro-terminal-vmm`: runs the gateway micro-VM on macOS (Apple silicon) with
 //! Virtualization.framework and exposes its agent to the host.
 //!
 //! ```text
-//! rusty-vmm run [--image-dir out] [--socks GW=127.0.0.1:PORT]… [--up GW=wireguard:FILE|openvpn:FILE|none]…
-//! rusty-vmm ctl '{"op":"gw_list"}'
+//! cefiro-terminal-vmm run [--image-dir out] [--socks GW=127.0.0.1:PORT]… [--up GW=wireguard:FILE|openvpn:FILE|none]…
+//! cefiro-terminal-vmm ctl '{"op":"gw_list"}'
 //! ```
 //!
 //! `run` boots the VM (kernel `Image` and `rootfs.erofs` from the image
 //! directory, network through gvproxy), creates the gateways given with
 //! `--up`, opens a SOCKS5 server per `--socks` and keeps running until
 //! Ctrl-C. `ctl` sends one request to the running agent through the control
-//! socket. Phase 0 prototype: Rusty will drive this itself later.
+//! socket. Phase 0 prototype: Cefiro Terminal will drive this itself later.
 
 // Off macOS only `ctl` and the tests are built.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-use rusty_vmm::bridge;
+use cefiro_terminal_vmm::bridge;
 #[cfg(target_os = "macos")]
-use rusty_vmm::{sign, vm};
+use cefiro_terminal_vmm::{sign, vm};
 
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 const USAGE: &str = "uso:
-  rusty-vmm run [--image-dir DIR] [--gvproxy RUTA] [--cpus N] [--memory MiB] [--console ARCHIVO]
+  cefiro-terminal-vmm run [--image-dir DIR] [--gvproxy RUTA] [--cpus N] [--memory MiB] [--console ARCHIVO]
                 [--socks GW=127.0.0.1:PUERTO]… [--up GW=wireguard:ARCHIVO|openvpn:ARCHIVO|none]…
-  rusty-vmm ctl [--dir DIR] 'JSON'";
+  cefiro-terminal-vmm ctl [--dir DIR] 'JSON'";
 
 /// Where the sockets and logs of the running VM live. Unix socket paths are
 /// limited to 104 bytes on macOS, so this stays short.
 fn default_dir() -> PathBuf {
-    PathBuf::from(format!("/tmp/rusty-vm-{}", unsafe { libc::getuid() }))
+    PathBuf::from(format!("/tmp/cefiro-terminal-vm-{}", unsafe { libc::getuid() }))
 }
 
 fn main() -> ExitCode {
@@ -43,7 +43,7 @@ fn main() -> ExitCode {
     match r {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("rusty-vmm: {e}");
+            eprintln!("cefiro-terminal-vmm: {e}");
             ExitCode::FAILURE
         }
     }
@@ -125,14 +125,14 @@ fn run(args: &[String]) -> Result<(), String> {
             _ => return Err(format!("argumento desconocido: {a}\n{USAGE}")),
         }
     }
-    sign::ensure_entitled("rusty-vmm")?;
+    sign::ensure_entitled("cefiro-terminal-vmm")?;
 
     let image_dir = std::fs::canonicalize(&image_dir).map_err(|e| format!("{}: {e}", image_dir.display()))?;
     let gvproxy = gvproxy
         .or_else(|| find_gvproxy(&image_dir))
         .ok_or("no encuentro gvproxy: ejecuta vm/image/fetch-gvproxy.sh, instala podman o usa --gvproxy RUTA")?;
     let dir = default_dir();
-    rusty_vmm::daemon::ensure_private_dir(&dir)?;
+    cefiro_terminal_vmm::daemon::ensure_private_dir(&dir)?;
     let opts = vm::Options {
         kernel: image_dir.join("Image"),
         rootfs: image_dir.join("rootfs.erofs"),
@@ -160,7 +160,10 @@ fn run(args: &[String]) -> Result<(), String> {
         machine.stop();
         return Err("el agente de la VM no responde".into());
     }
-    eprintln!("rusty-vmm: VM lista en {:.1} s", started.elapsed().as_secs_f32());
+    eprintln!(
+        "cefiro-terminal-vmm: VM lista en {:.1} s",
+        started.elapsed().as_secs_f32()
+    );
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis());
@@ -172,8 +175,8 @@ fn run(args: &[String]) -> Result<(), String> {
     for up in &ups {
         let req = serde_json::json!({ "op": "gw_up", "id": up.id, "vpn": up.vpn });
         match bridge::request(&dial, &req) {
-            Ok(_) => eprintln!("rusty-vmm: gateway {} activo", up.id),
-            Err(e) => eprintln!("rusty-vmm: gateway {}: {e}", up.id),
+            Ok(_) => eprintln!("cefiro-terminal-vmm: gateway {} activo", up.id),
+            Err(e) => eprintln!("cefiro-terminal-vmm: gateway {}: {e}", up.id),
         }
     }
 
@@ -185,10 +188,10 @@ fn run(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("{}: {e}", control.display()))?;
     let d = dial.clone();
     std::thread::spawn(move || bridge::serve_control(listener, d));
-    eprintln!("rusty-vmm: control en {}", control.display());
+    eprintln!("cefiro-terminal-vmm: control en {}", control.display());
     for (gw, addr) in socks {
         let l = std::net::TcpListener::bind(&addr).map_err(|e| format!("SOCKS {addr}: {e}"))?;
-        eprintln!("rusty-vmm: SOCKS5 del gateway {gw} en {addr}");
+        eprintln!("cefiro-terminal-vmm: SOCKS5 del gateway {gw} en {addr}");
         let d = dial.clone();
         std::thread::spawn(move || bridge::serve_socks(l, gw, d));
     }
@@ -207,12 +210,8 @@ fn run(args: &[String]) -> Result<(), String> {
     }
     let _ = std::fs::remove_file(dir.join("control.sock"));
     if machine.is_running() {
-        eprintln!("rusty-vmm: apagando la VM");
-        let _ = bridge::request_timeout(
-            &dial,
-            &serde_json::json!({ "op": "poweroff" }),
-            Duration::from_secs(2),
-        );
+        eprintln!("cefiro-terminal-vmm: apagando la VM");
+        let _ = bridge::request_timeout(&dial, &serde_json::json!({ "op": "poweroff" }), Duration::from_secs(2));
         for _ in 0..30 {
             if !machine.is_running() {
                 break;
@@ -220,7 +219,7 @@ fn run(args: &[String]) -> Result<(), String> {
             std::thread::sleep(Duration::from_millis(100));
         }
     } else {
-        eprintln!("rusty-vmm: la VM se ha detenido");
+        eprintln!("cefiro-terminal-vmm: la VM se ha detenido");
     }
     machine.stop();
     for f in ["control.sock", "gvproxy.sock", "net.sock"] {
@@ -231,7 +230,7 @@ fn run(args: &[String]) -> Result<(), String> {
 
 #[cfg(target_os = "macos")]
 fn find_gvproxy(image_dir: &std::path::Path) -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("RUSTY_GVPROXY") {
+    if let Some(p) = std::env::var_os("CEFIRO_TERMINAL_GVPROXY") {
         return Some(PathBuf::from(p));
     }
     let candidates = [

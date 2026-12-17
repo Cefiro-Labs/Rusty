@@ -5,7 +5,7 @@
 //! - OpenVPN: a `.ovpn`. Files it names (`ca`, `cert`, `key`, `tls-auth`…)
 //!   are inlined when importing, so the configuration is self-contained and
 //!   can live in the Keychain. `auth-user-pass` is answered with the user and
-//!   password Rusty keeps, through a file only the gateway sees.
+//!   password Cefiro Terminal keeps, through a file only the gateway sees.
 //! - openconnect (Cisco AnyConnect, GlobalProtect, Ivanti/Pulse, Fortinet…)
 //!   and openfortivpn: server, user and password; the client asks for OTP
 //!   codes while connecting.
@@ -45,7 +45,7 @@ const OVPN_OPAQUE_TAGS: &[&str] = &[
 ];
 
 /// Directives dropped from imported configurations: hooks, logging and
-/// process management that Rusty does itself (`--up`, `--down`, its own log),
+/// process management that Cefiro Terminal does itself (`--up`, `--down`, its own log),
 /// or that only make sense on the machine the profile was exported for.
 /// Common in real profiles (`setenv FORWARD_COMPATIBLE 1` in OpenVPN Access
 /// Server ones, `script-security 2` + `up update-resolv-conf` on Linux), so
@@ -308,7 +308,7 @@ pub fn ovpn_needs_password(config: &str) -> bool {
 }
 
 /// Sanitizes an OpenVPN config: rejects dangerous execution/file directives,
-/// strips hooks/privilege lines that Rusty manages itself, and optionally
+/// strips hooks/privilege lines that Cefiro Terminal manages itself, and optionally
 /// rewrites `auth-user-pass` to `auth-user-pass auth.txt`.
 pub fn sanitize_ovpn(config: &str, with_auth_file: bool) -> Result<String, String> {
     let mut out = String::with_capacity(config.len());
@@ -697,7 +697,7 @@ pub fn ipsec_request_with(
                     "    local {{\n      auth = eap\n      eap_id = {user}\n{}    }}\n",
                     id_line("      ")?
                 ),
-                format!("  eap-rusty {{\n    id = {user}\n    secret = {secret}\n  }}\n"),
+                format!("  eap-cefiro-terminal {{\n    id = {user}\n    secret = {secret}\n  }}\n"),
             )
         }
         IpsecAuth::Certificate { id, p12, password } => {
@@ -713,7 +713,7 @@ pub fn ipsec_request_with(
             (
                 format!("    local {{\n      auth = pubkey\n{id_line}    }}\n"),
                 format!(
-                    "  pkcs12-rusty {{\n    file = client.p12\n    secret = {}\n  }}\n",
+                    "  pkcs12-cefiro-terminal {{\n    file = client.p12\n    secret = {}\n  }}\n",
                     swan_str("la contraseña del certificado", password)?
                 ),
             )
@@ -743,7 +743,7 @@ pub fn ipsec_request_with(
                     "    local-1 {{\n      auth = pubkey\n{id_line}    }}\n    local-2 {{\n      auth = eap\n      eap_id = {user}\n    }}\n"
                 ),
                 format!(
-                    "  pkcs12-rusty {{\n    file = client.p12\n    secret = {}\n  }}\n  eap-rusty {{\n    id = {user}\n    secret = {}\n  }}\n",
+                    "  pkcs12-cefiro-terminal {{\n    file = client.p12\n    secret = {}\n  }}\n  eap-cefiro-terminal {{\n    id = {user}\n    secret = {}\n  }}\n",
                     swan_str("la contraseña del certificado", p12_password)?,
                     swan_secret("la contraseña", password)?
                 ),
@@ -756,7 +756,7 @@ pub fn ipsec_request_with(
             (
                 format!("    local {{\n      auth = psk\n{}    }}\n", id_line("      ")?),
                 format!(
-                    "  ike-rusty {{\n    secret = {}\n  }}\n",
+                    "  ike-cefiro-terminal {{\n    secret = {}\n  }}\n",
                     swan_secret("la clave compartida", secret)?
                 ),
             )
@@ -775,7 +775,7 @@ pub fn ipsec_request_with(
                     id_line("      ")?
                 ),
                 format!(
-                    "  ike-rusty {{\n    secret = {}\n  }}\n  xauth-rusty {{\n    id = {user}\n    secret = {}\n  }}\n",
+                    "  ike-cefiro-terminal {{\n    secret = {}\n  }}\n  xauth-cefiro-terminal {{\n    id = {user}\n    secret = {}\n  }}\n",
                     swan_secret("la clave compartida", psk)?,
                     swan_secret("la contraseña", password)?
                 ),
@@ -826,7 +826,7 @@ pub fn ipsec_request_with(
     let remote_auth = if psk { "psk" } else { "pubkey" };
     let config = format!(
         "connections {{
-  rusty {{
+  cefiro-terminal {{
     version = {version}
     remote_addrs = {server}
     vips = 0.0.0.0
@@ -838,12 +838,12 @@ pub fn ipsec_request_with(
       id = {remote_id}
     }}
     children {{
-      rusty {{
+      cefiro-terminal {{
         remote_ts = {routes}
 {child_extra}        if_id_in = {IPSEC_IF_ID}
         if_id_out = {IPSEC_IF_ID}
         set_mark_out = 0/0x1
-        updown = /usr/sbin/rusty-agent ipsec-updown
+        updown = /usr/sbin/cefiro-terminal-vm-agent ipsec-updown
         start_action = start
         dpd_action = restart
       }}
@@ -1041,7 +1041,7 @@ pub fn apply_openvpn_options(config: &str, opts: &OpenvpnOptions) -> Result<Stri
         out.push_str(line);
         out.push('\n');
     }
-    out.push_str("# Rusty: opciones del editor de gateways\n");
+    out.push_str("# Cefiro Terminal: opciones del editor de gateways\n");
     if !server.is_empty() {
         let (host, port) = host_port(server);
         let port = port.map(str::to_string).or(first_port).unwrap_or_else(|| "1194".into());
@@ -1684,7 +1684,7 @@ mod tests {
 
     #[test]
     fn inlines_ovpn_files() {
-        let dir = std::env::temp_dir().join(format!("rusty-ovpn-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-ovpn-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join("ca.crt"),
@@ -1923,7 +1923,7 @@ mod tests {
         let r = openvpn_request_with(profile, "", "", &opts, &s).unwrap();
         assert_eq!(
             r["config"],
-            "remote a 1\n<ca>\nC\n</ca>\n# Rusty: opciones del editor de gateways\n<pkcs12>\nUDEy\n</pkcs12>\naskpass key-pass.txt\n"
+            "remote a 1\n<ca>\nC\n</ca>\n# Cefiro Terminal: opciones del editor de gateways\n<pkcs12>\nUDEy\n</pkcs12>\naskpass key-pass.txt\n"
         );
         assert!(openvpn_request_with(profile, "", "", &opts, &VpnSecrets::default()).is_err());
     }
@@ -2113,7 +2113,7 @@ mod tests {
         let c = r["config"].as_str().unwrap();
         assert!(c.contains("local {\n      auth = psk\n    }\n"), "{c}");
         assert!(c.contains("remote {\n      auth = psk\n      id = \"%any\"\n"), "{c}");
-        assert!(c.contains("ike-rusty {\n    secret = 0s"), "{c}");
+        assert!(c.contains("ike-cefiro-terminal {\n    secret = 0s"), "{c}");
         assert!(
             ipsec_request_with(
                 "vpn",
@@ -2143,7 +2143,7 @@ mod tests {
             "modp1024",
             "local-1 {\n      auth = psk\n      id = \"ventas\"\n    }\n",
             "local-2 {\n      auth = xauth\n      xauth_id = \"ana\"\n",
-            "xauth-rusty {\n    id = \"ana\"\n    secret = \"pw\"\n",
+            "xauth-cefiro-terminal {\n    id = \"ana\"\n    secret = \"pw\"\n",
             "esp_proposals = aes256-sha1",
         ] {
             assert!(c.contains(l), "{l}: {c}");

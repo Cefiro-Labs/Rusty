@@ -6110,8 +6110,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "rusty"
-version = "0.3.3"
+name = "cefiro-terminal"
+version = "0.4.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -6144,7 +6144,7 @@ dependencies = [
  "rustls",
  "rustls-native-certs",
  "rustvncserver",
- "rusty-vmm",
+ "cefiro-terminal-vmm",
  "security-framework",
  "security-framework-sys",
  "serde",
@@ -6159,7 +6159,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rusty-vmm"
+name = "cefiro-terminal-vmm"
 version = "0.2.0"
 dependencies = [
  "base64 0.22.1",

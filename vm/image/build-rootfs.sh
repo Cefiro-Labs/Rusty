@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the root filesystem of the gateway micro-VM: a read-only EROFS image
-# with rusty-agent as /sbin/rusty-agent (the kernel runs it as init) and the
+# with cefiro-terminal-vm-agent as /sbin/cefiro-terminal-vm-agent (the kernel runs it as init) and the
 # arm64 tools it drives: iproute2, nftables, the VPN clients (wireguard-tools,
 # openvpn, openconnect, openfortivpn, strongSwan) and a static busybox.
 #
@@ -9,7 +9,7 @@
 # apt, dpkg-deb, the Ubuntu archive keyring and erofs-utils (mkfs.erofs):
 # any Ubuntu host or GitHub's ubuntu runners.
 #
-#   AGENT    rusty-agent built for aarch64-unknown-linux-musl (required)
+#   AGENT    cefiro-terminal-vm-agent built for aarch64-unknown-linux-musl (required)
 #   OUT      output directory (default: vm/out)
 #   SUITE    Ubuntu release (default: noble)
 #   MIRROR   default http://ports.ubuntu.com/ubuntu-ports
@@ -34,7 +34,7 @@ packages=(iproute2 nftables wireguard-tools openvpn openconnect openfortivpn ppp
     strongswan-charon strongswan-swanctl libstrongswan-standard-plugins libcharon-extra-plugins libcharon-extauth-plugins ca-certificates busybox-static ${EXTRA_PACKAGES:-})
 name=${NAME:-rootfs.erofs}
 
-[ -n "${AGENT:-}" ] && [ -f "$AGENT" ] || { echo "Define AGENT con la ruta de rusty-agent (aarch64 musl)" >&2; exit 1; }
+[ -n "${AGENT:-}" ] && [ -f "$AGENT" ] || { echo "Define AGENT con la ruta de cefiro-terminal-vm-agent (aarch64 musl)" >&2; exit 1; }
 [ -f "$keyring" ] || { echo "Falta $keyring (paquete ubuntu-keyring)" >&2; exit 1; }
 command -v mkfs.erofs >/dev/null || { echo "Falta mkfs.erofs (paquete erofs-utils)" >&2; exit 1; }
 agent=$(realpath "$AGENT")
@@ -156,15 +156,15 @@ while [ ${#queue[@]} -gt 0 ]; do
 done
 [ "$missing" = 0 ] || exit 1
 
-install -m 0755 "$agent" usr/sbin/rusty-agent
+install -m 0755 "$agent" usr/sbin/cefiro-terminal-vm-agent
 mkdir -p proc sys dev run tmp var mnt root etc/openvpn etc/ppp
 cat > etc/ppp/ip-up <<'PPPUP'
 #!/bin/sh
-exec /usr/sbin/rusty-agent ppp-up
+exec /usr/sbin/cefiro-terminal-vm-agent ppp-up
 PPPUP
 cat > etc/ppp/ip-down <<'PPPDOWN'
 #!/bin/sh
-exec /usr/sbin/rusty-agent ppp-down
+exec /usr/sbin/cefiro-terminal-vm-agent ppp-down
 PPPDOWN
 chmod 0755 etc/ppp/ip-up etc/ppp/ip-down
 cat > etc/passwd <<'PASSWD'
@@ -176,9 +176,9 @@ root:x:0:
 nogroup:x:65534:
 GROUP
 printf 'hosts: files dns\n' > etc/nsswitch.conf
-printf '127.0.0.1 localhost rusty-gw\n' > etc/hosts
+printf '127.0.0.1 localhost cefiro-terminal-gw\n' > etc/hosts
 : > etc/resolv.conf
-echo "rusty-gw $(date -u +%Y-%m-%d)" > etc/rusty-release
+echo "cefiro-terminal-gw $(date -u +%Y-%m-%d)" > etc/cefiro-terminal-release
 # ca-certificates builds its bundle in postinst, which never runs here.
 mkdir -p etc/ssl/certs usr/lib/ssl
 cat usr/share/ca-certificates/mozilla/*.crt > etc/ssl/certs/ca-certificates.crt

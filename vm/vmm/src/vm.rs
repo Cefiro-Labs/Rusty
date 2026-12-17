@@ -73,20 +73,19 @@ fn start_network(opts: &Options) -> io::Result<(Child, UnixDatagram)> {
         .stdout(log.try_clone()?)
         .stderr(log)
         .spawn()
-        .map_err(|e| {
-            io::Error::new(
-                e.kind(),
-                msg!("can't launch gvproxy ({}): {e}", opts.gvproxy.display()),
-            )
-        })?;
+        .map_err(|e| io::Error::new(e.kind(), msg!("can't launch gvproxy ({}): {e}", opts.gvproxy.display())))?;
     let setup = (|| -> io::Result<UnixDatagram> {
         let deadline = Instant::now() + Duration::from_secs(10);
         while !gv_sock.exists() {
             if let Ok(Some(status)) = child.try_wait() {
-                return Err(io::Error::other(msg!("gvproxy ended unexpectedly ({status}; see gvproxy.log)")));
+                return Err(io::Error::other(msg!(
+                    "gvproxy ended unexpectedly ({status}; see gvproxy.log)"
+                )));
             }
             if Instant::now() > deadline {
-                return Err(io::Error::other(msg!("gvproxy didn't create its socket (see gvproxy.log)")));
+                return Err(io::Error::other(msg!(
+                    "gvproxy didn't create its socket (see gvproxy.log)"
+                )));
             }
             std::thread::sleep(Duration::from_millis(50));
         }
@@ -106,7 +105,10 @@ fn start_network(opts: &Options) -> io::Result<(Child, UnixDatagram)> {
             };
             if rc != 0 {
                 let e = io::Error::last_os_error();
-                eprintln!("rusty-vmm: {}", msg!("warning: setsockopt({opt}, {size}): {e}"));
+                eprintln!(
+                    "cefiro-terminal-vmm: {}",
+                    msg!("warning: setsockopt({opt}, {size}): {e}")
+                );
             }
         }
         // vfkit's greeting: lets gvproxy learn our address before the first frame.
@@ -131,7 +133,7 @@ fn configuration(opts: &Options, net: UnixDatagram) -> Result<Retained<VZVirtual
     unsafe {
         let boot = VZLinuxBootLoader::initWithKernelURL(VZLinuxBootLoader::alloc(), &file_url(&opts.kernel));
         boot.setCommandLine(&NSString::from_str(
-            "console=hvc0 root=/dev/vda rootfstype=erofs ro init=/sbin/rusty-agent panic=-1 quiet",
+            "console=hvc0 root=/dev/vda rootfstype=erofs ro init=/sbin/cefiro-terminal-vm-agent panic=-1 quiet",
         ));
         let cfg = VZVirtualMachineConfiguration::new();
         let boot: &VZBootLoader = &boot;
@@ -229,7 +231,7 @@ impl Vm {
                 return Err(e);
             }
         };
-        let queue = DispatchQueue::new("rusty.vm", DispatchQueueAttr::SERIAL);
+        let queue = DispatchQueue::new("cefiro-terminal.vm", DispatchQueueAttr::SERIAL);
         let vm = unsafe { VZVirtualMachine::initWithConfiguration_queue(VZVirtualMachine::alloc(), &cfg, &queue) };
         let vm = Arc::new(VmHandle(vm));
         let (tx, rx) = mpsc::channel::<Result<(), String>>();

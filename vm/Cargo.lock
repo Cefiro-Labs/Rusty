@@ -275,8 +275,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "rusty-agent"
-version = "0.7.0"
+name = "cefiro-terminal-vm-agent"
+version = "0.8.0"
 dependencies = [
  "base64",
  "libc",
@@ -287,7 +287,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "rusty-vmm"
+name = "cefiro-terminal-vmm"
 version = "0.2.0"
 dependencies = [
  "base64",

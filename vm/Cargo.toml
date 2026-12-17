@@ -1,11 +1,11 @@
 # Separate workspace for the gateway micro-VM, so the main `cargo build` of
-# Rusty never compiles (or needs the toolchains of) these crates.
+# Cefiro Terminal never compiles (or needs the toolchains of) these crates.
 [workspace]
 resolver = "3"
 members = ["agent", "vmm"]
 
 [workspace.package]
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 license = "Apache-2.0"
 

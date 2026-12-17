@@ -1,8 +1,8 @@
 //! Virtualization.framework refuses to run unless the process carries the
 //! `com.apple.security.virtualization` entitlement. A `cargo build` binary
 //! doesn't, so the first time the program copies itself to
-//! `~/Library/Application Support/Rusty/bin/<name>`, signs the copy ad hoc
-//! with the entitlement and re-executes it. Rusty.app (scripts/bundle.sh)
+//! `~/Library/Application Support/Cefiro Terminal/bin/<name>`, signs the copy ad hoc
+//! with the entitlement and re-executes it. Cefiro Terminal.app (scripts/bundle.sh)
 //! carries the entitlement itself and runs directly.
 
 use std::os::unix::process::CommandExt;
@@ -34,7 +34,7 @@ fn has_entitlement(exe: &Path) -> bool {
 
 fn signed_copy_dir() -> Result<PathBuf, String> {
     let home = std::env::var_os("HOME").ok_or_else(|| msg!("HOME isn't set"))?;
-    Ok(PathBuf::from(home).join("Library/Application Support/Rusty/bin"))
+    Ok(PathBuf::from(home).join("Library/Application Support/Cefiro Terminal/bin"))
 }
 
 /// Returns if this process may use Virtualization.framework; otherwise
@@ -44,7 +44,7 @@ pub fn ensure_entitled(name: &str) -> Result<(), String> {
     if has_entitlement(&exe) {
         return Ok(());
     }
-    if std::env::var_os("RUSTY_VM_RESIGNED").is_some() {
+    if std::env::var_os("CEFIRO_TERMINAL_VM_RESIGNED").is_some() {
         return Err(msg!("the signed copy still lacks the virtualization entitlement"));
     }
     let dir = signed_copy_dir()?;
@@ -54,9 +54,8 @@ pub fn ensure_entitled(name: &str) -> Result<(), String> {
     let exe_sha = crate::image::sha256_file(&exe).map_err(|e| e.to_string())?;
 
     // Reuse the existing signed copy if it already matches this exact binary.
-    let reusable = copy.is_file()
-        && std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == exe_sha)
-        && has_entitlement(&copy);
+    let reusable =
+        copy.is_file() && std::fs::read_to_string(&stamp).is_ok_and(|s| s.trim() == exe_sha) && has_entitlement(&copy);
     if !reusable {
         let pid = std::process::id();
         let plist = dir.join(format!("{name}.entitlements.{pid}"));
@@ -84,11 +83,11 @@ pub fn ensure_entitled(name: &str) -> Result<(), String> {
         let _ = std::fs::remove_file(&stamp_tmp);
         sign_res?;
         let signed = msg!("signed with the virtualization entitlement in {}", copy.display());
-        eprintln!("rusty-vmm: {signed}");
+        eprintln!("cefiro-terminal-vmm: {signed}");
     }
     let err = Command::new(&copy)
         .args(std::env::args_os().skip(1))
-        .env("RUSTY_VM_RESIGNED", "1")
+        .env("CEFIRO_TERMINAL_VM_RESIGNED", "1")
         .exec();
     Err(msg!("can't run {}: {err}", copy.display()))
 }

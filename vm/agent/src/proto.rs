@@ -1,4 +1,4 @@
-//! Control protocol between the host (`rusty-vmm`) and the agent.
+//! Control protocol between the host (`cefiro-terminal-vmm`) and the agent.
 //!
 //! One JSON object per line in each direction. Every request gets exactly one
 //! reply line, `{"ok":true,…}` or `{"ok":false,"error":"…"}`. After a

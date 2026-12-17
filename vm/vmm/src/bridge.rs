@@ -4,9 +4,9 @@
 //!
 //! - [`request`]: one request, one JSON reply.
 //! - [`serve_control`]: a Unix socket whose connections are piped to the agent,
-//!   so other processes (Rusty, `rusty-vmm ctl`) can talk to it.
+//!   so other processes (Cefiro Terminal, `cefiro-terminal-vmm ctl`) can talk to it.
 //! - [`serve_socks`]: a local SOCKS5 server whose connections leave through a
-//!   gateway; this is how Rusty's existing SOCKS5 gateways reach the VM.
+//!   gateway; this is how Cefiro Terminal's existing SOCKS5 gateways reach the VM.
 
 use serde_json::Value;
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -110,7 +110,9 @@ pub fn request_timeout(dial: &Dial, req: &Value, timeout: Duration) -> io::Resul
         Ok(reply)
     } else {
         Err(io::Error::other(
-            reply["error"].as_str().map_or_else(|| msg!("unknown error"), str::to_string),
+            reply["error"]
+                .as_str()
+                .map_or_else(|| msg!("unknown error"), str::to_string),
         ))
     }
 }
@@ -225,12 +227,12 @@ pub fn serve_control(listener: UnixListener, dial: Dial) {
                 let _guard = guard;
                 match dial() {
                     Ok(agent) => pipe(agent, client),
-                    Err(e) => eprintln!("rusty-vmm: can't connect to the agent: {e}"),
+                    Err(e) => eprintln!("cefiro-terminal-vmm: can't connect to the agent: {e}"),
                 }
             })
             .is_err()
         {
-            eprintln!("rusty-vmm: couldn't create a control thread");
+            eprintln!("cefiro-terminal-vmm: couldn't create a control thread");
         }
     }
 }
@@ -252,7 +254,7 @@ pub fn serve_socks(listener: TcpListener, gw: String, dial: Dial) {
         let _ = std::thread::Builder::new().spawn(move || {
             let _guard = guard;
             if let Err(e) = socks_client(client, &gw, &dial) {
-                eprintln!("rusty-vmm: SOCKS [{gw}]: {e}");
+                eprintln!("cefiro-terminal-vmm: SOCKS [{gw}]: {e}");
             }
         });
     }
@@ -348,7 +350,9 @@ pub fn ctl(path: &str, line: &str) -> io::Result<String> {
     let _ = s.set_write_timeout(Some(DEFAULT_REQUEST_TIMEOUT));
     writeln!(s, "{}", line.trim())?;
     let mut reply = String::new();
-    let n = BufReader::new(s).take((MAX_LINE_BYTES + 1) as u64).read_line(&mut reply)?;
+    let n = BufReader::new(s)
+        .take((MAX_LINE_BYTES + 1) as u64)
+        .read_line(&mut reply)?;
     if n > MAX_LINE_BYTES {
         return Err(io::Error::other("answer too long"));
     }
@@ -431,7 +435,7 @@ mod tests {
 
     #[test]
     fn control_socket() {
-        let dir = std::env::temp_dir().join(format!("rusty-vmm-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-vmm-test-{}", std::process::id()));
         let _ = std::fs::create_dir(&dir);
         let path = dir.join("c.sock");
         let _ = std::fs::remove_file(&path);

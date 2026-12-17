@@ -1,4 +1,4 @@
-//! Host side of the Rusty gateway micro-VM (macOS, Apple silicon).
+//! Host side of the Cefiro Terminal gateway micro-VM (macOS, Apple silicon).
 //!
 //! - [`image`]: kernel, root filesystem and gvproxy on the Mac.
 //! - [`daemon`]: keeps the VM running in the background for the app.
@@ -9,14 +9,14 @@
 //! - `vm` and `sign` (macOS only): Virtualization.framework and the
 //!   entitlement it needs.
 //!
-//! Rusty runs the daemon as `rusty --vmd`; the `rusty-vmm` binary of this
+//! Cefiro Terminal runs the daemon as `cefiro-terminal --vmd`; the `cefiro-terminal-vmm` binary of this
 //! crate is a stand-alone launcher for testing.
 
 // Off macOS only the protocol pieces and their tests are built.
 #![cfg_attr(not(target_os = "macos"), allow(dead_code))]
 
-/// A message for the user, in English. Rusty shows it in the language of its
-/// interface: each text in `msg!` has its translations in Rusty's
+/// A message for the user, in English. Cefiro Terminal shows it in the language of its
+/// interface: each text in `msg!` has its translations in Cefiro Terminal's
 /// `locales/vm/`, and the app finds them in the logs and answers it shows
 /// (`src/vm_text.rs`), so a log follows a change of language. Like `format!`,
 /// but placeholders are plain `{}` or `{name}` (format a value first, never
