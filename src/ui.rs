@@ -17,9 +17,25 @@ pub fn icon(name: &'static str, size_px: f32, color: Hsla) -> Svg {
         .text_color(color)
 }
 
-/// Full-color Cefiro Terminal app icon, drawn as an image (not `svg()`) so GPUI keeps its colors and gradients.
-pub fn cefiro_terminal_icon(size_px: f32) -> Img {
-    img("icons/cefiro-terminal.svg").size(px(size_px)).flex_none()
+/// Cefiro Terminal app icon, drawn as vectors at the size it is shown: a coral gradient tile with the
+/// glyph of `assets/icon.svg` on top. An `img()` of the SVG would be rasterized once at its 1024 px
+/// intrinsic size and shrunk by the GPU, which aliases the edges at 22-40 px.
+pub fn cefiro_terminal_icon(size_px: f32) -> Div {
+    div()
+        .size(px(size_px))
+        .flex_none()
+        .rounded(px(size_px * 0.225))
+        .bg(linear_gradient(
+            165.,
+            linear_color_stop(rgb(0xFFB075), 0.),
+            linear_color_stop(rgb(0xFA5546), 1.),
+        ))
+        .child(
+            svg()
+                .path("icons/cefiro-terminal-glyph.svg")
+                .size(px(size_px))
+                .text_color(rgb(0x301924)),
+        )
 }
 
 /// Crisp monospace keycap badge (e.g. `⌘T`, `⌘P`).
