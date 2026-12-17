@@ -1674,9 +1674,13 @@ impl SettingsDialog {
                         )
                         // Nothing to do while another update task runs.
                         .when(busy, |b| b.opacity(0.55).cursor_default())
-                        .on_click(move |_, _, _| {
+                        // Like Rusty › Check for Updates…: the Software
+                        // Update sheet takes Settings' place and shows what
+                        // the check finds.
+                        .on_click(move |_, window, cx| {
                             if !busy {
                                 crate::updater::check(true);
+                                window.defer(cx, crate::update_dialog::open);
                             }
                         }),
                     )
