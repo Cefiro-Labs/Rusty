@@ -3,8 +3,9 @@
 //! text input, mouse, focus and scroll events to it. When a remote link drops
 //! it shows why in a band at the foot of the pane, with Reconnect / Close
 //! buttons that send the same keys as the keyboard. A remote desktop (VNC,
-//! RDP, Proxmox noVNC) is drawn under a toolbar band, and can be switched to
-//! view-only while connected. Reports what the status bar shows about the
+//! RDP, Proxmox noVNC, TrueNAS VNC) is drawn under a toolbar band, and can be
+//! switched to view-only while connected; a Proxmox or TrueNAS server pane
+//! shows its dashboard instead. Reports what the status bar shows about the
 //! pane (`PaneStatus`).
 
 use std::collections::{HashMap, HashSet};
@@ -141,7 +142,8 @@ pub struct PaneStatus {
     pub own_hops: Vec<String>,
     /// Keyboard, paste and mouse input to the terminal are blocked (⇧⌘L).
     pub read_only: bool,
-    /// `Some` only while a remote desktop (VNC, RDP, Proxmox noVNC) is shown
+    /// `Some` only while a remote desktop (VNC, RDP, Proxmox noVNC, TrueNAS
+    /// VNC) is shown
     /// instead of the text grid: whether input to the desktop is blocked.
     pub view_only: Option<bool>,
     /// macOS Secure Keyboard Input is held by this pane (password prompt).
@@ -150,8 +152,8 @@ pub struct PaneStatus {
     pub is_remote_desktop: bool,
     /// A Proxmox launch (server dashboard or machine console).
     pub is_proxmox: bool,
-    /// The pane shows the Proxmox server/cluster dashboard instead of a
-    /// terminal (no read-only toggle there).
+    /// The pane shows a server dashboard (Proxmox server/cluster or
+    /// TrueNAS) instead of a terminal (no read-only toggle there).
     pub is_dashboard: bool,
     /// An SSH session, which the SFTP panel can browse.
     pub can_sftp: bool,
@@ -309,6 +311,8 @@ pub struct TerminalView {
     profile_missing: bool,
     /// Proxmox Server/Cluster interactive dashboard (mounted when `Launch::Proxmox` has `ProxmoxMode::Server`).
     proxmox_browser: Option<Entity<crate::proxmox_view::ProxmoxView>>,
+    /// TrueNAS server dashboard (mounted when `Launch::TrueNas` has `TrueNasMode::Server`).
+    truenas_browser: Option<Entity<crate::truenas_view::TrueNasView>>,
     /// Last status sent with [`TerminalEvent::StatusChanged`].
     last_status: Option<StatusSig>,
     _focus_subs: Vec<Subscription>,
@@ -676,12 +680,36 @@ impl TerminalView {
             }
             _ => None,
         };
+        let truenas_browser = match &session.launch {
+            Some(Launch::TrueNas(t)) if t.mode == crate::truenas::TrueNasMode::Server => {
+                let target = t.clone();
+                let link = session.link.clone();
+                let view = cx.new(|cx| crate::truenas_view::TrueNasView::new(target, link, window, cx));
+                let sub = cx.subscribe(&view, |_, _, ev: &crate::truenas_view::TrueNasViewEvent, cx| match ev {
+                    crate::truenas_view::TrueNasViewEvent::OpenMachine { target, in_split } => {
+                        let title = Some(target.label());
+                        cx.emit(TerminalEvent::OpenLaunch {
+                            launch: Box::new(Launch::TrueNas(target.as_ref().clone())),
+                            title,
+                            in_split: *in_split,
+                        });
+                    }
+                    crate::truenas_view::TrueNasViewEvent::ProfilesChanged => {
+                        cx.emit(TerminalEvent::ProfilesChanged);
+                    }
+                });
+                focus_subs.push(sub);
+                Some(view)
+            }
+            _ => None,
+        };
         let th = session.terminal.theme();
         let title = title.into();
         Self {
             session,
             focus,
             proxmox_browser,
+            truenas_browser,
             last_status: None,
             _focus_subs: focus_subs,
             scroll_accum: 0.0,
@@ -991,7 +1019,7 @@ impl TerminalView {
             secure_input: self.secure_input_on,
             is_remote_desktop: desktop.is_some(),
             is_proxmox: kind == crate::profiles::KindTag::Proxmox,
-            is_dashboard: self.proxmox_browser.is_some(),
+            is_dashboard: self.proxmox_browser.is_some() || self.truenas_browser.is_some(),
             can_sftp: self.is_ssh(),
             profile_id: self.session.profile_id.clone(),
         }
@@ -3824,6 +3852,17 @@ impl Render for TerminalView {
             }
             return div()
                 .id("proxmox-pane")
+                .size_full()
+                .track_focus(&self.focus)
+                .child(browser)
+                .into_any_element();
+        }
+        if let Some(browser) = self.truenas_browser.clone() {
+            if self.sync_secure_input(false) {
+                cx.defer_in(window, |v, _, cx| v.sync_status(cx));
+            }
+            return div()
+                .id("truenas-pane")
                 .size_full()
                 .track_focus(&self.focus)
                 .child(browser)

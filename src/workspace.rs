@@ -1525,6 +1525,14 @@ impl Workspace {
                                     console: crate::proxmox::ConsoleKind::Novnc,
                                     ..
                                 })
+                                | Launch::TrueNas(crate::truenas::TrueNasTarget {
+                                    mode: crate::truenas::TrueNasMode::Server,
+                                    ..
+                                })
+                                | Launch::TrueNas(crate::truenas::TrueNasTarget {
+                                    console: crate::truenas::ConsoleKind::Vnc,
+                                    ..
+                                })
                         );
                     let snapshot = if include_snapshots && !is_remote_or_browser {
                         v.session().encode_snapshot().and_then(|bytes| {
@@ -1663,6 +1671,7 @@ impl Workspace {
             Launch::Vnc(t) => crate::vnc_client::connect_session(t.clone()),
             Launch::Rdp(t) => crate::rdp_client::connect_session(t.clone()),
             Launch::Proxmox(t) => crate::proxmox::connect_session_with_snapshot(t.clone(), snapshot),
+            Launch::TrueNas(t) => crate::truenas::connect_session_with_snapshot(t.clone(), snapshot),
         };
         self.add_terminal(session, title, color, setup, window, cx)
     }
@@ -2354,13 +2363,17 @@ impl Workspace {
             Some(Launch::Proxmox(crate::proxmox::ProxmoxTarget {
                 mode: crate::proxmox::ProxmoxMode::Server,
                 ..
+            }))
+            | Some(Launch::TrueNas(crate::truenas::TrueNasTarget {
+                mode: crate::truenas::TrueNasMode::Server,
+                ..
             })) => None,
             Some(Launch::Vnc(_) | Launch::Rdp(_)) => matches!(
                 s.link.load(std::sync::atomic::Ordering::Relaxed),
                 LINK_UP | LINK_CONNECTING
             )
             .then(|| tr!("remote desktop “{name}”", name = name)),
-            Some(Launch::Proxmox(_)) => matches!(
+            Some(Launch::Proxmox(_) | Launch::TrueNas(_)) => matches!(
                 s.link.load(std::sync::atomic::Ordering::Relaxed),
                 LINK_UP | LINK_CONNECTING
             )

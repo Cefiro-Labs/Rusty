@@ -79,6 +79,8 @@ pub struct ProxmoxView {
     secret_input: Entity<TextInput>,
     save_secret: bool,
     session_secret: Option<String>,
+    /// Typed with “Save in the macOS Keychain”: saved once it signs in.
+    pending_save: Option<String>,
     /// Filters.
     search: Entity<TextInput>,
     node_filter: Option<String>,
@@ -216,6 +218,7 @@ impl ProxmoxView {
             secret_input,
             save_secret: true,
             session_secret: None,
+            pending_save: None,
             search,
             node_filter: None,
             status_filter: StatusFilter::All,
@@ -278,19 +281,38 @@ impl ProxmoxView {
             return;
         }
         self.session_secret = Some(s.clone());
-        if self.save_secret
-            && let Some(id) = self
-                .target
-                .keychain_id
-                .clone()
-                .or_else(|| self.target.server_id.clone())
-        {
-            let _ = crate::keychain::try_set(&id, &s);
-            self.target.keychain_id = Some(id);
-        }
+        // Into the Keychain only once it proves right (`keep_pending_secret`).
+        self.pending_save = (self.save_secret && self.keychain_target().is_some()).then_some(s);
         self.needs_secret = false;
         self.error = None;
         self.refresh(window, cx);
+    }
+
+    /// Where a typed secret is saved: the profile's Keychain entry, or the
+    /// saved server profile's (`None` when it comes from no profile).
+    fn keychain_target(&self) -> Option<String> {
+        self.target
+            .keychain_id
+            .clone()
+            .or_else(|| self.target.server_id.clone())
+    }
+
+    /// Save the secret typed with “Save in the macOS Keychain” now that
+    /// `used` signed in, and have the profile keep it from now on.
+    fn keep_pending_secret(&mut self, used: &str, cx: &mut Context<Self>) {
+        let Some(secret) = self.pending_save.take_if(|s| s.as_str() == used) else {
+            return;
+        };
+        let Some(id) = self.keychain_target() else { return };
+        match crate::profiles::keep_server_secret(&id, self.target.server_id.as_deref(), &secret) {
+            Ok(changed) => {
+                self.target.keychain_id = Some(id);
+                if changed {
+                    cx.emit(ProxmoxViewEvent::ProfilesChanged);
+                }
+            }
+            Err(e) => self.error = Some(tr!("Couldn't save: {e}", e = e)),
+        }
     }
 
     fn refresh(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -339,10 +361,11 @@ impl ProxmoxView {
                 v.loading = false;
                 match res {
                     Ok((snap, used_secret)) => {
-                        v.session_secret = Some(used_secret);
                         v.needs_secret = false;
                         v.error = None;
                         v.untrusted = None;
+                        v.keep_pending_secret(&used_secret, cx);
+                        v.session_secret = Some(used_secret);
                         crate::session::set_link(&v.link, LINK_UP);
                         // Persist discovered cluster failover node IPs if this is a saved Server profile.
                         if !snap.fallback_hosts.is_empty() {
@@ -1254,6 +1277,8 @@ impl Render for ProxmoxView {
                 ProxmoxAuth::ApiToken => tr!("API token secret"),
                 ProxmoxAuth::Password => tr!("Password"),
             };
+            // Saving is offered where there is a profile to keep it for.
+            let can_save = self.keychain_target().is_some();
             div()
                 .flex_1()
                 .flex()
@@ -1280,34 +1305,36 @@ impl Render for ProxmoxView {
                         )
                         .child(div().text_size(px(12.)).text_color(muted).child(label))
                         .child(self.secret_input.clone())
-                        .child(
-                            div()
-                                .id("pve-dash-save-sec")
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .cursor_pointer()
-                                .text_size(px(12.))
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    v.save_secret = !v.save_secret;
-                                    cx.notify();
-                                }))
-                                .child(
-                                    div()
-                                        .size(px(16.))
-                                        .rounded(px(4.))
-                                        .border_1()
-                                        .border_color(if self.save_secret { accent } else { hairline_strong(t) })
-                                        .when(self.save_secret, |d| {
-                                            d.bg(accent)
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .child(crate::ui::icon("check", 10., crate::theme::on_accent(t)))
-                                        }),
-                                )
-                                .child(tr!("Save in the macOS Keychain")),
-                        )
+                        .when(can_save, |d| {
+                            d.child(
+                                div()
+                                    .id("pve-dash-save-sec")
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .cursor_pointer()
+                                    .text_size(px(12.))
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        v.save_secret = !v.save_secret;
+                                        cx.notify();
+                                    }))
+                                    .child(
+                                        div()
+                                            .size(px(16.))
+                                            .rounded(px(4.))
+                                            .border_1()
+                                            .border_color(if self.save_secret { accent } else { hairline_strong(t) })
+                                            .when(self.save_secret, |d| {
+                                                d.bg(accent)
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .child(crate::ui::icon("check", 10., crate::theme::on_accent(t)))
+                                            }),
+                                    )
+                                    .child(tr!("Save in the macOS Keychain")),
+                            )
+                        })
                         .child(
                             div().flex().justify_end().child(
                                 crate::ui::btn("pve-dash-login", tr!("Connect"), ButtonKind::Primary)

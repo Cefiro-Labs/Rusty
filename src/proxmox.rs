@@ -7,27 +7,31 @@
 //! self-signed Proxmox TLS certificates via Trust-On-First-Use (TOFU) pinned
 //! per gateway in `~/.config/rusty/proxmox_known_hosts`.
 
-use std::collections::HashMap;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
-use base64::Engine;
-use rustls::DigitallySignedStruct;
-use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use serde::{Deserialize, Serialize};
-use sha1::Digest as _;
-use sha2::Digest as _;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use crate::profiles::Launch;
 use crate::remote::{Input, Remote};
 use crate::session::{GridSize, Resizer, Session};
 use crate::ssh::{ChanReader, ChanWriter, Tty, runtime};
+pub use crate::web::ListError;
+use crate::web::{
+    HttpResponse, Service, TlsStream, WsConn, WsMsg, connect_tls, host_header, http_request_keepalive,
+    open_verified_tls, url_encode, verify_tofu_interactive, verify_tofu_non_interactive, ws_into_byte_stream,
+};
+
+/// Certificates of Proxmox servers are pinned in `~/.config/rusty/proxmox_known_hosts`.
+pub const SERVICE: Service = Service {
+    name: "Proxmox",
+    known_hosts: "proxmox_known_hosts",
+    fallback_sni: "proxmox.local",
+};
 
 /// Default Proxmox VE API/web port.
 pub const DEFAULT_PORT: u16 = 8006;
@@ -403,19 +407,6 @@ pub struct ProxmoxResource {
     pub probe: ConsoleProbe,
 }
 
-/// Error returned by non-interactive API helpers, allowing the UI to prompt
-/// cleanly for an untrusted self-signed Proxmox certificate.
-#[derive(Debug, Clone)]
-pub enum ListError {
-    UntrustedCert {
-        host: String,
-        key_id: String,
-        fingerprint: String,
-        changed: bool,
-    },
-    Other(String),
-}
-
 // ---- Session entry points ---------------------------------------------------
 
 struct TermResizer(flume::Sender<GridSize>);
@@ -509,7 +500,11 @@ pub fn connect_session_with_snapshot(target: ProxmoxTarget, snapshot: Option<&[u
             let r = match runtime()
                 .spawn(async move {
                     let mut sz = sz_init;
-                    let res = run_machine(&t, &y, &rm, &i, &stx, &krx, &rrx, &mut sz).await;
+                    // Closing the pane stops it wherever it is.
+                    let res = tokio::select! {
+                        r = run_machine(&t, &y, &rm, &i, &stx, &krx, &rrx, &mut sz) => r,
+                        _ = crate::remote::until_pane_gone(&krx) => Ok(()),
+                    };
                     (res, sz)
                 })
                 .await
@@ -550,548 +545,18 @@ pub fn connect_session_with_snapshot(target: ProxmoxTarget, snapshot: Option<&[u
     session
 }
 
-// ---- TLS TOFU (proxmox_known_hosts) -----------------------------------------
-
-fn known_hosts_path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".config/rusty/proxmox_known_hosts"))
-}
-
-fn known_hosts_key(gateway: Option<&crate::gateway::Gateway>, host: &str, port: u16) -> String {
-    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
-    let prefix = gateway.map(|g| g.rdp_key_prefix()).unwrap_or_default();
-    format!("{prefix}{clean}:{port}")
-}
-
-fn cert_fingerprint(der: &[u8]) -> String {
-    let d = sha2::Sha256::digest(der);
-    d.iter().map(|b| format!("{b:02x}")).collect::<Vec<_>>().join(":")
-}
-
-static PVE_KH_LOCK: Mutex<()> = Mutex::new(());
-
-fn lookup_known(text: &str, id: &str) -> Option<String> {
-    text.lines()
-        .find_map(|l| l.split_once(' ').filter(|(h, _)| *h == id).map(|(_, f)| f.to_string()))
-}
-
-fn remember_key(path: &Path, id: &str, fp: &str, overwrite: bool) -> Result<()> {
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
-    let existing = std::fs::read_to_string(path).unwrap_or_default();
-    let mut lines: Vec<String> = Vec::new();
-    let mut replaced = false;
-    for line in existing.lines() {
-        if let Some((h, saved)) = line.split_once(' ')
-            && h == id
-        {
-            if saved == fp {
-                return Ok(());
-            }
-            if !overwrite {
-                bail!(
-                    "{}",
-                    tr!(
-                        "the certificate of Proxmox server {id} changed while connecting",
-                        id = id
-                    )
-                );
-            }
-            lines.push(format!("{id} {fp}"));
-            replaced = true;
-            continue;
-        }
-        if !line.trim().is_empty() {
-            lines.push(line.to_string());
-        }
-    }
-    if !replaced {
-        lines.push(format!("{id} {fp}"));
-    }
-    let mut out = lines.join("\n");
-    out.push('\n');
-    crate::profiles::atomic_write_private(path, &out).map_err(|e| anyhow!("{e}"))
-}
+// ---- Proxmox REST API helpers -----------------------------------------------
 
 /// Trust and save a Proxmox server's SHA-256 certificate fingerprint (used by
-/// the profile editor's VM picker after explicit user confirmation).
+/// the dashboard and the profile editor's VM picker after explicit user
+/// confirmation).
 pub fn trust_host_fingerprint(
     gateway: Option<&crate::gateway::Gateway>,
     host: &str,
     port: u16,
     fingerprint: &str,
 ) -> Result<()> {
-    let path = known_hosts_path().ok_or_else(|| anyhow!("cannot determine home directory"))?;
-    let id = known_hosts_key(gateway, host, port);
-    let _guard = PVE_KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    remember_key(&path, &id, fingerprint, true)
-}
-
-#[derive(Debug)]
-struct CertObservation {
-    ca_trusted: bool,
-    fingerprint: String,
-}
-
-#[derive(Debug)]
-struct TofuVerifier {
-    webpki: Option<Arc<rustls::client::WebPkiServerVerifier>>,
-    algs: rustls::crypto::WebPkiSupportedAlgorithms,
-    observed: Arc<Mutex<Option<CertObservation>>>,
-}
-
-impl ServerCertVerifier for TofuVerifier {
-    fn verify_server_cert(
-        &self,
-        end_entity: &CertificateDer<'_>,
-        intermediates: &[CertificateDer<'_>],
-        server_name: &ServerName<'_>,
-        ocsp_response: &[u8],
-        now: UnixTime,
-    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
-        let ca_trusted = self.webpki.as_ref().is_some_and(|v| {
-            v.verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
-                .is_ok()
-        });
-        let fp = cert_fingerprint(end_entity.as_ref());
-        *self.observed.lock().unwrap_or_else(|e| e.into_inner()) = Some(CertObservation {
-            ca_trusted,
-            fingerprint: fp,
-        });
-        // Real verification happens immediately after the TLS handshake, BEFORE
-        // sending any HTTP request or credentials.
-        Ok(ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls12_signature(message, cert, dss, &self.algs)
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        message: &[u8],
-        cert: &CertificateDer<'_>,
-        dss: &DigitallySignedStruct,
-    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature(message, cert, dss, &self.algs)
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.algs.supported_schemes()
-    }
-}
-
-fn build_tls_connector() -> (tokio_rustls::TlsConnector, Arc<Mutex<Option<CertObservation>>>) {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let mut roots = rustls::RootCertStore::empty();
-    for cert in rustls_native_certs::load_native_certs().certs {
-        let _ = roots.add(cert);
-    }
-    let webpki = rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
-        .build()
-        .ok();
-    let observed: Arc<Mutex<Option<CertObservation>>> = Arc::default();
-    let verifier = Arc::new(TofuVerifier {
-        webpki,
-        algs: provider.signature_verification_algorithms,
-        observed: observed.clone(),
-    });
-    let cfg = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("rustls versions")
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
-    (tokio_rustls::TlsConnector::from(Arc::new(cfg)), observed)
-}
-
-async fn verify_tofu_interactive(
-    gateway: Option<&crate::gateway::Gateway>,
-    host: &str,
-    port: u16,
-    obs: &CertObservation,
-    tty: &Tty,
-) -> Result<()> {
-    if obs.ca_trusted {
-        return Ok(());
-    }
-    let Some(path) = known_hosts_path() else {
-        return Ok(());
-    };
-    let id = known_hosts_key(gateway, host, port);
-    let known = {
-        let _guard = PVE_KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        lookup_known(&text, &id)
-    };
-    match known {
-        Some(saved) if saved == obs.fingerprint => Ok(()),
-        Some(saved) => {
-            tty.error(&format!(
-                "\r\n{}\r\n{}\r\n  {}: {}\r\n  {}: {}\r\n",
-                tr!("WARNING: THE PROXMOX SERVER CERTIFICATE HAS CHANGED!"),
-                tr!("Server {id} presented a different TLS certificate.", id = id),
-                tr!("Expected SHA-256"),
-                saved,
-                tr!("Received SHA-256"),
-                obs.fingerprint,
-            ));
-            bail!("{}", tr!("Proxmox TLS certificate mismatch"));
-        }
-        None => {
-            tty.info(&format!(
-                "{}\r\n  SHA-256: {}",
-                tr!(
-                    "The authenticity of Proxmox server {id} can't be established (self-signed certificate).",
-                    id = id
-                ),
-                obs.fingerprint
-            ));
-            loop {
-                let a = tty
-                    .read_line(tr!("Are you sure you want to continue connecting (yes/no)? "), true)
-                    .await?;
-                match a.trim().to_ascii_lowercase().as_str() {
-                    "yes" | "y" | "si" | "sí" => break,
-                    "no" | "n" => bail!("{}", tr!("connection cancelled")),
-                    _ => {}
-                }
-            }
-            let _guard = PVE_KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-            remember_key(&path, &id, &obs.fingerprint, false)
-        }
-    }
-}
-
-fn verify_tofu_non_interactive(
-    gateway: Option<&crate::gateway::Gateway>,
-    host: &str,
-    port: u16,
-    obs: &CertObservation,
-) -> std::result::Result<(), ListError> {
-    if obs.ca_trusted {
-        return Ok(());
-    }
-    let Some(path) = known_hosts_path() else {
-        return Ok(());
-    };
-    let id = known_hosts_key(gateway, host, port);
-    let known = {
-        let _guard = PVE_KH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let text = std::fs::read_to_string(&path).unwrap_or_default();
-        lookup_known(&text, &id)
-    };
-    match known {
-        Some(saved) if saved == obs.fingerprint => Ok(()),
-        Some(_) => Err(ListError::UntrustedCert {
-            host: host.to_string(),
-            key_id: id,
-            fingerprint: obs.fingerprint.clone(),
-            changed: true,
-        }),
-        None => Err(ListError::UntrustedCert {
-            host: host.to_string(),
-            key_id: id,
-            fingerprint: obs.fingerprint.clone(),
-            changed: false,
-        }),
-    }
-}
-
-async fn connect_tcp(
-    gateway: Option<&crate::gateway::Gateway>,
-    host: &str,
-    port: u16,
-    user: &str,
-    tty: Option<&Tty>,
-) -> Result<crate::gateway::SyncStream> {
-    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
-    match gateway {
-        Some(gw) => {
-            let owned_tty;
-            let tty_ref = match tty {
-                Some(t) => {
-                    t.info(&tr!("Going through the gateway “{}”…", gw.name));
-                    t
-                }
-                None => {
-                    let (stx, _srx) = flume::unbounded();
-                    let (_ktx, krx) = flume::unbounded();
-                    owned_tty = Tty::new(stx, krx);
-                    &owned_tty
-                }
-            };
-            let s = crate::gateway::connect(gw, clean, port, user, tty_ref)
-                .await
-                .map_err(|e| anyhow!("{e}"))?;
-            Ok(crate::gateway::SyncStream::new(s))
-        }
-        None => {
-            let tcp = tokio::time::timeout(Duration::from_secs(15), tokio::net::TcpStream::connect((clean, port)))
-                .await
-                .map_err(|_| anyhow!("{}", tr!("timed out")))??;
-            let _ = tcp.set_nodelay(true);
-            Ok(crate::gateway::SyncStream::new(Box::new(tcp)))
-        }
-    }
-}
-
-async fn connect_tls(
-    gateway: Option<&crate::gateway::Gateway>,
-    host: &str,
-    port: u16,
-    user: &str,
-    tty: Option<&Tty>,
-) -> Result<(
-    tokio_rustls::client::TlsStream<crate::gateway::SyncStream>,
-    CertObservation,
-)> {
-    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
-    let tcp = connect_tcp(gateway, clean, port, user, tty).await?;
-    let (connector, observed) = build_tls_connector();
-    let server_name = ServerName::try_from(clean.to_string())
-        .or_else(|_| ServerName::try_from("proxmox.local".to_string()))
-        .map_err(|e| anyhow!("invalid host: {e}"))?;
-    let stream = tokio::time::timeout(Duration::from_secs(15), connector.connect(server_name, tcp))
-        .await
-        .map_err(|_| anyhow!("{}", tr!("TLS handshake timed out")))?
-        .map_err(|e| anyhow!("TLS: {e}"))?;
-    let obs = observed
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take()
-        .unwrap_or(CertObservation {
-            ca_trusted: false,
-            fingerprint: String::new(),
-        });
-    Ok((stream, obs))
-}
-
-// ---- Minimal HTTP/1.1 & RFC 6455 WebSocket ----------------------------------
-
-const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
-const MAX_HTTP_BODY: usize = 8 * 1024 * 1024;
-const MAX_WS_FRAME: usize = 16 * 1024 * 1024;
-
-pub(crate) fn url_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-            out.push(b as char);
-        } else {
-            use std::fmt::Write;
-            let _ = write!(out, "%{b:02X}");
-        }
-    }
-    out
-}
-
-fn fill_random(buf: &mut [u8]) {
-    #[cfg(target_os = "macos")]
-    unsafe {
-        libc::arc4random_buf(buf.as_mut_ptr().cast(), buf.len());
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            let _ = f.read_exact(buf);
-        }
-    }
-}
-
-fn host_header(host: &str, port: u16) -> String {
-    let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
-    if clean.contains(':') {
-        format!("[{clean}]:{port}")
-    } else {
-        format!("{clean}:{port}")
-    }
-}
-
-struct HttpResponse {
-    status: u16,
-    reason: String,
-    body: Vec<u8>,
-    keep_alive: bool,
-}
-
-async fn read_http_head_buf<S: AsyncRead + Unpin>(
-    stream: &mut S,
-    buf: &mut Vec<u8>,
-) -> Result<(u16, String, HashMap<String, String>)> {
-    let mut chunk = [0u8; 2048];
-    let head_end = loop {
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            break pos;
-        }
-        if buf.len() > 64 * 1024 {
-            bail!("HTTP response headers too large");
-        }
-        let n = stream.read(&mut chunk).await?;
-        if n == 0 {
-            bail!("connection closed while reading HTTP response");
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    };
-    let head_str = String::from_utf8_lossy(&buf[..head_end]).into_owned();
-    buf.drain(..head_end + 4);
-    let mut lines = head_str.split("\r\n");
-    let status_line = lines.next().ok_or_else(|| anyhow!("empty HTTP response"))?;
-    let mut parts = status_line.splitn(3, ' ');
-    let _ver = parts.next();
-    let status: u16 = parts
-        .next()
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| anyhow!("invalid HTTP status line: {status_line}"))?;
-    let reason = parts.next().unwrap_or("").trim().to_string();
-    let mut headers = HashMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-    Ok((status, reason, headers))
-}
-
-async fn read_http_head<S: AsyncRead + Unpin>(
-    stream: &mut S,
-) -> Result<(u16, String, HashMap<String, String>, Vec<u8>)> {
-    let mut buf = Vec::with_capacity(1024);
-    let (status, reason, headers) = read_http_head_buf(stream, &mut buf).await?;
-    Ok((status, reason, headers, buf))
-}
-
-async fn read_chunked_buf<S: AsyncRead + Unpin>(stream: &mut S, buf: &mut Vec<u8>) -> Result<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut tmp = [0u8; 4096];
-    loop {
-        let line_end = loop {
-            if let Some(rel) = buf.windows(2).position(|w| w == b"\r\n") {
-                break rel;
-            }
-            let n = stream.read(&mut tmp).await?;
-            if n == 0 {
-                return Ok(out);
-            }
-            buf.extend_from_slice(&tmp[..n]);
-        };
-        let size_str = std::str::from_utf8(&buf[..line_end])
-            .unwrap_or("")
-            .split(';')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        buf.drain(..line_end + 2);
-        let size = usize::from_str_radix(&size_str, 16).context("invalid HTTP chunk size")?;
-        if size == 0 {
-            // Consume optional trailer headers up to the terminating CRLF.
-            loop {
-                if buf.starts_with(b"\r\n") {
-                    buf.drain(..2);
-                    break;
-                }
-                if let Some(rel) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                    buf.drain(..rel + 4);
-                    break;
-                }
-                let n = stream.read(&mut tmp).await?;
-                if n == 0 {
-                    break;
-                }
-                buf.extend_from_slice(&tmp[..n]);
-            }
-            break;
-        }
-        if out.len().saturating_add(size) > MAX_HTTP_BODY {
-            bail!("HTTP response too large");
-        }
-        while buf.len() < size + 2 {
-            let n = stream.read(&mut tmp).await?;
-            if n == 0 {
-                bail!("unexpected EOF in chunked HTTP response");
-            }
-            buf.extend_from_slice(&tmp[..n]);
-        }
-        out.extend_from_slice(&buf[..size]);
-        buf.drain(..size + 2);
-    }
-    Ok(out)
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn http_request_keepalive<S: AsyncRead + AsyncWrite + Unpin>(
-    stream: &mut S,
-    buf: &mut Vec<u8>,
-    method: &str,
-    path: &str,
-    host: &str,
-    headers: &[(&str, &str)],
-    body: &str,
-    want_keep_alive: bool,
-) -> Result<HttpResponse> {
-    let conn_hdr = if want_keep_alive { "keep-alive" } else { "close" };
-    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {host}\r\nConnection: {conn_hdr}\r\n");
-    for (k, v) in headers {
-        req.push_str(&format!("{k}: {v}\r\n"));
-    }
-    if !body.is_empty() || method == "POST" {
-        req.push_str("Content-Type: application/x-www-form-urlencoded\r\n");
-        req.push_str(&format!("Content-Length: {}\r\n", body.len()));
-    }
-    req.push_str("\r\n");
-    req.push_str(body);
-    stream.write_all(req.as_bytes()).await?;
-    stream.flush().await?;
-
-    let (status, reason, resp_headers) = read_http_head_buf(stream, buf).await?;
-    let server_close = resp_headers
-        .get("connection")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("close"));
-    let is_chunked = resp_headers
-        .get("transfer-encoding")
-        .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
-    let (body, can_reuse) = if is_chunked {
-        (read_chunked_buf(stream, buf).await?, !server_close)
-    } else if let Some(len) = resp_headers.get("content-length").and_then(|v| v.parse::<usize>().ok()) {
-        if len > MAX_HTTP_BODY {
-            bail!("HTTP response too large");
-        }
-        if buf.len() < len {
-            let need = len - buf.len();
-            let old = buf.len();
-            buf.resize(old + need, 0);
-            stream.read_exact(&mut buf[old..]).await?;
-        }
-        let body: Vec<u8> = buf.drain(..len).collect();
-        (body, !server_close)
-    } else {
-        let mut body = std::mem::take(buf);
-        let mut tmp = [0u8; 4096];
-        loop {
-            let n = stream.read(&mut tmp).await?;
-            if n == 0 {
-                break;
-            }
-            if body.len().saturating_add(n) > MAX_HTTP_BODY {
-                bail!("HTTP response too large");
-            }
-            body.extend_from_slice(&tmp[..n]);
-        }
-        (body, false)
-    };
-    Ok(HttpResponse {
-        status,
-        reason,
-        body,
-        keep_alive: want_keep_alive && can_reuse,
-    })
+    crate::web::trust_host_fingerprint(&SERVICE, gateway, host, port, fingerprint)
 }
 
 /// Reusable HTTP/1.1 Keep-Alive TLS session to a Proxmox VE host.
@@ -1101,7 +566,7 @@ struct ApiClient {
     hh: String,
     user: String,
     gateway: Option<crate::gateway::Gateway>,
-    conn: Option<(tokio_rustls::client::TlsStream<crate::gateway::SyncStream>, Vec<u8>)>,
+    conn: Option<(TlsStream, Vec<u8>)>,
 }
 
 impl ApiClient {
@@ -1127,10 +592,11 @@ impl ApiClient {
         for attempt in 0..2 {
             let reused = self.conn.is_some();
             if self.conn.is_none() {
-                let (stream, obs) = connect_tls(self.gateway.as_ref(), &self.host, self.port, &self.user, None)
-                    .await
-                    .map_err(|e| ListError::Other(format!("{e:#}")))?;
-                verify_tofu_non_interactive(self.gateway.as_ref(), &self.host, self.port, &obs)?;
+                let (stream, obs) =
+                    connect_tls(&SERVICE, self.gateway.as_ref(), &self.host, self.port, &self.user, None)
+                        .await
+                        .map_err(|e| ListError::Other(format!("{e:#}")))?;
+                verify_tofu_non_interactive(&SERVICE, self.gateway.as_ref(), &self.host, self.port, &obs)?;
                 self.conn = Some((stream, Vec::with_capacity(2048)));
             }
             let (stream, buf) = self.conn.as_mut().unwrap();
@@ -1164,7 +630,8 @@ impl ApiClient {
         for attempt in 0..2 {
             let reused = self.conn.is_some();
             if self.conn.is_none() {
-                let stream = open_verified_tls(self.gateway.as_ref(), &self.host, self.port, &self.user, tty).await?;
+                let stream =
+                    open_verified_tls(&SERVICE, self.gateway.as_ref(), &self.host, self.port, &self.user, tty).await?;
                 self.conn = Some((stream, Vec::with_capacity(2048)));
             }
             let (stream, buf) = self.conn.as_mut().unwrap();
@@ -1187,245 +654,6 @@ impl ApiClient {
         bail!("Proxmox API request failed")
     }
 }
-
-fn ws_accept_value(key: &str) -> String {
-    let mut h = sha1::Sha1::new();
-    h.update(key.as_bytes());
-    h.update(WS_GUID.as_bytes());
-    base64::engine::general_purpose::STANDARD.encode(h.finalize())
-}
-
-struct WsConn<S> {
-    stream: S,
-    buf: Vec<u8>,
-}
-
-enum WsMsg {
-    Binary(Vec<u8>),
-    Text(Vec<u8>),
-}
-
-impl<S: AsyncRead + AsyncWrite + Unpin> WsConn<S> {
-    async fn connect(
-        mut stream: S,
-        path: &str,
-        host: &str,
-        headers: &[(&str, &str)],
-        subprotocol: Option<&str>,
-    ) -> Result<Self> {
-        let mut key_bytes = [0u8; 16];
-        fill_random(&mut key_bytes);
-        let key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
-
-        let mut req = format!(
-            "GET {path} HTTP/1.1\r\n\
-             Host: {host}\r\n\
-             Upgrade: websocket\r\n\
-             Connection: Upgrade\r\n\
-             Sec-WebSocket-Key: {key}\r\n\
-             Sec-WebSocket-Version: 13\r\n"
-        );
-        if let Some(proto) = subprotocol {
-            req.push_str(&format!("Sec-WebSocket-Protocol: {proto}\r\n"));
-        }
-        for (k, v) in headers {
-            req.push_str(&format!("{k}: {v}\r\n"));
-        }
-        req.push_str("\r\n");
-        stream.write_all(req.as_bytes()).await?;
-        stream.flush().await?;
-
-        let (status, reason, resp_headers, leftover) = read_http_head(&mut stream).await?;
-        if status != 101 {
-            bail!("WebSocket upgrade failed: HTTP {status} {reason}");
-        }
-        let expected = ws_accept_value(&key);
-        let got = resp_headers
-            .get("sec-websocket-accept")
-            .map(String::as_str)
-            .unwrap_or("");
-        if got != expected {
-            bail!("WebSocket handshake rejected (invalid Sec-WebSocket-Accept)");
-        }
-        Ok(Self { stream, buf: leftover })
-    }
-
-    async fn read_exact_buf(&mut self, n: usize) -> Result<Option<Vec<u8>>> {
-        while self.buf.len() < n {
-            let mut tmp = [0u8; 8192];
-            let r = self.stream.read(&mut tmp).await?;
-            if r == 0 {
-                if self.buf.is_empty() {
-                    return Ok(None);
-                }
-                bail!("unexpected EOF in WebSocket stream");
-            }
-            self.buf.extend_from_slice(&tmp[..r]);
-        }
-        let out: Vec<u8> = self.buf.drain(..n).collect();
-        Ok(Some(out))
-    }
-
-    async fn write_frame(&mut self, opcode: u8, payload: &[u8]) -> Result<()> {
-        let mut frame = Vec::with_capacity(payload.len() + 14);
-        frame.push(0x80 | (opcode & 0x0f));
-        let len = payload.len();
-        if len < 126 {
-            frame.push(0x80 | (len as u8));
-        } else if len <= 0xffff {
-            frame.push(0x80 | 126);
-            frame.extend_from_slice(&(len as u16).to_be_bytes());
-        } else {
-            frame.push(0x80 | 127);
-            frame.extend_from_slice(&(len as u64).to_be_bytes());
-        }
-        let mut mask = [0u8; 4];
-        fill_random(&mut mask);
-        frame.extend_from_slice(&mask);
-        for (i, b) in payload.iter().enumerate() {
-            frame.push(b ^ mask[i & 3]);
-        }
-        self.stream.write_all(&frame).await?;
-        self.stream.flush().await?;
-        Ok(())
-    }
-
-    async fn write_binary(&mut self, payload: &[u8]) -> Result<()> {
-        self.write_frame(0x02, payload).await
-    }
-
-    async fn write_close(&mut self) {
-        let _ = self.write_frame(0x08, &[]).await;
-    }
-
-    async fn read_msg(&mut self) -> Result<Option<WsMsg>> {
-        let mut frag_opcode: Option<u8> = None;
-        let mut assembled = Vec::new();
-        loop {
-            let Some(h) = self.read_exact_buf(2).await? else {
-                return Ok(None);
-            };
-            let fin = (h[0] & 0x80) != 0;
-            let opcode = h[0] & 0x0f;
-            let masked = (h[1] & 0x80) != 0;
-            let mut len = (h[1] & 0x7f) as usize;
-            if len == 126 {
-                let Some(ext) = self.read_exact_buf(2).await? else {
-                    return Ok(None);
-                };
-                len = u16::from_be_bytes([ext[0], ext[1]]) as usize;
-            } else if len == 127 {
-                let Some(ext) = self.read_exact_buf(8).await? else {
-                    return Ok(None);
-                };
-                len = u64::from_be_bytes(ext.try_into().unwrap()) as usize;
-            }
-            if len > MAX_WS_FRAME {
-                bail!("WebSocket frame too large ({len} bytes)");
-            }
-            let mask = if masked {
-                let Some(m) = self.read_exact_buf(4).await? else {
-                    return Ok(None);
-                };
-                Some([m[0], m[1], m[2], m[3]])
-            } else {
-                None
-            };
-            let mut payload = if len == 0 {
-                Vec::new()
-            } else {
-                let Some(p) = self.read_exact_buf(len).await? else {
-                    return Ok(None);
-                };
-                p
-            };
-            if let Some(m) = mask {
-                for (i, b) in payload.iter_mut().enumerate() {
-                    *b ^= m[i & 3];
-                }
-            }
-            match opcode {
-                // Control frames (may be interleaved in fragmented messages).
-                0x08 => {
-                    let _ = self.write_frame(0x08, &[]).await;
-                    return Ok(None);
-                }
-                0x09 => {
-                    // Ping -> Pong with identical payload.
-                    let _ = self.write_frame(0x0a, &payload).await;
-                }
-                0x0a => {} // Pong
-                0x01 | 0x02 => {
-                    if fin {
-                        return Ok(Some(if opcode == 0x01 {
-                            WsMsg::Text(payload)
-                        } else {
-                            WsMsg::Binary(payload)
-                        }));
-                    }
-                    frag_opcode = Some(opcode);
-                    assembled = payload;
-                }
-                0x00 => {
-                    if assembled.len().saturating_add(payload.len()) > MAX_WS_FRAME {
-                        bail!("fragmented WebSocket message too large");
-                    }
-                    assembled.extend_from_slice(&payload);
-                    if fin {
-                        let op = frag_opcode.take().unwrap_or(0x02);
-                        return Ok(Some(if op == 0x01 {
-                            WsMsg::Text(assembled)
-                        } else {
-                            WsMsg::Binary(assembled)
-                        }));
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-}
-
-/// Adapt a binary WebSocket into an `AsyncRead + AsyncWrite` byte stream for `vnc-rs`.
-fn ws_into_byte_stream<S>(mut ws: WsConn<S>) -> tokio::io::DuplexStream
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    let (client_end, mut pump_end) = tokio::io::duplex(128 * 1024);
-    runtime().spawn(async move {
-        let mut out_buf = [0u8; 32 * 1024];
-        loop {
-            tokio::select! {
-                msg = ws.read_msg() => {
-                    match msg {
-                        Ok(Some(WsMsg::Binary(data) | WsMsg::Text(data))) => {
-                            if pump_end.write_all(&data).await.is_err() {
-                                break;
-                            }
-                        }
-                        Ok(None) | Err(_) => break,
-                    }
-                }
-                n = pump_end.read(&mut out_buf) => {
-                    match n {
-                        Ok(0) | Err(_) => {
-                            ws.write_close().await;
-                            break;
-                        }
-                        Ok(n) => {
-                            if ws.write_binary(&out_buf[..n]).await.is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    });
-    client_end
-}
-
-// ---- Proxmox REST API helpers -----------------------------------------------
 
 #[derive(Clone)]
 enum AuthCreds {
@@ -1821,18 +1049,6 @@ fn parse_proxy_ticket(data: &serde_json::Value) -> Result<ProxyTicket> {
     })
 }
 
-async fn open_verified_tls(
-    gateway: Option<&crate::gateway::Gateway>,
-    host: &str,
-    port: u16,
-    user: &str,
-    tty: &Tty,
-) -> Result<tokio_rustls::client::TlsStream<crate::gateway::SyncStream>> {
-    let (stream, obs) = connect_tls(gateway, host, port, user, Some(tty)).await?;
-    verify_tofu_interactive(gateway, host, port, &obs, tty).await?;
-    Ok(stream)
-}
-
 async fn open_interactive_client(target: &ProxmoxTarget, tty: &Tty) -> Result<ApiClient> {
     let hosts = candidate_hosts(&target.host, &target.fallback_hosts);
     if hosts.is_empty() {
@@ -1846,10 +1062,19 @@ async fn open_interactive_client(target: &ProxmoxTarget, tty: &Tty) -> Result<Ap
                 host = host
             ));
         }
-        match connect_tls(target.gateway.as_ref(), host, target.port, &target.user, Some(tty)).await {
+        match connect_tls(
+            &SERVICE,
+            target.gateway.as_ref(),
+            host,
+            target.port,
+            &target.user,
+            Some(tty),
+        )
+        .await
+        {
             Ok((stream, obs)) => {
                 // Never fall back past a certificate mismatch or user refusal.
-                verify_tofu_interactive(target.gateway.as_ref(), host, target.port, &obs, tty).await?;
+                verify_tofu_interactive(&SERVICE, target.gateway.as_ref(), host, target.port, &obs, tty).await?;
                 let mut api = ApiClient::new(host.clone(), target.port, target.user.clone(), target.gateway.clone());
                 api.conn = Some((stream, Vec::with_capacity(2048)));
                 return Ok(api);
@@ -2197,7 +1422,15 @@ async fn run_machine(
     };
 
     let ws_path = ws_endpoint(target.resource, &node, target.vmid, &pt.port, &pt.ticket)?;
-    let ws_tls = open_verified_tls(target.gateway.as_ref(), &api.host, api.port, &target.user, tty).await?;
+    let ws_tls = open_verified_tls(
+        &SERVICE,
+        target.gateway.as_ref(),
+        &api.host,
+        api.port,
+        &target.user,
+        tty,
+    )
+    .await?;
     let ws = WsConn::connect(ws_tls, &ws_path, &api.hh, &auth.headers(false), Some("binary")).await?;
     match active_console {
         ResolvedConsole::Novnc => {
@@ -2324,10 +1557,10 @@ async fn connect_non_interactive_client(
     let mut last_err: Option<ListError> = None;
     let mut chosen: Option<ApiClient> = None;
     for h in hosts {
-        match connect_tls(gateway, &h, port, user, None).await {
+        match connect_tls(&SERVICE, gateway, &h, port, user, None).await {
             Ok((stream, obs)) => {
                 // Certificate errors never silently fall back to another host.
-                verify_tofu_non_interactive(gateway, &h, port, &obs)?;
+                verify_tofu_non_interactive(&SERVICE, gateway, &h, port, &obs)?;
                 let mut client = ApiClient::new(h, port, user.to_string(), gateway.cloned());
                 client.conn = Some((stream, Vec::with_capacity(2048)));
                 chosen = Some(client);
@@ -2709,6 +1942,8 @@ pub async fn wait_until_running(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::web::tests::{accept_ws, server_send_ws_bin};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
     fn url_encoding_and_endpoints() {
@@ -2831,104 +2066,6 @@ mod tests {
             }
             _ => panic!("expected cluster"),
         }
-    }
-
-    #[test]
-    fn http_keepalive_reuses_single_stream() {
-        runtime().block_on(async {
-            let (mut client, mut server) = tokio::io::duplex(8192);
-            let srv = tokio::spawn(async move {
-                let mut tmp = [0u8; 1024];
-                let _ = server.read(&mut tmp).await.unwrap();
-                let r1 = b"HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: keep-alive\r\n\r\n{\"data\":\"ok\"}";
-                server.write_all(r1).await.unwrap();
-                let _ = server.read(&mut tmp).await.unwrap();
-                let r2 = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\nE\r\n{\"data\":\"two\"}\r\n0\r\n\r\n";
-                server.write_all(r2).await.unwrap();
-            });
-            let mut buf = Vec::new();
-            let resp1 = http_request_keepalive(&mut client, &mut buf, "GET", "/1", "h:8006", &[], "", true)
-                .await
-                .unwrap();
-            assert!(resp1.keep_alive);
-            assert_eq!(parse_pve_json(&resp1).unwrap(), serde_json::json!("ok"));
-
-            let resp2 = http_request_keepalive(&mut client, &mut buf, "GET", "/2", "h:8006", &[], "", true)
-                .await
-                .unwrap();
-            assert!(resp2.keep_alive);
-            assert_eq!(parse_pve_json(&resp2).unwrap(), serde_json::json!("two"));
-            srv.await.unwrap();
-        });
-    }
-
-    #[test]
-    fn tofu_known_hosts_pinning_and_mismatch() {
-        let dir = std::env::temp_dir().join(format!("rusty-pvekh-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        let path = dir.join("proxmox_known_hosts");
-        remember_key(&path, "pve.local:8006", "aa:bb", false).unwrap();
-        // Same key succeeds.
-        remember_key(&path, "pve.local:8006", "aa:bb", false).unwrap();
-        // Different key fails without overwrite.
-        assert!(remember_key(&path, "pve.local:8006", "cc:dd", false).is_err());
-        // Overwrite succeeds when user explicitly re-trusts.
-        remember_key(&path, "pve.local:8006", "cc:dd", true).unwrap();
-        let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(lookup_known(&text, "pve.local:8006").as_deref(), Some("cc:dd"));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// Minimal RFC 6455 test server helper (accepts one WebSocket client).
-    async fn accept_ws(
-        mut stream: tokio::net::TcpStream,
-    ) -> (String, HashMap<String, String>, WsConn<tokio::net::TcpStream>) {
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 2048];
-        let head_end = loop {
-            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                break pos;
-            }
-            let n = stream.read(&mut tmp).await.unwrap();
-            assert!(n > 0);
-            buf.extend_from_slice(&tmp[..n]);
-        };
-        let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
-        let leftover = buf[head_end + 4..].to_vec();
-        let mut lines = head.split("\r\n");
-        let req_line = lines.next().unwrap().to_string();
-        let mut headers = HashMap::new();
-        for l in lines {
-            if let Some((k, v)) = l.split_once(':') {
-                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-            }
-        }
-        let key = headers.get("sec-websocket-key").unwrap();
-        let accept = ws_accept_value(key);
-        let resp = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nSec-WebSocket-Protocol: binary\r\n\r\n"
-        );
-        stream.write_all(resp.as_bytes()).await.unwrap();
-        stream.flush().await.unwrap();
-        (req_line, headers, WsConn { stream, buf: leftover })
-    }
-
-    /// Send an unmasked server WebSocket binary frame (RFC 6455).
-    async fn server_send_ws_bin(stream: &mut tokio::net::TcpStream, payload: &[u8]) {
-        let mut frame = Vec::with_capacity(payload.len() + 10);
-        frame.push(0x82);
-        if payload.len() < 126 {
-            frame.push(payload.len() as u8);
-        } else if payload.len() <= 0xffff {
-            frame.push(126);
-            frame.extend_from_slice(&(payload.len() as u16).to_be_bytes());
-        } else {
-            frame.push(127);
-            frame.extend_from_slice(&(payload.len() as u64).to_be_bytes());
-        }
-        frame.extend_from_slice(payload);
-        stream.write_all(&frame).await.unwrap();
-        stream.flush().await.unwrap();
     }
 
     #[test]

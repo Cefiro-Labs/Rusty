@@ -6,8 +6,8 @@ Guía para agentes de IA (Claude Code, Codex, etc.) que trabajan en este reposit
 
 Rusty es un terminal nativo **solo para macOS** escrito en Rust: pestañas, divisiones y
 ventanas con perfiles Local, SSH (con SFTP, redirecciones, ProxyJump, X11, agente), Telnet,
-Serie, RDP y VNC. La UI usa `gpui` (Metal), la emulación de terminal `libghostty-vt`
-y SSH `russh`/`russh-sftp`. El README (en español) describe todas las funciones de cara al
+Serie, RDP, VNC, Proxmox VE y TrueNAS. La UI usa `gpui` (Metal), la emulación de terminal
+`libghostty-vt` y SSH `russh`/`russh-sftp`. El README (en español) describe todas las funciones de cara al
 usuario; consúltalo antes de cambiar un comportamiento visible.
 
 ## Comandos
@@ -54,9 +54,9 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
    está caído, un `DownInfo` (`Session::down_info()`) con el motivo y lo que espera el
    backend.
 5. Cada backend expone `connect_session(...) -> Session`: `ssh.rs`, `telnet.rs`,
-   `serial.rs`, `rdp_client.rs`, `vnc_client.rs`; el shell local (PTY con
-   `portable-pty`) está en `session.rs`.
-6. El código async (SSH, RDP) corre en un runtime tokio global: `ssh::runtime()`. El resto
+   `serial.rs`, `rdp_client.rs`, `vnc_client.rs` (y `connect_session_with_snapshot` en
+   `proxmox.rs` y `truenas.rs`); el shell local (PTY con `portable-pty`) está en `session.rs`.
+6. El código async (SSH, RDP, Proxmox, TrueNAS) corre en un runtime tokio global: `ssh::runtime()`. El resto
    usa hilos `std::thread`.
 
 ### Módulos
@@ -87,6 +87,8 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
 | `rdp_client.rs` | RDP con IronRDP (TLS + NLA, sonido, portapapeles, unidades) |
 | `vnc_client.rs` | VNC con vnc-rs (contraseña VNC o ARD) |
 | `proxmox.rs` / `proxmox_view.rs` | Proxmox VE: API, consolas noVNC y `termproxy`, TOFU por gateway; Dashboard de servidor/clúster con filtros fijos y una acción visible por máquina (el resto en «⋯», energía con confirmación) |
+| `truenas.rs` / `truenas_view.rs` | TrueNAS: API por WebSocket (JSON-RPC en `/api/current` o la antigua `/websocket`), VMs (`vm.*`), contenedores (`virt.instance.*` en 25.04/25.10, `container.*` desde 27) y apps (`app.*`); consola serie, shells y shell del sistema por `/websocket/shell` con token de un uso, VNC directo al puerto de la VM; Dashboard de servidor como el de Proxmox (SPICE en el navegador) |
+| `web.rs` | Transporte común de Proxmox y TrueNAS: TLS con TOFU por gateway (`Service` dice el producto y su archivo de huellas), HTTP/1.1 keep-alive y cliente WebSocket (`WsConn::read_msg` es cancel-safe para `select!`; `UpgradeRefused` al no recibir `101`) |
 | `remote.rs` | Piezas comunes RDP/VNC: framebuffer, entrada (y qué deja pasar el modo solo ver), tablas de teclas |
 | `zmodem.rs` | `sz`/`rz` sobre el hilo lector de la sesión |
 | `script.rs` | Scripts de inicio «espera → escribe» |
@@ -110,9 +112,10 @@ Un único crate binario (`src/main.rs` declara todos los módulos). Edition 2024
 
 Todo bajo `~/.config/rusty/`: `settings.toml`, `profiles.toml` (perfiles, carpetas y
 gateways), `session.toml`, `snapshots/` (snapshots binarios de `libghostty-vt`),
-`rdp_known_hosts`, `known_hosts.d/<gateway>`, `restore-once` (y `config.toml` antiguo). SSH usa
-`~/.ssh/config` y `~/.ssh/known_hosts`. La VM de gateways y los scripts de integración de
-shell se guardan en `~/Library/Application Support/Rusty/`; las actualizaciones descargadas, en
+`rdp_known_hosts`, `proxmox_known_hosts`, `truenas_known_hosts`, `known_hosts.d/<gateway>`,
+`restore-once` (y `config.toml` antiguo). SSH usa `~/.ssh/config` y `~/.ssh/known_hosts`.
+La VM de gateways y los scripts de integración de shell se guardan en
+`~/Library/Application Support/Rusty/`; las actualizaciones descargadas, en
 `$TMPDIR/rusty-update/`.
 
 ## Convenciones
