@@ -459,7 +459,7 @@ mod real {
         wait(&s, "Return to accept");
         s.write(vec![b'\r']);
         wait(&s, "FIN-SZ");
-        assert!(screen(&s).contains("Zmodem: recibido"), "{}", screen(&s));
+        assert!(screen(&s).contains("Zmodem: received in"), "{}", screen(&s));
         assert_eq!(std::fs::read(local.join("datos ñ.bin")).unwrap(), data);
 
         // Remote `rz`: Cefiro Terminal asks for files, then sends them.

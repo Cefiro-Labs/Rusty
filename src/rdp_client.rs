@@ -1531,9 +1531,11 @@ mod real {
         // Through a gateway the same address is another server: asked again,
         // and the name is resolved by the gateway.
         let (sport, seen) = crate::gateway::testing::socks5_server("rdp-interno");
+        let gateway = crate::gateway::testing::socks5_gateway(sport);
+        let expected_key = format!("{}rdp-interno:{port}", gateway.rdp_key_prefix());
         let s = connect_session(RdpTarget {
             host: "rdp-interno".into(),
-            gateway: Some(crate::gateway::testing::socks5_gateway(sport)),
+            gateway: Some(gateway),
             ..target
         });
         wait(&s, "Password for ana");
@@ -1546,7 +1548,8 @@ mod real {
         let start = Instant::now();
         while !std::fs::read_to_string(home.join(".config/cefiro-terminal/rdp_known_hosts"))
             .unwrap()
-            .contains(&format!("gw/gwtest/rdp-interno:{port}"))
+            .lines()
+            .any(|line| line.split_whitespace().next() == Some(expected_key.as_str()))
         {
             assert!(start.elapsed() < Duration::from_secs(10), "{}", screen(&s));
             std::thread::sleep(Duration::from_millis(30));
