@@ -7,8 +7,9 @@ Guía para agentes de IA (Claude Code, Codex, etc.) que trabajan en este reposit
 Rusty es un terminal nativo **solo para macOS** escrito en Rust: pestañas, divisiones y
 ventanas con perfiles Local, SSH (con SFTP, redirecciones, ProxyJump, X11, agente), Telnet,
 Serie, RDP, VNC, Proxmox VE y TrueNAS. La UI usa `gpui` (Metal), la emulación de terminal
-`libghostty-vt` y SSH `russh`/`russh-sftp`. El README (en español) describe todas las funciones de cara al
-usuario; consúltalo antes de cambiar un comportamiento visible.
+`libghostty-vt` y SSH `russh`/`russh-sftp`. El manual (`docs/manual.md`, en español) describe todas las
+funciones de cara al usuario; consúltalo antes de cambiar un comportamiento visible. El README es solo la
+portada (qué es, descarga, enlaces y la captura `docs/images/rusty.png`): breve, sin detalle de funciones.
 
 ## Comandos
 
@@ -131,7 +132,7 @@ La VM de gateways y los scripts de integración de shell se guardan en
   inglés y se traduce donde se muestra con `crate::i18n::tr(TEXTO)`. Nunca compares texto
   traducido (usa claves en inglés o enums). Al añadir un idioma: variante en `Lang`, su
   archivo en `locales/` y en `locales/vm/`, y su línea en `Lang::table` y en `Lang::vm_table`.
-  El README sigue en español; los
+  El README y el manual siguen en español; los
   comentarios y la documentación del código (`//!`, `///`) van en **inglés**.
 - Cada módulo empieza con un comentario `//!` que explica su propósito; mantenlo al día.
 - **Compatibilidad de configuración**: los campos nuevos en estructuras serializadas
@@ -140,7 +141,7 @@ La VM de gateways y los scripts de integración de shell se guardan en
   TOML existentes sigan cargando y no se llenen de valores por defecto.
 - Opciones nuevas de un perfil: modelo en el módulo del backend (p. ej. `SshOptions`,
   `TelnetOptions`) o en `term_options.rs` si son comunes, UI en `profile_editor.rs`, y
-  documentarlas en el README.
+  documentarlas en el manual (`docs/manual.md`).
 - Un backend nuevo sigue el patrón `connect_session(...) -> Session`, informa su estado con
   `session::set_link` y usa `RECONNECT_HINT`/`wait_reconnect_choice` para reconectar. Además
   dice por qué cae el enlace: justo tras `set_link(LINK_DOWN)` y antes de imprimir el error,
