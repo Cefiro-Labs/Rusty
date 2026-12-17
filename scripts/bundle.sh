@@ -1,10 +1,10 @@
 #!/bin/sh
-# Build dist/Rusty.app (release).
+# Build dist/Cefiro Terminal.app (release).
 # Usage: scripts/bundle.sh
 # Optional env vars:
 #   SIGN_IDENTITY     codesign identity (default: "-" for ad-hoc)
 #   APP_VERSION       override version written to Info.plist (default: Cargo.toml)
-#   SKIP_BUILD=1      reuse existing target/release/rusty
+#   SKIP_BUILD=1      reuse existing target/release/cefiro-terminal
 #   VM_IMAGE_DIR      directory containing Image, rootfs.erofs (and optionally gvproxy)
 #                     defaults to vm/out if present
 #   GVPROXY_BIN       gvproxy to bundle (default: $VM_IMAGE_DIR/gvproxy); its license
@@ -19,14 +19,14 @@ fi
 
 VERSION="${APP_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
-APP=dist/Rusty.app
+APP="dist/Cefiro Terminal.app"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp target/release/rusty "$APP/Contents/MacOS/rusty"
-cp assets/Rusty.icns "$APP/Contents/Resources/Rusty.icns"
+cp target/release/cefiro-terminal "$APP/Contents/MacOS/cefiro-terminal"
+cp assets/CefiroTerminal.icns "$APP/Contents/Resources/CefiroTerminal.icns"
 
-# Licenses: Rusty's own and the notices of the crates linked into the binary.
+# Licenses: Cefiro Terminal's own and the notices of the crates linked into the binary.
 LICENSES="$APP/Contents/Resources/licenses"
 mkdir -p "$LICENSES"
 cp LICENSE "$LICENSES/LICENSE"
@@ -75,9 +75,9 @@ if [ -f "$GVPROXY_SRC" ]; then
 fi
 
 cat > "$LICENSES/README.txt" <<README
-Rusty $VERSION is licensed under the Apache License 2.0 (LICENSE).
+Cefiro Terminal $VERSION is licensed under the Apache License 2.0 (LICENSE).
 
-THIRD_PARTY_LICENSES.txt lists the open source crates linked into the rusty
+THIRD_PARTY_LICENSES.txt lists the open source crates linked into the cefiro-terminal
 binary, with their licenses.
 README
 if [ "$BUNDLED_GVPROXY" = "1" ]; then
@@ -100,8 +100,8 @@ strongSwan, iproute2, nftables, wireguard-tools, BusyBox and glibc.
 
 Their complete corresponding source code (the kernel tarball and configuration
 and the Ubuntu source packages listed in vm/rootfs-sources.txt) is published
-next to this release as Rusty-$VERSION-vm-sources.tar at
-https://github.com/Cefiro-Labs/Rusty/releases/tag/v$VERSION
+next to this release as Cefiro-Terminal-$VERSION-vm-sources.tar at
+https://github.com/Cefiro-Labs/cefiro-terminal/releases/tag/v$VERSION
 and the scripts that build the image are in vm/image of the same repository.
 README
 fi
@@ -110,11 +110,11 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>CFBundleName</key><string>Rusty</string>
-  <key>CFBundleDisplayName</key><string>Rusty</string>
-  <key>CFBundleIdentifier</key><string>dev.rusty.terminal</string>
-  <key>CFBundleExecutable</key><string>rusty</string>
-  <key>CFBundleIconFile</key><string>Rusty</string>
+  <key>CFBundleName</key><string>Cefiro Terminal</string>
+  <key>CFBundleDisplayName</key><string>Cefiro Terminal</string>
+  <key>CFBundleIdentifier</key><string>io.cefiro.terminal</string>
+  <key>CFBundleExecutable</key><string>cefiro-terminal</string>
+  <key>CFBundleIconFile</key><string>CefiroTerminal</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$VERSION</string>
@@ -126,7 +126,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-# The gateway micro-VM (rusty --vmd) needs the virtualization entitlement.
+# The gateway micro-VM (cefiro-terminal --vmd) needs the virtualization entitlement.
 ENT=$(mktemp)
 trap 'rm -f "$ENT"' EXIT
 cat > "$ENT" <<ENTITLEMENTS
@@ -145,13 +145,13 @@ if [ "$SIGN_IDENTITY" = "-" ]; then
   if [ "$BUNDLED_GVPROXY" = "1" ]; then
     codesign --force --sign - "$APP/Contents/MacOS/gvproxy"
   fi
-  codesign --force --sign - --entitlements "$ENT" "$APP/Contents/MacOS/rusty"
+  codesign --force --sign - --entitlements "$ENT" "$APP/Contents/MacOS/cefiro-terminal"
   codesign --force --sign - --entitlements "$ENT" "$APP"
 else
   if [ "$BUNDLED_GVPROXY" = "1" ]; then
     codesign --force --sign "$SIGN_IDENTITY" --options runtime --timestamp "$APP/Contents/MacOS/gvproxy"
   fi
-  codesign --force --sign "$SIGN_IDENTITY" --options runtime --timestamp --entitlements "$ENT" "$APP/Contents/MacOS/rusty"
+  codesign --force --sign "$SIGN_IDENTITY" --options runtime --timestamp --entitlements "$ENT" "$APP/Contents/MacOS/cefiro-terminal"
   codesign --force --sign "$SIGN_IDENTITY" --options runtime --timestamp --entitlements "$ENT" "$APP"
 fi
 

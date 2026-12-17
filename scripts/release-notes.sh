@@ -1,8 +1,8 @@
 #!/bin/sh
-# Generate Markdown release notes for a Rusty macOS release.
+# Generate Markdown release notes for a Cefiro Terminal macOS release.
 # Usage: scripts/release-notes.sh [TAG]
 # Optional env vars:
-#   DMG_PATH   path to the .dmg (default: dist/Rusty-<version>-<arch>.dmg if present)
+#   DMG_PATH   path to the .dmg (default: dist/Cefiro-Terminal-<version>-<arch>.dmg if present)
 #   NOTARIZED  "true" if notarized by Apple, otherwise ad-hoc note is shown
 #   PREV_TAG   override previous v* tag for the changelog range
 #   REPO       GitHub owner/repo for compare link (default: from git remote origin)
@@ -13,7 +13,7 @@ CARGO_VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 TAG="${1:-v${CARGO_VERSION}}"
 VERSION="${TAG#v}"
 ARCH="${APP_ARCH:-$(uname -m)}"
-DMG_PATH="${DMG_PATH:-dist/Rusty-${VERSION}-${ARCH}.dmg}"
+DMG_PATH="${DMG_PATH:-dist/Cefiro-Terminal-${VERSION}-${ARCH}.dmg}"
 NOTARIZED="${NOTARIZED:-false}"
 if [ -z "${REPO:-}" ]; then
   REPO=$(git remote get-url origin 2>/dev/null | sed -E 's#^.*github\.com[:/]([^/]+/[^/.]+)(\.git)?$#\1#' || true)
@@ -25,7 +25,7 @@ if [ -z "${PREV_TAG:-}" ]; then
 fi
 
 cat <<EOF
-## Rusty ${TAG}
+## Cefiro Terminal ${TAG}
 EOF
 
 CUSTOM_NOTES="docs/releases/${TAG}.md"
@@ -39,7 +39,7 @@ cat <<EOF
 ### Descarga e instalación (macOS)
 
 1. Descarga **\`$(basename "$DMG_PATH")\`** desde la sección **Assets** de esta release y ábrelo.
-2. Arrastra **Rusty.app** a **Aplicaciones**.
+2. Arrastra **Cefiro Terminal.app** a **Aplicaciones**.
 
 > **Requisitos:** macOS 13 o posterior (Apple Silicon para los gateways VPN en micro-VM).
 EOF
@@ -50,10 +50,7 @@ if [ "$NOTARIZED" = "true" ]; then
 EOF
 else
   cat <<'EOF'
-> **Firma ad-hoc:** Esta compilación no está notarizada por Apple. Si macOS bloquea la apertura la primera vez, ejecuta:
-> ```sh
-> xattr -dr com.apple.quarantine /Applications/Rusty.app
-> ```
+> **Sin notarización de Apple.** Comprueba la procedencia y la suma SHA-256 del archivo antes de abrirlo.
 EOF
 fi
 

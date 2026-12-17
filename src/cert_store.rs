@@ -3,7 +3,7 @@
 //!
 //! The VPNs run inside the gateway micro-VM, which cannot reach the
 //! Keychain, so a chosen identity is exported once (macOS asks for
-//! permission) and kept in Rusty's own Keychain entry for the gateway:
+//! permission) and kept in Cefiro Terminal's own Keychain entry for the gateway:
 //!
 //! - as PKCS#12 with a random password, for openconnect, IPsec and OpenVPN;
 //! - as PEM certificate and private key, for openfortivpn, which only reads
@@ -221,8 +221,10 @@ fn random_password() -> Result<String, String> {
 fn export_p12(id: &SecIdentity, password: &str) -> Result<Vec<u8>, String> {
     use security_framework_sys::import_export::{SecItemExport, SecItemImportExportKeyParameters, kSecFormatPKCS12};
     let pass = CFString::new(password);
-    let title = CFString::new("Rusty");
-    let prompt = CFString::new(tr!("Rusty wants to export the certificate to use it in a VPN"));
+    let title = CFString::new("Cefiro Terminal");
+    let prompt = CFString::new(tr!(
+        "Cefiro Terminal wants to export the certificate to use it in a VPN"
+    ));
     let params = SecItemImportExportKeyParameters {
         version: 0,
         flags: 0,

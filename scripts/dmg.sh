@@ -1,10 +1,10 @@
 #!/bin/sh
-# Build dist/Rusty-<version>-<arch>.dmg and its .sha256 checksum.
+# Build dist/Cefiro-Terminal-<version>-<arch>.dmg and its .sha256 checksum.
 # Usage: scripts/dmg.sh
 # Optional env vars:
 #   SIGN_IDENTITY     codesign identity (default: "-" for ad-hoc)
 #   APP_VERSION       override version (default: Cargo.toml)
-#   SKIP_BUNDLE=1     reuse existing dist/Rusty.app
+#   SKIP_BUNDLE=1     reuse existing dist/Cefiro Terminal.app
 #   SKIP_BUILD=1      forwarded to scripts/bundle.sh
 #   VM_IMAGE_DIR      forwarded to scripts/bundle.sh (default: vm/out if present)
 #   REQUIRE_VM_IMAGE=1 forwarded to scripts/bundle.sh
@@ -14,8 +14,8 @@ cd "$(dirname "$0")/.."
 VERSION="${APP_VERSION:-$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)}"
 ARCH="${APP_ARCH:-$(uname -m)}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
-APP="dist/Rusty.app"
-DMG_NAME="Rusty-${VERSION}-${ARCH}.dmg"
+APP="dist/Cefiro Terminal.app"
+DMG_NAME="Cefiro-Terminal-${VERSION}-${ARCH}.dmg"
 DMG="dist/${DMG_NAME}"
 
 if [ "${SKIP_BUNDLE:-0}" != "1" ] || [ ! -d "$APP" ]; then
@@ -25,12 +25,12 @@ fi
 STAGE=$(mktemp -d)
 trap 'rm -rf "$STAGE"' EXIT
 
-ditto "$APP" "$STAGE/Rusty.app"
+ditto "$APP" "$STAGE/Cefiro Terminal.app"
 ln -s /Applications "$STAGE/Applications"
 
 rm -f "$DMG" "${DMG}.sha256"
 hdiutil create \
-  -volname "Rusty $VERSION" \
+  -volname "Cefiro Terminal $VERSION" \
   -srcfolder "$STAGE" \
   -ov \
   -format UDZO \

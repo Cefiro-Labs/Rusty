@@ -1,4 +1,4 @@
-//! User settings (~/.config/rusty/settings.toml), applied live.
+//! User settings (~/.config/cefiro-terminal/settings.toml), applied live.
 
 use std::path::PathBuf;
 use std::sync::{LazyLock, RwLock};
@@ -83,11 +83,11 @@ fn is_default_light_theme(s: &String) -> bool {
 }
 
 fn default_dark_theme() -> String {
-    "Rusty".into()
+    "Cefiro Terminal".into()
 }
 
 fn is_default_dark_theme(s: &String) -> bool {
-    s == "Rusty"
+    s == "Cefiro Terminal"
 }
 
 fn default_min_contrast() -> f32 {
@@ -191,7 +191,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            theme: "Rusty".into(),
+            theme: "Cefiro Terminal".into(),
             auto_theme: false,
             light_theme: default_light_theme(),
             dark_theme: default_dark_theme(),
@@ -298,7 +298,7 @@ pub fn set_system_dark(dark: bool) -> bool {
 static SETTINGS: LazyLock<RwLock<Settings>> = LazyLock::new(|| RwLock::new(Settings::default()));
 
 pub fn path() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".config/rusty/settings.toml"))
+    dirs::home_dir().map(|h| h.join(".config/cefiro-terminal/settings.toml"))
 }
 
 /// Current settings (cheap clone).
@@ -319,7 +319,7 @@ pub fn load() {
                     keep.push(".invalid");
                     let _ = std::fs::copy(&p, &keep);
                     eprintln!(
-                        "rusty: could not read {} ({e}); using the defaults. Copy kept at {}",
+                        "cefiro-terminal: could not read {} ({e}); using the defaults. Copy kept at {}",
                         p.display(),
                         std::path::Path::new(&keep).display()
                     );

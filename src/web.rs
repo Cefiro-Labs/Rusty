@@ -1,7 +1,7 @@
 //! HTTPS and WebSocket plumbing shared by the web-API integrations (Proxmox
-//! VE and TrueNAS): TCP through a Rusty gateway, TLS whose self-signed
+//! VE and TrueNAS): TCP through a Cefiro Terminal gateway, TLS whose self-signed
 //! certificates are pinned Trust-On-First-Use per service and gateway in
-//! `~/.config/rusty/<service>_known_hosts`, a minimal HTTP/1.1 Keep-Alive
+//! `~/.config/cefiro-terminal/<service>_known_hosts`, a minimal HTTP/1.1 Keep-Alive
 //! client and an RFC 6455 WebSocket client.
 //!
 //! The certificate is checked right after the TLS handshake, before any HTTP
@@ -23,13 +23,13 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 use crate::ssh::{Tty, runtime};
 
-/// A web service Rusty talks to: its name in messages and where its pinned
+/// A web service Cefiro Terminal talks to: its name in messages and where its pinned
 /// certificates live.
 #[derive(Debug)]
 pub struct Service {
     /// Product name shown in prompts and errors ("Proxmox", "TrueNAS").
     pub name: &'static str,
-    /// File under `~/.config/rusty/` with the pinned certificates.
+    /// File under `~/.config/cefiro-terminal/` with the pinned certificates.
     pub known_hosts: &'static str,
     /// TLS server name sent when the host is not a valid DNS name or IP.
     pub fallback_sni: &'static str,
@@ -57,7 +57,7 @@ impl From<anyhow::Error> for ListError {
 // ---- TLS TOFU (<service>_known_hosts) ---------------------------------------
 
 fn known_hosts_path(service: &Service) -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join(".config/rusty").join(service.known_hosts))
+    dirs::home_dir().map(|h| h.join(".config/cefiro-terminal").join(service.known_hosts))
 }
 
 /// `host:port`, prefixed with the gateway it is reached through (the same
@@ -1065,7 +1065,7 @@ pub(crate) mod tests {
 
     #[test]
     fn tofu_known_hosts_pinning_and_mismatch() {
-        let dir = std::env::temp_dir().join(format!("rusty-webkh-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-webkh-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("test_known_hosts");
         remember_key(&TEST, &path, "pve.local:8006", "aa:bb", false).unwrap();

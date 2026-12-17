@@ -1255,7 +1255,11 @@ impl ProfileEditor {
                 profile.terminal.font_family.clone(),
                 cx,
             ),
-            log_dir: mk("~/Documents/Rusty/Registros", profile.terminal.log_dir.clone(), cx),
+            log_dir: mk(
+                "~/Documents/Cefiro Terminal/Registros",
+                profile.terminal.log_dir.clone(),
+                cx,
+            ),
             words: mk(
                 tr!("error, warning, failed"),
                 profile.terminal.highlights.join(", "),
@@ -1543,7 +1547,7 @@ impl ProfileEditor {
         });
         let user_ph = match self.kind {
             KindTag::Proxmox => match self.proxmox_auth {
-                crate::proxmox::ProxmoxAuth::ApiToken => "root@pam!rusty".to_string(),
+                crate::proxmox::ProxmoxAuth::ApiToken => "root@pam!cefiro-terminal".to_string(),
                 crate::proxmox::ProxmoxAuth::Password => "root@pam".to_string(),
             },
             KindTag::TrueNas => "truenas_admin".to_string(),
@@ -4085,7 +4089,7 @@ impl ProfileEditor {
                 };
                 let auth_hint = match self.proxmox_auth {
                     ProxmoxAuth::ApiToken => tr!(
-                        "Format: user@realm!tokenid (e.g. root@pam!rusty). Needs VM.Console / Sys.Console (plus VM.Audit for auto-detect & VM.PowerMgmt to start VMs)."
+                        "Format: user@realm!tokenid (e.g. root@pam!cefiro-terminal). Needs VM.Console / Sys.Console (plus VM.Audit for auto-detect & VM.PowerMgmt to start VMs)."
                     ),
                     ProxmoxAuth::Password => {
                         tr!("Supports 2FA (TOTP) when connecting. API tokens are recommended for instant login.")
@@ -5906,7 +5910,7 @@ impl ProfileEditor {
                     tr!("User (the key's owner)"),
                     tr!("API key"),
                     tr!(
-                        "Create it in TrueNAS under your user › API Keys. Rusty only uses it over HTTPS (TrueNAS revokes keys sent without it)."
+                        "Create it in TrueNAS under your user › API Keys. Cefiro Terminal only uses it over HTTPS (TrueNAS revokes keys sent without it)."
                     ),
                 ),
                 TrueNasAuth::Password => (

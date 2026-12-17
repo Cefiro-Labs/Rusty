@@ -1,8 +1,8 @@
 //! Gateways that run inside the gateway micro-VM (WireGuard, OpenVPN,
 //! openconnect, openfortivpn, IPsec).
 //!
-//! The VM is owned by a separate background process, `rusty --vmd` (the
-//! daemon of `vm/vmm`), so closing Rusty does not cut the tunnels. This module
+//! The VM is owned by a separate background process, `cefiro-terminal --vmd` (the
+//! daemon of `vm/vmm`), so closing Cefiro Terminal does not cut the tunnels. This module
 //! is the app's side:
 //!
 //! - [`connect`]: what `gateway::connect` calls for a VM gateway. Starts the
@@ -16,11 +16,11 @@
 //!   apply new resources), which connects again the gateways that were up.
 //! - [`stats`]: the VM's load, for Settings' Monitoring charts
 //!   ([`crate::vm_monitor`]).
-//! - [`run_daemon`]: entry point of `rusty --vmd`.
+//! - [`run_daemon`]: entry point of `cefiro-terminal --vmd`.
 //! - [`stop_for_update`]: stops the daemon for good once an update has
 //!   swapped in the new app (the new app must not keep talking to the old
 //!   daemon), also one still booting (found through `vmd.lock`). From then on
-//!   no daemon starts until Rusty reopens, unless the install fails
+//!   no daemon starts until Cefiro Terminal reopens, unless the install fails
 //!   ([`release_update_hold`]).
 //!
 //! Configurations and passwords never touch `profiles.toml`: they are in the
@@ -35,7 +35,7 @@ use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use rusty_vmm::{daemon, vpn};
+use cefiro_terminal_vmm::{daemon, vpn};
 use serde_json::{Value, json};
 
 use crate::gateway::{Gateway, GatewayKind};
@@ -86,7 +86,7 @@ pub fn save_secrets(id: &str, secrets: &vpn::VpnSecrets) -> Result<(), String> {
     }
 }
 
-/// Entry point of `rusty --vmd`: runs the daemon and exits.
+/// Entry point of `cefiro-terminal --vmd`: runs the daemon and exits.
 pub fn run_daemon() -> ! {
     let s = crate::settings::get();
     let cfg = daemon::DaemonConfig {
@@ -98,7 +98,7 @@ pub fn run_daemon() -> ! {
     match daemon::run(cfg) {
         Ok(()) => std::process::exit(0),
         Err(e) => {
-            eprintln!("rusty --vmd: {e}");
+            eprintln!("cefiro-terminal --vmd: {e}");
             std::process::exit(1)
         }
     }
@@ -166,7 +166,7 @@ fn last_log_line_since(offset: u64) -> Option<String> {
 }
 
 /// Set while an update replaces the app ([`stop_for_update`]): no daemon may
-/// start until Rusty reopens as the new version.
+/// start until Cefiro Terminal reopens as the new version.
 static UPDATING: AtomicBool = AtomicBool::new(false);
 /// Held while spawning a daemon, and while [`UPDATING`] is set, so no spawn
 /// slips in between.
@@ -180,7 +180,7 @@ fn updating() -> bool {
 }
 
 fn updating_error() -> String {
-    tr!("Rusty is installing an update. The gateway VM starts again when Rusty reopens.").into()
+    tr!("Cefiro Terminal is installing an update. The gateway VM starts again when Cefiro Terminal reopens.").into()
 }
 
 /// Lets the VM start again after an update that didn't install.
@@ -263,7 +263,7 @@ fn signal_group(pid: libc::pid_t, sig: libc::c_int) {
 }
 
 /// Single-flight guard so multiple tabs starting concurrently spawn at most one
-/// `rusty --vmd` daemon.
+/// `cefiro-terminal --vmd` daemon.
 fn start_gate() -> &'static (Mutex<bool>, Condvar) {
     static GATE: OnceLock<(Mutex<bool>, Condvar)> = OnceLock::new();
     GATE.get_or_init(|| (Mutex::new(false), Condvar::new()))
@@ -344,7 +344,7 @@ fn ensure_running_cancelable(progress: &dyn Fn(&str), cancelled: &dyn Fn() -> bo
         .stdin(std::process::Stdio::null())
         .stdout(log.try_clone().map_err(|e| e.to_string())?)
         .stderr(log);
-    // Its own session: it must outlive Rusty and ignore its terminal.
+    // Its own session: it must outlive Cefiro Terminal and ignore its terminal.
     unsafe {
         std::os::unix::process::CommandExt::pre_exec(&mut cmd, || {
             libc::setsid();
@@ -989,8 +989,8 @@ pub fn open_stream(vm_id: &str, host: &str, port: u16) -> Result<UnixStream, Str
         json!({ "op": "connect", "gw": vm_id, "host": host, "port": port })
     )
     .map_err(|e| e.to_string())?;
-    let line =
-        rusty_vmm::bridge::read_line_unbuffered(&mut s).map_err(|e| crate::vm_text::translate(&e.to_string()))?;
+    let line = cefiro_terminal_vmm::bridge::read_line_unbuffered(&mut s)
+        .map_err(|e| crate::vm_text::translate(&e.to_string()))?;
     let v: Value = serde_json::from_str(&line).map_err(|_| tr!("invalid answer from the VM").to_string())?;
     if v["ok"] != true {
         return Err(v["error"]
@@ -1216,11 +1216,11 @@ pub fn live_tunnel_count() -> usize {
         .count()
 }
 
-/// Stops the VM daemon right after an update swapped Rusty's bundle (the
+/// Stops the VM daemon right after an update swapped Cefiro Terminal's bundle (the
 /// daemon goes on running the old binary it already mapped), so the new app
 /// doesn't keep talking to the old daemon (old binary, image and gvproxy).
 ///
-/// First it forbids starting a daemon until Rusty reopens (a start in
+/// First it forbids starting a daemon until Cefiro Terminal reopens (a start in
 /// progress gives up; [`release_update_hold`] lifts it if the install fails).
 /// Then, unlike [`wait_stopped`], it waits until no daemon holds `vmd.lock`
 /// (held until its process exits), which also finds a daemon still booting,
@@ -1386,7 +1386,7 @@ mod tests {
 
     impl TempDir {
         fn new(name: &str) -> TempDir {
-            let p = std::env::temp_dir().join(format!("rusty-vmd-{name}-{}", std::process::id()));
+            let p = std::env::temp_dir().join(format!("cefiro-terminal-vmd-{name}-{}", std::process::id()));
             let _ = std::fs::remove_dir_all(&p);
             std::fs::create_dir_all(&p).unwrap();
             TempDir(p)

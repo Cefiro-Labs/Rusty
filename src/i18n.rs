@@ -97,7 +97,7 @@ fn parse(text: &str) -> HashMap<String, &'static str> {
     let table: toml::Table = match toml::from_str(text) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("rusty: language file: {e}");
+            eprintln!("cefiro-terminal: language file: {e}");
             return HashMap::new();
         }
     };

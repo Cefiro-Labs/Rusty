@@ -131,7 +131,7 @@ const fn light_grad_theme(
 
 pub const THEMES: &[Theme] = &[
     Theme {
-        name: "Rusty",
+        name: "Cefiro Terminal",
         foreground: hex(0xeceae4),
         background: hex(0x111214),
         cursor: hex(0xdf6f42),
@@ -1112,9 +1112,9 @@ mod tests {
                 other
             );
         }
-        // Rusty's orange takes dark text (white was only 3.2:1).
-        let rusty = THEMES.iter().find(|t| t.name == "Rusty").unwrap();
-        assert_eq!(on_accent_rgb(rusty), ON_ACCENT_DARK);
+        // Cefiro Terminal's orange takes dark text (white was only 3.2:1).
+        let terminal = THEMES.iter().find(|t| t.name == "Cefiro Terminal").unwrap();
+        assert_eq!(on_accent_rgb(terminal), ON_ACCENT_DARK);
     }
 
     #[test]

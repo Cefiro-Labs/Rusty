@@ -445,7 +445,7 @@ pub fn connect_session(target: RdpTarget) -> Session {
 }
 
 fn known_hosts_path() -> Option<std::path::PathBuf> {
-    dirs::home_dir().map(|h| h.join(".config/rusty/rdp_known_hosts"))
+    dirs::home_dir().map(|h| h.join(".config/cefiro-terminal/rdp_known_hosts"))
 }
 
 /// Entry name in `rdp_known_hosts` for a server.
@@ -601,7 +601,7 @@ fn config(
         },
         domain,
         client_build: 0,
-        client_name: "Rusty".into(),
+        client_name: "Cefiro Terminal".into(),
         keyboard_type: KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
         keyboard_functional_keys_count: 12,
@@ -1056,7 +1056,7 @@ fn attach_channels(
     if o.printer {
         backend = backend.with_printer(PRINTER_ID, ironrdp_rdpdr_native::printer::PrintTarget::DefaultPrinter);
     }
-    let mut rdpdr = ironrdp_rdpdr::Rdpdr::new(Box::new(backend), "Rusty".into());
+    let mut rdpdr = ironrdp_rdpdr::Rdpdr::new(Box::new(backend), "Cefiro Terminal".into());
     if let Some((_, name)) = folder {
         rdpdr = rdpdr.with_drives(Some(vec![(DRIVE_ID, name)]));
     }
@@ -1357,7 +1357,7 @@ mod tests {
 }
 
 /// Against a real RDP server process (IronRDP's server, NLA):
-/// RUSTY_RDP_SERVER="<binary> <cert.pem> <key.pem>".
+/// CEFIRO_TERMINAL_RDP_SERVER="<binary> <cert.pem> <key.pem>".
 #[cfg(test)]
 mod real {
     use std::io::BufRead;
@@ -1409,7 +1409,7 @@ mod real {
     /// Saving a server never overwrites a different key saved meanwhile.
     #[test]
     fn remember_key_checks_the_saved_one() {
-        let dir = std::env::temp_dir().join(format!("rusty-rdpkh-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-rdpkh-{}", std::process::id()));
         let path = dir.join("rdp_known_hosts");
         super::remember_key(&path, "gw/a/h:3389", "aa").unwrap();
         super::remember_key(&path, "gw/a/h:3389", "aa").unwrap();
@@ -1424,10 +1424,10 @@ mod real {
     #[test]
     #[ignore]
     fn against_ironrdp_server() {
-        let spec = std::env::var("RUSTY_RDP_SERVER").unwrap();
+        let spec = std::env::var("CEFIRO_TERMINAL_RDP_SERVER").unwrap();
         let mut parts = spec.split_whitespace();
         let (bin, cert, key) = (parts.next().unwrap(), parts.next().unwrap(), parts.next().unwrap());
-        let home = std::env::temp_dir().join(format!("rusty-rdp-{}", std::process::id()));
+        let home = std::env::temp_dir().join(format!("cefiro-terminal-rdp-{}", std::process::id()));
         std::fs::create_dir_all(&home).unwrap();
         unsafe { std::env::set_var("HOME", &home) };
         let port = std::net::TcpListener::bind("127.0.0.1:0")
@@ -1540,11 +1540,11 @@ mod real {
         s.write(b"s3cr3t\r".to_vec());
         wait(&s, "(yes/no)");
         assert_eq!(seen.lock().unwrap().as_slice(), [format!("rdp-interno:{port}")]);
-        let kh = std::fs::read_to_string(home.join(".config/rusty/rdp_known_hosts")).unwrap();
+        let kh = std::fs::read_to_string(home.join(".config/cefiro-terminal/rdp_known_hosts")).unwrap();
         assert!(!kh.contains("rdp-interno"), "aún no aceptado: {kh}");
         s.write(b"yes\r".to_vec());
         let start = Instant::now();
-        while !std::fs::read_to_string(home.join(".config/rusty/rdp_known_hosts"))
+        while !std::fs::read_to_string(home.join(".config/cefiro-terminal/rdp_known_hosts"))
             .unwrap()
             .contains(&format!("gw/gwtest/rdp-interno:{port}"))
         {

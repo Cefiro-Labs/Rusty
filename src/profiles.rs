@@ -1,4 +1,4 @@
-//! Connection profiles, folders and gateways, stored in ~/.config/rusty/profiles.toml.
+//! Connection profiles, folders and gateways, stored in ~/.config/cefiro-terminal/profiles.toml.
 //! Eight kinds: local shell, SSH, Telnet, serial port, VNC, RDP, Proxmox VE and
 //! TrueNAS.
 //!
@@ -193,7 +193,7 @@ pub enum ProfileKind {
         auto_start: bool,
         #[serde(default)]
         auth: crate::proxmox::ProxmoxAuth,
-        /// User (`root@pam`) or API token id (`root@pam!rusty`).
+        /// User (`root@pam`) or API token id (`root@pam!cefiro-terminal`).
         #[serde(default, skip_serializing_if = "is_empty")]
         user: String,
         #[serde(default)]
@@ -1029,7 +1029,9 @@ pub(crate) fn atomic_write_private(path: &std::path::Path, content: &str) -> Res
 }
 
 pub fn path() -> PathBuf {
-    dirs::home_dir().unwrap_or_default().join(".config/rusty/profiles.toml")
+    dirs::home_dir()
+        .unwrap_or_default()
+        .join(".config/cefiro-terminal/profiles.toml")
 }
 
 /// A secret typed in a server dashboard (Proxmox, TrueNAS) with “Save in
@@ -2362,7 +2364,7 @@ host = "h"
                 console: crate::proxmox::ConsoleKind::Auto,
                 auto_start: false,
                 auth: crate::proxmox::ProxmoxAuth::ApiToken,
-                user: "root@pam!rusty".into(),
+                user: "root@pam!cefiro-terminal".into(),
                 save_password: true,
                 vnc_options: Default::default(),
             },
@@ -2419,7 +2421,7 @@ host = "h"
             panic!("expected Launch::Proxmox");
         };
         assert_eq!(t2.host, "pve1.lab.local");
-        assert_eq!(t2.user, "root@pam!rusty");
+        assert_eq!(t2.user, "root@pam!cefiro-terminal");
         assert_eq!(t2.server_id, None);
 
         // Legacy Proxmox TOML (without `mode`, `server_id`, `auto_start`, `fallback_hosts`) still loads cleanly.

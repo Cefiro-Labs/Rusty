@@ -347,7 +347,7 @@ pub struct Session {
     zmodem_pick: flume::Sender<Option<Vec<std::path::PathBuf>>>,
     /// Directory reported by the shell with OSC 7 (`file://host/path`).
     pub reported_cwd: Arc<Mutex<Option<String>>>,
-    /// Set by Rusty's own interactive secret prompts (SSH/VNC/RDP/VPN password).
+    /// Set by Cefiro Terminal's own interactive secret prompts (SSH/VNC/RDP/VPN password).
     pub secret_prompt: Arc<AtomicBool>,
     settings_gen: u64,
     resizer: Box<dyn Resizer>,
@@ -405,7 +405,11 @@ impl Session {
                     let _ = cb_ui_bell.send(SessionEvent::Bell);
                 }),
                 on_title: Box::new(move |title| {
-                    let t = if title.is_empty() { "Rusty".into() } else { title };
+                    let t = if title.is_empty() {
+                        "Cefiro Terminal".into()
+                    } else {
+                        title
+                    };
                     let _ = cb_ui_title.send(SessionEvent::Title(t));
                 }),
                 on_pwd: Box::new(move |path| {
@@ -462,7 +466,7 @@ impl Session {
         let hold_r = render_hold.clone();
         let hold_since_r = render_hold_since.clone();
         thread::Builder::new()
-            .name("rusty-reader".into())
+            .name("cefiro-terminal-reader".into())
             .spawn(move || {
                 let mut buf = vec![0u8; 64 * 1024];
                 let mut zmodem_tail: Vec<u8> = Vec::new();
@@ -568,7 +572,7 @@ impl Session {
 
         // Writer: keyboard input and terminal replies -> backend.
         thread::Builder::new()
-            .name("rusty-writer".into())
+            .name("cefiro-terminal-writer".into())
             .spawn(move || {
                 while let Ok(BackendMsg::Data(bytes)) = backend_rx.recv() {
                     if writer.write_all(&bytes).is_err() {
@@ -620,7 +624,7 @@ impl Session {
         self.down.lock().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
-    /// True when the local PTY or Rusty's own interactive prompt is awaiting a password.
+    /// True when the local PTY or Cefiro Terminal's own interactive prompt is awaiting a password.
     pub fn is_password_prompt(&self) -> bool {
         self.secret_prompt.load(Ordering::Relaxed) || self.resizer.is_password_prompt()
     }
@@ -762,7 +766,7 @@ impl Session {
         let mut cmd = CommandBuilder::new(&effective_shell);
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
-        cmd.env("TERM_PROGRAM", "Rusty");
+        cmd.env("TERM_PROGRAM", "cefiro-terminal");
         if !opts.env.iter().any(|(k, _)| k == "SHELL") {
             cmd.env("SHELL", &effective_shell);
         }
@@ -1038,15 +1042,17 @@ impl Drop for LocalPty {
         drop(self.master.take());
         if let Some(mut child) = self.child.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
             // Reap off the UI thread to prevent zombie processes without blocking.
-            let _ = thread::Builder::new().name("rusty-reaper".into()).spawn(move || {
-                if child.try_wait().ok().flatten().is_none() {
-                    thread::sleep(std::time::Duration::from_millis(80));
+            let _ = thread::Builder::new()
+                .name("cefiro-terminal-reaper".into())
+                .spawn(move || {
                     if child.try_wait().ok().flatten().is_none() {
-                        let _ = child.kill();
+                        thread::sleep(std::time::Duration::from_millis(80));
+                        if child.try_wait().ok().flatten().is_none() {
+                            let _ = child.kill();
+                        }
+                        let _ = child.wait();
                     }
-                    let _ = child.wait();
-                }
-            });
+                });
         }
     }
 }
@@ -1357,7 +1363,7 @@ mod tests {
 
     #[test]
     fn startup_command_exit_code_and_log() {
-        let dir = std::env::temp_dir().join(format!("rusty-session-log-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-session-log-{}", std::process::id()));
         let opts = crate::profiles::LocalOpts {
             shell: Some("/bin/sh".into()),
             no_login: true,

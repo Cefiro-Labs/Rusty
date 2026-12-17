@@ -1,8 +1,8 @@
-//! SSH passwords in the macOS Keychain (service "Rusty", account = profile id).
+//! SSH passwords in the macOS Keychain (service "Cefiro Terminal", account = profile id).
 
 use security_framework::passwords::{delete_generic_password, get_generic_password, set_generic_password};
 
-const SERVICE: &str = "Rusty";
+const SERVICE: &str = "Cefiro Terminal";
 
 pub fn get(id: &str) -> Option<String> {
     get_generic_password(SERVICE, id)
@@ -23,7 +23,7 @@ pub fn try_set(id: &str, password: &str) -> Result<(), String> {
 
 pub fn set(id: &str, password: &str) {
     if let Err(e) = try_set(id, password) {
-        eprintln!("rusty: {e}");
+        eprintln!("cefiro-terminal: {e}");
     }
 }
 

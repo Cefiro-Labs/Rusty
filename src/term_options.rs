@@ -51,7 +51,7 @@ pub struct TermOptions {
     /// Save everything shown to a text file.
     #[serde(skip_serializing_if = "is_false")]
     pub log: bool,
-    /// Folder for the logs; empty = ~/Documents/Rusty/Registros.
+    /// Folder for the logs; empty = ~/Documents/Cefiro Terminal/Registros.
     #[serde(skip_serializing_if = "String::is_empty")]
     pub log_dir: String,
     /// Backspace sends ^H (0x08) instead of DEL (0x7f).
@@ -119,7 +119,7 @@ impl TermOptions {
         }
         dirs::document_dir()
             .unwrap_or_else(|| dirs::home_dir().unwrap_or_default())
-            .join("Rusty")
+            .join("Cefiro Terminal")
             .join("Registros")
     }
 
@@ -305,8 +305,8 @@ pub fn desktop_notify(title: &str, body: &str) {
     let b = clean(body, 400);
     let (t, b) = match (t.is_empty(), b.is_empty()) {
         (true, true) => return,
-        (true, false) => ("Rusty".to_string(), b),
-        (false, true) => ("Rusty".to_string(), t),
+        (true, false) => ("Cefiro Terminal".to_string(), b),
+        (false, true) => ("Cefiro Terminal".to_string(), t),
         (false, false) => (t, b),
     };
     let _ = std::process::Command::new("/usr/bin/osascript")
@@ -358,7 +358,7 @@ mod tests {
 
     #[test]
     fn log_file_gets_plain_text() {
-        let dir = std::env::temp_dir().join(format!("rusty-log-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-log-{}", std::process::id()));
         let mut log = SessionLog::create(&dir, "user@host:22").unwrap();
         log.write(b"\x1b[32m$ \x1b[0mls\r\n");
         let path = log.path.clone();

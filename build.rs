@@ -91,7 +91,7 @@ fn find_or_fetch_lib() -> PathBuf {
 
 fn cache_dir() -> PathBuf {
     if let Some(home) = env::var_os("HOME").filter(|h| !h.is_empty()) {
-        let dir = PathBuf::from(home).join("Library/Caches/Rusty");
+        let dir = PathBuf::from(home).join("Library/Caches/Cefiro Terminal");
         if fs::create_dir_all(&dir).is_ok() {
             return dir;
         }

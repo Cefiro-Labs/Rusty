@@ -22,7 +22,7 @@ pub fn runtime() -> &'static tokio::runtime::Runtime {
         tokio::runtime::Builder::new_multi_thread()
             .worker_threads(4)
             .enable_all()
-            .thread_name("rusty-ssh")
+            .thread_name("cefiro-terminal-ssh")
             .build()
             .expect("tokio runtime")
     })

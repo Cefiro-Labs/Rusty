@@ -1,13 +1,13 @@
 <h1 align="center">
-  <img src="assets/icon.svg" alt="Cangrejo de Rusty con el símbolo del terminal" width="128" height="128">
-  <br>Rusty
+  <img src="assets/icon.svg" alt="Icono de Cefiro Terminal" width="128" height="128">
+  <br>Cefiro Terminal
 </h1>
 <p align="center">
   El terminal para macOS con el que administras todos tus equipos desde una sola ventana.
   <br />
   <a href="#acerca-de">Acerca de</a>
   ·
-  <a href="https://github.com/Cefiro-Labs/Rusty/releases/latest">Descargar</a>
+  <a href="https://github.com/Cefiro-Labs/cefiro-terminal/releases/latest">Descargar</a>
   ·
   <a href="docs/manual.md">Manual</a>
   ·
@@ -15,12 +15,12 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/rusty.png" alt="Rusty con una sesión SSH en web-01 a través de un bastión y la barra lateral de conexiones" width="900">
+  <img src="docs/images/cefiro-terminal.png" alt="Cefiro Terminal con una sesión SSH en web-01 a través de un bastión y la barra lateral de conexiones" width="900">
 </p>
 
 ## Acerca de
 
-Rusty es un terminal nativo para macOS escrito en Rust. Reúne el shell local, SSH, el
+Cefiro Terminal es un terminal nativo para macOS escrito en Rust. Reúne el shell local, SSH, el
 escritorio remoto y tus servidores Proxmox y TrueNAS en pestañas de la misma ventana, con
 cada conexión guardada en tu barra lateral.
 
@@ -41,9 +41,11 @@ aunque compartan subredes, sin tocar la red del Mac.
 
 ## Descargar
 
-Descarga el `.dmg` de la [última versión](https://github.com/Cefiro-Labs/Rusty/releases/latest)
-y arrastra Rusty a Aplicaciones. Funciona en macOS 13 o posterior con Apple silicon, y a
-partir de ahí se actualiza solo.
+Descarga el `.dmg` de la [última versión](https://github.com/Cefiro-Labs/cefiro-terminal/releases/latest)
+y arrastra **Cefiro Terminal.app** a Aplicaciones. Requiere macOS 13 o posterior y Apple silicon.
+La aplicación comprueba las actualizaciones desde GitHub.
+
+Si probaste Rusty, instala Cefiro Terminal por separado. Tus perfiles y contraseñas de Rusty permanecen en su ubicación original. [Detalles del cambio](docs/releases/v0.4.0.md).
 
 ## Manual
 
@@ -55,7 +57,7 @@ gateways y VPN, cada protocolo, SFTP y ajustes.
 ```bash
 cargo run --release   # ejecutar
 cargo test            # tests
-scripts/bundle.sh     # crear dist/Rusty.app
+scripts/bundle.sh     # crear dist/Cefiro Terminal.app
 ```
 
 La arquitectura y las convenciones del código están en [AGENTS.md](AGENTS.md); la micro-VM
@@ -63,6 +65,6 @@ de los gateways, en [vm/README.md](vm/README.md).
 
 ## Licencia
 
-Rusty se distribuye bajo la [Licencia Apache 2.0](LICENSE). La micro-VM incluye software con
+Cefiro Terminal se distribuye bajo la [Licencia Apache 2.0](LICENSE). La micro-VM incluye software con
 otras licencias (kernel Linux GPL-2.0 y paquetes de Ubuntu); su código fuente se publica en
 cada release. Más detalles en el [manual](docs/manual.md#licencia).

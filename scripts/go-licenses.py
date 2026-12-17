@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write the license notices of everything a Go binary links.
 
-Rusty bundles gvproxy (gvisor-tap-vsock), a Go program that statically links
+Cefiro Terminal bundles gvproxy (gvisor-tap-vsock), a Go program that statically links
 other Go modules and the Go standard library and runtime. This reads what the
 Go linker embeds in the binary (from every architecture of a universal
 Mach-O): the module list (what `go version -m` prints) and the paths of the
@@ -18,7 +18,7 @@ source files whose code is linked in. Then it:
 
 It needs no Go toolchain. A module without any license file fails the run, so
 a new dependency can never go out uncovered. Downloads are cached and checked
-again on every run (default ~/Library/Caches/Rusty/go-licenses, or
+again on every run (default ~/Library/Caches/Cefiro Terminal/go-licenses, or
 $GO_LICENSES_CACHE), so later runs work offline.
 
 Usage: scripts/go-licenses.py [--allow-unversioned-main] BINARY > THIRD_PARTY_LICENSES.txt
@@ -66,12 +66,12 @@ def fail(msg: str) -> None:
 
 
 def cache_dir() -> str:
-    default = os.path.join(os.path.expanduser("~"), "Library", "Caches", "Rusty", "go-licenses")
+    default = os.path.join(os.path.expanduser("~"), "Library", "Caches", "Cefiro Terminal", "go-licenses")
     return os.environ.get("GO_LICENSES_CACHE", default)
 
 
 def fetch(url: str) -> bytes:
-    req = urllib.request.Request(url, headers={"User-Agent": "rusty-go-licenses"})
+    req = urllib.request.Request(url, headers={"User-Agent": "cefiro-terminal-go-licenses"})
     error: Exception = Exception("no attempt")
     for attempt in range(4):
         try:

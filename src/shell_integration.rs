@@ -2,104 +2,104 @@
 //!
 //! Injects lightweight OSC 7 (working directory) and OSC 133 (semantic prompt /
 //! command boundaries) hooks without modifying the user's shell rc files.
-//! Scripts are materialized atomically under `~/Library/Application Support/Rusty/shell-integration/`.
+//! Scripts are materialized atomically under `~/Library/Application Support/Cefiro Terminal/shell-integration/`.
 
 use std::path::{Path, PathBuf};
 
 use portable_pty::CommandBuilder;
 
-const ZSH_ENV: &str = r#"# Rusty automatic zsh integration bootstrap (forwards user .zshenv, keeps ZDOTDIR until .zshrc).
-if [[ -n "${RUSTY_ORIG_ZDOTDIR+x}" ]]; then
-    builtin export ZDOTDIR="$RUSTY_ORIG_ZDOTDIR"
-    builtin unset RUSTY_ORIG_ZDOTDIR
+const ZSH_ENV: &str = r#"# Cefiro Terminal automatic zsh integration bootstrap (forwards user .zshenv, keeps ZDOTDIR until .zshrc).
+if [[ -n "${CEFIRO_TERMINAL_ORIG_ZDOTDIR+x}" ]]; then
+    builtin export ZDOTDIR="$CEFIRO_TERMINAL_ORIG_ZDOTDIR"
+    builtin unset CEFIRO_TERMINAL_ORIG_ZDOTDIR
 else
     builtin unset ZDOTDIR
 fi
 
 {
-    builtin typeset _rusty_user_zshenv="${ZDOTDIR:-$HOME}/.zshenv"
-    if [[ -f "$_rusty_user_zshenv" && -r "$_rusty_user_zshenv" ]]; then
-        builtin source -- "$_rusty_user_zshenv"
+    builtin typeset _cefiro_terminal_user_zshenv="${ZDOTDIR:-$HOME}/.zshenv"
+    if [[ -f "$_cefiro_terminal_user_zshenv" && -r "$_cefiro_terminal_user_zshenv" ]]; then
+        builtin source -- "$_cefiro_terminal_user_zshenv"
     fi
 } always {
-    builtin unset _rusty_user_zshenv
-    if [[ -o interactive && -o rcs && -n "${RUSTY_SHELL_INTEGRATION_DIR:-}" ]]; then
+    builtin unset _cefiro_terminal_user_zshenv
+    if [[ -o interactive && -o rcs && -n "${CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR:-}" ]]; then
         if [[ -n "${ZDOTDIR+x}" ]]; then
-            builtin typeset -g _rusty_zdotdir_set=1
-            builtin typeset -g _rusty_zdotdir_val="$ZDOTDIR"
+            builtin typeset -g _cefiro_terminal_zdotdir_set=1
+            builtin typeset -g _cefiro_terminal_zdotdir_val="$ZDOTDIR"
         else
-            builtin typeset -g _rusty_zdotdir_set=0
-            builtin typeset -g _rusty_zdotdir_val=""
+            builtin typeset -g _cefiro_terminal_zdotdir_set=0
+            builtin typeset -g _cefiro_terminal_zdotdir_val=""
         fi
-        builtin export ZDOTDIR="${RUSTY_SHELL_INTEGRATION_DIR}/zsh"
+        builtin export ZDOTDIR="${CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR}/zsh"
     else
-        builtin unset RUSTY_SHELL_INTEGRATION_DIR
+        builtin unset CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR
     fi
 }
 "#;
 
-const ZSH_PROFILE: &str = r#"# Rusty automatic zsh integration bootstrap (forwards login .zprofile before .zshrc).
-if (( ${_rusty_zdotdir_set:-0} )); then
-    builtin export ZDOTDIR="${_rusty_zdotdir_val:-}"
+const ZSH_PROFILE: &str = r#"# Cefiro Terminal automatic zsh integration bootstrap (forwards login .zprofile before .zshrc).
+if (( ${_cefiro_terminal_zdotdir_set:-0} )); then
+    builtin export ZDOTDIR="${_cefiro_terminal_zdotdir_val:-}"
 else
     builtin unset ZDOTDIR
 fi
 
 {
-    builtin typeset _rusty_user_zprofile="${ZDOTDIR:-$HOME}/.zprofile"
-    if [[ -f "$_rusty_user_zprofile" && -r "$_rusty_user_zprofile" ]]; then
-        builtin source -- "$_rusty_user_zprofile"
+    builtin typeset _cefiro_terminal_user_zprofile="${ZDOTDIR:-$HOME}/.zprofile"
+    if [[ -f "$_cefiro_terminal_user_zprofile" && -r "$_cefiro_terminal_user_zprofile" ]]; then
+        builtin source -- "$_cefiro_terminal_user_zprofile"
     fi
 } always {
-    builtin unset _rusty_user_zprofile
-    if [[ -o interactive && -o rcs && -n "${RUSTY_SHELL_INTEGRATION_DIR:-}" ]]; then
+    builtin unset _cefiro_terminal_user_zprofile
+    if [[ -o interactive && -o rcs && -n "${CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR:-}" ]]; then
         if [[ -n "${ZDOTDIR+x}" ]]; then
-            _rusty_zdotdir_set=1
-            _rusty_zdotdir_val="$ZDOTDIR"
+            _cefiro_terminal_zdotdir_set=1
+            _cefiro_terminal_zdotdir_val="$ZDOTDIR"
         else
-            _rusty_zdotdir_set=0
-            _rusty_zdotdir_val=""
+            _cefiro_terminal_zdotdir_set=0
+            _cefiro_terminal_zdotdir_val=""
         fi
-        builtin export ZDOTDIR="${RUSTY_SHELL_INTEGRATION_DIR}/zsh"
+        builtin export ZDOTDIR="${CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR}/zsh"
     else
-        builtin unset _rusty_zdotdir_set _rusty_zdotdir_val RUSTY_SHELL_INTEGRATION_DIR
+        builtin unset _cefiro_terminal_zdotdir_set _cefiro_terminal_zdotdir_val CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR
     fi
 }
 "#;
 
-const ZSH_RC: &str = r#"# Rusty automatic zsh integration bootstrap (restores ZDOTDIR, sources user .zshrc, then hooks).
-if (( ${_rusty_zdotdir_set:-0} )); then
-    builtin export ZDOTDIR="${_rusty_zdotdir_val:-}"
+const ZSH_RC: &str = r#"# Cefiro Terminal automatic zsh integration bootstrap (restores ZDOTDIR, sources user .zshrc, then hooks).
+if (( ${_cefiro_terminal_zdotdir_set:-0} )); then
+    builtin export ZDOTDIR="${_cefiro_terminal_zdotdir_val:-}"
 else
     builtin unset ZDOTDIR
 fi
-builtin typeset _rusty_si_dir="${RUSTY_SHELL_INTEGRATION_DIR:-}"
-builtin unset _rusty_zdotdir_set _rusty_zdotdir_val RUSTY_SHELL_INTEGRATION_DIR
+builtin typeset _cefiro_terminal_si_dir="${CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR:-}"
+builtin unset _cefiro_terminal_zdotdir_set _cefiro_terminal_zdotdir_val CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR
 
 {
-    builtin typeset _rusty_user_zshrc="${ZDOTDIR:-$HOME}/.zshrc"
-    if [[ -f "$_rusty_user_zshrc" && -r "$_rusty_user_zshrc" ]]; then
-        builtin source -- "$_rusty_user_zshrc"
+    builtin typeset _cefiro_terminal_user_zshrc="${ZDOTDIR:-$HOME}/.zshrc"
+    if [[ -f "$_cefiro_terminal_user_zshrc" && -r "$_cefiro_terminal_user_zshrc" ]]; then
+        builtin source -- "$_cefiro_terminal_user_zshrc"
     fi
 } always {
-    builtin unset _rusty_user_zshrc
-    if [[ -n "${_rusty_si_dir:-}" ]]; then
-        builtin typeset _rusty_si="${_rusty_si_dir}/zsh/rusty.zsh"
-        if [[ -f "$_rusty_si" && -r "$_rusty_si" ]]; then
-            builtin source -- "$_rusty_si"
+    builtin unset _cefiro_terminal_user_zshrc
+    if [[ -n "${_cefiro_terminal_si_dir:-}" ]]; then
+        builtin typeset _cefiro_terminal_si="${_cefiro_terminal_si_dir}/zsh/cefiro-terminal.zsh"
+        if [[ -f "$_cefiro_terminal_si" && -r "$_cefiro_terminal_si" ]]; then
+            builtin source -- "$_cefiro_terminal_si"
         fi
-        builtin unset _rusty_si
+        builtin unset _cefiro_terminal_si
     fi
-    builtin unset _rusty_si_dir
+    builtin unset _cefiro_terminal_si_dir
 }
 "#;
 
-const ZSH_INTEGRATION: &str = r#"# Rusty OSC 7 + OSC 133 integration for interactive zsh.
-(( ! $+_rusty_si_loaded )) || return 0
-typeset -gi _rusty_si_loaded=1
-typeset -gi _rusty_si_cmd_active=0
+const ZSH_INTEGRATION: &str = r#"# Cefiro Terminal OSC 7 + OSC 133 integration for interactive zsh.
+(( ! $+_cefiro_terminal_si_loaded )) || return 0
+typeset -gi _cefiro_terminal_si_loaded=1
+typeset -gi _cefiro_terminal_si_cmd_active=0
 
-_rusty_osc7() {
+_cefiro_terminal_osc7() {
     builtin emulate -L zsh
     builtin local host="${HOST//[[:cntrl:]]/}"
     builtin local dir="${PWD//[[:cntrl:]]/}"
@@ -110,39 +110,39 @@ _rusty_osc7() {
     builtin printf '\e]7;file://%s%s\a' "$host" "$dir"
 }
 
-_rusty_precmd() {
+_cefiro_terminal_precmd() {
     builtin local st=$?
     builtin emulate -L zsh
     # Run after any hooks added later (e.g. lazy themes), so the prompt marks
     # wrap the final PS1.
-    if [[ "${precmd_functions[-1]:-}" != _rusty_precmd ]]; then
-        precmd_functions=(${precmd_functions:#_rusty_precmd} _rusty_precmd)
+    if [[ "${precmd_functions[-1]:-}" != _cefiro_terminal_precmd ]]; then
+        precmd_functions=(${precmd_functions:#_cefiro_terminal_precmd} _cefiro_terminal_precmd)
     fi
-    if (( _rusty_si_cmd_active )); then
+    if (( _cefiro_terminal_si_cmd_active )); then
         builtin printf '\e]133;D;%d\a' "$st"
-        _rusty_si_cmd_active=0
+        _cefiro_terminal_si_cmd_active=0
     fi
-    _rusty_osc7
+    _cefiro_terminal_osc7
 
     if [[ -o prompt_percent ]]; then
-        if [[ -n "${_rusty_saved_ps1+x}" && "$PS1" == "$_rusty_marked_ps1" ]]; then
-            PS1="$_rusty_saved_ps1"
+        if [[ -n "${_cefiro_terminal_saved_ps1+x}" && "$PS1" == "$_cefiro_terminal_marked_ps1" ]]; then
+            PS1="$_cefiro_terminal_saved_ps1"
         fi
-        _rusty_saved_ps1="$PS1"
+        _cefiro_terminal_saved_ps1="$PS1"
         builtin local body="$PS1"
         # Avoid a trailing single '%' merging with '%{' in the B-marker.
         [[ "$body" == *[^%]% || "$body" == % ]] && body="${body}%"
         PS1=$'%{\e]133;A\a%}'"${body}"$'%{\e]133;B\a%}'
-        _rusty_marked_ps1="$PS1"
+        _cefiro_terminal_marked_ps1="$PS1"
     else
         builtin printf '\e]133;A\a'
     fi
 }
 
-_rusty_preexec() {
+_cefiro_terminal_preexec() {
     builtin emulate -L zsh
-    if [[ -n "${_rusty_saved_ps1+x}" && "$PS1" == "$_rusty_marked_ps1" ]]; then
-        PS1="$_rusty_saved_ps1"
+    if [[ -n "${_cefiro_terminal_saved_ps1+x}" && "$PS1" == "$_cefiro_terminal_marked_ps1" ]]; then
+        PS1="$_cefiro_terminal_saved_ps1"
     fi
     # Percent-encoded (cmdline_url) so ';' and '%' survive the OSC parameters.
     builtin local cmd="${1:0:200}"
@@ -154,18 +154,18 @@ _rusty_preexec() {
     else
         builtin printf '\e]133;C\a'
     fi
-    _rusty_si_cmd_active=1
+    _cefiro_terminal_si_cmd_active=1
 }
 
 builtin autoload -Uz add-zsh-hook
-add-zsh-hook precmd _rusty_precmd
-add-zsh-hook preexec _rusty_preexec
-add-zsh-hook chpwd _rusty_osc7
+add-zsh-hook precmd _cefiro_terminal_precmd
+add-zsh-hook preexec _cefiro_terminal_preexec
+add-zsh-hook chpwd _cefiro_terminal_osc7
 "#;
 
-const BASH_INTEGRATION: &str = r#"# Rusty OSC 7 + OSC 133 integration for interactive bash (3.2+ and 5.x).
-if [[ -n "${RUSTY_BASH_LOGIN:-}" ]]; then
-    unset RUSTY_BASH_LOGIN
+const BASH_INTEGRATION: &str = r#"# Cefiro Terminal OSC 7 + OSC 133 integration for interactive bash (3.2+ and 5.x).
+if [[ -n "${CEFIRO_TERMINAL_BASH_LOGIN:-}" ]]; then
+    unset CEFIRO_TERMINAL_BASH_LOGIN
     [[ -r /etc/profile ]] && source /etc/profile
     if [[ -r "$HOME/.bash_profile" ]]; then
         source "$HOME/.bash_profile"
@@ -179,12 +179,12 @@ else
 fi
 
 [[ $- == *i* ]] || return 0
-[[ -z "${_RUSTY_SI_LOADED:-}" ]] || return 0
-_RUSTY_SI_LOADED=1
-_rusty_si_cmd_active=0
-_rusty_si_at_prompt=0
+[[ -z "${_CEFIRO_TERMINAL_SI_LOADED:-}" ]] || return 0
+_CEFIRO_TERMINAL_SI_LOADED=1
+_cefiro_terminal_si_cmd_active=0
+_cefiro_terminal_si_at_prompt=0
 
-_rusty_osc7() {
+_cefiro_terminal_osc7() {
     local host="${HOSTNAME:-localhost}"
     local dir="$PWD"
     host="${host//[[:cntrl:]]/}"
@@ -197,14 +197,14 @@ _rusty_osc7() {
 }
 
 # First entry of PROMPT_COMMAND. Keeps $? for the entries and the PS1 after it.
-_rusty_precmd() {
+_cefiro_terminal_precmd() {
     local st=$?
-    _rusty_si_at_prompt=0
-    if [[ "$_rusty_si_cmd_active" == "1" ]]; then
+    _cefiro_terminal_si_at_prompt=0
+    if [[ "$_cefiro_terminal_si_cmd_active" == "1" ]]; then
         printf '\e]133;D;%d\a' "$st"
-        _rusty_si_cmd_active=0
+        _cefiro_terminal_si_cmd_active=0
     fi
-    _rusty_osc7
+    _cefiro_terminal_osc7
     if [[ "$PS1" != *'133;A'* ]]; then
         PS1='\[\e]133;A\a\]'"$PS1"'\[\e]133;B\a\]'
     fi
@@ -213,20 +213,20 @@ _rusty_precmd() {
 
 # Last entry of PROMPT_COMMAND: from here on the DEBUG trap sees what the
 # user runs, not the other PROMPT_COMMAND entries.
-_rusty_prompt_ready() {
+_cefiro_terminal_prompt_ready() {
     local st=$?
-    _rusty_si_at_prompt=1
+    _cefiro_terminal_si_at_prompt=1
     return $st
 }
 
-_rusty_ret() {
+_cefiro_terminal_ret() {
     return "$1"
 }
 
-_rusty_debug_trap() {
-    [[ "$_rusty_si_at_prompt" == "1" ]] || return 0
-    [[ "$BASH_COMMAND" == "_rusty_precmd"* ]] && return 0
-    _rusty_si_at_prompt=0
+_cefiro_terminal_debug_trap() {
+    [[ "$_cefiro_terminal_si_at_prompt" == "1" ]] || return 0
+    [[ "$BASH_COMMAND" == "_cefiro_terminal_precmd"* ]] && return 0
+    _cefiro_terminal_si_at_prompt=0
     # Percent-encoded (cmdline_url) so ';' and '%' survive the OSC parameters.
     local cmd="${BASH_COMMAND:0:200}"
     cmd="${cmd//%/%25}"
@@ -237,42 +237,42 @@ _rusty_debug_trap() {
     else
         printf '\e]133;C\a'
     fi
-    _rusty_si_cmd_active=1
+    _cefiro_terminal_si_cmd_active=1
 }
 
 # Keep a DEBUG trap the user already had (bash-preexec, for example) and run
 # it after ours, preserving $? for the chained handler.
-_rusty_prev_debug_trap="$(trap -p DEBUG)"
-if [[ -n "$_rusty_prev_debug_trap" ]]; then
+_cefiro_terminal_prev_debug_trap="$(trap -p DEBUG)"
+if [[ -n "$_cefiro_terminal_prev_debug_trap" ]]; then
     # `trap -p` prints: trap -- 'command' DEBUG
-    _rusty_prev_debug_trap="${_rusty_prev_debug_trap#trap -- }"
-    _rusty_prev_debug_trap="${_rusty_prev_debug_trap% DEBUG}"
-    eval "_rusty_prev_debug_trap=$_rusty_prev_debug_trap"
+    _cefiro_terminal_prev_debug_trap="${_cefiro_terminal_prev_debug_trap#trap -- }"
+    _cefiro_terminal_prev_debug_trap="${_cefiro_terminal_prev_debug_trap% DEBUG}"
+    eval "_cefiro_terminal_prev_debug_trap=$_cefiro_terminal_prev_debug_trap"
 fi
-if [[ -n "$_rusty_prev_debug_trap" ]]; then
-    trap '_rusty_rc=$?; _rusty_debug_trap; _rusty_ret "$_rusty_rc"; eval -- "$_rusty_prev_debug_trap"' DEBUG
+if [[ -n "$_cefiro_terminal_prev_debug_trap" ]]; then
+    trap '_cefiro_terminal_rc=$?; _cefiro_terminal_debug_trap; _cefiro_terminal_ret "$_cefiro_terminal_rc"; eval -- "$_cefiro_terminal_prev_debug_trap"' DEBUG
 else
-    trap '_rusty_debug_trap' DEBUG
+    trap '_cefiro_terminal_debug_trap' DEBUG
 fi
 
 if [[ "$(declare -p PROMPT_COMMAND 2>/dev/null)" == "declare -a"* ]]; then
-    PROMPT_COMMAND=(_rusty_precmd "${PROMPT_COMMAND[@]}" _rusty_prompt_ready)
+    PROMPT_COMMAND=(_cefiro_terminal_precmd "${PROMPT_COMMAND[@]}" _cefiro_terminal_prompt_ready)
 elif [[ -n "${PROMPT_COMMAND:-}" ]]; then
-    PROMPT_COMMAND="_rusty_precmd
+    PROMPT_COMMAND="_cefiro_terminal_precmd
 ${PROMPT_COMMAND}
-_rusty_prompt_ready"
+_cefiro_terminal_prompt_ready"
 else
-    PROMPT_COMMAND="_rusty_precmd
-_rusty_prompt_ready"
+    PROMPT_COMMAND="_cefiro_terminal_precmd
+_cefiro_terminal_prompt_ready"
 fi
 "#;
 
-const FISH_INTEGRATION: &str = r#"# Rusty OSC 7 + OSC 133 integration for interactive fish.
+const FISH_INTEGRATION: &str = r#"# Cefiro Terminal OSC 7 + OSC 133 integration for interactive fish.
 status is-interactive; or exit 0
-set -q _rusty_si_loaded; and exit 0
-set -g _rusty_si_loaded 1
+set -q _cefiro_terminal_si_loaded; and exit 0
+set -g _cefiro_terminal_si_loaded 1
 
-function _rusty_osc7 --on-variable PWD
+function _cefiro_terminal_osc7 --on-variable PWD
     set -l host (string replace -ra '[\x00-\x1f\x7f]' '' -- (hostname))
     set -l dir (string replace -ra '[\x00-\x1f\x7f]' '' -- "$PWD")
     set dir (string replace -a '%' '%25' -- "$dir")
@@ -282,7 +282,7 @@ function _rusty_osc7 --on-variable PWD
     printf '\e]7;file://%s%s\a' "$host" "$dir"
 end
 
-function _rusty_preexec --on-event fish_preexec
+function _cefiro_terminal_preexec --on-event fish_preexec
     # Percent-encoded (cmdline_url) so ';' and '%' survive the OSC parameters.
     set -l cmd (string replace -ra '[\x00-\x1f\x7f]' ' ' -- "$argv[1]")
     set cmd (string sub -l 200 -- "$cmd")
@@ -295,12 +295,12 @@ function _rusty_preexec --on-event fish_preexec
     end
 end
 
-function _rusty_postexec --on-event fish_postexec
+function _cefiro_terminal_postexec --on-event fish_postexec
     printf '\e]133;D;%d\a' $status
 end
 
-function _rusty_prompt --on-event fish_prompt
-    _rusty_osc7
+function _cefiro_terminal_prompt --on-event fish_prompt
+    _cefiro_terminal_osc7
     printf '\e]133;A\a'
 end
 "#;
@@ -312,7 +312,7 @@ pub enum ShellKind {
     Fish,
 }
 
-/// Detect whether `shell_path` is a shell with automatic Rusty integration.
+/// Detect whether `shell_path` is a shell with automatic Cefiro Terminal integration.
 pub fn detect_shell(shell_path: &str) -> Option<ShellKind> {
     let name = Path::new(shell_path).file_name()?.to_str()?;
     let lower = name.to_ascii_lowercase();
@@ -326,18 +326,18 @@ pub fn detect_shell(shell_path: &str) -> Option<ShellKind> {
 
 /// Root directory where integration scripts are materialized.
 pub fn base_dir() -> Option<PathBuf> {
-    dirs::home_dir().map(|h| h.join("Library/Application Support/Rusty/shell-integration"))
+    dirs::home_dir().map(|h| h.join("Library/Application Support/Cefiro Terminal/shell-integration"))
 }
 
-/// Ensure the integration scripts exist on disk and match this version of Rusty.
+/// Ensure the integration scripts exist on disk and match this version of Cefiro Terminal.
 pub fn ensure_installed(root: &Path) -> std::io::Result<()> {
     let files = [
         (root.join("zsh/.zshenv"), ZSH_ENV),
         (root.join("zsh/.zprofile"), ZSH_PROFILE),
         (root.join("zsh/.zshrc"), ZSH_RC),
-        (root.join("zsh/rusty.zsh"), ZSH_INTEGRATION),
-        (root.join("bash/rusty.bash"), BASH_INTEGRATION),
-        (root.join("fish/vendor_conf.d/rusty.fish"), FISH_INTEGRATION),
+        (root.join("zsh/cefiro-terminal.zsh"), ZSH_INTEGRATION),
+        (root.join("bash/cefiro-terminal.bash"), BASH_INTEGRATION),
+        (root.join("fish/vendor_conf.d/cefiro-terminal.fish"), FISH_INTEGRATION),
     ];
     for (path, content) in files {
         if std::fs::read_to_string(&path).ok().as_deref() != Some(content) {
@@ -353,7 +353,7 @@ pub fn ensure_installed(root: &Path) -> std::io::Result<()> {
 /// Configure `cmd` (arguments and environment) for automatic shell integration.
 ///
 /// `login` indicates whether a login shell was requested; for `bash`, login rc
-/// sourcing is delegated to `rusty.bash` via `RUSTY_BASH_LOGIN=1` because GNU
+/// sourcing is delegated to `cefiro-terminal.bash` via `CEFIRO_TERMINAL_BASH_LOGIN=1` because GNU
 /// bash ignores `--init-file` when `-l` is also passed.
 ///
 /// Returns `true` if `cmd` already had its shell invocation flags configured
@@ -385,18 +385,18 @@ pub fn configure_command(
                 return false;
             }
             if let Ok(orig) = std::env::var("ZDOTDIR") {
-                cmd.env("RUSTY_ORIG_ZDOTDIR", orig);
+                cmd.env("CEFIRO_TERMINAL_ORIG_ZDOTDIR", orig);
             }
-            cmd.env("RUSTY_SHELL_INTEGRATION_DIR", &root);
+            cmd.env("CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR", &root);
             cmd.env("ZDOTDIR", root.join("zsh"));
             false
         }
         ShellKind::Bash => {
-            let init = root.join("bash/rusty.bash");
+            let init = root.join("bash/cefiro-terminal.bash");
             cmd.arg("--init-file");
             cmd.arg(init);
             if login {
-                cmd.env("RUSTY_BASH_LOGIN", "1");
+                cmd.env("CEFIRO_TERMINAL_BASH_LOGIN", "1");
             }
             true
         }
@@ -431,15 +431,15 @@ mod tests {
 
     #[test]
     fn installs_scripts_idempotently() {
-        let dir = std::env::temp_dir().join(format!("rusty-si-test-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("cefiro-terminal-si-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         ensure_installed(&dir).unwrap();
         assert!(dir.join("zsh/.zshenv").is_file());
         assert!(dir.join("zsh/.zprofile").is_file());
         assert!(dir.join("zsh/.zshrc").is_file());
-        assert!(dir.join("zsh/rusty.zsh").is_file());
-        assert!(dir.join("bash/rusty.bash").is_file());
-        assert!(dir.join("fish/vendor_conf.d/rusty.fish").is_file());
+        assert!(dir.join("zsh/cefiro-terminal.zsh").is_file());
+        assert!(dir.join("bash/cefiro-terminal.bash").is_file());
+        assert!(dir.join("fish/vendor_conf.d/cefiro-terminal.fish").is_file());
         // Second call is a no-op and succeeds.
         ensure_installed(&dir).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
@@ -516,7 +516,7 @@ mod tests {
 
     #[test]
     fn zsh_first_prompt_keeps_osc133_with_theme_precmd() {
-        let root = std::env::temp_dir().join(format!("rusty-si-zsh-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("cefiro-terminal-si-zsh-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let si = root.join("si");
         let home = root.join("home");
@@ -533,7 +533,7 @@ mod tests {
         std::fs::write(custom_z.join(".zprofile"), "echo \"<USER_ZPROFILE:$ZDOTDIR>\"\n").unwrap();
         std::fs::write(
             custom_z.join(".zshrc"),
-            "echo \"<USER_ZSHRC:$ZDOTDIR:${RUSTY_SHELL_INTEGRATION_DIR-<unset>}>\"\n\
+            "echo \"<USER_ZSHRC:$ZDOTDIR:${CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR-<unset>}>\"\n\
              theme_precmd() { local rc=$?; PS1=\"THEME($rc)> \"; }\n\
              precmd_functions+=(theme_precmd)\n",
         )
@@ -545,7 +545,7 @@ mod tests {
         cmd.env("HOME", &home);
         cmd.env("TERM", "xterm-256color");
         cmd.env("ZDOTDIR", si.join("zsh"));
-        cmd.env("RUSTY_SHELL_INTEGRATION_DIR", &si);
+        cmd.env("CEFIRO_TERMINAL_SHELL_INTEGRATION_DIR", &si);
 
         let out = run_pty_transcript(
             cmd,
@@ -583,7 +583,7 @@ mod tests {
 
     #[test]
     fn bash_chained_debug_trap_preserves_exit_status() {
-        let root = std::env::temp_dir().join(format!("rusty-si-bash-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("cefiro-terminal-si-bash-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let si = root.join("si");
         let home = root.join("home");
@@ -602,14 +602,14 @@ mod tests {
 
         let mut cmd = CommandBuilder::new("/bin/bash");
         cmd.arg("--init-file");
-        cmd.arg(si.join("bash/rusty.bash"));
+        cmd.arg(si.join("bash/cefiro-terminal.bash"));
         cmd.env("HOME", &home);
         cmd.env("TERM", "xterm-256color");
 
         let out = run_pty_transcript(cmd, &[("B$ ", "false\n"), ("B$ ", "echo ok\n"), ("B$ ", "exit\n")]);
         let _ = std::fs::remove_dir_all(&root);
 
-        assert!(out.contains("<PREV cmd=_rusty_precmd rc=1>"), "{out:?}");
+        assert!(out.contains("<PREV cmd=_cefiro_terminal_precmd rc=1>"), "{out:?}");
         assert!(out.contains("<PREV cmd=echo ok rc=1>"), "{out:?}");
         assert!(out.contains("<PC rc=1>"), "{out:?}");
         assert!(out.contains("\x1b]133;D;1\x07"), "{out:?}");

@@ -40,7 +40,7 @@ const STATUS_BAR_H: f32 = 28.0;
 const PANE_TITLE_H: f32 = 26.0;
 
 actions!(
-    rusty,
+    cefiro_terminal,
     [
         NewTab,
         NewWindow,
@@ -73,14 +73,14 @@ actions!(
 
 /// Gateways menu: connect a VM gateway in a tab of its own.
 #[derive(Clone, PartialEq, Debug, gpui::Action)]
-#[action(namespace = rusty, no_json)]
+#[action(namespace = cefiro_terminal, no_json)]
 pub struct ConnectGateway {
     pub id: String,
 }
 
 /// Gateways menu: bring a VM gateway down.
 #[derive(Clone, PartialEq, Debug, gpui::Action)]
-#[action(namespace = rusty, no_json)]
+#[action(namespace = cefiro_terminal, no_json)]
 pub struct DisconnectGateway {
     pub id: String,
 }
@@ -353,14 +353,14 @@ fn saved_bounds(initial: &Initial, cx: &App) -> Option<WindowBounds> {
         })
 }
 
-/// Every Rusty window: transparent title bar with the traffic lights
+/// Every Cefiro Terminal window: transparent title bar with the traffic lights
 /// centered in the header, and a blurred background behind a translucent
 /// theme.
 fn window_options(bounds: WindowBounds) -> WindowOptions {
     WindowOptions {
         window_bounds: Some(bounds),
         titlebar: Some(TitlebarOptions {
-            title: Some("Rusty".into()),
+            title: Some("Cefiro Terminal".into()),
             appears_transparent: true,
             // The buttons are 14 high; macOS would center them on its own
             // 28-point title bar, above the header's middle.
@@ -525,7 +525,7 @@ pub fn quit_confirmed(window: &mut Window, cx: &mut App) {
     }
     let answer = window.prompt(
         PromptLevel::Warning,
-        tr!("Quit Rusty?"),
+        tr!("Quit Cefiro Terminal?"),
         Some(&close_detail(&reasons)),
         &[tr!("Quit"), tr!("Cancel")],
         cx,
@@ -564,11 +564,11 @@ impl Drop for RestartPending {
 /// running, or VPN tunnels of the gateway VM are up (installing stops the
 /// VM), unless confirmation is off in Settings. Then the update is installed
 /// off the UI thread (the sheet and the header's button show `Installing`;
-/// the sheet may be closed meanwhile), the session is saved and Rusty
+/// the sheet may be closed meanwhile), the session is saved and Cefiro Terminal
 /// reopens as the new version ([`crate::updater::relaunch`]) with its
 /// windows and tabs (restored once even if `restore_session` is off). If
 /// installing fails, or the new version can't be reopened (then it is
-/// installed and Rusty must be quit and opened by hand), nothing quits and
+/// installed and Cefiro Terminal must be quit and opened by hand), nothing quits and
 /// the sheet opens again to say why. Never restarts when this copy can't
 /// replace itself ([`crate::updater::install_blocking`] checks it again).
 /// Deferred like quitting: it reads every workspace.
@@ -597,12 +597,12 @@ pub fn restart_to_update(window: &mut Window, cx: &mut App) {
             let detail = format!(
                 "{}\n\n{}",
                 close_detail(&reasons),
-                tr!("Your windows and tabs come back when Rusty reopens.")
+                tr!("Your windows and tabs come back when Cefiro Terminal reopens.")
             );
             let Ok(answer) = handle.update(cx, |_, window, cx| {
                 window.prompt(
                     PromptLevel::Warning,
-                    tr!("Restart Rusty to update?"),
+                    tr!("Restart Cefiro Terminal to update?"),
                     Some(&detail),
                     &[tr!("Restart"), tr!("Cancel")],
                     cx,
@@ -625,7 +625,7 @@ pub fn restart_to_update(window: &mut Window, cx: &mut App) {
         let installed = spawned.is_ok() && matches!(rx.recv_async().await, Ok(Ok(())));
         // Saved before reopening, so the new version restores it (once: the
         // install left the mark). If it can't reopen, the state says to quit
-        // and open Rusty by hand; the mark waits for that.
+        // and open Cefiro Terminal by hand; the mark waits for that.
         let reopening = installed
             && cx
                 .update(|cx| {
@@ -1766,7 +1766,7 @@ impl Workspace {
                             ));
                         }
                     }
-                    Err(e) => eprintln!("rusty: could not read the profiles: {e}"),
+                    Err(e) => eprintln!("cefiro-terminal: could not read the profiles: {e}"),
                 }
             }
         });
@@ -2174,7 +2174,7 @@ impl Workspace {
         }
     }
 
-    /// Settings › Updates, for Rusty › Check for Updates…: open Settings
+    /// Settings › Updates, for Cefiro Terminal › Check for Updates…: open Settings
     /// moves to that page; otherwise Settings opens on it in place of a
     /// sheet that only shows things, or as soon as an open editor closes.
     pub fn open_updates_page(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3791,13 +3791,21 @@ impl Workspace {
         let t = theme();
         let v = &offer.version;
         let (icon, label, tip): (&'static str, String, String) = match offer.kind {
-            OfferKind::Get => ("download", tr!("Update").into(), tr!("Rusty {} is available", v)),
+            OfferKind::Get => (
+                "download",
+                tr!("Update").into(),
+                tr!("Cefiro Terminal {} is available", v),
+            ),
             OfferKind::Downloading(pct) => (
                 "download",
                 tr!("{pct}%", pct = pct),
-                tr!("Downloading Rusty {version} · {pct}%", version = v, pct = pct),
+                tr!("Downloading Cefiro Terminal {version} · {pct}%", version = v, pct = pct),
             ),
-            OfferKind::Verifying => ("shield", tr!("Verifying…").into(), tr!("Verifying Rusty {}…", v)),
+            OfferKind::Verifying => (
+                "shield",
+                tr!("Verifying…").into(),
+                tr!("Verifying Cefiro Terminal {}…", v),
+            ),
             OfferKind::Failed => (
                 "alert",
                 tr!("Update").into(),
@@ -3806,9 +3814,13 @@ impl Workspace {
             OfferKind::Restart => (
                 "refresh",
                 tr!("Restart to Update").into(),
-                tr!("Rusty {} is ready to install", v),
+                tr!("Cefiro Terminal {} is ready to install", v),
             ),
-            OfferKind::Installing => ("refresh", tr!("Installing…").into(), tr!("Installing Rusty {}…", v)),
+            OfferKind::Installing => (
+                "refresh",
+                tr!("Installing…").into(),
+                tr!("Installing Cefiro Terminal {}…", v),
+            ),
         };
         let wide = self.update_label_fits(&label, window);
         let accent = to_hsla(t.accent);
@@ -4270,13 +4282,13 @@ impl Workspace {
                             .flex()
                             .items_center()
                             .gap(px(10.))
-                            .child(crate::ui::rusty_icon(40.))
+                            .child(crate::ui::cefiro_terminal_icon(40.))
                             .child(
                                 div()
                                     .text_size(px(17.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(to_hsla(t.foreground))
-                                    .child("Rusty"),
+                                    .child("Cefiro Terminal"),
                             ),
                     )
                     .child(
@@ -4463,7 +4475,7 @@ impl Render for Workspace {
                 // Info only: nothing to do with the answer.
                 drop(window.prompt(
                     PromptLevel::Info,
-                    &format!("Rusty {}", env!("CARGO_PKG_VERSION")),
+                    &format!("Cefiro Terminal {}", env!("CARGO_PKG_VERSION")),
                     Some(tr!("Terminal and SSH, Telnet, serial, VNC and RDP client for macOS.")),
                     &[tr!("OK")],
                     cx,

@@ -3,9 +3,9 @@
 //! containers and cluster nodes, plus cluster resource discovery.
 //!
 //! Supports both API Tokens (`PVEAPIToken`) and username/password (with TOTP
-//! 2FA), routes through Rusty gateways (VPN, SSH jump, proxy), and verifies
+//! 2FA), routes through Cefiro Terminal gateways (VPN, SSH jump, proxy), and verifies
 //! self-signed Proxmox TLS certificates via Trust-On-First-Use (TOFU) pinned
-//! per gateway in `~/.config/rusty/proxmox_known_hosts`.
+//! per gateway in `~/.config/cefiro-terminal/proxmox_known_hosts`.
 
 use std::io::Write;
 use std::sync::Arc;
@@ -26,7 +26,7 @@ use crate::web::{
     open_verified_tls, url_encode, verify_tofu_interactive, verify_tofu_non_interactive, ws_into_byte_stream,
 };
 
-/// Certificates of Proxmox servers are pinned in `~/.config/rusty/proxmox_known_hosts`.
+/// Certificates of Proxmox servers are pinned in `~/.config/cefiro-terminal/proxmox_known_hosts`.
 pub const SERVICE: Service = Service {
     name: "Proxmox",
     known_hosts: "proxmox_known_hosts",
@@ -176,7 +176,7 @@ impl VideoTag {
 /// Detected video/console capability for a Proxmox resource.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConsoleProbe {
-    /// Whether Rusty can open a console to this resource.
+    /// Whether Cefiro Terminal can open a console to this resource.
     pub compatible: bool,
     /// Primary console transport when `compatible == true`.
     pub primary: Option<ResolvedConsole>,
@@ -312,7 +312,7 @@ pub struct ProxmoxTarget {
     pub auto_start: bool,
     #[serde(default)]
     pub auth: ProxmoxAuth,
-    /// User (`root@pam`) or API token id (`root@pam!rusty`).
+    /// User (`root@pam`) or API token id (`root@pam!cefiro-terminal`).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub user: String,
     /// Profile id whose password or API token secret is stored in the Keychain.
