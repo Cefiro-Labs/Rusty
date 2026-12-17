@@ -250,7 +250,11 @@ fn main() {
     if std::env::args().nth(1).as_deref() == Some("--vmd") {
         vmd::run_daemon();
     }
-    Application::new().with_assets(icons::Assets).run(|cx: &mut App| {
+    let app = Application::new().with_assets(icons::Assets);
+    // Dock icon (or the app opened again) with no visible window: closing the
+    // last window keeps the app running, so this must bring one back.
+    app.on_reopen(workspace::reopen);
+    app.run(|cx: &mut App| {
         let dark = matches!(
             cx.window_appearance(),
             WindowAppearance::Dark | WindowAppearance::VibrantDark

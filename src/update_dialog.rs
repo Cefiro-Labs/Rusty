@@ -1436,7 +1436,7 @@ mod tests {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/releases/v0.1.0.md");
         let notes = parse_notes(&std::fs::read_to_string(path).unwrap());
         assert!(notes.len() > 10, "{notes:#?}");
-        assert!(notes.contains(&Note::Heading(3, "Qué incluye Rusty v0.1.0".into())));
+        assert!(notes.contains(&Note::Heading(3, "What's in Rusty v0.1.0".into())));
         for n in &notes {
             let text = match n {
                 Note::Heading(_, s) | Note::Text(s) | Note::Quote(s) | Note::Item { text: s, .. } => s,
