@@ -481,6 +481,19 @@ pub fn open_initial_windows(cx: &mut App) {
     }
 }
 
+/// macOS asked to reopen the app (Dock icon clicked, or opened again) and no
+/// window is visible: a minimized window comes back; with none open, the
+/// windows open as at launch (the session the last window left, if restoring).
+pub fn reopen(cx: &mut App) {
+    match cx.windows().into_iter().find_map(|w| w.downcast::<Workspace>()) {
+        Some(handle) => {
+            let _ = handle.update(cx, |_, window, _| window.activate_window());
+        }
+        None => open_initial_windows(cx),
+    }
+    cx.activate(true);
+}
+
 /// Persist all windows (deferred, so it never runs inside an entity update).
 /// Bookkeeping for a window that is going away: the session is saved with it
 /// when it is the last one, and without it otherwise.
